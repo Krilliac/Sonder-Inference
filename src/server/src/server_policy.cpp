@@ -398,7 +398,7 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
         const std::string* host = head.header("host");
         if (host == nullptr || !is_loopback_host_header(*host)) {
             return fail(make_error(403, "forbidden_host",
-                                   "Host header must name 127.0.0.1, localhost or [::1] on a loopback bind"));
+                                   "Host header must name a 127.x.y.z address, localhost or [::1] on a loopback bind"));
         }
     }
     const RouteInfo route = lookup_route(head.path);
