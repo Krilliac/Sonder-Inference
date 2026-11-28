@@ -19,6 +19,7 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
 #include <mutex>
 #include <pthread.h>
@@ -252,12 +253,13 @@ bool close_fds_via_proc(int keep_a, int keep_b) {
                 break;
             for (long off = 0; off < got;) {
                 // linux_dirent64: u64 ino, s64 off, u16 reclen, u8 type, char name[]
-                const unsigned short reclen = *reinterpret_cast<unsigned short *>(buffer + off + 16);
+                unsigned short reclen = 0;
+                memcpy(&reclen, buffer + off + 16, sizeof(reclen));
                 const char *name = buffer + off + 19;
                 off += reclen;
                 int fd = 0;
-                bool numeric = *name != ' ';
-                for (const char *c = name; *c != ' '; ++c) {
+                bool numeric = *name != '\0';
+                for (const char *c = name; *c != '\0'; ++c) {
                     if (*c < '0' || *c > '9' || fd > 100000000) {
                         numeric = false;
                         break;
