@@ -120,6 +120,10 @@ if(SONDER_BUILD_CLI)
     if("SONDER_HAS_MODEL_STORE=1" IN_LIST sonder_defs)
         set(sonder_cli_has_model_store ON)
     endif()
+    set(sonder_cli_has_llamaserver OFF)
+    if("SONDER_HAS_LLAMASERVER_BACKEND=1" IN_LIST sonder_defs)
+        set(sonder_cli_has_llamaserver ON)
+    endif()
 
     # Patterns must not contain an unbalanced '[' (CMake list syntax); use '.'.
     # sonder_cli_test(<name> RC <code> COMMAND <exe> <args>... [ENV VAR=value...]
@@ -319,9 +323,16 @@ if(SONDER_BUILD_CLI)
         COMMAND ${infer} models --backend mock --json)
     # Finding 15: a backend that failed to register (llamaserver with an unreadable config) must give a
     # clear error and exit 1, not dereference a null backend (was a segfault).
-    if(sonder_cli_has_server)
+    # Gate on the llamaserver backend itself (SONDER_BUILD_LLAMASERVER=OFF still builds the server).
+    if(sonder_cli_has_server AND sonder_cli_has_llamaserver)
         sonder_cli_test(models_unavailable_backend RC 1
             STDERR_REGEX "error: models: backend 'llamaserver' is unavailable"
+            COMMAND ${infer} models --backend llamaserver
+                    --llamaserver-config "${CMAKE_CURRENT_BINARY_DIR}/absent-llamaserver.json")
+    elseif(sonder_cli_has_server)
+        # Not compiled in: a usage error naming the missing module, not a crash.
+        sonder_cli_test(models_backend_not_built RC 2
+            STDERR_REGEX "error: models: this build does not include the llamaserver backend"
             COMMAND ${infer} models --backend llamaserver
                     --llamaserver-config "${CMAKE_CURRENT_BINARY_DIR}/absent-llamaserver.json")
     endif()
