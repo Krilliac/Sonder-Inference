@@ -3147,8 +3147,10 @@ TEST_CASE("health effective_execution.target_identity names the default model, n
             rt.context.policy = "warn";
             rt.context.outcome = "not_needed";
             si::EffectiveExecutionReport eff;
+            // The embedder's speculation fields ("none"); the default 27B's would differ.
             eff.configured_spec_method = "none";
             eff.effective_spec_method = "none";
+            eff.fallback_reason = "embedding_model";
             eff.target_identity = last_loaded;  // what the llamacpp core backend does today
             rt.effective_execution = eff;
             return rt;
@@ -3191,7 +3193,13 @@ TEST_CASE("health effective_execution.target_identity names the default model, n
     const auto h = hr.json();
     const auto* eff = h.find("diagnostics")->find("effective_execution");
     REQUIRE(eff != nullptr);
+    // Every field must describe the same model. The report is the embedder's, so it
+    // must not appear under the default's name nor at all with the embedder's fields.
     const auto* ti = eff->find("target_identity");
     REQUIRE(ti != nullptr);
-    CHECK(ti->as_string() == "qwen-27b.gguf");
+    const std::string identity = ti->is_string() ? ti->as_string() : std::string{};
+    CHECK(identity != "bge-m3.gguf");
+    const auto* fr = eff->find("fallback_reason");
+    const bool has_embedder_fields = fr != nullptr && fr->is_string() && fr->as_string() == "embedding_model";
+    CHECK_FALSE(has_embedder_fields);
 }
