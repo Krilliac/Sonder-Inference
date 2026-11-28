@@ -76,7 +76,13 @@ bool check_backend_name(std::string_view command, const std::string& name, int& 
 bool check_ollama_remote_url(std::string_view command, const std::string& url, int& rc);
 bool resolve_backend(std::string_view command, const cli::Args& a, const cli::EnvDefaults& env, bool need_backend,
                      bool need_model, BackendChoice& out, int& rc);
-void register_backends(si::Engine& engine, const BackendChoice& choice);
+// `telemetry_level` and `telemetry_bus` are forwarded to every backend built through make_backend()
+// (BackendSetup), as `serve` does; at deep the llamacpp backend emits backend.layer.timing and
+// backend.operator.activity onto the bus. The bus is non-owning and must outlive the backends
+// (the Engine owns both). Commands without --telemetry-level keep the defaults.
+void register_backends(si::Engine& engine, const BackendChoice& choice,
+                       si::TelemetryLevel telemetry_level = si::TelemetryLevel::standard,
+                       si::TelemetryBus* telemetry_bus = nullptr);
 bool build_engine(std::string_view command, const cli::Args& a, bool with_telemetry, const BackendChoice& choice,
                   std::unique_ptr<si::Engine>& engine, int& rc);
 

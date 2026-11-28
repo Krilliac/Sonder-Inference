@@ -162,6 +162,20 @@ if(SONDER_BUILD_CLI)
         set_tests_properties(sonder.cli.${name} PROPERTIES TIMEOUT 90)
     endfunction()
 
+    # sonder-infer's runtime glue (tools/sonder-infer/cli_runtime.cpp) built into a doctest
+    # executable; registered as sonder.cli.<case>. Needs the server module (make_backend).
+    if(sonder_cli_has_server)
+        add_executable(sonder_cli_tests
+            "${PROJECT_SOURCE_DIR}/tools/sonder-infer/cli_runtime.cpp"
+            "${PROJECT_SOURCE_DIR}/tools/sonder-infer/tests/test_cli_telemetry_forwarding.cpp")
+        target_link_libraries(sonder_cli_tests PRIVATE sonder::inference sonder_doctest_main)
+        target_include_directories(sonder_cli_tests PRIVATE
+            "${PROJECT_SOURCE_DIR}/src" "${PROJECT_SOURCE_DIR}/tools/sonder-infer")
+        sonder_set_warnings(sonder_cli_tests)
+        doctest_discover_tests(sonder_cli_tests TEST_PREFIX "sonder.cli."
+            PROPERTIES TIMEOUT 120 ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1")
+    endif()
+
     set(infer $<TARGET_FILE:sonder-infer>)
     set(chat_fixture "${CMAKE_CURRENT_SOURCE_DIR}/fixtures/chat_messages.json")
     set(mock --backend mock --model mock:tiny)

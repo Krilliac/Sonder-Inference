@@ -276,7 +276,8 @@ bool resolve_backend(std::string_view command, const cli::Args& a, const cli::En
     return true;
 }
 
-void register_backends(si::Engine& engine, const BackendChoice& choice) {
+void register_backends(si::Engine& engine, const BackendChoice& choice, si::TelemetryLevel telemetry_level,
+                       si::TelemetryBus* telemetry_bus) {
 #if defined(SONDER_HAS_SERVER)
     // Shared construction with `sonder-infer serve` (backend_setup.hpp).
     for (const auto& name : si::available_backend_names()) {
@@ -285,6 +286,8 @@ void register_backends(si::Engine& engine, const BackendChoice& choice) {
         if (name == "remote-mock" && choice.backend != name) continue;
         si::BackendSetup setup;
         setup.backend = name;
+        setup.telemetry_level = telemetry_level;
+        setup.telemetry_bus = telemetry_bus;
         setup.ollama_url = choice.ollama_url;
         setup.ollama_allow_remote = choice.ollama_allow_remote;
         setup.mock_token_delay = choice.mock_delay;
@@ -338,6 +341,7 @@ void register_backends(si::Engine& engine, const BackendChoice& choice) {
 bool build_engine(std::string_view command, const cli::Args& a, bool with_telemetry, const BackendChoice& choice,
                   std::unique_ptr<si::Engine>& engine, int& rc) {
     si::EngineOptions eo;
+    si::TelemetryLevel backend_level = si::TelemetryLevel::standard;
     if (with_telemetry) {
         eo.telemetry.capture_text = a.has("capture-text");
         const std::string level_text = a.get("telemetry-level").value_or("standard");
@@ -348,6 +352,7 @@ bool build_engine(std::string_view command, const cli::Args& a, bool with_teleme
             return false;
         }
         eo.telemetry.level = *level;
+        backend_level = *level;
         if (auto path = a.get("telemetry")) {
             if (*path == "-") {
                 eo.telemetry_sinks.push_back(std::make_shared<StderrTelemetrySink>());
@@ -365,7 +370,8 @@ bool build_engine(std::string_view command, const cli::Args& a, bool with_teleme
         }
     }
     engine = std::make_unique<si::Engine>(std::move(eo));
-    register_backends(*engine, choice);
+    // Commands without --telemetry-level (backends, models) keep the backend defaults and no bus.
+    register_backends(*engine, choice, backend_level, with_telemetry ? &engine->telemetry() : nullptr);
     return true;
 }
 
