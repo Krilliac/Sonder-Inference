@@ -70,6 +70,10 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     if (setup.llamacpp_startup_smoke_test) lo.startup_smoke_test = *setup.llamacpp_startup_smoke_test;
     if (setup.llamacpp_spec_type) lo.spec_type = *setup.llamacpp_spec_type;
     if (setup.llamacpp_spec_draft_max) lo.spec_draft_max = *setup.llamacpp_spec_draft_max;
+    // Layer/operator graph telemetry activates only at deep (the backend gates
+    // on the level); the bus is non-owning and outlives the backend in serve.
+    lo.telemetry_level = setup.telemetry_level;
+    lo.telemetry_bus = setup.telemetry_bus;
     if (setup.llamacpp_moe_cache_cpu_share.has_value()) {
         return Status(ErrorCode::invalid_argument,
                       "'llamacpp_moe_cache_cpu_share' is not supported by the llamacpp backend "
@@ -90,6 +94,9 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
         }
         if constexpr (requires { dst.swa_kv_mode; }) {
             if (setup.llamacpp_swa_kv_mode) dst.swa_kv_mode = *setup.llamacpp_swa_kv_mode;
+        }
+        if constexpr (requires { dst.prefill_budget_busy; }) {
+            if (setup.llamacpp_prefill_budget_busy) dst.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
         }
     };
     wire_extended(lo);

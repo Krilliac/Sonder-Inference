@@ -80,11 +80,12 @@ itself.
 | `--model-dir DIR` (repeatable) | none | llama.cpp model directories. |
 | `--device ID` | `cpu` (empty) | Device the models load on. For `llamacpp`, `gpu:0` offloads to the GPU. Every backend reports it as the model's device id in telemetry and health, so it is accepted with any backend and with `--profile`. |
 | `--gpu-layers N` | `-1` (all) | `llamacpp` only: layers offloaded on a `gpu:*` device; `-1` or 0 to 100000. |
-| `--context-length N` | unset keeps the backend default of 4096; `0` is the model's training context | `llamacpp` only; 0 to 4194304. |
+| `--context-length N` | unset keeps the backend default of 4096; `0` is the model's training context | `llamacpp` only; 0 to 4194304. Applies to every loaded model, but an embedding/rerank model (GGUF declares a pooling type) is clamped to its `n_ctx_train` with a `context_clamp:` warning in the log. |
 | `--moe-experts cpu\|gpu` | `gpu` | `llamacpp` only. `cpu` keeps the mixture-of-experts expert tensors in system RAM while attention stays on the GPU; `gpu` leaves placement to `--gpu-layers`. |
 | `--tensor-override P=D` (repeatable) | none | `llamacpp` only. Places tensors whose name matches regex `P` on device `D` (`cpu`, or a llama.cpp device such as `Vulkan0`). The split is at the last `=`. |
 | `--batch-size N` | `512` | `llamacpp` only; 1 to 4194304. Maximum prompt tokens per decode call. |
 | `--ubatch-size N` | llama.cpp's 512, capped at `--batch-size` | `llamacpp` only; 1 to 4194304, and not above `--batch-size`. Also bounds the chunked-prefill slice interleaved with decode tokens when `--slots > 1`. |
+| `--prefill-budget-busy N` | `0` (no extra cap) | `llamacpp` only; 0 to 4194304. Busy-time prefill budget: the most prompt tokens the batch worker packs into one step while any slot is decoding (`--slots > 1`), named after the `--prefill-budget-busy` of upstream llama.cpp PR #30992 (not in the pinned llama.cpp). It caps the 256-token fallback chunk, the chunk sized from the 50 ms interactive ITL target, the 32-token minimum mixed chunk and the starvation floor. Steps with no decoding slot and single-request decode are unaffected. Smaller values shorten the decoding stream's longest gap (about decode step + N / prefill rate) and lengthen a concurrent prompt's wait. Launch-profile key `prefill_budget_busy`. See [Mixed-step prefill](#mixed-step-prefill). |
 | `--cache-type-k T`, `--cache-type-v T` | `f16` | `llamacpp` only. One of `f16`, `f32`, `bf16`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f8_e4m3`, `q2_0`, `pq2_0`/`pq2_0m` (extended types require backend header support). A quantized V cache needs flash attention `on` or `auto`. Asymmetric `q8_0`/`q4_0` is supported for tight VRAM budgets. |
 | `--flash-attn auto\|on\|off` | `auto` | `llamacpp` only. |
 | `--threads N` | auto | `llamacpp` only; CPU thread count (`1` to `256`). |
@@ -141,7 +142,8 @@ itself.
 
 The `llamacpp`-only options (`--gpu-layers`, `--context-length`,
 `--moe-experts`, `--tensor-override`, `--batch-size`, `--ubatch-size`,
-`--cache-type-k`, `--cache-type-v`, `--flash-attn`, `--threads`, `--no-mmap`,
+`--prefill-budget-busy`, `--cache-type-k`, `--cache-type-v`, `--flash-attn`,
+`--threads`, `--no-mmap`,
 `--no-kv-unified`, `--no-prefix-cache`, `--slots`, `--spec-type`,
 `--spec-draft-max`, `--moe-cache-mib`, `--moe-cache-cpu-share`,
 `--cache-ram-mib`, `--mmproj`) are a usage error with any
@@ -192,6 +194,30 @@ lost that way, and they are the newest ones: the access lines of the last
 requests before a crash are the ones most likely missing from the log. With a
 stderr that keeps up the queue is nearly always empty, so the loss is then at
 most the few lines in flight.
+
+### Mixed-step prefill
+
+With `--slots > 1` the `llamacpp` batch worker packs one decode token per
+decoding slot and a chunk of any waiting prompt into the same step
+(`PlanLatencyAwareBatchStep` in `src/backends/llamacpp/batch_scheduler.hpp`).
+The chunk size per step is chosen as follows:
+
+- No decoding slot: the full `min(--batch-size, --ubatch-size)`.
+- A decoding slot with an ITL target (an `interactive` request gets an
+  implicit 50 ms target) and a calibrated step-cost estimate: the chunk that
+  fits 90 % of the target, but at least 32 tokens while decode alone stays
+  under the target. The step-cost model has no fixed mixed-step overhead,
+  so without that minimum one interactive decode held a 4.1k-token prompt
+  to about 3 tokens per step (about 100 tok/s, 37-55 s to first token;
+  NAT-11). If decode alone already exceeds the target, the step stays
+  decode-only and the prompt advances only through the starvation floor
+  (32 tokens once it has waited 150 ms, or 500 ms for non-interactive).
+- Otherwise (no ITL target, or not yet calibrated): 256 tokens.
+
+`--prefill-budget-busy N` caps every one of these chunks while a slot is
+decoding. Measured on an RTX 5070 Ti (Bonsai 27B, about 14 ms per decode
+step and 1.2-1.45k prompt tok/s), a 256-token chunk gives the decoding
+stream about 190 ms gaps and a 128-token chunk about 122 ms.
 
 ### Startup and shutdown
 

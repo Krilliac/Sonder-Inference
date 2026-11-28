@@ -155,6 +155,7 @@ to about 1 tok/s at 72k. For long context, keep Q3_K_XL at 100k.
 | `devices` | rejected (`llamaserver` uses `device`) | per-model `ModelLoadOptions::devices` allowlist; sets `--device gpu:0` when none is given, refuses `n_gpu_layers: 0` or a cpu device | array of 1-16 single ggml device names (e.g. `["CUDA0"]`, `["Vulkan1"]`) |
 | `batch_size` | `--batch-size` | `batch_size` * | 1 to 4194304 |
 | `ubatch_size` | `--ubatch-size` | `ubatch_size` * | at most `batch_size` (upstream default: 2048 for llama-server, 512 for llamacpp) |
+| `prefill_budget_busy` | rejected | `prefill_budget_busy` (`serve --prefill-budget-busy`) | 0 to 4194304; max prompt tokens per batch step while any slot is decoding, 0 = no extra cap ([SERVER](../SERVER.md#mixed-step-prefill)) |
 | `parallel` | `--parallel` | `slots` (1-16) | 1-256 (`llamaserver`), 1-16 (`llamacpp`); unset on `llamaserver` = automatic default (`-np -1`, 4 slots with unified KV) |
 | `kv_unified` | `--kv-unified` / `--no-kv-unified` | `kv_unified` | bool; on `llamaserver`, `false` needs `parallel` (the automatic slots always unify the cache) |
 | `flash_attn` | `--flash-attn` | `flash_attention` * | `on`, `off`, `auto` (also `enabled`, `disabled`) |
@@ -234,8 +235,8 @@ Rules checked at load time (`invalid_argument`, before anything starts):
 
 With `--profile`, `serve` also refuses `--backend` or `--model` values that
 differ from the profile, `--gpu-layers`, `--context-length`,
-`--batch-size`, `--ubatch-size`, `--cache-type-k`, `--cache-type-v`,
-`--flash-attn` (the profile's typed fields set them),
+`--batch-size`, `--ubatch-size`, `--prefill-budget-busy`, `--cache-type-k`,
+`--cache-type-v`, `--flash-attn` (the profile's typed fields set them),
 `--llamaserver-arg`, `--llamaserver-url`, attach mode, and `args` in a
 `--llamaserver-config` file. A llamaserver profile also refuses
 `--moe-experts` and `--tensor-override`, which only the direct llamacpp
@@ -247,8 +248,8 @@ such as the executable, timeouts, restart policy and TLS, is taken from the
 usual options; `--device` with a llamaserver profile only labels the model's
 `device_id` in telemetry and health. Without a profile, llama.cpp's
 `--gpu-layers`, `--context-length`, `--moe-experts`, `--tensor-override`,
-`--batch-size`, `--ubatch-size`, `--cache-type-k`, `--cache-type-v` and
-`--flash-attn` flags apply to
+`--batch-size`, `--ubatch-size`, `--prefill-budget-busy`, `--cache-type-k`,
+`--cache-type-v` and `--flash-attn` flags apply to
 `--backend llamacpp` only: any other backend exits with status 2 and
 `option --X applies only to --backend llamacpp; for llamaserver set it in the JSON args`
 instead of running without them.

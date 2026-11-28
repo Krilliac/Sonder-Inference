@@ -124,6 +124,9 @@ inline constexpr std::int32_t kDefaultMtpDraftMax = 3;
 inline constexpr std::uint32_t kMaxCacheRamMiB = 65536;
 inline constexpr std::uint32_t kMaxMoeCacheMiB = 262144;
 
+// Upper bound for LoadOptions::prefill_budget_busy (same ceiling as serve's --batch-size).
+inline constexpr std::uint32_t kMaxPrefillBudgetBusy = 4194304;
+
 // Cold shared-prefix prefill coalescing defaults and bounds.
 inline constexpr std::uint32_t kDefaultMinCoalescePrefixTokens = 64;
 inline constexpr std::uint32_t kDefaultMaxCoalesceFollowers = 8;
@@ -256,6 +259,13 @@ struct LoadOptions {
     // interactive/foreground decoding slots when a request does not specify an
     // explicit `target_itl_ms` (0 disables the implicit foreground ITL cap).
     double default_foreground_itl_ms = 50.0;
+    // Busy-time prefill budget: maximum prompt tokens the batch worker packs
+    // into one mixed step while any slot is decoding (0 = no extra cap; the
+    // step stays bounded by min(n_batch, n_ubatch) and the ITL planner).
+    // 0..kMaxPrefillBudgetBusy. Pure-prefill steps and single-request decode
+    // are unaffected (named after upstream llama.cpp PR #30992's
+    // --prefill-budget-busy, which the pinned llama.cpp does not have).
+    std::uint32_t prefill_budget_busy = 0;
     // Consecutive sustained single-request decode steps required after batch
     // suspension before reactivating per-request speculation (0..1024).
     std::uint32_t spec_reactivation_cooldown_steps = 4;
@@ -1015,6 +1025,19 @@ private:
 // Length of the longest prefix of `s` that does not end in an incomplete
 // UTF-8 sequence. Invalid bytes are treated as complete single bytes.
 [[nodiscard]] std::size_t CompleteUtf8Prefix(std::string_view s) noexcept;
+
+// Result of applying a server-wide --context-length to one model.
+struct ContextClampDecision {
+    std::uint32_t n_ctx = 0;  // context to load with (0 = llama.cpp default)
+    bool clamped = false;     // true when n_ctx was lowered below the request
+    std::string log;          // one-line explanation; empty unless clamped
+};
+
+// A server-wide context length must not push an embedding/rerank model past
+// its n_ctx_train. `explicit_per_model` (a per-model profile set it) is
+// honoured as is; generative models keep the requested value.
+[[nodiscard]] ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t n_ctx_train,
+                                                        bool embedding_or_rerank, bool explicit_per_model);
 
 // Length of the longest common prefix between two token spans.
 [[nodiscard]] std::size_t LongestCommonPrefix(std::span<const Token> a, std::span<const Token> b) noexcept;

@@ -895,6 +895,11 @@ Status ValidateContextOptions(const LoadOptions& options) {
         return Status::Error(ErrorCode::kInvalidArgument,
                              "default_foreground_itl_ms must be finite and >= 0.0");
     }
+    if (options.prefill_budget_busy > kMaxPrefillBudgetBusy) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "prefill_budget_busy (" + std::to_string(options.prefill_budget_busy) +
+                                 ") must be <= " + std::to_string(kMaxPrefillBudgetBusy));
+    }
     if (options.embed_max_sequences > kMaxEmbedSequences) {
         return Status::Error(ErrorCode::kInvalidArgument,
                              "embed_max_sequences (" + std::to_string(options.embed_max_sequences) +
@@ -958,6 +963,21 @@ std::size_t SequenceLength(unsigned char lead) noexcept {
 }
 
 }  // namespace
+
+ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t n_ctx_train,
+                                          bool embedding_or_rerank, bool explicit_per_model) {
+    ContextClampDecision d;
+    d.n_ctx = requested_n_ctx;
+    if (!embedding_or_rerank || explicit_per_model || requested_n_ctx == 0 || n_ctx_train == 0 ||
+        requested_n_ctx <= n_ctx_train) {
+        return d;
+    }
+    d.n_ctx = n_ctx_train;
+    d.clamped = true;
+    d.log = "context length " + std::to_string(requested_n_ctx) + " exceeds this embedding/rerank model's n_ctx_train (" +
+            std::to_string(n_ctx_train) + "); clamping its context to " + std::to_string(n_ctx_train);
+    return d;
+}
 
 std::size_t CompleteUtf8Prefix(std::string_view s) noexcept {
     // Only the last (up to) 3 bytes can belong to an incomplete sequence.

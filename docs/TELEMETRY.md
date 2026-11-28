@@ -416,6 +416,12 @@ evaluation (stride `graph_telemetry_sample_every`, default `1`; layers capped
 at `256`, operators at `64` per eval out of `128` tracked op slots, devices at
 `16`). Layer indices are parsed from llama.cpp v1.0.0 tensor names (`<name>-<layer>`,
 stripping trailing ` (view)` / ` (reshaped)` / ` (cont)` tags).
+`sonder-infer serve --telemetry-level deep --backend llamacpp` forwards the
+level and the server's own TelemetryBus to the backend (`BackendSetup::
+telemetry_level` / `telemetry_bus`), so these events arrive on
+`/v1/telemetry/sse` alongside the engine's; at `standard` and below the
+backend stays uninstrumented. The events carry no request text, so the text
+capture policy does not apply to them.
 
 | Event | Level | Attributes |
 | --- | --- | --- |

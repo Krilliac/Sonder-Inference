@@ -438,7 +438,27 @@ json::Object build_residency_summary(const ServerOptions& opts, const ModelResid
 }
 
 json::Object build_health_body(const HealthSnapshot& s) {
-    const std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
+    std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
+    // The backend's effective_execution report describes one model (the last
+    // one loaded, or the one the last request ran on), including its
+    // speculation fields. Health speaks for the default model (the first
+    // --model), so keep the report only when it is attributed to that model
+    // (or to nobody); a report about another served model is omitted rather
+    // than shown beside the default model's name.
+    if (runtime && runtime->effective_execution) {
+        const auto& reported = runtime->effective_execution->target_identity;
+        bool about_default = reported.empty();
+        if (!about_default) {
+            if (const auto default_id = s.residency.resolve("default")) {
+                if (const auto desc = s.residency.last_descriptor(*default_id); desc) {
+                    about_default = (reported == desc->name) || (reported == *default_id);
+                }
+            }
+        }
+        if (!about_default) {
+            runtime->effective_execution.reset();
+        }
+    }
     json::Array backends;
     if (s.backend) {
         json::Array caps;
