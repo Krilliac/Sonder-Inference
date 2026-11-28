@@ -3606,8 +3606,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             const bool embedding_or_rerank = declared_pooling.has_value() && *declared_pooling != PoolingType::kNone;
             const std::int32_t n_ctx_train = llama_model_n_ctx_train(model);
             const ContextClampDecision clamp = ClampContextForModel(
-                options.n_ctx, n_ctx_train > 0 ? static_cast<std::uint32_t>(n_ctx_train) : 0u, embedding_or_rerank,
-                /*explicit_per_model=*/false);
+                options.n_ctx, n_ctx_train > 0 ? static_cast<std::uint32_t>(n_ctx_train) : 0u, embedding_or_rerank);
             if (clamp.clamped) {
                 impl_->options.n_ctx = clamp.n_ctx;
                 const std::string line = "context_clamp: " + clamp.log + "\n";

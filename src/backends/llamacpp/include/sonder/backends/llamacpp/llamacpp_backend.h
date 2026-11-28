@@ -1034,10 +1034,10 @@ struct ContextClampDecision {
 };
 
 // A server-wide context length must not push an embedding/rerank model past
-// its n_ctx_train. `explicit_per_model` (a per-model profile set it) is
-// honoured as is; generative models keep the requested value.
+// its n_ctx_train; generative models keep the requested value. There is no
+// per-model override: the clamp applies to every embedding/rerank model.
 [[nodiscard]] ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t n_ctx_train,
-                                                        bool embedding_or_rerank, bool explicit_per_model);
+                                                        bool embedding_or_rerank);
 
 // Length of the longest common prefix between two token spans.
 [[nodiscard]] std::size_t LongestCommonPrefix(std::span<const Token> a, std::span<const Token> b) noexcept;
