@@ -315,6 +315,9 @@ void register_backends(si::Engine& engine, const BackendChoice& choice, si::Tele
         }
     }
 #else
+    // No make_backend without the server module: these backends take no telemetry options.
+    (void)telemetry_level;
+    (void)telemetry_bus;
     si::MockBackendOptions mo;
     mo.token_delay = choice.mock_delay;
     (void)engine.register_backend(si::make_mock_backend(mo));

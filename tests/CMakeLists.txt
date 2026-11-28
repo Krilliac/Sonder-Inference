@@ -120,6 +120,10 @@ if(SONDER_BUILD_CLI)
     if("SONDER_HAS_MODEL_STORE=1" IN_LIST sonder_defs)
         set(sonder_cli_has_model_store ON)
     endif()
+    set(sonder_cli_has_llamacpp OFF)
+    if("SONDER_HAS_LLAMACPP_BACKEND=1" IN_LIST sonder_defs)
+        set(sonder_cli_has_llamacpp ON)
+    endif()
     set(sonder_cli_has_llamaserver OFF)
     if("SONDER_HAS_LLAMASERVER_BACKEND=1" IN_LIST sonder_defs)
         set(sonder_cli_has_llamaserver ON)
@@ -163,8 +167,9 @@ if(SONDER_BUILD_CLI)
     endfunction()
 
     # sonder-infer's runtime glue (tools/sonder-infer/cli_runtime.cpp) built into a doctest
-    # executable; registered as sonder.cli.<case>. Needs the server module (make_backend).
-    if(sonder_cli_has_server)
+    # executable; registered as sonder.cli.<case>. Needs the server module (make_backend), and its
+    # cases exercise the llama.cpp backend, so builds without it would compile an empty binary.
+    if(sonder_cli_has_server AND sonder_cli_has_llamacpp)
         add_executable(sonder_cli_tests
             "${PROJECT_SOURCE_DIR}/tools/sonder-infer/cli_runtime.cpp"
             "${PROJECT_SOURCE_DIR}/tools/sonder-infer/tests/test_cli_telemetry_forwarding.cpp")
