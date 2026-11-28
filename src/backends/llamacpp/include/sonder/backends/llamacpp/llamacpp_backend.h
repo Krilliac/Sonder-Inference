@@ -124,6 +124,9 @@ inline constexpr std::int32_t kDefaultMtpDraftMax = 3;
 inline constexpr std::uint32_t kMaxCacheRamMiB = 65536;
 inline constexpr std::uint32_t kMaxMoeCacheMiB = 262144;
 
+// Upper bound for LoadOptions::prefill_budget_busy (same ceiling as serve's --batch-size).
+inline constexpr std::uint32_t kMaxPrefillBudgetBusy = 4194304;
+
 // Cold shared-prefix prefill coalescing defaults and bounds.
 inline constexpr std::uint32_t kDefaultMinCoalescePrefixTokens = 64;
 inline constexpr std::uint32_t kDefaultMaxCoalesceFollowers = 8;
@@ -256,6 +259,13 @@ struct LoadOptions {
     // interactive/foreground decoding slots when a request does not specify an
     // explicit `target_itl_ms` (0 disables the implicit foreground ITL cap).
     double default_foreground_itl_ms = 50.0;
+    // Busy-time prefill budget: maximum prompt tokens the batch worker packs
+    // into one mixed step while any slot is decoding (0 = no extra cap; the
+    // step stays bounded by min(n_batch, n_ubatch) and the ITL planner).
+    // 0..kMaxPrefillBudgetBusy. Pure-prefill steps and single-request decode
+    // are unaffected (named after upstream llama.cpp PR #30992's
+    // --prefill-budget-busy, which the pinned llama.cpp does not have).
+    std::uint32_t prefill_budget_busy = 0;
     // Consecutive sustained single-request decode steps required after batch
     // suspension before reactivating per-request speculation (0..1024).
     std::uint32_t spec_reactivation_cooldown_steps = 4;

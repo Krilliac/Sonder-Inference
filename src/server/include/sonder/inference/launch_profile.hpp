@@ -97,6 +97,9 @@ struct LaunchProfile {
     std::optional<SwaKvMode> swa_kv_mode;
     // Direct llamacpp backend only: run the post-load greedy smoke test (default off).
     std::optional<bool> startup_smoke_test{};
+    // Direct llamacpp backend only: busy-time prefill budget, max prompt tokens per
+    // mixed batch step while any slot decodes (0 = no cap; 0..4194304).
+    std::optional<std::uint32_t> prefill_budget_busy;
     // KV cache and flash attention: the llamacpp backend's option names and
     // values (LlamaCppBackendOptions::kv_cache_type_k/_v, flash_attention).
     // llamaserver profiles also accept f8_e4m3, q2_0 and pq2_0m.
@@ -196,7 +199,7 @@ Result<std::vector<std::string>> llamaserver_arguments(const LaunchProfile& prof
 // Maps a llamacpp profile onto `setup`: context length, GPU layers, batch and
 // micro-batch sizes, K and V cache types, flash attention, slots (`parallel`),
 // unified KV (`kv_unified`), host prefix cache (`cache_ram_mib`), `threads`,
-// `mmproj`, and in-process `speculative` settings (same BackendSetup::llamacpp_*
+// `prefill_budget_busy`, `mmproj`, and in-process `speculative` settings (same BackendSetup::llamacpp_*
 // fields serve's CLI sets). Nothing is applied on error. Returns invalid_argument
 // for any unsupported or out-of-range field. `device` is serve's --device: a
 // profile that offloads layers sets "gpu:0" when empty and refuses cpu*.

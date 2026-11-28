@@ -133,6 +133,10 @@ struct LlamaCppBackendOptions {
     // (`interactive`) decoding requests without an explicit `target_itl_ms`
     // (0 disables the implicit foreground ITL cap).
     double default_foreground_itl_ms = 50.0;
+    // Busy-time prefill budget: max prompt tokens per mixed batch step while any
+    // slot is decoding (0 = no extra cap). `serve --prefill-budget-busy`,
+    // launch-profile key `prefill_budget_busy`. 0..4194304.
+    std::uint32_t prefill_budget_busy = 0;
     // Consecutive sustained single-request decode steps required after batch
     // suspension before reactivating per-request speculation (0..1024).
     std::uint32_t spec_reactivation_cooldown_steps = 4;

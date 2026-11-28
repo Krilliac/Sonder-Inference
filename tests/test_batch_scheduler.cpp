@@ -685,3 +685,103 @@ TEST_CASE("nat11 guard: pure-prefill wave and decode-only step keep their full b
     CHECK(d_only.prefill_slots == 0u);
     CHECK(d_only.total_tokens == 1);
 }
+
+TEST_CASE("nat11: busy-time prefill budget caps every mixed-step chunk and leaves pure prefill alone") {
+    // Defaults: no busy-time cap, 32-token minimum mixed chunk.
+    CHECK(lc::BatchPlannerConfig{}.max_mixed_prefill_tokens == 0);
+    CHECK(lc::BatchPlannerConfig{}.min_mixed_prefill_tokens == nat11::kMinSaneMixedChunk);
+
+    lc::BatchPlannerConfig cfg;
+    cfg.max_mixed_prefill_tokens = 16;  // --prefill-budget-busy 16
+
+    const std::vector<lc::BatchSlotPlanView> mixed{
+        MakeSlot(0, lc::BatchSlotPhase::kDecode, 100, 100, 300, si::RequestPriority::interactive),
+        MakeSlot(1, lc::BatchSlotPhase::kPrefill, 4100, 0, 0, si::RequestPriority::interactive, std::nullopt,
+                 std::nullopt, /*enqueue_us=*/1000, /*last_service_us=*/1000000),
+    };
+    std::size_t rr = 0;
+
+    // 1. Uncalibrated estimator: the 256-token fallback chunk is capped.
+    {
+        const lc::StepCostEstimator cold;
+        lc::AdaptiveBudgetDecision dec;
+        const lc::PlannedBatchStep step =
+            lc::PlanLatencyAwareBatchStep(mixed, 512, 512, 4, rr, 1000001, cold, cfg, &dec);
+        CHECK(dec.used_fallback_default);
+        CHECK(dec.prefill_token_budget == 16);
+        REQUIRE(step.items.size() == 2u);
+        CHECK(step.items[0].token_count == 1);
+        CHECK(step.items[1].token_count == 16);
+    }
+
+    // 2. Calibrated NAT-11 estimator: the 32-token minimum chunk is capped too.
+    {
+        lc::StepCostEstimator est;
+        for (int i = 0; i < 5; ++i) est.Observe({1, 0, 300, nat11::kDecodeMs});
+        est.Observe({1, 3, 300, nat11::kMixedGapAtThreeTokensMs});
+        lc::AdaptiveBudgetDecision dec;
+        const lc::PlannedBatchStep step = lc::PlanLatencyAwareBatchStep(mixed, 512, 512, 4, rr, 1000001, est, cfg, &dec);
+        CHECK(dec.used_cost_estimator);
+        CHECK(dec.prefill_token_budget == 16);
+        REQUIRE(step.items.size() == 2u);
+        CHECK(step.items[1].token_count == 16);
+
+        // Same estimator, default config: the minimum chunk applies.
+        lc::AdaptiveBudgetDecision def_dec;
+        (void)lc::PlanLatencyAwareBatchStep(mixed, 512, 512, 4, rr, 1000001, est, lc::BatchPlannerConfig{}, &def_dec);
+        CHECK(def_dec.min_chunk_floor_applied);
+        CHECK(def_dec.prefill_token_budget == nat11::kMinSaneMixedChunk);
+    }
+
+    // 3. Cheap prefill: the estimator would fill the whole ubatch room; the busy budget caps it.
+    {
+        lc::StepCostEstimator fast;
+        for (int i = 0; i < 3; ++i) fast.Observe({1, 0, 300, 4.0});
+        fast.Observe({1, 200, 300, 14.0});  // 0.05 ms/token
+        lc::AdaptiveBudgetDecision uncapped;
+        (void)lc::PlanLatencyAwareBatchStep(mixed, 512, 512, 4, rr, 1000001, fast, lc::BatchPlannerConfig{}, &uncapped);
+        CHECK(uncapped.prefill_token_budget == 511);
+        lc::AdaptiveBudgetDecision dec;
+        (void)lc::PlanLatencyAwareBatchStep(mixed, 512, 512, 4, rr, 1000001, fast, cfg, &dec);
+        CHECK(dec.prefill_token_budget == 16);
+    }
+
+    // 4. Decode alone saturates the ITL target: no minimum chunk, and the starvation floor is capped.
+    {
+        lc::StepCostEstimator slow;
+        for (int i = 0; i < 3; ++i) slow.Observe({1, 0, 300, 25.0});
+        slow.Observe({1, 64, 300, 57.0});
+        lc::BatchPlannerConfig tight = cfg;
+        tight.default_foreground_itl_ms = 20.0;
+        const std::vector<lc::BatchSlotPlanView> fresh{
+            mixed[0],
+            MakeSlot(1, lc::BatchSlotPhase::kPrefill, 4100, 0, 0, si::RequestPriority::interactive, std::nullopt,
+                     std::nullopt, /*enqueue_us=*/1000, /*last_service_us=*/1000000),
+        };
+        lc::AdaptiveBudgetDecision fresh_dec;
+        (void)lc::PlanLatencyAwareBatchStep(fresh, 512, 512, 4, rr, 1000001, slow, tight, &fresh_dec);
+        CHECK(fresh_dec.prefill_token_budget == 0);
+        CHECK_FALSE(fresh_dec.min_chunk_floor_applied);
+
+        const std::vector<lc::BatchSlotPlanView> starved{
+            mixed[0],
+            MakeSlot(1, lc::BatchSlotPhase::kPrefill, 4100, 0, 0, si::RequestPriority::interactive, std::nullopt,
+                     std::nullopt, /*enqueue_us=*/1000, /*last_service_us=*/0),
+        };
+        lc::AdaptiveBudgetDecision starved_dec;
+        (void)lc::PlanLatencyAwareBatchStep(starved, 512, 512, 4, rr, 1000001, slow, tight, &starved_dec);
+        CHECK(starved_dec.starvation_floor_applied);
+        CHECK(starved_dec.prefill_token_budget == 16);
+    }
+
+    // 5. Pure-prefill wave (nothing decoding): the busy budget does not apply.
+    {
+        const lc::StepCostEstimator cold;
+        const std::vector<lc::BatchSlotPlanView> prefill_only{mixed[1]};
+        lc::AdaptiveBudgetDecision dec;
+        const lc::PlannedBatchStep step =
+            lc::PlanLatencyAwareBatchStep(prefill_only, 512, 512, 4, rr, 1000001, cold, cfg, &dec);
+        CHECK(dec.prefill_token_budget == 512);
+        CHECK(step.total_tokens == 512);
+    }
+}
