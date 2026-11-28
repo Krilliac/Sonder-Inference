@@ -403,9 +403,22 @@ struct BatchPlannerConfig {
     // Safe bounded mixed-batch prefill cap used before StepCostEstimator is
     // calibrated or when no active decoding slot carries an ITL objective.
     std::int32_t default_mixed_prefill_tokens = 256;
-    // Hard upper cap on prefill tokens packed into a mixed decode+prefill step
-    // (0 = bounded only by mixed_token_budget - decode_slots).
+    // Busy-time prefill budget: hard upper cap on prefill tokens packed into a
+    // mixed decode+prefill step, i.e. while any slot is decoding (0 = bounded
+    // only by mixed_token_budget - decode_slots). Caps the fallback chunk, the
+    // estimator-sized chunk, `min_mixed_prefill_tokens` and the starvation
+    // floor alike. Pure-prefill waves are unaffected. Set from
+    // LoadOptions::prefill_budget_busy (`serve --prefill-budget-busy`).
     std::int32_t max_mixed_prefill_tokens = 0;
+    // Minimum prefill chunk per mixed step while the ITL-sized estimate has
+    // headroom over the predicted decode-only step (<= 0 disables). The linear
+    // StepCostEstimator has no mixed-step fixed-overhead term, so tiny mixed
+    // chunks are charged that overhead per token and the ITL inversion can
+    // collapse to a few tokens per step (NAT-11: ~3 tokens/step, a 4.1k prompt
+    // waiting 37-55 s beside one interactive decode). The floor bounds that
+    // collapse; it is not applied when decode alone already meets or exceeds
+    // the ITL target (then only the starvation floor grants progress).
+    std::int32_t min_mixed_prefill_tokens = 32;
     // Implicit ITL target (ms) applied to interactive/foreground decoding slots
     // without an explicit `target_itl_ms` (<= 0 disables).
     double default_foreground_itl_ms = 50.0;
@@ -437,6 +450,7 @@ struct AdaptiveBudgetDecision {
     bool used_cost_estimator = false;
     bool used_fallback_default = false;
     bool starvation_floor_applied = false;
+    bool min_chunk_floor_applied = false;
 };
 
 struct PendingQueueSlotView {
@@ -922,6 +936,10 @@ struct CandidateOrder {
 //     active decoding ITL target and measured step cost once calibrated.
 //   - Falls back to safe bounded `config.default_mixed_prefill_tokens` before
 //     enough step-cost samples exist (or when no decoding slot has an ITL target).
+//   - Raises an estimator-sized mixed chunk to `config.min_mixed_prefill_tokens`
+//     unless decode alone already saturates the ITL target.
+//   - Caps every mixed-step prefill chunk (fallback, estimator, both floors) at
+//     `config.max_mixed_prefill_tokens` (the busy-time prefill budget) when > 0.
 //   - Applies an anti-starvation floor whenever any queued prefill ages past
 //     its starvation threshold so background work always makes steady progress.
 [[nodiscard]] inline AdaptiveBudgetDecision ComputeAdaptivePrefillBudget(
@@ -1038,8 +1056,11 @@ struct CandidateOrder {
             const double decode_only_ms = estimator.PredictStepMs(planned_decode_i32, 0, decode_kv_tokens);
             const double mixed_fixed_ms = estimator.PredictStepMs(planned_decode_i32, 0, total_active_kv_tokens);
             decision.predicted_decode_ms = decode_only_ms;
+            // Decode alone already meets or exceeds the ITL target: keep the
+            // step decode-only; only the starvation floor below grants progress.
+            const bool decode_saturates_itl = decode_only_ms >= effective_itl;
 
-            if (mixed_fixed_ms >= effective_itl) {
+            if (decode_saturates_itl || mixed_fixed_ms >= effective_itl) {
                 prefill_budget = 0;
             } else if (!estimator.HasPrefillSamples()) {
                 // Calibrated on pure-decode steps only; use safe bounded fallback
@@ -1060,6 +1081,17 @@ struct CandidateOrder {
                     } else {
                         prefill_budget = static_cast<std::int32_t>(raw_toks);
                     }
+                }
+            }
+
+            // Minimum mixed chunk (NAT-11): while decode alone leaves headroom
+            // under the ITL target, never let the estimator-sized chunk collapse
+            // below `min_mixed_prefill_tokens` (capped by the busy-time budget).
+            if (!decode_saturates_itl && !decision.used_fallback_default && config.min_mixed_prefill_tokens > 0) {
+                const std::int32_t min_chunk = std::min(available_prefill_room, config.min_mixed_prefill_tokens);
+                if (prefill_budget < min_chunk) {
+                    prefill_budget = min_chunk;
+                    decision.min_chunk_floor_applied = true;
                 }
             }
         }

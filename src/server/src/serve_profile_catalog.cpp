@@ -49,6 +49,9 @@ LaunchProfile effective_llamacpp_profile(const LaunchProfile& p, const BackendSe
     if (!eff.startup_smoke_test && backend.llamacpp_startup_smoke_test) {
         eff.startup_smoke_test = *backend.llamacpp_startup_smoke_test;
     }
+    if (!eff.prefill_budget_busy && backend.llamacpp_prefill_budget_busy) {
+        eff.prefill_budget_busy = *backend.llamacpp_prefill_budget_busy;
+    }
     if (!eff.parallel && backend.llamacpp_slots) eff.parallel = *backend.llamacpp_slots;
     if (!eff.kv_unified && backend.llamacpp_kv_unified) eff.kv_unified = *backend.llamacpp_kv_unified;
     if (!eff.cache_ram_mib && backend.llamacpp_cache_ram_mib) {

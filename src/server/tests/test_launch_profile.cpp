@@ -3038,3 +3038,71 @@ TEST_CASE("launch profile: startup_smoke_test parses for llamacpp, rejects non-b
     CHECK(contains(parse_error(R"({"name":"p","backend":"llamaserver","model":"m.gguf","startup_smoke_test":true})"),
                    "'startup_smoke_test'"));
 }
+
+TEST_CASE("launch profile and serve_options: prefill_budget_busy reaches BackendSetup on llamacpp only") {
+    const LaunchProfile capped =
+        parse_single(R"({"name":"bonsai","backend":"llamacpp","model":"m.gguf","prefill_budget_busy":64})");
+    CHECK(capped.prefill_budget_busy == std::optional<std::uint32_t>(64u));
+    {
+        si::BackendSetup setup;
+        std::string dev;
+        REQUIRE(si::apply_llamacpp_profile(capped, setup, dev).ok());
+        CHECK(setup.llamacpp_prefill_budget_busy == std::optional<std::uint32_t>(64u));
+    }
+    const json::Object meta = si::launch_profile_metadata(capped, std::nullopt, std::nullopt);
+    REQUIRE(meta.find("prefill_budget_busy") != nullptr);
+    CHECK(meta.find("prefill_budget_busy")->as_int(-1) == 64);
+
+    const LaunchProfile unset = parse_single(R"({"name":"bonsai-default","backend":"llamacpp","model":"m.gguf"})");
+    CHECK_FALSE(unset.prefill_budget_busy.has_value());
+    {
+        si::BackendSetup setup;
+        std::string dev;
+        REQUIRE(si::apply_llamacpp_profile(unset, setup, dev).ok());
+        CHECK_FALSE(setup.llamacpp_prefill_budget_busy.has_value());
+    }
+
+    CHECK(contains(parse_error(R"({"name":"p","backend":"llamacpp","model":"m.gguf","prefill_budget_busy":-1})"),
+                   "'prefill_budget_busy'"));
+    CHECK(contains(parse_error(R"({"name":"p","backend":"llamacpp","model":"m.gguf","prefill_budget_busy":"64"})"),
+                   "'prefill_budget_busy'"));
+    CHECK(contains(
+        parse_error(R"({"name":"p","backend":"llamaserver","model":"m.gguf","prefill_budget_busy":64})"),
+        "'prefill_budget_busy' applies only to the llamacpp backend"));
+
+    const auto parse_and_build = [](const std::vector<std::string>& cli, srv::detail::ServeCliConfig& out,
+                                    std::string& err_text) -> int {
+        srv::detail::ParsedServeArgs parsed;
+        if (!srv::detail::parse_serve_args(cli, parsed, err_text)) return 2;
+        std::ostringstream os;
+        auto log = std::make_shared<srv::detail::LockedLog>(os);
+        const int rc = srv::detail::build_serve_options(parsed, log, out);
+        err_text = os.str();
+        return rc;
+    };
+    {
+        srv::detail::ServeCliConfig cfg;
+        std::string err;
+        const int rc =
+            parse_and_build({"--backend", "llamacpp", "--model", "m.gguf", "--prefill-budget-busy", "48"}, cfg, err);
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+        CHECK_MESSAGE(rc == 0, err);
+#else
+        CHECK(rc == 2);
+#endif
+        CHECK(cfg.options.backend.llamacpp_prefill_budget_busy == std::optional<std::uint32_t>(48u));
+    }
+    {
+        srv::detail::ServeCliConfig cfg;
+        std::string err;
+        CHECK(parse_and_build({"--backend", "llamacpp", "--model", "m.gguf", "--prefill-budget-busy", "4194305"}, cfg,
+                              err) == 2);
+        CHECK(contains(err, "--prefill-budget-busy must be from 0 to 4194304"));
+    }
+    {
+        srv::detail::ServeCliConfig cfg;
+        std::string err;
+        CHECK(parse_and_build({"--backend", "mock", "--model", "m", "--prefill-budget-busy", "48"}, cfg, err) == 2);
+        CHECK(contains(err, "--prefill-budget-busy applies only to --backend llamacpp"));
+    }
+}

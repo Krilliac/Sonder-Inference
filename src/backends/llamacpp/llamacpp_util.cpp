@@ -895,6 +895,11 @@ Status ValidateContextOptions(const LoadOptions& options) {
         return Status::Error(ErrorCode::kInvalidArgument,
                              "default_foreground_itl_ms must be finite and >= 0.0");
     }
+    if (options.prefill_budget_busy > kMaxPrefillBudgetBusy) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "prefill_budget_busy (" + std::to_string(options.prefill_budget_busy) +
+                                 ") must be <= " + std::to_string(kMaxPrefillBudgetBusy));
+    }
     if (options.embed_max_sequences > kMaxEmbedSequences) {
         return Status::Error(ErrorCode::kInvalidArgument,
                              "embed_max_sequences (" + std::to_string(options.embed_max_sequences) +

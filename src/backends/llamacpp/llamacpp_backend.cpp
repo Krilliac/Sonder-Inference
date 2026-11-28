@@ -3856,6 +3856,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->step_cost_estimator.Reset();
         impl_->batch_planner_config = BatchPlannerConfig{};
         impl_->batch_planner_config.default_foreground_itl_ms = options.default_foreground_itl_ms;
+        // Busy-time prefill budget (validated <= kMaxPrefillBudgetBusy, so it fits int32).
+        impl_->batch_planner_config.max_mixed_prefill_tokens =
+            static_cast<std::int32_t>(options.prefill_budget_busy);
 
         if (n_slots > 1) {
             impl_->StartBatchWorker();

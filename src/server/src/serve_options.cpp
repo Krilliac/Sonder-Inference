@@ -90,6 +90,8 @@ Backend:
   --batch-size N          llama.cpp: max prompt tokens per decode call (default 512)
   --ubatch-size N         llama.cpp: physical micro-batch, <= --batch-size
                           (default: llama.cpp's 512, capped at --batch-size)
+  --prefill-budget-busy N llama.cpp: max prompt tokens per mixed batch step while
+                          any slot is decoding (default 0 = no extra cap)
   --cache-type-k T        llama.cpp: K cache type auto (default: q8_0 when model
                           head dims % 32 == 0 and flash-attn != off, else f16),
                           f16, f32, bf16, q8_0, q5_1, q5_0, q4_1, q4_0, iq4_nl,
@@ -161,7 +163,7 @@ enum class Kind { value, repeat, flag };
 // KV cache types, flash attention). serve refuses them for any other backend,
 // which would ignore them, and next to --profile, whose typed fields set them.
 constexpr const char* kLlamaCppContextFlags[] = {"batch-size", "ubatch-size", "cache-type-k", "cache-type-v",
-                                                 "flash-attn", "swa-kv-mode"};
+                                                 "flash-attn", "swa-kv-mode", "prefill-budget-busy"};
 // Tensor placement options of the direct llamacpp backend
 // (BackendSetup::llamacpp_tensor_overrides). A llamaserver launch profile
 // refuses them, because the spawned llama-server never sees them; a llamacpp
@@ -194,6 +196,7 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"max-resident-vram-mib", Kind::value},  {"max-resident-ram-mib", Kind::value},
         {"moe-experts", Kind::value},            {"tensor-override", Kind::repeat},
         {"batch-size", Kind::value},             {"ubatch-size", Kind::value},
+        {"prefill-budget-busy", Kind::value},
         {"cache-type-k", Kind::value},           {"cache-type-v", Kind::value},
         {"allow-q4-k-cache", Kind::flag},
         {"flash-attn", Kind::value},             {"swa-kv-mode", Kind::value},
@@ -621,8 +624,9 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     }
     if (o.backend.backend != "llamacpp") {
         for (const char* flag : {"gpu-layers", "context-length", "moe-experts", "tensor-override",
-                                 "batch-size", "ubatch-size", "cache-type-k", "cache-type-v", "flash-attn",
-                                 "swa-kv-mode", "threads", "slots", "spec-type", "spec-draft-max",
+                                 "batch-size", "ubatch-size", "prefill-budget-busy", "cache-type-k",
+                                 "cache-type-v", "flash-attn", "swa-kv-mode", "threads", "slots", "spec-type",
+                                 "spec-draft-max",
                                  "moe-cache-mib", "cache-ram-mib", "mmproj"}) {
             if (a.get(flag)) {
                 return usage_error(std::string("option --") + flag +
@@ -644,6 +648,10 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     if (auto v = a.get("ubatch-size")) {
         if (!parse_uint(*v, 1u << 22, n) || n == 0) return usage_error("--ubatch-size must be from 1 to 4194304");
         o.backend.llamacpp_ubatch_size = static_cast<std::uint32_t>(n);
+    }
+    if (auto v = a.get("prefill-budget-busy")) {
+        if (!parse_uint(*v, 1u << 22, n)) return usage_error("--prefill-budget-busy must be from 0 to 4194304");
+        o.backend.llamacpp_prefill_budget_busy = static_cast<std::uint32_t>(n);
     }
     // Values are checked by validate_options() (validate_llamacpp_options).
     if (auto v = a.get("cache-type-k")) o.backend.llamacpp_kv_cache_type_k = *v;
@@ -718,6 +726,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         std::string owner_fa = o.backend.llamacpp_flash_attention ? primary->name : std::string{};
         std::string owner_swa = o.backend.llamacpp_swa_kv_mode ? primary->name : std::string{};
         std::string owner_smoke = o.backend.llamacpp_startup_smoke_test ? primary->name : std::string{};
+        std::string owner_busy = o.backend.llamacpp_prefill_budget_busy ? primary->name : std::string{};
         std::string owner_slots = o.backend.llamacpp_slots ? primary->name : std::string{};
         std::string owner_kv_unified = o.backend.llamacpp_kv_unified ? primary->name : std::string{};
         std::string owner_cache_ram = o.backend.llamacpp_cache_ram_mib ? primary->name : std::string{};
@@ -811,6 +820,12 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                 !err.empty()) {
                 return usage_error(err);
             }
+            if (const std::string err = merge_opt("prefill_budget_busy", o.backend.llamacpp_prefill_budget_busy,
+                                                  candidate_backend.llamacpp_prefill_budget_busy, owner_busy,
+                                                  int_text);
+                !err.empty()) {
+                return usage_error(err);
+            }
             if (const std::string err = merge_opt("parallel", o.backend.llamacpp_slots,
                                                   candidate_backend.llamacpp_slots, owner_slots, int_text);
                 !err.empty()) {
@@ -895,6 +910,9 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         if (o.backend.llamacpp_kv_unified) add_resolved("kv_unified", *o.backend.llamacpp_kv_unified ? "true" : "false");
         if (o.backend.llamacpp_startup_smoke_test) {
             add_resolved("startup_smoke_test", *o.backend.llamacpp_startup_smoke_test ? "true" : "false");
+        }
+        if (o.backend.llamacpp_prefill_budget_busy) {
+            add_resolved("prefill_budget_busy", std::to_string(*o.backend.llamacpp_prefill_budget_busy));
         }
         if (o.backend.llamacpp_cache_ram_mib) add_resolved("cache_ram_mib", std::to_string(*o.backend.llamacpp_cache_ram_mib));
         if (o.backend.llamacpp_threads) add_resolved("threads", std::to_string(*o.backend.llamacpp_threads));
