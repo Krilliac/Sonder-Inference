@@ -159,6 +159,24 @@ public:
         return peak_active_slots_.load(std::memory_order_acquire);
     }
 
+    // One-shot start barrier for multi-thread tests. Once armed, the worker steps no
+    // slot until at least `min_tasks` requests have reached it (admitted + queued), so
+    // requests started from different threads are guaranteed to share the worker before
+    // any of them produces a token. The wait is on cv_ with mu_ released, so generate()
+    // calls from other threads can still enqueue; it never runs inside a safe-point
+    // callback. Bounded by `timeout`: on expiry the worker proceeds and
+    // start_barrier_timed_out() reports it. Disarms itself after release or timeout.
+    void arm_start_barrier(std::size_t min_tasks, std::chrono::milliseconds timeout) {
+        std::lock_guard<std::mutex> lock(mu_);
+        barrier_min_tasks_ = min_tasks;
+        barrier_timeout_ = timeout;
+        barrier_timed_out_.store(false, std::memory_order_release);
+    }
+
+    bool start_barrier_timed_out() const {
+        return barrier_timed_out_.load(std::memory_order_acquire);
+    }
+
     Result<std::vector<std::uint8_t>> capture_execution_state(std::uint64_t token_position,
                                                               std::size_t max_bytes) override {
         if (max_bytes < 16u) {
@@ -258,6 +276,16 @@ private:
                 cv_.wait(lock, [&]() { return stop_worker_ || !pending_.empty() || !active.empty(); });
                 if (stop_worker_ && pending_.empty() && active.empty()) {
                     return;
+                }
+                if (barrier_min_tasks_ > 0u) {
+                    const std::size_t need = barrier_min_tasks_;
+                    const bool met = cv_.wait_for(lock, barrier_timeout_, [&]() {
+                        return stop_worker_ || active.size() + pending_.size() >= need;
+                    });
+                    barrier_min_tasks_ = 0;
+                    if (!met) {
+                        barrier_timed_out_.store(true, std::memory_order_release);
+                    }
                 }
                 while (active.size() < max_slots_ && !pending_.empty()) {
                     auto t = std::move(pending_.front());
@@ -366,6 +394,9 @@ private:
     std::atomic<std::size_t> peak_active_slots_{0};
     std::atomic<std::uint64_t> reclaimed_slots_{0};
     std::atomic<std::uint64_t> peer_steps_after_reclaim_{0};
+    std::size_t barrier_min_tasks_ = 0;                          // guarded by mu_
+    std::chrono::milliseconds barrier_timeout_{0};               // guarded by mu_
+    std::atomic<bool> barrier_timed_out_{false};
     std::thread worker_;
 };
 
@@ -1117,6 +1148,12 @@ TEST_CASE("execution lifecycle: shared-worker selective preemption parks victim 
     Result<GenerationResult> res_a = Status(ErrorCode::internal, "not run");
     Result<GenerationResult> res_b = Status(ErrorCode::internal, "not run");
 
+    // A only yields once it sees B as a peer. Without a barrier, a loaded host can let
+    // A finish all 12 tokens before B's thread reaches the worker, so A never parks.
+    // The safe-point callbacks run on the shared worker thread, so they must not block;
+    // instead the worker holds off stepping until both requests have reached it.
+    raw_model->arm_start_barrier(/*min_tasks=*/2u, 30s);
+
     std::thread th_a([&]() {
         res_a = sess_a->generate(prompt_a, {}, sc, ro_a);
         a_parked.store(true, std::memory_order_release);
@@ -1128,6 +1165,8 @@ TEST_CASE("execution lifecycle: shared-worker selective preemption parks victim 
     th_a.join();
     th_b.join();
 
+    REQUIRE_MESSAGE(!raw_model->start_barrier_timed_out(),
+                    "requests A and B did not both reach the shared worker within 30 s");
     REQUIRE(res_a.ok());
     REQUIRE(res_b.ok());
 
