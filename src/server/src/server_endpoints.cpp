@@ -437,28 +437,35 @@ json::Object build_residency_summary(const ServerOptions& opts, const ModelResid
         {"reserved_ram_bytes", t.reserved_ram_bytes}};
 }
 
+namespace {
+
+// The backend's effective_execution report describes one model (the last one
+// loaded, or the one the last request ran on), including its speculation
+// fields. Keep it only when it is attributed to `model_id` (target_identity
+// empty, equal to the model's descriptor name, or equal to its served id); a
+// report about another served model is dropped rather than shown beside this
+// model's name. Shared by /v1/sonder/health (default model) and /v1/models
+// (each model).
+void attribute_effective_execution(std::optional<BackendRuntimeStatus>& runtime, const ModelResidency& residency,
+                                   const std::optional<std::string>& model_id) {
+    if (!runtime || !runtime->effective_execution) return;
+    const auto& reported = runtime->effective_execution->target_identity;
+    bool attributed = reported.empty();
+    if (!attributed && model_id) {
+        if (const auto desc = residency.last_descriptor(*model_id); desc) {
+            attributed = (reported == desc->name);
+        }
+        attributed = attributed || (reported == *model_id);
+    }
+    if (!attributed) runtime->effective_execution.reset();
+}
+
+}  // namespace
+
 json::Object build_health_body(const HealthSnapshot& s) {
     std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
-    // The backend's effective_execution report describes one model (the last
-    // one loaded, or the one the last request ran on), including its
-    // speculation fields. Health speaks for the default model (the first
-    // --model), so keep the report only when it is attributed to that model
-    // (or to nobody); a report about another served model is omitted rather
-    // than shown beside the default model's name.
-    if (runtime && runtime->effective_execution) {
-        const auto& reported = runtime->effective_execution->target_identity;
-        bool about_default = reported.empty();
-        if (!about_default) {
-            if (const auto default_id = s.residency.resolve("default")) {
-                if (const auto desc = s.residency.last_descriptor(*default_id); desc) {
-                    about_default = (reported == desc->name) || (reported == *default_id);
-                }
-            }
-        }
-        if (!about_default) {
-            runtime->effective_execution.reset();
-        }
-    }
+    // Health speaks for the default model (the first --model).
+    attribute_effective_execution(runtime, s.residency, s.residency.resolve("default"));
     json::Array backends;
     if (s.backend) {
         json::Array caps;
@@ -523,9 +530,12 @@ json::Object build_health_body(const HealthSnapshot& s) {
 
 json::Object build_models_body(const ServerOptions& opts, const ModelResidency& residency,
                                const std::shared_ptr<Backend>& backend, bool synthetic) {
-    const std::optional<BackendRuntimeStatus> runtime = backend ? backend->runtime_status() : std::nullopt;
+    const std::optional<BackendRuntimeStatus> backend_runtime = backend ? backend->runtime_status() : std::nullopt;
     json::Array data;
     for (const auto& m : residency.snapshot()) {
+        // The effective_execution report describes one model; keep it only on that model's entry.
+        std::optional<BackendRuntimeStatus> runtime = backend_runtime;
+        attribute_effective_execution(runtime, residency, m.id);
         json::Object ext{{"backend", m.backend}, {"default", m.is_default}, {"synthetic", synthetic}};
         // Additive: context fit, GPU memory and warnings of the backend
         // process serving this model, when the backend reports them. This
@@ -552,7 +562,7 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         for (const auto& entry : opts.profile_catalog) {
             const json::Value* is_served = entry.find("served");
             if (entry.is_object() && is_served != nullptr && is_served->is_bool() && is_served->as_bool()) {
-                catalog.emplace_back(profile_with_runtime_context(entry.as_object(), runtime));
+                catalog.emplace_back(profile_with_runtime_context(entry.as_object(), backend_runtime));
             } else {
                 catalog.push_back(entry);
             }

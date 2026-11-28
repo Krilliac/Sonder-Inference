@@ -3108,67 +3108,80 @@ TEST_CASE("health diagnostics expose 5-state capabilities and effective executio
     }
 }
 
-TEST_CASE("health effective_execution.target_identity names the default model, not the last-loaded one") {
-    // RET-01: serving the 27B plus bge-m3, the backend reports whichever model
-    // loaded last (the embedder). /v1/sonder/health must name the default.
-    struct TwoModelBackend final : si::Backend {
-        struct Model final : si::BackendModel {
-            si::ModelDescriptor desc;
-            explicit Model(std::string n) {
-                desc.name = std::move(n);
-                desc.backend = "llamacpp";
-                desc.context_length = 8192;
-            }
-            const si::ModelDescriptor& descriptor() const override { return desc; }
-            si::Result<si::GenerateStats> generate(const si::GenerateRequest&, const si::CancellationToken&,
-                                                   const si::TokenCallback& on_chunk) override {
-                if (on_chunk) (void)on_chunk(si::TokenChunk{"ok", 0});
-                si::GenerateStats st;
-                st.prompt_tokens = 1;
-                st.completion_tokens = 1;
-                st.chunks = 1;
-                st.token_counts_from_backend = true;
-                st.stop_reason = si::StopReason::end_of_sequence;
-                return st;
-            }
-        };
-        mutable std::mutex mu;
-        std::string last_loaded;
-        std::string name() const override { return "llamacpp"; }
-        std::string description() const override { return "two model identity test backend"; }
-        si::BackendCapabilities capabilities() const override {
-            return si::BackendCapabilities{}.add(si::Capability::streaming);
+namespace {
+// Serves "<model>.gguf" descriptors under served ids "<model>"; its single effective_execution
+// report is attributed (target_identity) to whichever model loaded last, as the llamacpp core
+// backend does, with fields that differ between the 27B and the embedder.
+struct TwoModelBackend final : si::Backend {
+    struct Model final : si::BackendModel {
+        si::ModelDescriptor desc;
+        explicit Model(std::string n) {
+            desc.name = std::move(n);
+            desc.backend = "llamacpp";
+            desc.context_length = 8192;
         }
-        std::optional<si::BackendRuntimeStatus> runtime_status() const override {
-            std::lock_guard<std::mutex> lock(mu);
-            si::BackendRuntimeStatus rt;
-            rt.gpu_memory.probe = "none";
-            rt.gpu_memory.status = "unsupported";
-            rt.context.policy = "warn";
-            rt.context.outcome = "not_needed";
-            si::EffectiveExecutionReport eff;
-            // The embedder's speculation fields ("none"); the default 27B's would differ.
+        const si::ModelDescriptor& descriptor() const override { return desc; }
+        si::Result<si::GenerateStats> generate(const si::GenerateRequest&, const si::CancellationToken&,
+                                               const si::TokenCallback& on_chunk) override {
+            if (on_chunk) (void)on_chunk(si::TokenChunk{"ok", 0});
+            si::GenerateStats st;
+            st.prompt_tokens = 1;
+            st.completion_tokens = 1;
+            st.chunks = 1;
+            st.token_counts_from_backend = true;
+            st.stop_reason = si::StopReason::end_of_sequence;
+            return st;
+        }
+    };
+    mutable std::mutex mu;
+    std::string last_loaded;
+    std::string name() const override { return "llamacpp"; }
+    std::string description() const override { return "two model identity test backend"; }
+    si::BackendCapabilities capabilities() const override {
+        return si::BackendCapabilities{}.add(si::Capability::streaming);
+    }
+    std::optional<si::BackendRuntimeStatus> runtime_status() const override {
+        std::lock_guard<std::mutex> lock(mu);
+        si::BackendRuntimeStatus rt;
+        rt.gpu_memory.probe = "none";
+        rt.gpu_memory.status = "unsupported";
+        rt.context.policy = "warn";
+        rt.context.outcome = "not_needed";
+        si::EffectiveExecutionReport eff;
+        eff.target_identity = last_loaded;  // what the llamacpp core backend does today
+        if (last_loaded == "bge-m3.gguf") {
+            // The embedder's speculation fields ("none"); the default 27B's differ.
             eff.configured_spec_method = "none";
             eff.effective_spec_method = "none";
             eff.fallback_reason = "embedding_model";
-            eff.target_identity = last_loaded;  // what the llamacpp core backend does today
-            rt.effective_execution = eff;
-            return rt;
+        } else {
+            eff.configured_spec_method = "auto";
+            eff.effective_spec_method = "ngram-mod";
+            eff.fallback_reason = "auto_fallback_ngram_mod";
+            eff.committed_tokens = 32u;
+            eff.accepted_draft_tokens = 18u;
         }
-        si::Result<std::string> probe() override { return std::string("llama.cpp test"); }
-        si::Result<std::vector<si::ModelDescriptor>> list_models() override {
-            return std::vector<si::ModelDescriptor>{Model("qwen-27b.gguf").desc, Model("bge-m3.gguf").desc};
+        rt.effective_execution = eff;
+        return rt;
+    }
+    si::Result<std::string> probe() override { return std::string("llama.cpp test"); }
+    si::Result<std::vector<si::ModelDescriptor>> list_models() override {
+        return std::vector<si::ModelDescriptor>{Model("qwen-27b.gguf").desc, Model("bge-m3.gguf").desc};
+    }
+    si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& o) override {
+        const std::string file = o.model + ".gguf";
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            last_loaded = file;
         }
-        si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& o) override {
-            const std::string file = o.model + ".gguf";
-            {
-                std::lock_guard<std::mutex> lock(mu);
-                last_loaded = file;
-            }
-            return std::static_pointer_cast<si::BackendModel>(std::make_shared<Model>(file));
-        }
-    };
+        return std::static_pointer_cast<si::BackendModel>(std::make_shared<Model>(file));
+    }
+};
+}  // namespace
 
+TEST_CASE("health effective_execution.target_identity names the default model, not the last-loaded one") {
+    // RET-01: serving the 27B plus bge-m3, the backend reports whichever model
+    // loaded last (the embedder). /v1/sonder/health must name the default.
     auto be = std::make_shared<TwoModelBackend>();
     auto opts = Fixture::defaults();
     opts.models = {"qwen-27b", "bge-m3"};  // first entry is the default
@@ -3202,4 +3215,44 @@ TEST_CASE("health effective_execution.target_identity names the default model, n
     const auto* fr = eff->find("fallback_reason");
     const bool has_embedder_fields = fr != nullptr && fr->is_string() && fr->as_string() == "embedding_model";
     CHECK_FALSE(has_embedder_fields);
+}
+
+TEST_CASE("/v1/models attaches the effective_execution report only to the model it describes") {
+    // Two models; the embedder loaded last, so the backend's single report is the embedder's.
+    auto be = std::make_shared<TwoModelBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"qwen-27b", "bge-m3"};
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    Fixture f(opts);
+    for (const char* id : {"qwen-27b", "bge-m3"}) {
+        const std::string body = std::string(R"({"model":")") + id +
+                                 R"(","messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
+        REQUIRE(post(f.port, "/v1/chat/completions", body).status == 200);
+    }
+
+    const Reply mr = get(f.port, "/v1/models");
+    REQUIRE_MESSAGE(mr.status == 200, mr.body);
+    const auto m = mr.json();
+    const auto* data = m.find("data");
+    REQUIRE((data != nullptr && data->is_array()));
+    int seen = 0;
+    for (const auto& entry : data->as_array()) {
+        const std::string id = entry.find("id")->as_string();
+        const auto* runtime = entry.find("sonder")->find("runtime");
+        REQUIRE((runtime != nullptr && runtime->is_object()));
+        const auto* eff = runtime->find("effective_execution");
+        CAPTURE(id);
+        if (id == "bge-m3") {
+            REQUIRE((eff != nullptr && eff->is_object()));
+            CHECK(eff->find("target_identity")->as_string() == "bge-m3.gguf");
+            CHECK(eff->find("fallback_reason")->as_string() == "embedding_model");
+            ++seen;
+        } else if (id == "qwen-27b") {
+            // The default model's entry must not carry the embedder's report.
+            CHECK(eff == nullptr);
+            ++seen;
+        }
+    }
+    CHECK(seen == 2);
 }
