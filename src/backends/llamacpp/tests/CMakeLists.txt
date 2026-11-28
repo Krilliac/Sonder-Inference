@@ -29,6 +29,7 @@ sonder_add_module_tests(llamacpp
     test_device_health.cpp
     test_spec_controller.cpp
     test_request_guards.cpp
+    test_embed_ctx_clamp.cpp
 )
 if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)

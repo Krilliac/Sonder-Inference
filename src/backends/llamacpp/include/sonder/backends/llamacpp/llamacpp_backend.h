@@ -1016,6 +1016,19 @@ private:
 // UTF-8 sequence. Invalid bytes are treated as complete single bytes.
 [[nodiscard]] std::size_t CompleteUtf8Prefix(std::string_view s) noexcept;
 
+// Result of applying a server-wide --context-length to one model.
+struct ContextClampDecision {
+    std::uint32_t n_ctx = 0;  // context to load with (0 = llama.cpp default)
+    bool clamped = false;     // true when n_ctx was lowered below the request
+    std::string log;          // one-line explanation; empty unless clamped
+};
+
+// A server-wide context length must not push an embedding/rerank model past
+// its n_ctx_train. `explicit_per_model` (a per-model profile set it) is
+// honoured as is; generative models keep the requested value.
+[[nodiscard]] ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t n_ctx_train,
+                                                        bool embedding_or_rerank, bool explicit_per_model);
+
 // Length of the longest common prefix between two token spans.
 [[nodiscard]] std::size_t LongestCommonPrefix(std::span<const Token> a, std::span<const Token> b) noexcept;
 

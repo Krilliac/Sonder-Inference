@@ -3107,3 +3107,91 @@ TEST_CASE("health diagnostics expose 5-state capabilities and effective executio
         CHECK(cache->find("physical_reused_tokens")->as_uint() == 192u);
     }
 }
+
+TEST_CASE("health effective_execution.target_identity names the default model, not the last-loaded one") {
+    // RET-01: serving the 27B plus bge-m3, the backend reports whichever model
+    // loaded last (the embedder). /v1/sonder/health must name the default.
+    struct TwoModelBackend final : si::Backend {
+        struct Model final : si::BackendModel {
+            si::ModelDescriptor desc;
+            explicit Model(std::string n) {
+                desc.name = std::move(n);
+                desc.backend = "llamacpp";
+                desc.context_length = 8192;
+            }
+            const si::ModelDescriptor& descriptor() const override { return desc; }
+            si::Result<si::GenerateStats> generate(const si::GenerateRequest&, const si::CancellationToken&,
+                                                   const si::TokenCallback& on_chunk) override {
+                if (on_chunk) (void)on_chunk(si::TokenChunk{"ok", 0});
+                si::GenerateStats st;
+                st.prompt_tokens = 1;
+                st.completion_tokens = 1;
+                st.chunks = 1;
+                st.token_counts_from_backend = true;
+                st.stop_reason = si::StopReason::end_of_sequence;
+                return st;
+            }
+        };
+        mutable std::mutex mu;
+        std::string last_loaded;
+        std::string name() const override { return "llamacpp"; }
+        std::string description() const override { return "two model identity test backend"; }
+        si::BackendCapabilities capabilities() const override {
+            return si::BackendCapabilities{}.add(si::Capability::streaming);
+        }
+        std::optional<si::BackendRuntimeStatus> runtime_status() const override {
+            std::lock_guard<std::mutex> lock(mu);
+            si::BackendRuntimeStatus rt;
+            rt.gpu_memory.probe = "none";
+            rt.gpu_memory.status = "unsupported";
+            rt.context.policy = "warn";
+            rt.context.outcome = "not_needed";
+            si::EffectiveExecutionReport eff;
+            eff.configured_spec_method = "none";
+            eff.effective_spec_method = "none";
+            eff.target_identity = last_loaded;  // what the llamacpp core backend does today
+            rt.effective_execution = eff;
+            return rt;
+        }
+        si::Result<std::string> probe() override { return std::string("llama.cpp test"); }
+        si::Result<std::vector<si::ModelDescriptor>> list_models() override {
+            return std::vector<si::ModelDescriptor>{Model("qwen-27b.gguf").desc, Model("bge-m3.gguf").desc};
+        }
+        si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& o) override {
+            const std::string file = o.model + ".gguf";
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                last_loaded = file;
+            }
+            return std::static_pointer_cast<si::BackendModel>(std::make_shared<Model>(file));
+        }
+    };
+
+    auto be = std::make_shared<TwoModelBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"qwen-27b", "bge-m3"};  // first entry is the default
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    Fixture f(opts);
+
+    // Make sure both models are resident, the embedder loading last.
+    const std::string body_default =
+        R"({"model":"qwen-27b","messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
+    const std::string body_embed =
+        R"({"model":"bge-m3","messages":[{"role":"user","content":"hi"}],"max_tokens":1})";
+    REQUIRE(post(f.port, "/v1/chat/completions", body_default).status == 200);
+    REQUIRE(post(f.port, "/v1/chat/completions", body_embed).status == 200);
+    {
+        std::lock_guard<std::mutex> lock(be->mu);
+        REQUIRE(be->last_loaded == "bge-m3.gguf");
+    }
+
+    const Reply hr = get(f.port, "/v1/sonder/health");
+    REQUIRE_MESSAGE(hr.status == 200, hr.body);
+    const auto h = hr.json();
+    const auto* eff = h.find("diagnostics")->find("effective_execution");
+    REQUIRE(eff != nullptr);
+    const auto* ti = eff->find("target_identity");
+    REQUIRE(ti != nullptr);
+    CHECK(ti->as_string() == "qwen-27b.gguf");
+}

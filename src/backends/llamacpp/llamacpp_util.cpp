@@ -959,6 +959,11 @@ std::size_t SequenceLength(unsigned char lead) noexcept {
 
 }  // namespace
 
+ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t, bool, bool) {
+    // RED stub: preserves the old behaviour (no clamp).
+    return ContextClampDecision{requested_n_ctx, false, {}};
+}
+
 std::size_t CompleteUtf8Prefix(std::string_view s) noexcept {
     // Only the last (up to) 3 bytes can belong to an incomplete sequence.
     const std::size_t n = s.size();
