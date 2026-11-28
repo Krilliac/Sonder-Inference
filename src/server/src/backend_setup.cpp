@@ -95,6 +95,9 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
         if constexpr (requires { dst.swa_kv_mode; }) {
             if (setup.llamacpp_swa_kv_mode) dst.swa_kv_mode = *setup.llamacpp_swa_kv_mode;
         }
+        if constexpr (requires { dst.prefill_budget_busy; }) {
+            if (setup.llamacpp_prefill_budget_busy) dst.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
+        }
     };
     wire_extended(lo);
     for (const std::string& spec : setup.llamacpp_tensor_overrides) {
