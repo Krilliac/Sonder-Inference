@@ -138,6 +138,14 @@ TEST_CASE("http: helpers") {
     CHECK(is_loopback_host_header("LocalHost:80"));
     CHECK(is_loopback_host_header("[::1]:5"));
     CHECK(is_loopback_host_header("[::1]"));
+    // Any 127/8 literal is loopback (the bind guard accepts the same set).
+    CHECK(is_loopback_host_header("127.0.0.2"));
+    CHECK(is_loopback_host_header("127.0.0.2:11437"));
+    CHECK(is_loopback_host_header("127.255.0.9:80"));
+    CHECK_FALSE(is_loopback_host_header("127.0.0.256"));
+    CHECK_FALSE(is_loopback_host_header("127.0.0.2.evil.example"));
+    CHECK_FALSE(is_loopback_host_header("127.evil"));
+    CHECK_FALSE(is_loopback_host_header("128.0.0.1"));
     CHECK_FALSE(is_loopback_host_header("evil.example:11437"));
     CHECK_FALSE(is_loopback_host_header("127.0.0.1.evil.example"));
     CHECK_FALSE(is_loopback_host_header("0.0.0.0:11437"));

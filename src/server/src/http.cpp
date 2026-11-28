@@ -341,7 +341,41 @@ bool is_loopback_host_header(std::string_view host) noexcept {
     if (port.size() > 5 || !std::all_of(port.begin(), port.end(), [](char c) { return c >= '0' && c <= '9'; })) {
         return false;
     }
-    return name == "127.0.0.1" || name == "[::1]" || lower(name) == "localhost";
+    if (name == "[::1]" || lower(name) == "localhost") {
+        return true;
+    }
+    // Any 127/8 dotted-quad literal: the loopback bind check accepts all of
+    // 127/8, so a server bound to 127.0.0.2 must accept its own address.
+    // Strict form: exactly four decimal octets 0-255, no empty parts.
+    if (name.size() < 7 || name.size() > 15 || name.substr(0, 4) != "127.") {
+        return false;
+    }
+    std::size_t octets = 0;
+    std::size_t pos = 0;
+    while (pos <= name.size()) {
+        const std::size_t dot = name.find('.', pos);
+        const std::size_t end = dot == std::string_view::npos ? name.size() : dot;
+        const std::string_view part = name.substr(pos, end - pos);
+        if (part.empty() || part.size() > 3) {
+            return false;
+        }
+        unsigned value = 0;
+        for (const char c : part) {
+            if (c < '0' || c > '9') {
+                return false;
+            }
+            value = value * 10 + static_cast<unsigned>(c - '0');
+        }
+        if (value > 255) {
+            return false;
+        }
+        ++octets;
+        if (dot == std::string_view::npos) {
+            break;
+        }
+        pos = dot + 1;
+    }
+    return octets == 4;
 }
 
 }  // namespace sonder::inference::server::detail

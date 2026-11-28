@@ -19,6 +19,7 @@
 #include "sonder/inference/error.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/swa_policy.hpp"
+#include "sonder/inference/telemetry.hpp"
 
 namespace sonder::inference {
 
@@ -221,6 +222,18 @@ struct BackendSetup {
     bool ollama_cloud_allow_custom_endpoint = false;
     // "max_response_bytes": raw bytes per response, 1..64 MiB (default 64 MiB).
     std::uint64_t ollama_cloud_max_response_bytes = std::uint64_t{64} << 20;
+
+    // Host telemetry forwarded to backends that emit their own events. Not
+    // read from JSON: `sonder-infer serve` fills both from --telemetry-level
+    // and its engine's TelemetryBus before make_backend(). Only the llamacpp
+    // backend reads them today: at TelemetryLevel::deep it installs the ggml
+    // graph callback and emits backend.layer.timing /
+    // backend.operator.activity (no request text) onto telemetry_bus; below
+    // deep nothing is installed, so the default keeps the existing cost.
+    TelemetryLevel telemetry_level = TelemetryLevel::standard;
+    // Non-owning; must outlive every backend built from this setup (serve's
+    // Engine owns the bus and drops its backends before destroying it).
+    TelemetryBus* telemetry_bus = nullptr;
 };
 
 // Values taken from the environment when the matching option is absent:

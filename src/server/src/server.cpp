@@ -1820,7 +1820,15 @@ struct Server::Impl {
             if (opts.backend_instance) {
                 made = opts.backend_instance;
             } else {
-                auto built = make_backend(opts.backend);
+                // Forward --telemetry-level and the engine's bus so backends
+                // with their own emitters (llamacpp layer/operator telemetry
+                // at deep) publish onto the same stream as the engine. The
+                // Engine drops its backends before destroying the bus, and
+                // stop() releases `backend` before the Engine.
+                BackendSetup setup = opts.backend;
+                setup.telemetry_level = opts.telemetry_level;
+                setup.telemetry_bus = &engine_ptr()->telemetry();
+                auto built = make_backend(setup);
                 if (!built.ok()) {
                     return built.status();
                 }

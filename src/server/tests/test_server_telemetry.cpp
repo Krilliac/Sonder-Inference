@@ -1104,3 +1104,56 @@ TEST_CASE("telemetry level metrics: pre-session and lazy-load failures emit requ
         CHECK(rm == m);
     }
 }
+
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+// VIS-00: `serve --telemetry-level deep` only reached the engine's TelemetryBus;
+// make_backend(opts.backend) built the llamacpp backend at the default (standard)
+// level, so backend.layer.timing / backend.operator.activity could never fire.
+// With no model loaded the observable seam is the backend's layer_telemetry
+// capability, which the llamacpp backend advertises only when it was configured
+// at TelemetryLevel::deep.
+namespace {
+srv::ServerOptions llamacpp_options_at(si::TelemetryLevel level) {
+    auto o = Fixture::defaults();
+    o.backend.backend = "llamacpp";
+    o.models = {"unused.gguf"};
+    o.lazy_models = true;  // no model weights needed: register only
+    o.telemetry_level = level;
+    return o;
+}
+
+const si::CapabilityStatus* layer_cap(const std::vector<si::CapabilityStatusEntry>& entries) {
+    for (const auto& e : entries) {
+        if (e.first == "layer_telemetry") return &e.second;
+    }
+    return nullptr;
+}
+}  // namespace
+
+TEST_CASE("serve telemetry level deep reaches the llamacpp backend (layer/operator emitters configured)") {
+    Fixture f(llamacpp_options_at(si::TelemetryLevel::deep));
+    REQUIRE(f.server->engine() != nullptr);
+    auto backend = f.server->engine()->find_backend("llamacpp");
+    REQUIRE(backend != nullptr);
+    CHECK(backend->capabilities().has(si::Capability::layer_telemetry));
+    const auto statuses = backend->capability_statuses();
+    const auto* cap = layer_cap(statuses);
+    REQUIRE(cap != nullptr);
+    CHECK(cap->configured == si::CapabilityState::yes);
+}
+
+TEST_CASE("serve telemetry level standard/metrics/off keeps llamacpp layer telemetry off") {
+    for (const auto level : {si::TelemetryLevel::off, si::TelemetryLevel::metrics, si::TelemetryLevel::standard}) {
+        CAPTURE(static_cast<int>(level));
+        Fixture f(llamacpp_options_at(level));
+        REQUIRE(f.server->engine() != nullptr);
+        auto backend = f.server->engine()->find_backend("llamacpp");
+        REQUIRE(backend != nullptr);
+        CHECK_FALSE(backend->capabilities().has(si::Capability::layer_telemetry));
+        const auto statuses = backend->capability_statuses();
+        const auto* cap = layer_cap(statuses);
+        REQUIRE(cap != nullptr);
+        CHECK(cap->configured == si::CapabilityState::no);
+    }
+}
+#endif
