@@ -3417,6 +3417,10 @@ Status RunStartupSmokeTest(llama_context* ctx, const llama_vocab* vocab, std::ui
 
 }  // namespace
 
+namespace {
+std::optional<PoolingType> QueryModelDefaultPooling(const llama_model* model);
+}  // namespace
+
 namespace detail {
 
 ScopedPrismHadamardSupportOverrideForTest::ScopedPrismHadamardSupportOverrideForTest(bool runtime_supported) noexcept
@@ -3595,7 +3599,22 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 #else
         const bool swa_qualified = false;
 #endif
-        llama_context_params cp = MakeContextParams(options, swa_qualified);
+        {
+            // A server-wide context length must not push an embedding/rerank
+            // model past its n_ctx_train (a generative model keeps it).
+            const std::optional<PoolingType> declared_pooling = QueryModelDefaultPooling(model);
+            const bool embedding_or_rerank = declared_pooling.has_value() && *declared_pooling != PoolingType::kNone;
+            const std::int32_t n_ctx_train = llama_model_n_ctx_train(model);
+            const ContextClampDecision clamp = ClampContextForModel(
+                options.n_ctx, n_ctx_train > 0 ? static_cast<std::uint32_t>(n_ctx_train) : 0u, embedding_or_rerank,
+                /*explicit_per_model=*/false);
+            if (clamp.clamped) {
+                impl_->options.n_ctx = clamp.n_ctx;
+                const std::string line = "context_clamp: " + clamp.log + "\n";
+                RouteLog(LogLevel::kWarn, line.c_str());
+            }
+        }
+        llama_context_params cp = MakeContextParams(impl_->options, swa_qualified);
         cp.abort_callback = &Impl::AbortCallback;
         cp.abort_callback_data = impl_.get();
         const StreamPriority main_ctx_prio = EffectiveMainStreamPriority(

@@ -438,7 +438,16 @@ json::Object build_residency_summary(const ServerOptions& opts, const ModelResid
 }
 
 json::Object build_health_body(const HealthSnapshot& s) {
-    const std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
+    std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
+    // The backend names the last model it loaded; health reports the default
+    // model (the first --model), which is what callers mean by "the target".
+    if (runtime && runtime->effective_execution) {
+        if (const auto default_id = s.residency.resolve("default")) {
+            if (const auto desc = s.residency.last_descriptor(*default_id); desc && !desc->name.empty()) {
+                runtime->effective_execution->target_identity = desc->name;
+            }
+        }
+    }
     json::Array backends;
     if (s.backend) {
         json::Array caps;

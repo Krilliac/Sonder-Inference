@@ -80,7 +80,7 @@ itself.
 | `--model-dir DIR` (repeatable) | none | llama.cpp model directories. |
 | `--device ID` | `cpu` (empty) | Device the models load on. For `llamacpp`, `gpu:0` offloads to the GPU. Every backend reports it as the model's device id in telemetry and health, so it is accepted with any backend and with `--profile`. |
 | `--gpu-layers N` | `-1` (all) | `llamacpp` only: layers offloaded on a `gpu:*` device; `-1` or 0 to 100000. |
-| `--context-length N` | unset keeps the backend default of 4096; `0` is the model's training context | `llamacpp` only; 0 to 4194304. |
+| `--context-length N` | unset keeps the backend default of 4096; `0` is the model's training context | `llamacpp` only; 0 to 4194304. Applies to every loaded model, but an embedding/rerank model (GGUF declares a pooling type) is clamped to its `n_ctx_train` with a `context_clamp:` warning in the log. |
 | `--moe-experts cpu\|gpu` | `gpu` | `llamacpp` only. `cpu` keeps the mixture-of-experts expert tensors in system RAM while attention stays on the GPU; `gpu` leaves placement to `--gpu-layers`. |
 | `--tensor-override P=D` (repeatable) | none | `llamacpp` only. Places tensors whose name matches regex `P` on device `D` (`cpu`, or a llama.cpp device such as `Vulkan0`). The split is at the last `=`. |
 | `--batch-size N` | `512` | `llamacpp` only; 1 to 4194304. Maximum prompt tokens per decode call. |
