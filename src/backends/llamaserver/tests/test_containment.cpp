@@ -36,16 +36,27 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #include "server/src/env_policy.hpp"
 #include "../process.hpp"
@@ -1152,3 +1163,169 @@ TEST_CASE("containment: oversized forbidden environment keys produce bounded sta
 #endif
     }
 }
+
+// The close() override below would bypass the sanitizers' close interceptors
+// (TSan tracks fds through them), so this block is compiled only on Linux in
+// unsanitized builds; ci-linux runs it.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SONDER_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SONDER_TEST_SANITIZED 1
+#endif
+#endif
+#if !defined(_WIN32) && defined(__linux__) && !defined(SONDER_TEST_SANITIZED)
+#define SONDER_TEST_CLOSE_COUNTER 1
+#endif
+#if defined(SONDER_TEST_CLOSE_COUNTER)
+// Counts close(fd) calls on high descriptor numbers while armed. The counter
+// lives in MAP_SHARED memory so the forked watcher's calls are visible to the
+// test process. Defining close() in the test executable preempts libc's, so
+// the launcher code linked into this binary reaches it; the real close is
+// issued through the raw syscall.
+struct HighCloseCounter {
+    volatile int armed;
+    volatile long high_closes;
+};
+HighCloseCounter *g_close_counter = nullptr;
+constexpr int kHighFd = 2048;
+
+namespace {
+
+// Raises (or lowers) RLIMIT_NOFILE for the test and restores it on exit.
+class ScopedNofile {
+  public:
+    ScopedNofile(rlim_t soft, rlim_t hard) {
+        saved_ok_ = getrlimit(RLIMIT_NOFILE, &saved_) == 0;
+        rlimit wanted{soft, hard};
+        applied_ = saved_ok_ && setrlimit(RLIMIT_NOFILE, &wanted) == 0;
+    }
+    ~ScopedNofile() {
+        if (saved_ok_)
+            setrlimit(RLIMIT_NOFILE, &saved_);
+    }
+    bool applied() const { return applied_; }
+
+  private:
+    rlimit saved_{};
+    bool saved_ok_ = false;
+    bool applied_ = false;
+};
+
+// Descriptor numbers open in /proc/<pid>/fd (empty if unreadable).
+std::vector<int> open_fds_of(pid_t pid) {
+    std::vector<int> fds;
+    const std::string dir = "/proc/" + std::to_string(pid) + "/fd";
+    if (DIR *d = opendir(dir.c_str())) {
+        while (const dirent *e = readdir(d)) {
+            if (e->d_name[0] >= '0' && e->d_name[0] <= '9')
+                fds.push_back(std::atoi(e->d_name));
+        }
+        closedir(d);
+    }
+    return fds;
+}
+
+// Direct children of this process, excluding `skip` (the server).
+std::vector<pid_t> children_except(pid_t skip) {
+    std::vector<pid_t> out;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    for (const auto &entry : fs::directory_iterator("/proc", ec)) {
+        const std::string name = entry.path().filename().string();
+        if (name.empty() || !std::isdigit(static_cast<unsigned char>(name[0])))
+            continue;
+        std::ifstream stat(entry.path() / "stat");
+        std::string line;
+        std::getline(stat, line);
+        const auto close_paren = line.rfind(')');
+        if (close_paren == std::string::npos)
+            continue;
+        char state = 0;
+        long ppid = 0;
+        if (std::sscanf(line.c_str() + close_paren + 1, " %c %ld", &state, &ppid) != 2)
+            continue;
+        const pid_t pid = static_cast<pid_t>(std::atol(name.c_str()));
+        if (ppid == getpid() && pid != skip)
+            out.push_back(pid);
+    }
+    return out;
+}
+
+} // namespace
+
+extern "C" int close(int fd) {
+    if (g_close_counter != nullptr && g_close_counter->armed != 0 && fd >= kHighFd)
+        __atomic_add_fetch(&g_close_counter->high_closes, 1, __ATOMIC_RELAXED);
+    return static_cast<int>(syscall(SYS_close, fd));
+}
+
+TEST_CASE("containment: POSIX launch with a huge RLIMIT_NOFILE does not close descriptors one by one") {
+    // process.cpp closed every descriptor 0..rlim_max one close() at a time in
+    // the forked watcher, under a static launch mutex. With a hard limit in
+    // the millions or billions (containers, systemd) a launch takes minutes,
+    // and RLIM_INFINITY refused the launch outright. The fix is close_range()
+    // (or a /proc/self/fd walk), which issues no close() per unused number.
+    // Counting is deterministic, unlike a wall-clock bound: the old loop makes
+    // about rlim_max close() calls above kHighFd, the fix makes none.
+    rlimit current{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &current) == 0);
+    constexpr rlim_t kHigh = 1000000;
+    const rlim_t hard = current.rlim_max == RLIM_INFINITY || current.rlim_max >= kHigh ? current.rlim_max : kHigh;
+    const rlim_t soft = hard == RLIM_INFINITY ? kHigh : hard;
+    // A non-root runner may not be allowed to raise the hard limit; then the
+    // effective limit is used (still far above kHighFd, so the close count
+    // check keeps its meaning).
+    ScopedNofile limit(soft, hard);
+    rlimit now{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &now) == 0);
+    INFO("effective RLIMIT_NOFILE soft=" << now.rlim_cur << " hard=" << now.rlim_max);
+    if (now.rlim_max != RLIM_INFINITY && now.rlim_max <= static_cast<rlim_t>(kHighFd) * 2) {
+        MESSAGE("RLIMIT_NOFILE hard limit too low to exercise the regression; skipping");
+        return;
+    }
+
+    void *shared = mmap(nullptr, sizeof(HighCloseCounter), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    REQUIRE(shared != MAP_FAILED);
+    g_close_counter = new (shared) HighCloseCounter{0, 0};
+
+    // A descriptor deliberately left inheritable (no O_CLOEXEC).
+    const int leaked = open("/dev/null", O_RDONLY);
+    REQUIRE(leaked > 2);
+
+    auto launcher = ls::make_process_launcher();
+    ls::ProcessSpec spec;
+    spec.executable = "/bin/sleep";
+    spec.arguments = {"30"};
+    spec.port = 18081;
+    spec.shutdown_timeout = std::chrono::milliseconds(500);
+
+    g_close_counter->armed = 1;
+    auto res = launcher->start(spec);
+    g_close_counter->armed = 0;
+    const long high_closes = g_close_counter->high_closes;
+    if (!res.ok()) {
+        close(leaked);
+        g_close_counter = nullptr;
+        munmap(shared, sizeof(HighCloseCounter));
+    }
+    REQUIRE_MESSAGE(res.ok(), res.status().message());
+    auto process = std::move(res.value());
+
+    CAPTURE(high_closes);
+    CHECK(high_closes < 100);
+
+    // The watcher is the other direct child; it must not hold the leaked fd.
+    const auto watchers = children_except(static_cast<pid_t>(process->pid()));
+    CHECK(watchers.size() == 1u);
+    for (const pid_t watcher : watchers) {
+        const auto fds = open_fds_of(watcher);
+        CHECK(std::find(fds.begin(), fds.end(), leaked) == fds.end());
+    }
+
+    process->stop(std::chrono::milliseconds(500));
+    close(leaked);
+    g_close_counter = nullptr;
+    munmap(shared, sizeof(HighCloseCounter));
+}
+#endif
