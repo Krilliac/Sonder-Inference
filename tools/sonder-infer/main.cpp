@@ -602,13 +602,27 @@ int cmd_backends(const Args& a, const cli::EnvDefaults& env) {
     return cli::kExitOk;
 }
 
+// Writes text to an already-open stream and verifies it reached the file.
+bool write_and_close(std::ofstream& out, const std::string& text) {
+    out << text;
+    out.flush();
+    const bool good = out.good();
+    out.close();
+    return good && !out.fail();
+}
+
 int cmd_models(const Args& a, const cli::EnvDefaults& env) {
     int rc = cli::kExitOk;
     BackendChoice choice;
     if (!resolve_backend("models", a, env, true, false, choice, rc)) return rc;
     std::unique_ptr<si::Engine> engine;
     if (!build_engine("models", a, false, choice, engine, rc)) return rc;
-    auto models = engine->find_backend(choice.backend)->list_models();
+    auto models_backend = engine->find_backend(choice.backend);
+    if (!models_backend) {
+        err() << "error: models: backend '" << choice.backend << "' is unavailable\n";
+        return cli::kExitFailure;
+    }
+    auto models = models_backend->list_models();
     if (!models.ok()) {
         report_error("models", models.status(), choice.backend);
         return cli::exit_code_for(models.status());
@@ -961,27 +975,35 @@ int cmd_bench(const Args& a, const cli::EnvDefaults& env) {
     opts.task_id = setup.meta.task_id;
     opts.workload = setup.meta.workload;
     opts.priority = setup.meta.priority;
-    auto doc = si::bench::run(*setup.engine, setup.model, corpus.value(), opts, quiet ? nullptr : &err());
+    std::string md_path = *out_path;
+    if (md_path.size() > 5 && md_path.compare(md_path.size() - 5, 5, ".json") == 0) {
+        md_path.resize(md_path.size() - 5);
+    }
+    md_path += ".md";
     std::ofstream out(*out_path, std::ios::binary | std::ios::trunc);
     if (!out) {
         err() << "error: bench: cannot write " << *out_path << "\n";
         return cli::kExitFailure;
     }
-    out << si::json::Value(doc).dump() << "\n";
-    out.close();
+    std::ofstream md;
     if (a.has("markdown")) {
-        const std::string markdown = si::bench::render_markdown(si::json::Value(doc));
-        std::string md_path = *out_path;
-        if (md_path.size() > 5 && md_path.compare(md_path.size() - 5, 5, ".json") == 0) {
-            md_path.resize(md_path.size() - 5);
-        }
-        md_path += ".md";
-        std::ofstream md(md_path, std::ios::binary | std::ios::trunc);
+        md.open(md_path, std::ios::binary | std::ios::trunc);
         if (!md) {
             err() << "error: bench: cannot write " << md_path << "\n";
             return cli::kExitFailure;
         }
-        md << markdown;
+    }
+    auto doc = si::bench::run(*setup.engine, setup.model, corpus.value(), opts, quiet ? nullptr : &err());
+    if (!write_and_close(out, si::json::Value(doc).dump() + "\n")) {
+        err() << "error: bench: write failed for " << *out_path << "\n";
+        return cli::kExitFailure;
+    }
+    if (a.has("markdown")) {
+        const std::string markdown = si::bench::render_markdown(si::json::Value(doc));
+        if (!write_and_close(md, markdown)) {
+            err() << "error: bench: write failed for " << md_path << "\n";
+            return cli::kExitFailure;
+        }
         std::cout << markdown;
         if (!quiet) err() << "[bench] wrote " << md_path << "\n";
     }
