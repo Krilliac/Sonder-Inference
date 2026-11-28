@@ -965,11 +965,10 @@ std::size_t SequenceLength(unsigned char lead) noexcept {
 }  // namespace
 
 ContextClampDecision ClampContextForModel(std::uint32_t requested_n_ctx, std::uint32_t n_ctx_train,
-                                          bool embedding_or_rerank, bool explicit_per_model) {
+                                          bool embedding_or_rerank) {
     ContextClampDecision d;
     d.n_ctx = requested_n_ctx;
-    if (!embedding_or_rerank || explicit_per_model || requested_n_ctx == 0 || n_ctx_train == 0 ||
-        requested_n_ctx <= n_ctx_train) {
+    if (!embedding_or_rerank || requested_n_ctx == 0 || n_ctx_train == 0 || requested_n_ctx <= n_ctx_train) {
         return d;
     }
     d.n_ctx = n_ctx_train;
