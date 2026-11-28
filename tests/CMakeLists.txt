@@ -207,6 +207,14 @@ if(SONDER_BUILD_CLI)
         set_tests_properties(sonder.cli.bench_markdown_mock PROPERTIES TIMEOUT 60
             ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1"
             PASS_REGULAR_EXPRESSION "wrote [^\n]*cli-bench-md\\.md")
+        # Finding 16: an unwritable --out must be rejected before the run (no progress lines, no
+        # "wrote"), with exit 1. The parent directory does not exist, so the open fails.
+        sonder_cli_test(bench_bad_out_fails_before_run RC 1
+            STDERR_REGEX "error: bench: cannot write"
+            STDERR_NOT_REGEX "bench. [a-z-]+ #[0-9]|wrote "
+            COMMAND ${infer} bench --backend mock --model mock:tiny
+                    --corpus "${PROJECT_SOURCE_DIR}/bench/corpus/smoke.json"
+                    --out "${CMAKE_CURRENT_BINARY_DIR}/no-such-dir/bench.json" --warmup 0 --runs 1)
     endif()
 
     # --- Help and usage (docs/CLI.md) --------------------------------------
@@ -309,6 +317,14 @@ if(SONDER_BUILD_CLI)
     sonder_cli_test(models_mock_json RC 0 STDOUT_JSON
         STDOUT_REGEX "\"backend\":\"mock\",\"synthetic\":true,\"models\":..\"name\":\"mock:tiny\""
         COMMAND ${infer} models --backend mock --json)
+    # Finding 15: a backend that failed to register (llamaserver with an unreadable config) must give a
+    # clear error and exit 1, not dereference a null backend (was a segfault).
+    if(sonder_cli_has_server)
+        sonder_cli_test(models_unavailable_backend RC 1
+            STDERR_REGEX "error: models: backend 'llamaserver' is unavailable"
+            COMMAND ${infer} models --backend llamaserver
+                    --llamaserver-config "${CMAKE_CURRENT_BINARY_DIR}/absent-llamaserver.json")
+    endif()
     sonder_cli_test(stats_json RC 0 STDERR_JSON
         STDERR_REGEX "\"command\":\"generate\",\"backend\":\"mock\",\"model\":\"mock:tiny\",\"synthetic\":true"
         JSONL_FILE "${CMAKE_CURRENT_BINARY_DIR}/cli-stats.jsonl" JSONL_FILE_REGEX "request.completed"
