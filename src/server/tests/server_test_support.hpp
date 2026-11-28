@@ -91,8 +91,8 @@ inline Reply parse_reply(const std::string& raw) {
 // Raw connection to the server.
 class Conn {
 public:
-    explicit Conn(std::uint16_t port) {
-        auto c = det::connect_tcp("127.0.0.1", port, std::chrono::milliseconds(3000));
+    explicit Conn(std::uint16_t port, const std::string& host = "127.0.0.1") {
+        auto c = det::connect_tcp(host, port, std::chrono::milliseconds(3000));
         REQUIRE_MESSAGE(c.ok(), c.status().to_string());
         sock_ = std::move(c.value());
     }
