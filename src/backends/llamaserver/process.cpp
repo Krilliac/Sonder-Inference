@@ -19,6 +19,7 @@
 #else
 #include <cerrno>
 #include <csignal>
+#include <cstring>
 #include <fcntl.h>
 #include <mutex>
 #include <pthread.h>
@@ -28,6 +29,9 @@
 #include <sys/sysctl.h>
 #endif
 #include <sys/types.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #include <sys/wait.h>
 #include <unistd.h>
 extern char **environ;
@@ -208,6 +212,91 @@ struct Pipe {
     }
 };
 
+#if defined(__linux__)
+// Raw syscalls only: this runs in the forked watcher, where nothing that
+// allocates or locks may be used. Returns true when the range was closed.
+bool close_fd_range(unsigned first, unsigned last) {
+    if (first > last)
+        return true;
+#if defined(SYS_close_range)
+    return syscall(SYS_close_range, first, last, 0U) == 0;
+#else
+    (void)first;
+    (void)last;
+    return false;
+#endif
+}
+
+// Closes every fd except keep_a/keep_b by walking /proc/self/fd. Repeats until
+// a pass closes nothing, since closing while iterating can skip entries.
+bool close_fds_via_proc(int keep_a, int keep_b) {
+    const int dir = open("/proc/self/fd", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir < 0)
+        return false;
+    alignas(8) char buffer[2048];
+    bool closed_any;
+    do {
+        closed_any = false;
+        if (lseek(dir, 0, SEEK_SET) < 0) {
+            close(dir);
+            return false;
+        }
+        for (;;) {
+            const long got = syscall(SYS_getdents64, dir, buffer, sizeof(buffer));
+            if (got < 0) {
+                if (errno == EINTR)
+                    continue;
+                close(dir);
+                return false;
+            }
+            if (got == 0)
+                break;
+            for (long off = 0; off < got;) {
+                // linux_dirent64: u64 ino, s64 off, u16 reclen, u8 type, char name[]
+                unsigned short reclen = 0;
+                memcpy(&reclen, buffer + off + 16, sizeof(reclen));
+                const char *name = buffer + off + 19;
+                off += reclen;
+                int fd = 0;
+                bool numeric = *name != '\0';
+                for (const char *c = name; *c != '\0'; ++c) {
+                    if (*c < '0' || *c > '9' || fd > 100000000) {
+                        numeric = false;
+                        break;
+                    }
+                    fd = fd * 10 + (*c - '0');
+                }
+                if (numeric && fd != dir && fd != keep_a && fd != keep_b && close(fd) == 0)
+                    closed_any = true;
+            }
+        }
+    } while (closed_any);
+    close(dir);
+    return true;
+}
+#endif
+
+// Closes every descriptor except the two the watcher needs. Prefers
+// close_range(2), then /proc/self/fd, then a loop bounded by fd_limit (the
+// soft RLIMIT_NOFILE, capped by the caller), never by an unbounded hard limit.
+void close_inherited_fds(int keep_a, int keep_b, int fd_limit) {
+#if defined(__linux__)
+    const int lo = std::min(keep_a, keep_b);
+    const int hi = std::max(keep_a, keep_b);
+    const unsigned ulo = static_cast<unsigned>(lo);
+    const unsigned uhi = static_cast<unsigned>(hi);
+    // lo < hi always (distinct pipe descriptors); guard lo == 0 against wrap.
+    if ((ulo == 0 || close_fd_range(0, ulo - 1)) && close_fd_range(ulo + 1, uhi - 1) && close_fd_range(uhi + 1, ~0U))
+        return;
+    if (close_fds_via_proc(keep_a, keep_b))
+        return;
+#endif
+    for (int fd = 0; fd < fd_limit; ++fd) {
+        if (fd != keep_a && fd != keep_b)
+            close(fd);
+    }
+}
+
 // Only async-signal-safe operations are allowed in the forked watcher. In
 // particular, never use C++ allocation, locks, logging or exit() here.
 [[noreturn]] void watch_parent(int lifetime_fd, int ready_fd, int fd_limit) {
@@ -216,10 +305,7 @@ struct Pipe {
         _exit(1);
     // Do not retain sockets, files, or another launcher's liveness writer. The
     // latter would keep that server alive after the real parent disappeared.
-    for (int fd = 0; fd < fd_limit; ++fd) {
-        if (fd != lifetime_fd && fd != ready_fd)
-            close(fd);
-    }
+    close_inherited_fds(lifetime_fd, ready_fd, fd_limit);
     const char ready = 'R';
     ssize_t n;
     do {
@@ -367,11 +453,13 @@ class PosixLauncher final : public ProcessLauncher {
         if (sysctlbyname("kern.maxfilesperproc", &fd_limit, &limit_size, nullptr, 0) != 0 || fd_limit <= 0)
             return Status(ErrorCode::io_error, "cannot determine watcher descriptor limit");
 #else
+        // Only the last-resort fallback loop uses this bound; close_range and
+        // /proc/self/fd do not depend on it, so an unlimited rlimit is fine.
+        constexpr rlim_t fallback_cap = 1 << 20;
         struct rlimit limit{};
-        if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_max == RLIM_INFINITY ||
-            limit.rlim_max > static_cast<rlim_t>(std::numeric_limits<int>::max()))
+        if (getrlimit(RLIMIT_NOFILE, &limit) != 0)
             return Status(ErrorCode::io_error, "cannot determine watcher descriptor limit");
-        fd_limit = static_cast<int>(limit.rlim_max);
+        fd_limit = static_cast<int>(std::min(limit.rlim_cur, fallback_cap));
 #endif
         // Serialize this launcher's pipe()+fcntl() fallback on macOS with
         // other launches, so they cannot exec an as-yet inheritable writer.

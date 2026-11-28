@@ -187,6 +187,26 @@ TEST_CASE("host check: loopback binds reject foreign Host headers (DNS rebinding
     CHECK(with_host("127.0.0.1").status == 200);
 }
 
+TEST_CASE("host check: a non-.1 loopback bind accepts its own address as Host") {
+    auto o = Fixture::defaults();
+    o.host = "127.0.0.2";
+    Fixture f(o);
+    const auto with_host = [&](const std::string& host) {
+        Conn c(f.port, "127.0.0.2");
+        c.send(build_request("GET", "/v1/sonder/health", f.port, {{"Host", host}}, std::nullopt,
+                             /*host_header=*/false));
+        return parse_reply(c.read_all());
+    };
+    const std::string port = std::to_string(f.port);
+    CHECK(with_host("127.0.0.2:" + port).status == 200);
+    CHECK(with_host("127.0.0.2").status == 200);
+    CHECK(with_host("localhost:" + port).status == 200);
+    // DNS-rebinding protection is unchanged for non-loopback names.
+    check_error(with_host("evil.example:" + port), 403, "permission_error", "forbidden_host");
+    check_error(with_host("127.0.0.2.evil.example:" + port), 403, "permission_error", "forbidden_host");
+    check_error(with_host("0.0.0.0:" + port), 403, "permission_error", "forbidden_host");
+}
+
 TEST_CASE("cors: preflight, allowed and blocked origins") {
     auto o = Fixture::defaults();
     o.cors_origins = {"http://127.0.0.1:9999"};
