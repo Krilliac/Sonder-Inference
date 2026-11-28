@@ -3179,7 +3179,7 @@ struct TwoModelBackend final : si::Backend {
 };
 }  // namespace
 
-TEST_CASE("health effective_execution.target_identity names the default model, not the last-loaded one") {
+TEST_CASE("health drops an effective_execution report attributed to another model than the default") {
     // RET-01: serving the 27B plus bge-m3, the backend reports whichever model
     // loaded last (the embedder). /v1/sonder/health must name the default.
     auto be = std::make_shared<TwoModelBackend>();
@@ -3215,6 +3215,35 @@ TEST_CASE("health effective_execution.target_identity names the default model, n
     const auto* fr = eff->find("fallback_reason");
     const bool has_embedder_fields = fr != nullptr && fr->is_string() && fr->as_string() == "embedding_model";
     CHECK_FALSE(has_embedder_fields);
+}
+
+TEST_CASE("health keeps an effective_execution report attributed to the default model (stored name differs from served id)") {
+    auto be = std::make_shared<TwoModelBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"qwen-27b"};  // served id "qwen-27b"; the backend stores and reports "qwen-27b.gguf"
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    Fixture f(opts);
+
+    REQUIRE(post(f.port, "/v1/chat/completions",
+                 R"({"model":"qwen-27b","messages":[{"role":"user","content":"hi"}],"max_tokens":1})")
+                .status == 200);
+    {
+        std::lock_guard<std::mutex> lock(be->mu);
+        REQUIRE(be->last_loaded == "qwen-27b.gguf");
+    }
+
+    const Reply hr = get(f.port, "/v1/sonder/health");
+    REQUIRE_MESSAGE(hr.status == 200, hr.body);
+    const auto h = hr.json();
+    const auto* eff = h.find("diagnostics")->find("effective_execution");
+    REQUIRE((eff != nullptr && eff->is_object()));
+    CHECK(eff->find("target_identity")->as_string() == "qwen-27b.gguf");
+    CHECK(eff->find("configured_spec_method")->as_string() == "auto");
+    CHECK(eff->find("effective_spec_method")->as_string() == "ngram-mod");
+    CHECK(eff->find("fallback_reason")->as_string() == "auto_fallback_ngram_mod");
+    CHECK(eff->find("committed_tokens")->as_uint() == 32u);
+    CHECK(eff->find("accepted_draft_tokens")->as_uint() == 18u);
 }
 
 TEST_CASE("/v1/models attaches the effective_execution report only to the model it describes") {
