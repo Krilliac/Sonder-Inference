@@ -112,6 +112,11 @@ struct sonder_engine {
     std::shared_ptr<detail::CabiTelemetryCallbackSink> telemetry_sink;
 };
 struct sonder_model {
+    // Declared first: destroyed after `model`. A loaded backend model may hold
+    // raw pointers into its engine (the llamacpp graph-telemetry sink points at
+    // the engine's TelemetryBus), so the model handle keeps that engine alive
+    // the same way a session handle does.
+    std::shared_ptr<Engine> engine;
     std::shared_ptr<Model> model;
 };
 struct sonder_session {
@@ -930,7 +935,7 @@ sonder_status sonder_model_load_ex(sonder_engine* engine, const char* backend_na
         if (!loaded.ok()) {
             return fail(loaded.status());
         }
-        *out_model = new sonder_model{std::move(loaded).value()};
+        *out_model = new sonder_model{engine->engine, std::move(loaded).value()};
         return ok();
     });
 }
@@ -1016,6 +1021,9 @@ sonder_status sonder_session_create_with_metadata(sonder_engine* engine, sonder_
             return fail(SONDER_ERROR_INVALID_ARGUMENT, "null argument");
         }
         *out_session = nullptr;
+        if (model->engine != engine->engine) {
+            return fail(SONDER_ERROR_INVALID_ARGUMENT, "model belongs to a different engine");
+        }
         SessionOptions so;
         if (metadata) {
             constexpr std::size_t min_size = offsetof(sonder_session_metadata, task_id) + sizeof(const char*);

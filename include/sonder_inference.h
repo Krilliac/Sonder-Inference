@@ -170,7 +170,7 @@ SONDER_API const char* sonder_last_error_message(void);
 SONDER_API void sonder_engine_options_init(sonder_engine_options* options);
 SONDER_API sonder_status sonder_engine_create(const sonder_engine_options* options, sonder_engine** out_engine);
 /* Releases the caller's handle. The engine stops now, or when its last
- * session handle is destroyed if sessions remain. */
+ * session or model handle is released if any remain. */
 SONDER_API void sonder_engine_destroy(sonder_engine* engine);
 SONDER_API size_t sonder_engine_device_count(const sonder_engine* engine);
 
@@ -206,6 +206,9 @@ SONDER_API void sonder_llamacpp_options_init(sonder_llamacpp_options* options);
 SONDER_API sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine,
                                                                  const sonder_llamacpp_options* options);
 
+/* The model handle keeps its engine alive until sonder_model_release(), and
+ * may be used only to create sessions on that same engine (another engine
+ * returns SONDER_ERROR_INVALID_ARGUMENT). */
 SONDER_API sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name, const char* model_name,
                                            sonder_model** out_model);
 

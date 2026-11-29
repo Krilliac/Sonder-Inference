@@ -269,6 +269,54 @@ TEST_CASE("destroying the engine before its sessions is safe (sessions keep the 
     std::remove(path.c_str());
 }
 
+TEST_CASE("a model handle keeps its engine alive past sonder_engine_destroy") {
+    const std::string path = "c_abi_model_keeps_engine.jsonl";
+    std::remove(path.c_str());
+    sonder_engine_options eo;
+    sonder_engine_options_init(&eo);
+    eo.telemetry_level = SONDER_TELEMETRY_METRICS;
+    eo.telemetry_jsonl_path = path.c_str();
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(&eo, &engine) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(engine) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(engine, "mock", "mock:tiny", &model) == SONDER_OK);
+
+    // Engine first, then the model: a backend model may point into its
+    // engine (the llamacpp graph-telemetry sink holds the engine's bus), so
+    // the engine must not stop until the model handle is released.
+    sonder_engine_destroy(engine);
+    auto read_log = [&] {
+        std::ifstream in(path);
+        std::stringstream buf;
+        buf << in.rdbuf();
+        return buf.str();
+    };
+    CHECK(read_log().find("\"event_type\":\"engine.stopped\"") == std::string::npos);
+    sonder_model_release(model);
+    CHECK(read_log().find("\"event_type\":\"engine.stopped\"") != std::string::npos);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("a session cannot be created from another engine's model") {
+    sonder_engine* a = nullptr;
+    sonder_engine* b = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &a) == SONDER_OK);
+    REQUIRE(sonder_engine_create(nullptr, &b) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(a) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(a, "mock", "mock:tiny", &model) == SONDER_OK);
+    sonder_session* session = nullptr;
+    CHECK(sonder_session_create(b, model, nullptr, &session) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(session == nullptr);
+    CHECK(std::string(sonder_last_error_message()).find("different engine") != std::string::npos);
+    REQUIRE(sonder_session_create(a, model, nullptr, &session) == SONDER_OK);
+    sonder_session_destroy(session);
+    sonder_model_release(model);
+    sonder_engine_destroy(b);
+    sonder_engine_destroy(a);
+}
+
 TEST_CASE("null arguments are rejected") {
     CHECK(sonder_engine_create(nullptr, nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
     CHECK(sonder_session_cancel(nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
