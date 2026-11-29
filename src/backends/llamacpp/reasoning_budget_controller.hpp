@@ -224,10 +224,20 @@ public:
         if (token < 0) return {Verdict::kDeliver, Release(text, 0)};
         if (ctl_.finished()) return {Verdict::kDeliver, Release(text, 0)};  // not budgeted any more
         sampled_.push_back(token);
+        // Raw bytes this token added: what it released plus the change in pending UTF-8 bytes.
+        raw_bytes_ = raw_bytes_ + text.size() + utf8_pending_bytes - prev_pending_;
+        prev_pending_ = utf8_pending_bytes;
         const auto action = ctl_.OnToken(text, utf8_pending_bytes);
         const std::size_t held_tag = ctl_.held_close_tag_bytes();
-        open_tail_tokens_ = (utf8_pending_bytes == 0 && held_tag == 0) ? 0u : open_tail_tokens_ + 1u;
+        // Unreleased bytes (held tag + pending UTF-8) are always a suffix of the raw stream.
+        const std::uint64_t unreleased = static_cast<std::uint64_t>(held_tag) + utf8_pending_bytes;
+        if (unreleased == 0) {
+            open_token_ends_.clear();  // everything so far reached the consumer
+        } else {
+            open_token_ends_.push_back(raw_bytes_);
+        }
         if (action == ReasoningBudgetController::Action::kForceClose) {
+            unreleased_at_trip_ = unreleased;
             const Step step{Verdict::kDeliverThenStop, Release(text, held_tag)};
             hold_.clear();  // a partial "</think>" at the trip is never delivered
             return step;
@@ -236,6 +246,8 @@ public:
             // The model closed its own block (or wrote visible text first): nothing to re-feed.
             sampled_.clear();
             sampled_.shrink_to_fit();
+            open_token_ends_.clear();
+            open_token_ends_.shrink_to_fit();
             return {Verdict::kDeliver, Release(text, 0)};
         }
         return {Verdict::kDeliver, Release(text, held_tag)};
@@ -248,11 +260,19 @@ public:
     // did not trip (always empty after a trip).
     std::string TakeHeld() { return std::exchange(hold_, std::string{}); }
 
-    // Sampled ids to re-feed after a trip. Trailing tokens that left a character
-    // or a partial "</think>" open at the trip are left out, so neither the open
-    // bytes nor a doubled tag reach the resumed prompt. Call once.
+    // Sampled ids to re-feed after a trip. The trailing tokens that still had bytes
+    // unreleased at the trip (an open character or a partial "</think>") are left
+    // out, so neither the open bytes nor a doubled tag reach the resumed prompt.
+    // Tokens whose bytes all reached the consumer are kept, even when a hold that
+    // started at them was released later. A token that released some text and also
+    // started the final hold is left out whole. Call once.
     std::vector<std::int32_t> TakeResumeTokens() {
-        dropped_tail_tokens_ = std::min(open_tail_tokens_, sampled_.size());
+        const std::uint64_t first_unreleased = raw_bytes_ - unreleased_at_trip_;
+        std::size_t open_tokens = 0;
+        for (auto it = open_token_ends_.rbegin(); it != open_token_ends_.rend() && *it > first_unreleased; ++it) {
+            ++open_tokens;
+        }
+        dropped_tail_tokens_ = std::min(open_tokens, sampled_.size());
         sampled_.resize(sampled_.size() - dropped_tail_tokens_);
         return std::move(sampled_);
     }
@@ -276,8 +296,31 @@ private:
     std::vector<std::int32_t> sampled_;
     std::string hold_;  // partial "</think>" bytes withheld from delivery
     std::string buf_;   // backing store for Step::text when hold_ is involved
-    std::size_t open_tail_tokens_ = 0;
+    // Raw-stream end offset of each trailing token since the last moment nothing
+    // was unreleased; cleared at every clean token, so it stays a few entries long.
+    std::vector<std::uint64_t> open_token_ends_;
+    std::uint64_t raw_bytes_ = 0;          // raw bytes of all budgeted tokens so far
+    std::size_t prev_pending_ = 0;         // utf8_pending_bytes after the previous token
+    std::uint64_t unreleased_at_trip_ = 0; // held tag + pending UTF-8 bytes at the trip
     std::size_t dropped_tail_tokens_ = 0;
 };
+
+// End of a generation that did not trip: the gate's withheld partial-tag bytes
+// are ordinary text again. They go through `stop` exactly as they would have at
+// their own token without a budget. Returns the text now safe to deliver;
+// `completed_stop` is true when these bytes completed a stop sequence (the
+// caller then ends as stop_sequence, like a mid-stream match).
+struct HeldRelease {
+    std::string text;
+    bool completed_stop = false;
+};
+
+inline HeldRelease ReleaseHeldThroughStop(BudgetTokenGate& gate, StopSequenceFilter& stop) {
+    HeldRelease out;
+    const bool was_matched = stop.matched();
+    out.text = stop.Push(gate.TakeHeld());
+    out.completed_stop = !was_matched && stop.matched();
+    return out;
+}
 
 }  // namespace sonder::inference::llamacpp_detail

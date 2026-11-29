@@ -19,8 +19,10 @@
 //     `context_limit`) the request ends as StopReason::max_tokens (what it
 //     would have done without a budget) instead of an error, and the closer is
 //     neither injected nor delivered.
-//   * Chunk indices of the resumed phase are shifted so the stream stays
-//     contiguous across the injected closer.
+//   * The flush and closer hooks deliver chunks themselves and report how many
+//     (each took the next chunk index). Those count in `chunks`, and the
+//     resumed phase's indices start after them, so the stream stays contiguous
+//     across the injected closer.
 #pragma once
 
 #include <algorithm>
@@ -38,13 +40,20 @@
 
 namespace sonder::inference::llamacpp_detail {
 
+// What a delivery hook did: whether the consumer wants more, and how many
+// chunks it delivered (each one used the next chunk index).
+struct BudgetDelivery {
+    bool keep_going = true;
+    std::uint64_t chunks = 0;
+};
+
 struct BudgetResumeHooks {
     // Tokenize request-independent text; parse_special per segment.
     std::function<Status(std::string_view text, bool parse_special, std::vector<std::int32_t>& out)> tokenize;
-    // Flush any held-back stop/splitter bytes of phase 1. false = consumer stopped.
-    std::function<bool()> flush_pending;
-    // Deliver injected closer text (visible and/or reasoning). false = consumer stopped.
-    std::function<bool(std::string_view visible, std::string_view reasoning)> deliver;
+    // Flush any held-back stop/splitter bytes of phase 1.
+    std::function<BudgetDelivery()> flush_pending;
+    // Deliver injected closer text (visible and/or reasoning).
+    std::function<BudgetDelivery(std::string_view visible, std::string_view reasoning)> deliver;
     // Decode the resumed prompt with the given max_tokens, forwarding chunks to `on_chunk`.
     std::function<Result<GenerateStats>(std::vector<std::int32_t> prompt, std::int32_t max_tokens,
                                         const TokenCallback& on_chunk)>
@@ -65,7 +74,9 @@ struct BudgetResumeArgs {
 
 inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, const BudgetResumeHooks& hooks) {
     GenerateStats stats = std::move(args.stats);
-    if (!hooks.flush_pending()) {
+    const BudgetDelivery flushed = hooks.flush_pending();
+    stats.chunks += flushed.chunks;
+    if (!flushed.keep_going) {
         stats.stop_reason = StopReason::callback;
         return stats;
     }
@@ -93,15 +104,16 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
         stats.stop_reason = StopReason::max_tokens;  // closer neither injected nor delivered
         return stats;
     }
-    bool keep_going = true;
+    BudgetDelivery closer_delivery;
     if (args.separate_reasoning) {
         if (!args.message.empty()) {
-            keep_going = hooks.deliver(std::string_view{}, "\n" + std::string(args.message));
+            closer_delivery = hooks.deliver(std::string_view{}, "\n" + std::string(args.message));
         }
     } else {
-        keep_going = hooks.deliver(closer_text, std::string_view{});
+        closer_delivery = hooks.deliver(closer_text, std::string_view{});
     }
-    if (!keep_going) {
+    stats.chunks += closer_delivery.chunks;
+    if (!closer_delivery.keep_going) {
         stats.stop_reason = StopReason::callback;
         return stats;
     }
@@ -110,7 +122,7 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
     next_prompt.insert(next_prompt.end(), args.generated.begin(), args.generated.end());
     next_prompt.insert(next_prompt.end(), closer.begin(), closer.end());
 
-    const std::uint64_t chunk_base = stats.chunks;
+    const std::uint64_t chunk_base = stats.chunks;  // phase-1 + flushed + closer chunks
     const TokenCallback caller = std::move(args.on_chunk);
     const TokenCallback shifted = [&caller, chunk_base](const TokenChunk& chunk) {
         if (!caller) return true;

@@ -686,7 +686,18 @@ Request-path extensions (all optional; see the sections below):
   does not fit the context (the smaller of the loaded context and `num_ctx`),
   the request ends with `finish_reason` length and no closer is sent. A message
   containing `</think>` is rejected. Multimodal prompts ignore the budget. Other backends
-  drop it with a warning.
+  drop it with a warning. While a budget is in effect on `llamacpp` and the
+  first `<think>` block is still open, a token that ends in a prefix of
+  `</think>` (such as `</th`) is held until the next token shows whether it is
+  the tag, usually one token. Its text, `logprob` and `top_logprobs` are then
+  merged into the next chunk, and a stop sequence that begins like `</think>`
+  can match a token or two later than without a budget. A budget is in effect
+  whenever one resolves from the rules above: `reasoning_budget_tokens` (body,
+  alias, header or `--pin-reasoning-budget`) of 0 or more,
+  `enable_thinking=false` (or `think: false`) without an explicit budget, or
+  `reasoning_effort` `none`, `minimal`, `low`, `medium` or `high` without
+  either. A budget of -1, `reasoning_effort` `xhigh` or an unknown value, and
+  multimodal prompts have no budget and no hold.
 - `messages` assistant entries may include `reasoning_content` (string). The
   field is forwarded to llamaserver history and dropped by other backends.
 

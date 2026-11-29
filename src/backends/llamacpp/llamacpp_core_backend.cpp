@@ -1701,7 +1701,9 @@ private:
             resume.context_limit = ctx_limit;
             resume.message = reasoning_budget->message;
             resume.separate_reasoning = separate_reasoning;
-            resume.stats = std::move(stats);
+            // A copy, not a move: the flush/closer hooks below still deliver through `deliver`,
+            // which numbers chunks from this local `stats.chunks`; they report how many they used.
+            resume.stats = stats;
             resume.on_chunk = on_chunk;
             llamacpp_detail::BudgetResumeHooks hooks;
             hooks.tokenize = [this](std::string_view text, bool parse_special, std::vector<lc::Token>& out) {
@@ -1709,20 +1711,22 @@ private:
                 return s.ok() ? Status::success() : ToStatus(s);
             };
             hooks.flush_pending = [&]() {
+                const std::uint64_t before = stats.chunks;
                 deliver(stop.Flush());
                 if (separate_reasoning && !callback_stopped) {
                     const ThinkingSplitResult tail = thinking_splitter.Flush();
                     deliver_split(tail.text, tail.reasoning);
                 }
-                return !callback_stopped;
+                return llamacpp_detail::BudgetDelivery{!callback_stopped, stats.chunks - before};
             };
             hooks.deliver = [&](std::string_view visible, std::string_view reasoning) {
+                const std::uint64_t before = stats.chunks;
                 if (separate_reasoning) {
                     deliver_split(visible, reasoning);
                 } else {
                     deliver(visible);
                 }
-                return !callback_stopped;
+                return llamacpp_detail::BudgetDelivery{!callback_stopped, stats.chunks - before};
             };
             hooks.run = [&](std::vector<lc::Token> next_prompt, std::int32_t max_tokens,
                             const TokenCallback& shifted) {
@@ -1736,6 +1740,17 @@ private:
                                   telemetry_capture_text);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
+        }
+
+        // No trip: a partial "</think>" the budget gate still withholds (generation ended or was
+        // suspended mid-tag) is ordinary text. It goes through the stop filter now, as it would have
+        // at its own token without a budget, so a stop match, a suspension's stop_filter_pending and
+        // the final flush all see it.
+        bool held_completed_stop = false;
+        if (budget_gate && !callback_stopped) {
+            llamacpp_detail::HeldRelease held = llamacpp_detail::ReleaseHeldThroughStop(*budget_gate, stop);
+            deliver(held.text);
+            held_completed_stop = held.completed_stop;
         }
 
         switch (r.stop_reason) {
@@ -1769,6 +1784,10 @@ private:
                 break;
             default: stats.stop_reason = StopReason::error; break;
         }
+        if (held_completed_stop && stats.stop_reason != StopReason::error) {
+            // Without the hold this stop sequence would have matched mid-stream and ended the run there.
+            stats.stop_reason = StopReason::stop_sequence;
+        }
         if (stats.stop_reason == StopReason::stop_sequence) {
             if (const auto matched = stop.matched_stop()) {
                 stats.matched_stop = std::string(*matched);
@@ -1776,9 +1795,6 @@ private:
         }
         if (stats.stop_reason != StopReason::stop_sequence && stats.stop_reason != StopReason::callback &&
             stats.stop_reason != StopReason::suspended) {
-            // A partial "</think>" the budget gate withheld when generation ended without a trip
-            // (e.g. max_tokens mid-tag) is ordinary text: it goes out as before, through the stop filter.
-            if (budget_gate) deliver(stop.Push(budget_gate->TakeHeld()));
             deliver(stop.Flush());
             if (separate_reasoning && !callback_stopped) {
                 const ThinkingSplitResult tail = thinking_splitter.Flush();

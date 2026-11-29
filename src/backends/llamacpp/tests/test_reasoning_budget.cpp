@@ -58,10 +58,10 @@ struct FakeResumeForGate {
             for (const char c : text) out.push_back(static_cast<unsigned char>(c));
             return Status::success();
         };
-        h.flush_pending = [] { return true; };
+        h.flush_pending = [] { return BudgetDelivery{true, 0}; };
         h.deliver = [this](std::string_view visible, std::string_view) {
             delivered_visible.emplace_back(visible);
-            return true;
+            return BudgetDelivery{true, visible.empty() ? 0u : 1u};
         };
         h.run = [this](std::vector<std::int32_t> prompt, std::int32_t max_tokens, const TokenCallback&) {
             resumed_prompt = std::move(prompt);
@@ -395,6 +395,20 @@ TEST_CASE("reasoning budget gate: partial close tag at the wait bound is dropped
     CHECK(fake.delivered_visible[0] == "\n</think>\n\n");
 }
 
+TEST_CASE("reasoning budget gate: tokens released before the trip are re-fed") {
+    // Budget reached on "</"; "x<" releases "</x" and starts a new hold "<"; the wait bound
+    // trips on "t" with "</t" held. The client saw "</x", so the "</" token is re-fed; the
+    // three tokens holding the unreleased "</t" are not (the "x" in "x<" is the known wart).
+    BudgetTokenGate gate(1, true, 64);
+    const Driven d = drive(gate, {"</", "x<", "/", "t", "z"});
+    CHECK(d.consumed == 4u);
+    CHECK(d.stream == "</x");
+    REQUIRE(gate.tripped());
+    CHECK(gate.controller().held_close_tag_bytes() == 3u);
+    CHECK(gate.TakeResumeTokens() == std::vector<std::int32_t>{100});
+    CHECK(gate.dropped_tail_tokens() == 3u);
+}
+
 TEST_CASE("reasoning budget gate: partial close tag at end of generation is delivered in order") {
     BudgetTokenGate gate(100, true, 64);
     // max_tokens ends the run mid-tag: the withheld bytes go out at the end, before the UTF-8 tail.
@@ -405,6 +419,71 @@ TEST_CASE("reasoning budget gate: partial close tag at end of generation is deli
     BudgetTokenGate gate2(100, true, 64);
     const Driven d2 = drive(gate2, {"a", "</th"});
     CHECK(d2.stream == "a</th");
+}
+
+namespace {
+
+// Phase 1 of run_tokens with a stop filter: gate -> stop.Push -> stream, then the
+// end-of-generation ReleaseHeldThroughStop (no trip in these cases).
+struct StoppedRun {
+    std::string stream;
+    bool matched_mid_stream = false;
+    HeldRelease held;
+};
+
+StoppedRun run_with_stop(BudgetTokenGate& gate, StopSequenceFilter& stop, const std::vector<std::string>& pieces) {
+    StoppedRun out;
+    lc::Utf8StreamBuffer utf8;
+    std::int32_t id = 100;
+    for (const auto& piece : pieces) {
+        lc::TokenEvent ev;
+        ev.token = id++;
+        lc::PushTokenPiece(utf8, piece, ev);
+        const BudgetTokenGate::Step step = gate.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+        REQUIRE(step.verdict == Verdict::kDeliver);
+        out.stream += stop.Push(step.text);
+        if (stop.matched()) break;
+    }
+    out.matched_mid_stream = stop.matched();
+    out.held = ReleaseHeldThroughStop(gate, stop);
+    out.stream += out.held.text;
+    out.stream += stop.Flush();
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("reasoning budget gate: held bytes that complete a stop sequence at end of generation") {
+    {
+        // max_tokens ends the run on "</th": the hold kept it from the stop filter until the
+        // end, where it completes the stop "</th" (run_tokens then reports stop_sequence).
+        BudgetTokenGate gate(100, true, 64);
+        StopSequenceFilter stop({"</th"});
+        const StoppedRun run = run_with_stop(gate, stop, {"a", "</th"});
+        CHECK_FALSE(run.matched_mid_stream);
+        CHECK(run.held.completed_stop);
+        REQUIRE(stop.matched_stop().has_value());
+        CHECK(*stop.matched_stop() == "</th");
+        CHECK(run.stream == "a");  // stop text itself is never emitted, as mid-stream
+    }
+    {
+        // Held bytes that do not complete a stop are delivered as text.
+        BudgetTokenGate gate(100, true, 64);
+        StopSequenceFilter stop({"zz"});
+        const StoppedRun run = run_with_stop(gate, stop, {"a", "</th"});
+        CHECK_FALSE(run.held.completed_stop);
+        CHECK_FALSE(stop.matched());
+        CHECK(run.stream == "a</th");
+    }
+    {
+        // A stop that already matched mid-stream is not reported again by the release.
+        BudgetTokenGate gate(100, true, 64);
+        StopSequenceFilter stop({"b"});
+        const StoppedRun run = run_with_stop(gate, stop, {"a", "b", "</th"});
+        CHECK(run.matched_mid_stream);
+        CHECK_FALSE(run.held.completed_stop);
+        CHECK(run.stream == "a");
+    }
 }
 
 namespace {
@@ -421,6 +500,26 @@ struct FakeResume {
     bool stop_on_flush = false;
     std::vector<std::string> answer_pieces{"The", " answer"};
     GenerateStats run_stats;
+    // Mirrors run_tokens: the flush and closer hooks deliver straight to the consumer and each
+    // delivered chunk takes the next index of the phase-1 counter (make_args: 4 chunks so far).
+    TokenCallback sink;
+    std::uint64_t next_index = 4;
+    std::string flush_text;  // held-back phase-1 text the flush hook delivers ("" = none)
+
+    std::uint64_t emit(std::string_view visible, std::string_view reasoning) {
+        std::uint64_t n = 0;
+        if (!reasoning.empty()) {
+            if (sink) sink(TokenChunk{std::string_view{}, next_index, reasoning});
+            ++next_index;
+            ++n;
+        }
+        if (!visible.empty()) {
+            if (sink) sink(TokenChunk{visible, next_index});
+            ++next_index;
+            ++n;
+        }
+        return n;
+    }
 
     BudgetResumeHooks hooks() {
         BudgetResumeHooks h;
@@ -428,11 +527,15 @@ struct FakeResume {
             for (const char c : text) out.push_back(static_cast<unsigned char>(c));
             return Status::success();
         };
-        h.flush_pending = [this] { return !stop_on_flush; };
+        h.flush_pending = [this] {
+            const std::uint64_t n = emit(flush_text, std::string_view{});
+            return BudgetDelivery{!stop_on_flush, n};
+        };
         h.deliver = [this](std::string_view visible, std::string_view reasoning) {
             delivered_visible.emplace_back(visible);
             delivered_reasoning.emplace_back(reasoning);
-            return !stop_on_deliver;
+            const std::uint64_t n = emit(visible, reasoning);
+            return BudgetDelivery{!stop_on_deliver, n};
         };
         h.run = [this](std::vector<std::int32_t> prompt, std::int32_t max_tokens, const TokenCallback& cb) {
             ++run_calls;
@@ -485,7 +588,9 @@ TEST_CASE("reasoning budget resume: closer injected, indices contiguous, usage w
     fake.run_stats.eval_ns = 3;
     std::vector<std::string> chunks;
     std::vector<std::uint64_t> index;
-    auto r = ResumeAfterReasoningBudget(make_args(&chunks, &index), fake.hooks());
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    fake.sink = a.on_chunk;
+    auto r = ResumeAfterReasoningBudget(std::move(a), fake.hooks());
     REQUIRE(r.ok());
     const GenerateStats& st = r.value();
 
@@ -502,17 +607,76 @@ TEST_CASE("reasoning budget resume: closer injected, indices contiguous, usage w
     REQUIRE(fake.delivered_visible.size() == 1u);
     CHECK(fake.delivered_visible[0] == kCloser);
 
-    // The answer chunks continue the index sequence after the 4 phase-1 chunks.
-    CHECK(chunks == std::vector<std::string>{"The", " answer"});
-    CHECK(index == std::vector<std::uint64_t>{4u, 5u});
+    // The closer takes index 4 (after the 4 phase-1 chunks); the answer continues at 5.
+    CHECK(chunks == std::vector<std::string>{kCloser, "The", " answer"});
+    CHECK(index == std::vector<std::uint64_t>{4u, 5u, 6u});
 
     CHECK(st.prompt_tokens == 3u);
     CHECK(st.completion_tokens == 6u);
     CHECK(st.completion_tokens <= 32u);
-    CHECK(st.chunks == 6u);
+    CHECK(st.chunks == 7u);  // 4 phase-1 + closer + 2 answer chunks
+    CHECK(st.chunks == 4u + chunks.size());
     CHECK(st.prompt_eval_ns == 7u);
     CHECK(st.eval_ns == 10u);
     CHECK(st.stop_reason == StopReason::end_of_sequence);
+}
+
+TEST_CASE("reasoning budget resume: flushed tail and closer take indices before the answer") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    {
+        FakeResume fake;
+        fake.flush_text = "tail";
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        fake.sink = a.on_chunk;
+        auto r = ResumeAfterReasoningBudget(std::move(a), fake.hooks());
+        REQUIRE(r.ok());
+        CHECK(chunks == std::vector<std::string>{"tail", kCloser, "The", " answer"});
+        CHECK(index == std::vector<std::uint64_t>{4u, 5u, 6u, 7u});
+        CHECK(r.value().chunks == 8u);
+    }
+    {
+        // separate_reasoning: the message goes out as one reasoning chunk.
+        chunks.clear();
+        index.clear();
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        a.separate_reasoning = true;
+        a.message = "wrap up";
+        fake.sink = a.on_chunk;
+        auto r = ResumeAfterReasoningBudget(std::move(a), fake.hooks());
+        REQUIRE(r.ok());
+        CHECK(index == std::vector<std::uint64_t>{4u, 5u, 6u});
+        CHECK(r.value().chunks == 7u);
+    }
+    {
+        // A consumer that stops on the closer: the closer chunk is still counted.
+        chunks.clear();
+        index.clear();
+        FakeResume fake;
+        fake.flush_text = "tail";
+        fake.stop_on_deliver = true;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        fake.sink = a.on_chunk;
+        auto r = ResumeAfterReasoningBudget(std::move(a), fake.hooks());
+        REQUIRE(r.ok());
+        CHECK(r.value().stop_reason == StopReason::callback);
+        CHECK(r.value().chunks == 6u);
+    }
+    {
+        // A consumer that stops during the flush.
+        chunks.clear();
+        index.clear();
+        FakeResume fake;
+        fake.flush_text = "tail";
+        fake.stop_on_flush = true;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        fake.sink = a.on_chunk;
+        auto r = ResumeAfterReasoningBudget(std::move(a), fake.hooks());
+        REQUIRE(r.ok());
+        CHECK(r.value().stop_reason == StopReason::callback);
+        CHECK(r.value().chunks == 5u);
+    }
 }
 
 TEST_CASE("reasoning budget resume: separate_reasoning routes only the message to reasoning") {
