@@ -35,7 +35,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -151,10 +150,11 @@ Status Invalid(const char* fixed_message) { return Status::Error(ErrorCode::kInv
 
 }  // namespace
 
-std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmtPromptPart>& rendered) {
+std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(std::vector<ChatFmtPromptPart> rendered) {
     std::vector<ChatFmtPromptPart> out;
+    out.reserve(rendered.size());
     bool input_since_last = false;  // an (empty) input part was dropped after out.back()
-    for (const ChatFmtPromptPart& part : rendered) {
+    for (ChatFmtPromptPart& part : rendered) {
         if (part.text.empty()) {
             input_since_last = input_since_last || part.is_input;
             continue;
@@ -163,7 +163,7 @@ std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmt
         if (!out.empty() && out.back().is_input == part.is_input && !barrier) {
             out.back().text += part.text;
         } else {
-            out.push_back(part);
+            out.push_back(std::move(part));
         }
         input_since_last = false;
     }
@@ -176,17 +176,11 @@ std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmt
 
 ChatFmtMarkerFilter::ChatFmtMarkerFilter(std::vector<ChatFmtSpecialToken> tokens) : tokens_(std::move(tokens)) {
     nodes_.emplace_back();
-    // Insert by ascending id so a text shared by several tokens maps to the lowest id.
-    std::vector<std::int32_t> order(tokens_.size());
-    for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<std::int32_t>(i);
-    std::sort(order.begin(), order.end(), [this](std::int32_t a, std::int32_t b) {
-        return tokens_[static_cast<std::size_t>(a)].id < tokens_[static_cast<std::size_t>(b)].id;
-    });
-    for (const std::int32_t ti : order) {
-        const std::string& text = tokens_[static_cast<std::size_t>(ti)].text;
-        if (text.empty()) continue;
+    for (std::size_t ti = 0; ti < tokens_.size(); ++ti) {
+        const ChatFmtSpecialToken& tok = tokens_[ti];
+        if (tok.text.empty()) continue;
         std::int32_t node = 0;
-        for (const char ch : text) {
+        for (const char ch : tok.text) {
             const auto c = static_cast<unsigned char>(ch);
             std::int32_t child = Child(node, c);
             if (child < 0) {
@@ -199,7 +193,15 @@ ChatFmtMarkerFilter::ChatFmtMarkerFilter(std::vector<ChatFmtSpecialToken> tokens
             node = child;
         }
         Node& end = nodes_[static_cast<std::size_t>(node)];
-        if (end.term < 0) end.term = ti;
+        if (end.term < 0) {
+            end.term = static_cast<std::int32_t>(groups_.size());
+            groups_.push_back(Group{tok.text.size(), {}, false, false});
+        }
+        // Every token with the text is kept: upstream's cache order among them is unspecified.
+        Group& g = groups_[static_cast<std::size_t>(end.term)];
+        g.tokens.push_back(static_cast<std::int32_t>(ti));
+        g.lstrip_any = g.lstrip_any || tok.lstrip;
+        g.rstrip_any = g.rstrip_any || tok.rstrip;
     }
     // Fail and output links, breadth first.
     std::vector<std::int32_t> queue;
@@ -244,9 +246,9 @@ void ChatFmtMarkerFilter::Scan(std::string_view text, std::vector<Occurrence>& o
         state = next >= 0 ? next : 0;
         std::int32_t n = nodes_[static_cast<std::size_t>(state)].term >= 0 ? state : nodes_[static_cast<std::size_t>(state)].out;
         while (n >= 0) {
-            const std::int32_t ti = nodes_[static_cast<std::size_t>(n)].term;
-            const std::size_t len = tokens_[static_cast<std::size_t>(ti)].text.size();
-            out.push_back(Occurrence{i + 1 - len, len, ti});
+            const std::int32_t gi = nodes_[static_cast<std::size_t>(n)].term;
+            const std::size_t len = groups_[static_cast<std::size_t>(gi)].len;
+            out.push_back(Occurrence{i + 1 - len, len, gi});
             n = nodes_[static_cast<std::size_t>(n)].out;
         }
     }
@@ -257,15 +259,11 @@ std::vector<bool> ChatFmtMarkerFilter::Allowlist(const std::vector<std::string_v
     std::vector<Occurrence> occ;
     for (const std::string_view src : sources) {
         Scan(src, occ);
-        for (const Occurrence& o : occ) allowed[static_cast<std::size_t>(o.token)] = true;
-    }
-    // A token sharing its text with an allowed one is allowed too (Scan reports the lowest id).
-    std::unordered_set<std::string_view> allowed_texts;
-    for (std::size_t i = 0; i < tokens_.size(); ++i) {
-        if (allowed[i]) allowed_texts.insert(tokens_[i].text);
-    }
-    for (std::size_t i = 0; i < tokens_.size(); ++i) {
-        if (!allowed[i] && allowed_texts.count(tokens_[i].text) != 0) allowed[i] = true;
+        for (const Occurrence& o : occ) {
+            for (const std::int32_t ti : groups_[static_cast<std::size_t>(o.group)].tokens) {
+                allowed[static_cast<std::size_t>(ti)] = true;
+            }
+        }
     }
     return allowed;
 }
@@ -278,11 +276,23 @@ std::size_t ChatFmtMarkerFilter::CountAllowed(const std::vector<bool>& allowed) 
     return n;
 }
 
+bool ChatFmtMarkerFilter::GroupBlocked(std::int32_t group, const std::vector<bool>& allowed) const {
+    for (const std::int32_t ti : groups_[static_cast<std::size_t>(group)].tokens) {
+        if (tokens_[static_cast<std::size_t>(ti)].needs_parse_special && !allowed[static_cast<std::size_t>(ti)]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 
+// The whitespace test of LSTRIP / RSTRIP. Upstream calls isspace on a plain char; the cast to
+// unsigned char gives the same answer in the C locale (the locale upstream's tokenizer runs in)
+// and avoids the undefined negative argument for bytes >= 0x80.
 bool IsTokenizerSpace(char c) noexcept { return std::isspace(static_cast<unsigned char>(c)) != 0; }
 
-void PushPart(std::vector<ChatFmtPromptPart>& out, std::string text, bool is_input) {
+void PushPart(std::vector<ChatFmtPromptPart>& out, std::string&& text, bool is_input) {
     if (text.empty()) return;
     // A moved special-token text joins a neighbouring input part; template parts stay apart (the
     // seam barrier may have separated them).
@@ -295,82 +305,182 @@ void PushPart(std::vector<ChatFmtPromptPart>& out, std::string text, bool is_inp
 
 }  // namespace
 
-void ChatFmtMarkerFilter::SplitPart(const std::string& text, const std::vector<bool>& allowed,
-                                    std::vector<ChatFmtPromptPart>& out, std::size_t& blocked, int depth) const {
-    std::vector<Occurrence> occ;
+std::size_t ChatFmtMarkerFilter::Cuts(std::string_view text, const std::vector<bool>& allowed,
+                                      std::vector<Occurrence>& occ,
+                                      std::vector<std::pair<std::size_t, std::size_t>>& cuts) const {
+    cuts.clear();
     Scan(text, occ);
-    const auto is_blocked = [&](std::int32_t ti) {
-        const ChatFmtSpecialToken& t = tokens_[static_cast<std::size_t>(ti)];
-        return t.needs_parse_special && !allowed[static_cast<std::size_t>(ti)];
-    };
-    if (depth > 64 || std::none_of(occ.begin(), occ.end(), [&](const Occurrence& o) { return is_blocked(o.token); })) {
-        PushPart(out, text, false);
-        return;
+    if (std::none_of(occ.begin(), occ.end(), [&](const Occurrence& o) { return GroupBlocked(o.group, allowed); })) {
+        return 0;
     }
-    // Replay tokenizer_st_partition over the occurrences: tokens longest text first (ties by id;
-    // upstream's std::sort leaves equal lengths unordered), each one's matches left to right in the
-    // bytes no earlier match covered; LSTRIP / RSTRIP drop the whitespace next to a match.
-    std::sort(occ.begin(), occ.end(), [this](const Occurrence& a, const Occurrence& b) {
+    // tokenizer_st_partition takes the special tokens longest text first, each one's matches left to
+    // right in the bytes earlier matches left, and LSTRIP / RSTRIP drop the whitespace next to a
+    // match. Upstream's sort leaves the order within one length unspecified, so this walks the
+    // length classes longest first and tracks, per byte, what every order has removed before the
+    // current class (kCertain) and what some order may have removed (kMaybe).
+    constexpr unsigned char kCertain = 1;
+    constexpr unsigned char kMaybe = 2;
+    std::vector<unsigned char> removed(text.size(), 0);
+    std::vector<unsigned char> claims(text.size(), 0);  // per class: candidates reaching the byte, max 2
+    std::sort(occ.begin(), occ.end(), [](const Occurrence& a, const Occurrence& b) {
         if (a.len != b.len) return a.len > b.len;
-        const Token ia = tokens_[static_cast<std::size_t>(a.token)].id;
-        const Token ib = tokens_[static_cast<std::size_t>(b.token)].id;
-        if (ia != ib) return ia < ib;
         return a.begin < b.begin;
     });
-    std::vector<char> covered(text.size(), 0);
-    std::vector<Occurrence> cut;  // matches of blocked tokens
-    std::int32_t current = -1;
-    std::size_t current_end = 0;
-    for (const Occurrence& o : occ) {
-        if (o.token != current) {
-            current = o.token;
-            current_end = 0;
+    const auto any_removed = [&](std::size_t b, std::size_t e, unsigned char bits) {
+        for (std::size_t j = b; j < e; ++j) {
+            if ((removed[j] & bits) != 0) return true;
         }
-        if (o.begin < current_end) continue;
-        if (std::any_of(covered.begin() + static_cast<std::ptrdiff_t>(o.begin),
-                        covered.begin() + static_cast<std::ptrdiff_t>(o.begin + o.len), [](char c) { return c != 0; })) {
-            continue;
+        return false;
+    };
+    // The bytes [l, r) a candidate's match may remove: its text and the whitespace that any token
+    // with the text may strip (a strip stops at a byte already removed).
+    const auto reach = [&](const Occurrence& o) {
+        const Group& g = groups_[static_cast<std::size_t>(o.group)];
+        std::size_t l = o.begin;
+        std::size_t r = o.begin + o.len;
+        if (g.lstrip_any) {
+            while (l > 0 && (removed[l - 1] & kCertain) == 0 && IsTokenizerSpace(text[l - 1])) --l;
         }
-        std::fill(covered.begin() + static_cast<std::ptrdiff_t>(o.begin),
-                  covered.begin() + static_cast<std::ptrdiff_t>(o.begin + o.len), char{1});
-        current_end = o.begin + o.len;
-        const ChatFmtSpecialToken& t = tokens_[static_cast<std::size_t>(o.token)];
-        if (t.lstrip) {
-            for (std::size_t j = o.begin; j > 0 && covered[j - 1] == 0 && IsTokenizerSpace(text[j - 1]); --j) covered[j - 1] = 2;
+        if (g.rstrip_any) {
+            while (r < text.size() && (removed[r] & kCertain) == 0 && IsTokenizerSpace(text[r])) ++r;
         }
-        if (t.rstrip) {
-            for (std::size_t j = o.begin + o.len; j < text.size() && covered[j] == 0 && IsTokenizerSpace(text[j]); ++j) covered[j] = 2;
+        return std::make_pair(l, r);
+    };
+    std::vector<Occurrence> cls;
+    std::vector<char> certain;
+    std::size_t i = 0;
+    while (i < occ.size()) {
+        const std::size_t len = occ[i].len;
+        // Candidates: the occurrences of this length that no longer class certainly removed.
+        cls.clear();
+        for (; i < occ.size() && occ[i].len == len; ++i) {
+            if (!any_removed(occ[i].begin, occ[i].begin + len, kCertain)) cls.push_back(occ[i]);
         }
-        if (is_blocked(o.token)) cut.push_back(o);
+        // Some order lets a blocked candidate win (whatever overlaps it at this length may come
+        // later), so every one is moved. The pieces around them are checked again from scratch,
+        // which covers the shorter classes.
+        std::size_t n_cut = 0;
+        for (const Occurrence& o : cls) {
+            if (GroupBlocked(o.group, allowed)) {
+                cuts.emplace_back(o.begin, o.begin + len);
+                ++n_cut;
+            }
+        }
+        if (n_cut != 0) {
+            // sorted by begin already; blocked occurrences may overlap or touch, so merge them
+            std::size_t w = 0;
+            for (std::size_t r = 0; r < cuts.size(); ++r) {
+                if (w > 0 && cuts[r].first <= cuts[w - 1].second) {
+                    cuts[w - 1].second = std::max(cuts[w - 1].second, cuts[r].second);
+                } else {
+                    cuts[w++] = cuts[r];
+                }
+            }
+            cuts.resize(w);
+            return n_cut;
+        }
+        // No blocked candidate. A candidate is matched under every order when no other candidate of
+        // this length (its text or strip) reaches its bytes and no longer class may have removed
+        // them. Strips are never counted as certain: fewer certain bytes only means more checking.
+        for (const Occurrence& o : cls) {
+            const auto [l, r] = reach(o);
+            for (std::size_t j = l; j < r; ++j) claims[j] = static_cast<unsigned char>(claims[j] < 2 ? claims[j] + 1 : 2);
+        }
+        certain.assign(cls.size(), 0);
+        for (std::size_t k = 0; k < cls.size(); ++k) {
+            const Occurrence& o = cls[k];
+            bool sure = !any_removed(o.begin, o.begin + len, kMaybe);
+            for (std::size_t j = o.begin; sure && j < o.begin + len; ++j) sure = claims[j] == 1;
+            certain[k] = sure ? 1 : 0;
+        }
+        for (std::size_t k = 0; k < cls.size(); ++k) {
+            const auto [l, r] = reach(cls[k]);
+            for (std::size_t j = l; j < r; ++j) {
+                claims[j] = 0;
+                removed[j] = static_cast<unsigned char>(removed[j] | kMaybe);
+            }
+        }
+        for (std::size_t k = 0; k < cls.size(); ++k) {
+            if (certain[k] == 0) continue;
+            for (std::size_t j = cls[k].begin; j < cls[k].begin + len; ++j) {
+                removed[j] = static_cast<unsigned char>(removed[j] | kCertain);
+            }
+        }
     }
-    if (cut.empty()) {
-        PushPart(out, text, false);
-        return;
-    }
-    std::sort(cut.begin(), cut.end(), [](const Occurrence& a, const Occurrence& b) { return a.begin < b.begin; });
-    std::size_t pos = 0;
-    for (const Occurrence& o : cut) {
-        // the text before it is tokenized on its own, so check it again (it may hold a match the
-        // blocked one hid)
-        if (o.begin > pos) SplitPart(text.substr(pos, o.begin - pos), allowed, out, blocked, depth + 1);
-        PushPart(out, text.substr(o.begin, o.len), true);
-        ++blocked;
-        pos = o.begin + o.len;
-    }
-    if (pos < text.size()) SplitPart(text.substr(pos), allowed, out, blocked, depth + 1);
+    return 0;
 }
 
-std::vector<ChatFmtPromptPart> ChatFmtMarkerFilter::Apply(const std::vector<ChatFmtPromptPart>& parts,
+void ChatFmtMarkerFilter::SplitPart(std::string text, const std::vector<bool>& allowed,
+                                    std::vector<ChatFmtPromptPart>& out, std::size_t& blocked) const {
+    std::vector<Occurrence> occ;
+    std::vector<std::pair<std::size_t, std::size_t>> cuts;
+    std::size_t n = Cuts(text, allowed, occ, cuts);
+    if (n == 0) {
+        PushPart(out, std::move(text), false);
+        return;
+    }
+    blocked += n;
+    // An explicit worklist, leftmost piece first, with no depth limit: each piece around a moved
+    // text is tokenized on its own, so it is checked again from scratch (moving a text can expose
+    // a match that was hidden before). Every pass moves at least one byte out of its piece, so the
+    // loop ends; the worst case is quadratic in the part's length.
+    struct Item {
+        std::size_t begin;
+        std::size_t end;
+        bool moved;
+    };
+    std::vector<Item> stack;
+    const auto push_pieces = [&](std::size_t b, std::size_t e) {
+        // pushed right to left so the leftmost item is popped first
+        std::size_t pos = e;
+        for (auto it = cuts.rbegin(); it != cuts.rend(); ++it) {
+            const std::size_t cb = b + it->first;
+            const std::size_t ce = b + it->second;
+            if (ce < pos) stack.push_back(Item{ce, pos, false});
+            stack.push_back(Item{cb, ce, true});
+            pos = cb;
+        }
+        if (b < pos) stack.push_back(Item{b, pos, false});
+    };
+    push_pieces(0, text.size());
+    while (!stack.empty()) {
+        const Item item = stack.back();
+        stack.pop_back();
+        if (item.moved) {
+            PushPart(out, text.substr(item.begin, item.end - item.begin), true);
+            continue;
+        }
+        const std::string_view piece = std::string_view(text).substr(item.begin, item.end - item.begin);
+        n = Cuts(piece, allowed, occ, cuts);
+        if (n == 0) {
+            PushPart(out, std::string(piece), false);
+        } else {
+            blocked += n;
+            push_pieces(item.begin, item.end);
+        }
+    }
+}
+
+std::vector<ChatFmtPromptPart> ChatFmtMarkerFilter::Apply(std::vector<ChatFmtPromptPart> parts,
                                                           const std::vector<bool>& allowed, std::size_t& blocked) const {
     blocked = 0;
-    if (allowed.size() != tokens_.size() || tokens_.empty()) return parts;
+    if (tokens_.empty()) return parts;
     std::vector<ChatFmtPromptPart> out;
     out.reserve(parts.size());
-    for (const ChatFmtPromptPart& part : parts) {
+    if (allowed.size() != tokens_.size()) {
+        // Fail closed: without an allowlist for this vocabulary no template text is trusted with
+        // parse_special. Each template part counts as one blocked text.
+        for (ChatFmtPromptPart& part : parts) {
+            if (!part.is_input) ++blocked;
+            PushPart(out, std::move(part.text), true);
+        }
+        return out;
+    }
+    for (ChatFmtPromptPart& part : parts) {
         if (part.is_input) {
-            PushPart(out, part.text, true);
+            PushPart(out, std::move(part.text), true);
         } else {
-            SplitPart(part.text, allowed, out, blocked, 0);
+            SplitPart(std::move(part.text), allowed, out, blocked);
         }
     }
     return out;
@@ -1116,7 +1226,7 @@ struct ChatTemplateSet::Impl {
     std::string handler_tool_use;
     bool has_tool_use = false;
     ChatFmtMarkerFilter markers;           // the vocabulary's special tokens (G0028 layer 1)
-    std::vector<bool> allowed_default;     // per markers.tokens(): written verbatim by the template
+    std::vector<bool> allowed_default;     // per markers.tokens(): on the template's allowlist
     std::vector<bool> allowed_tool_use;
 };
 
@@ -1301,9 +1411,13 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
                 rendered.push_back(ChatFmtPromptPart{part.text, part.is_input});
             }
             const bool uses_tool_use = !request.tools.empty() && impl_->has_tool_use;
-            // Layer 1: template text may produce only the control tokens the template writes verbatim.
-            plan.parts = impl_->markers.Apply(MergeChatFmtPromptParts(rendered),
-                                              uses_tool_use ? impl_->allowed_tool_use : impl_->allowed_default,
+            // Layer 1: template text can only produce allowlisted control tokens.
+            const std::vector<bool>& allowed = uses_tool_use ? impl_->allowed_tool_use : impl_->allowed_default;
+            if (allowed.size() != impl_->markers.tokens().size()) {
+                // Create builds both from the same vocabulary; refuse rather than trust template text.
+                return Status::Error(ErrorCode::kLoadFailed, "chat template marker allowlist does not match the vocabulary");
+            }
+            plan.parts = impl_->markers.Apply(MergeChatFmtPromptParts(std::move(rendered)), allowed,
                                               plan.blocked_special_tokens);
             plan.format = uses_tool_use ? impl_->handler_tool_use : impl_->handler_default;
             plan.parser_format = common_chat_format_name(session.format());

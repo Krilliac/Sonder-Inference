@@ -245,10 +245,91 @@ TEST_CASE("chat_format plan: template text yields only the control tokens the te
     const ChatFmtMarkerFilter strip({ChatFmtSpecialToken{"<|y|>", 9, true, true, true}});
     CHECK(dump(strip.Apply(Parts{{"a <|y|> b", false}}, strip.Allowlist({"none"}), blocked)) == "[T]a [U]<|y|>[T] b");
     CHECK(blocked == 1);
-    // No vocabulary (an empty filter) or an allowlist of the wrong size changes nothing.
+    // No vocabulary (an empty filter) changes nothing.
     CHECK(dump(ChatFmtMarkerFilter().Apply(Parts{{"<|im_start|>", false}}, {}, blocked)) == "[T]<|im_start|>");
-    CHECK(dump(filter.Apply(Parts{{"<|im_start|>", false}}, {}, blocked)) == "[T]<|im_start|>");
     CHECK(blocked == 0);
+    // An allowlist of the wrong size fails closed: no template text keeps parse_special.
+    CHECK(dump(filter.Apply(Parts{{"<|im_start|>", false}, {"u", true}, {"plain", false}}, {}, blocked)) ==
+          "[U]<|im_start|>uplain");
+    CHECK(blocked == 2);
+}
+
+// G0028 layer 1 without a ceiling, under every equal-length order, for every token of a shared text.
+TEST_CASE("chat_format plan: the marker filter fails closed on long runs, ties and shared texts") {
+    using Parts = std::vector<ChatFmtPromptPart>;
+    auto dump = [](const Parts& parts) {
+        std::string out;
+        for (const ChatFmtPromptPart& p : parts) out += (p.is_input ? "[U]" : "[T]") + p.text;
+        return out;
+    };
+    auto ctl = [](const char* text, Token id) { return ChatFmtSpecialToken{text, id, true, false, false}; };
+    std::size_t blocked = 0;
+
+    SUBCASE("100 trusted newlines of a CONTROL|RSTRIP newline token that is not allowlisted") {
+        // The template source writes backslash-n, never a newline; the request only decides how
+        // many messages (an excluded implicit flow), so every rendered newline is template text.
+        const ChatFmtMarkerFilter filter({ChatFmtSpecialToken{"\n", 1, true, false, true}, ctl("<s>", 2), ctl("</s>", 3)});
+        const std::vector<bool> allowed = filter.Allowlist({"{% for m in messages %}{{ '\\n' }}{% endfor %}", "<s>", "</s>"});
+        CHECK_FALSE(allowed[0]);
+        const Parts out = filter.Apply(Parts{{std::string(100, '\n'), false}}, allowed, blocked);
+        CHECK(dump(out) == "[U]" + std::string(100, '\n'));
+        CHECK(blocked == 100);
+        // the same with text around the run: none of the newlines stays template text
+        const Parts mixed = filter.Apply(Parts{{"a" + std::string(100, '\n') + "b", false}}, allowed, blocked);
+        CHECK(dump(mixed) == "[T]a[U]" + std::string(100, '\n') + "[T]b");
+        CHECK(blocked == 100);
+    }
+
+    SUBCASE("an equal-length overlap moves the blocked text whatever the order") {
+        // <|q is allowlisted, q|> is not; on a fused <|q|> upstream's unstable sort may try q|> first.
+        for (const bool allowed_first : {true, false}) {
+            CAPTURE(allowed_first);
+            const ChatFmtMarkerFilter filter(allowed_first ? std::vector<ChatFmtSpecialToken>{ctl("<|q", 1), ctl("q|>", 2)}
+                                                           : std::vector<ChatFmtSpecialToken>{ctl("q|>", 1), ctl("<|q", 2)});
+            const std::vector<bool> allowed = filter.Allowlist({"<|q"});
+            CHECK(dump(filter.Apply(Parts{{"<|q|>", false}}, allowed, blocked)) == "[T]<|[U]q|>");
+            CHECK(blocked == 1);
+            // both allowlisted: nothing to move
+            CHECK(dump(filter.Apply(Parts{{"<|q|>", false}}, filter.Allowlist({"<|q q|>"}), blocked)) == "[T]<|q|>");
+            CHECK(blocked == 0);
+        }
+    }
+
+    SUBCASE("several ids sharing one text") {
+        const ChatFmtMarkerFilter filter({ctl("<x>", 1), ctl("<x>", 2), ctl("<y>", 3)});
+        const std::vector<bool> allowed = filter.Allowlist({"<x>"});
+        CHECK(allowed == std::vector<bool>{true, true, false});  // a text allows every id that has it
+        CHECK(filter.CountAllowed(allowed) == 2);
+        CHECK(dump(filter.Apply(Parts{{"<x><y>", false}}, allowed, blocked)) == "[T]<x>[U]<y>");
+        CHECK(blocked == 1);
+        // one id of the text not allowed blocks the text, whichever id upstream tries first
+        CHECK(dump(filter.Apply(Parts{{"a<x>b", false}}, {true, false, false}, blocked)) == "[T]a[U]<x>[T]b");
+        CHECK(blocked == 1);
+        CHECK(dump(filter.Apply(Parts{{"a<x>b", false}}, {false, true, false}, blocked)) == "[T]a[U]<x>[T]b");
+        CHECK(blocked == 1);
+    }
+
+    SUBCASE("a text shared by a USER_DEFINED and a CONTROL token") {
+        // The lower id is the USER_DEFINED one; upstream may still try the CONTROL one first.
+        const ChatFmtMarkerFilter filter({ChatFmtSpecialToken{"<m>", 1, false, false, false}, ctl("<m>", 2)});
+        CHECK(dump(filter.Apply(Parts{{"a<m>b", false}}, filter.Allowlist({"none"}), blocked)) == "[T]a[U]<m>[T]b");
+        CHECK(blocked == 1);
+        CHECK(dump(filter.Apply(Parts{{"a<m>b", false}}, filter.Allowlist({"<m>"}), blocked)) == "[T]a<m>b");
+        CHECK(blocked == 0);
+    }
+
+    SUBCASE("a longer match certain under every order still hides a blocked text inside it") {
+        const ChatFmtMarkerFilter filter({ctl("<|ab|>", 1), ctl("ab", 2)});
+        CHECK(dump(filter.Apply(Parts{{"<|ab|>", false}}, {true, false}, blocked)) == "[T]<|ab|>");
+        CHECK(blocked == 0);
+    }
+
+    SUBCASE("a piece around a moved text is checked again") {
+        // wxyz (blocked) wins over uvw, which then cannot hide the blocked uv: two passes.
+        const ChatFmtMarkerFilter filter({ctl("uvw", 1), ctl("wxyz", 2), ctl("uv", 3)});
+        CHECK(dump(filter.Apply(Parts{{"tuvwxyz", false}}, {true, false, false}, blocked)) == "[T]t[U]uvwxyz");
+        CHECK(blocked == 2);
+    }
 }
 
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
@@ -428,6 +509,110 @@ TEST_CASE("chat_format plan: BOS and EOS bound by upstream stay control tokens u
     const bool has_eos = Contains(template_ids, SingleControlId(be, "<|end_of_text|>")) ||
                          Contains(template_ids, SingleControlId(be, "<|eot_id|>"));
     CHECK(has_eos);
+}
+
+TEST_CASE("chat_format plan: gemma 4 USER_DEFINED markers match without parse_special (outside layer 1)") {
+    // The tokens NAT-02 and the patch manifest name as producible from request text: USER_DEFINED
+    // in the Gemma 4 fixture after loading, so parse_special=false still yields the single token.
+    LlamaCppBackend be;
+    std::string src;
+    REQUIRE(ReadFileLf(std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/google-gemma-4-31B-it.jinja", src));
+    const std::string err = LoadTemplate("gemma-4", src, be);
+    REQUIRE_MESSAGE(err.empty(), err);
+    for (const std::string text : {"<|tool_call>", "<tool_call|>", "<tool_response|>", "<|channel>", "<channel|>", "<|\"|>"}) {
+        CAPTURE(text);
+        std::vector<Token> as_text;
+        REQUIRE(be.Tokenize(text, false, as_text, false).ok());
+        REQUIRE(as_text.size() == 1);
+        CHECK(as_text[0] == SingleControlId(be, text));
+    }
+    // <|tool_response> is USER_DEFINED in the GGUF too, but the loader adds CONTROL to it (it is on
+    // upstream's EOG text list), so it needs parse_special like <|turn>.
+    for (const std::string text : {"<|tool_response>", "<|turn>"}) {
+        CAPTURE(text);
+        std::vector<Token> as_text;
+        REQUIRE(be.Tokenize(text, false, as_text, false).ok());
+        CHECK(as_text.size() > 1);
+    }
+}
+
+TEST_CASE("chat_format plan: handler prompt literals are allowlisted where upstream adds them") {
+    SUBCASE("gemma4 appends <|turn>model\\n after a turn that ends with <turn|>\\n") {
+        LlamaCppBackend be;
+        std::string src;
+        REQUIRE(ReadFileLf(std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/google-gemma-4-31B-it.jinja", src));
+        const std::string err = LoadTemplate("gemma-4", src, be);
+        REQUIRE_MESSAGE(err.empty(), err);
+        REQUIRE(be.GetChatTemplateInfo().handler == "gemma4");
+        ChatFmtRequest r = OneUserTurn();
+        ChatFmtMessage a;
+        a.role = "assistant";
+        a.content = "Let me check.";
+        a.tool_calls = {{"call0", "get_weather", R"({"location":"Paris"})"}};
+        r.messages.push_back(a);
+        ChatFmtMessage t;
+        t.role = "tool";
+        t.content = "18 degrees";
+        t.tool_call_id = "call0";
+        t.tool_name = "get_weather";
+        r.messages.push_back(t);
+        r.tools = TwoTools();
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(r, plan, stream).ok());
+        // After a tool response the template itself adds no model turn (its generation branch skips
+        // prev_message_type 'tool_response') and ends with "<turn|>" and a newline, so the handler's
+        // append runs:
+        // it also sets the generation prompt, which the template alone leaves empty here.
+        const std::string prompt = JoinParts(plan);
+        const std::string tail = "<tool_response|>Let me check.<turn|>\n<|turn>model\n";
+        REQUIRE(prompt.size() >= tail.size());
+        CHECK(prompt.compare(prompt.size() - tail.size(), tail.size(), tail) == 0);
+        CHECK(plan.generation_prompt == "<|turn>model\n");
+        CHECK(plan.blocked_special_tokens == 0);
+        REQUIRE_FALSE(plan.parts.empty());
+        CHECK_FALSE(plan.parts.back().is_input);
+        std::vector<Token> template_ids;
+        std::vector<Token> input_ids;
+        TokenizePlan(be, plan, template_ids, input_ids);
+        std::vector<Token> model_nl;
+        REQUIRE(be.Tokenize("model\n", false, model_nl, true).ok());
+        REQUIRE(template_ids.size() > model_nl.size());
+        // the appended text tokenizes to the <|turn> control token followed by "model\n"
+        CHECK(template_ids[template_ids.size() - model_nl.size() - 1] == SingleControlId(be, "<|turn>"));
+        CHECK(std::equal(model_nl.begin(), model_nl.end(), template_ids.end() - static_cast<std::ptrdiff_t>(model_nl.size())));
+    }
+
+    SUBCASE("gpt-oss replaces the last <|return|> with <|end|> when add_generation_prompt is false") {
+        // phi-3's vocabulary, where <|end|> is a CONTROL token (the golden's llama-bpe stand-in has none).
+        LlamaCppBackend be;
+        std::string src;
+        REQUIRE(ReadFileLf(std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/openai-gpt-oss-120b.jinja", src));
+        const std::string err = LoadTemplate("phi-3", src, be);
+        REQUIRE_MESSAGE(err.empty(), err);
+        REQUIRE(be.GetChatTemplateInfo().handler == "gpt-oss");
+        ChatFmtRequest r = OneUserTurn();
+        r.messages.push_back({"assistant", "Paris is the capital of France.", "", {}, "", ""});
+        r.add_generation_prompt = false;
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(r, plan, stream).ok());
+        // The template ends the last assistant message with <|return|> when add_generation_prompt is
+        // false; upstream's replace_last turned it into <|end|>.
+        const std::string prompt = JoinParts(plan);
+        const std::string tail = "<|message|>Paris is the capital of France.<|end|>";
+        REQUIRE(prompt.size() >= tail.size());
+        CHECK(prompt.compare(prompt.size() - tail.size(), tail.size(), tail) == 0);
+        CHECK(prompt.find("<|return|>") == std::string::npos);
+        CHECK(plan.blocked_special_tokens == 0);
+        REQUIRE_FALSE(plan.parts.empty());
+        CHECK_FALSE(plan.parts.back().is_input);
+        std::vector<Token> template_ids;
+        std::vector<Token> input_ids;
+        TokenizePlan(be, plan, template_ids, input_ids);
+        REQUIRE_FALSE(template_ids.empty());
+        CHECK(template_ids.back() == SingleControlId(be, "<|end|>"));
+    }
 }
 
 TEST_CASE("chat_format limits: PlanChat rejects 100k-deep JSON before upstream and survives the limit") {

@@ -540,33 +540,68 @@ control-token text there would have been tokenized as real control tokens. Reque
 booleans and null had no mark at all (`{{ request_string | int | string }}` rendered as template
 text). Addressed by SI patch `third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch`.
 Threat model: the template is trusted and not adversarially constructed; the request is
-adversarial. The guarantee has two layers.
+adversarial. The guarantee has two layers:
 
-Layer 1 (seam, structural): a control token in the prompt can only come from text the template
-source contains verbatim, never from request bytes. `ChatFmtMarkerFilter` (`chat_format.cpp`)
-computes, when the templates are initialised, per template (default and tool_use) the CONTROL and
-UNKNOWN special tokens of the vocabulary whose text occurs as a contiguous substring of that
-template's source, plus the BOS / EOS texts upstream binds as `bos_token` / `eos_token` and the
-special-token text upstream's handlers add outside the template on the paths SI reaches (gemma4
-appends `<|turn>model\n`; gpt-oss and llm-jp-harmony turn the last `<|return|>` into `<|end|>`; the
+- Layer 1: text in template parts can only produce allowlisted control tokens.
+- Layer 2: request bytes never land in template parts.
+
+Both are required, and neither backs up the other's scope. Layer 2 alone stops request bytes from
+spelling an allowlisted marker; layer 1 alone stops template fragments that request data brought
+together from forming a control token that is not allowlisted.
+
+Layer 1 (seam, `ChatFmtMarkerFilter` in `chat_format.cpp`). When the templates are initialised it
+computes, per template (default and tool_use), the allowlist: the CONTROL and UNKNOWN special
+tokens of the vocabulary whose text occurs as a contiguous substring of that template's source,
+plus the BOS / EOS texts upstream binds as `bos_token` / `eos_token` and the special-token text
+upstream's handlers add outside the template on the paths SI reaches (gemma4 appends
+`<|turn>model\n`; gpt-oss and llm-jp-harmony turn the last `<|return|>` into `<|end|>`; the
 continuation appends in `common/parsers/*.cpp` and `chat-auto-parser-generator.cpp` never run,
-because SI never sets `continue_final_message`). `PlanChat` replays the tokenizer's partition
-(`tokenizer_st_partition`: longest text first, LSTRIP / RSTRIP) over each template part and moves
-every special-token text not on that template's allowlist into its own `parse_special=false` part
-(`ChatFmtPlan::blocked_special_tokens` counts them); request parts already are
-`parse_special=false`. Every fusion exploit needs a marker the template never writes whole, so
-fusion can only produce markers the template writes literally anyway, which is the same as the
-template choosing them by control flow (excluded below). USER_DEFINED tokens match with
-`parse_special=false` too (upstream tokenizer behaviour), so layer 1 cannot and does not change
-them. In the 16 golden templates the filter moves nothing (asserted per conversation) and the
+because SI never sets `continue_final_message`). A marker found only in a comment or an unreachable
+string literal is authorised by its presence in the source: a source-level grant, acceptable under
+the trusted-template policy, and not the same as the template reaching it by control flow.
+`PlanChat` then moves every special-token text that a template part could tokenize to a CONTROL or
+UNKNOWN token not on that template's allowlist into a `parse_special=false` part
+(`ChatFmtPlan::blocked_special_tokens` counts the moved occurrences); request parts already are
+`parse_special=false`. Fusion of template fragments can still form an allowlisted marker; the
+argument there is that fusion only selects template bytes, which is the implicit flow excluded
+below. USER_DEFINED tokens match with `parse_special=false` too (upstream tokenizer behaviour), so
+neither layer stops request text from producing them. In the Gemma 4 fixture vocabulary, after
+loading, these are among them: `<|tool_call>`, `<tool_call|>`, `<tool_response|>`, `<|channel>`,
+`<channel|>` and `<|"|>` (asserted by a test: each is one token without `parse_special`).
+`<|tool_response>` is USER_DEFINED in the GGUF too, but the loader adds CONTROL to it because it is
+on upstream's EOG text list (`src/llama-vocab.cpp` at the pin), so it needs `parse_special`.
+
+How the filter decides what a template part could produce. Upstream's `tokenizer_st_partition`
+takes the special tokens longest text first, each token's matches left to right in the bytes
+earlier matches left, and LSTRIP / RSTRIP drop the whitespace next to a match; the order among
+tokens of equal length comes from an unstable `std::sort` (`src/llama-vocab.cpp` at the pin), so it
+differs between standard libraries. The filter handles that conservatively:
+
+- A text is blocked when any token sharing it is a CONTROL or UNKNOWN token not on the allowlist;
+  every id with the text is kept, and the allowlist admits every id of a text the source writes.
+- Each template part is scanned once (Aho-Corasick over the distinct texts). A part without a
+  blocked occurrence is done. Otherwise the filter walks the length classes longest first and
+  tracks, per byte, what every order has removed (a match that no other candidate of its length
+  reaches and no longer class may have removed; strips never count) and what some order may have
+  removed. In the first class with a blocked occurrence that no longer class certainly removed,
+  every such occurrence is moved: an equal-length overlap never hides a blocked occurrence.
+- The pieces around the moved texts are tokenized on their own, so they are checked again from an
+  explicit worklist with no depth limit, until no piece holds a blocked candidate. Every pass moves
+  at least one byte, so the worst case is quadratic in the part's length; beyond one rescan of the
+  pieces, a pass happens only when a moved text exposed a match that a longer one had hidden. An
+  allowlist
+  whose size does not match the vocabulary fails closed (`Plan` returns `kLoadFailed`; the filter
+  on its own moves every template part to `parse_special=false`). A vocabulary with no special
+  tokens is a genuine no-op.
+
+In the 16 golden templates the filter moves nothing (asserted per conversation) and the
 allowlists hold, for the fixture vocabularies: Qwen3.5-4B, Qwen3-Coder, the reasoning stand-in,
 Qwen3.8-27B and Qwen2.5 3 tokens; R1-Distill-Llama-8B, gpt-oss-120b, Mistral-Nemo,
 Mistral-Small-3.2, Ministral-3 and Hermes-3 2; R1-Distill-Qwen-32B, GLM-4.6 and GLM-4.7-Flash 1;
-Llama 3.1 / 3.3 5. Cost: an Aho-Corasick automaton over the vocabulary's special-token texts, built
-once per template set; one linear scan per template part; the partition replay only for a part
-holding a blocked occurrence.
+Llama 3.1 / 3.3 5. Cost: the automaton is built once per template set; a part without a blocked
+occurrence costs one scan.
 
-Layer 2 (engine, defence in depth): request provenance marking plus boundaries, as follows.
+Layer 2 (engine, SI patch 0001): request provenance marking plus boundaries, as follows.
 Guaranteed by layer 2 alone: no request byte is ever tokenized with `parse_special=true`, and
 request data cannot make trusted bytes fuse across a removed, interpreted or empty request value
 on the paths listed below. Excluded (implicit flow): control flow on input; choosing whole template values by input, and filtering or
@@ -714,8 +749,7 @@ What the patch and the seam do, by explicit data flow from request data to rende
   every non-empty request value (for an empty one the boundary keeps the two runs apart).
   `loop.previtem` / `loop.nextitem` are positional: at the edges of a loop they are a template
   undefined (no boundary), like `loop.first`. Layer 1 still applies to every excluded flow: whatever
-  the template text fuses into, only markers the template source writes verbatim become control
-  tokens.
+  the template text fuses into, only allowlisted markers become control tokens.
 - Flattened output is byte-identical to upstream except `tojson(ensure_ascii=true)` with a custom
   separator holding `"` (upstream escaped by quote state over the whole text, the patch escapes each
   string). Boundaries are zero-length and change only part structure. `strip` strips the flattened
@@ -744,10 +778,17 @@ template part holds the fused marker after the seam merge), the boundary, missin
 `join`, `**`-key, structural-container, key-collision, `ensure_ascii` and role paths, the
 empty-result and container paths and the scalar
 paths; `test_chat_format_hardening.cpp` checks `MergeChatFmtPromptParts` and `ChatFmtMarkerFilter`
-(synthetic tokens: longest-first overlap, USER_DEFINED, LSTRIP / RSTRIP) and, with the Qwen and
-Llama-BPE vocabularies, that a template writing `<|im_start|>` only as fragments gets no
-`<|im_start|>` control id while one writing it whole does, and that BOS / EOS bound by upstream stay
-control tokens (one BOS). Residual:
+(synthetic tokens: longest-first overlap, USER_DEFINED, LSTRIP / RSTRIP, an allowlist of the wrong
+size, 100 trusted newlines of a non-allowlisted CONTROL|RSTRIP newline token, an equal-length
+overlap in both id orders, several ids sharing one text, a text shared by a USER_DEFINED and a
+CONTROL token, a second pass after a moved text) and, with the Qwen and Llama-BPE vocabularies,
+that a template writing `<|im_start|>` only as fragments gets no `<|im_start|>` control id while
+one writing it whole does, and that BOS / EOS bound by upstream stay control tokens (one BOS);
+with the Gemma 4 vocabulary and template, that gemma4's `<|turn>model\n` append after a tool
+response tokenizes to the `<|turn>` control id with nothing moved, and that the six USER_DEFINED
+markers above are one token without `parse_special`; with the Phi-3 vocabulary and the gpt-oss
+template and `add_generation_prompt=false`, that the prompt ends in the `<|end|>` control id that
+replaced `<|return|>`, with nothing moved. Residual:
 `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds `reasoning_effort` /
 `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits `reasoning_effort` to a
 short charset and length, so it cannot carry control-token text.
@@ -764,10 +805,10 @@ Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
    input where a transform interprets request bytes or request input chose a container's items, and
    leaves the implicit flows of the threat model untracked; case (g) asserts zero leaks at every
    site a template renders, checks that each such site reaches an input part, and records the
-   others as absent. Layer 1 (`ChatFmtMarkerFilter`) admits a control token in template text only
-   when the template source writes it verbatim. The guarantee assumes trusted templates; SI enforces no template allowlist or
-   hash yet (operational assumption above), which has to be in place before templates from
-   untrusted models can reach PlanChat.
+   others as absent. Layer 1 (`ChatFmtMarkerFilter`): text in template parts can only produce
+   allowlisted control tokens. The guarantee assumes trusted templates; SI enforces no template
+   allowlist or hash yet (operational assumption above), which has to be in place before templates
+   from untrusted models can reach PlanChat.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits
@@ -788,3 +829,7 @@ Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
 6. `Impl::vocab` is not protected against `Unload()` while `PlanChat` runs: hold the vocabulary
    (or a lock) for the call's duration. Resolved: `model_life_mu` (shared for PlanChat and
    InitChatTemplates, exclusive in `Release()`).
+7. Both layers hold only if the consumer of `ChatFmtPlan::parts` tokenizes part by part with
+   `parse_special = !is_input` and never merges adjacent template parts (the seam keeps them apart
+   where request data rendered as nothing, and layer 1 checked each part on its own). Open: PlanChat
+   output has no production consumer yet.

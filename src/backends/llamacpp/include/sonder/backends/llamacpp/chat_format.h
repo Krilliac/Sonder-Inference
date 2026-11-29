@@ -105,8 +105,10 @@ struct ChatFmtRequest {
 
 struct ChatFmtPromptPart {
     std::string text;
-    // Tokenize with parse_special=false: request data, or special-token text the template source
-    // does not contain verbatim (ChatFmtMarkerFilter). false: template text, parse_special=true.
+    // Tokenize with parse_special=false: request data, or special-token text that could become a
+    // control token not on the template's allowlist (ChatFmtMarkerFilter). false: template text,
+    // parse_special=true. A consumer tokenizes part by part with parse_special = !is_input and
+    // never merges adjacent template parts: both G0028 layers rely on it.
     bool is_input = false;
 };
 
@@ -115,8 +117,9 @@ struct ChatFmtPlan {
     // request data that rendered as nothing (an empty input part) stay apart: each part is tokenized
     // on its own (MergeChatFmtPromptParts).
     std::vector<ChatFmtPromptPart> parts;
-    // Special-token texts in template text that the template source does not contain verbatim,
-    // moved into parse_special=false parts by ChatFmtMarkerFilter (0 for every bundled template).
+    // Special-token occurrences in template text that could become a control token not on the
+    // template's allowlist, moved into parse_special=false parts by ChatFmtMarkerFilter (0 for
+    // every bundled template).
     std::size_t blocked_special_tokens = 0;
     // Template handler that built the plan: a dedicated handler name ("qwen3-coder", "gpt-oss",
     // ...), "specialized" for a dedicated handler this seam does not name, or "autoparser".
@@ -287,7 +290,7 @@ private:
 // an empty one. Request data that renders as nothing (an empty string, a null, a missing key) is
 // therefore still a tokenization boundary, so template fragments around it cannot fuse into one
 // special-token text. Pure and the same in both builds.
-[[nodiscard]] std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmtPromptPart>& rendered);
+[[nodiscard]] std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(std::vector<ChatFmtPromptPart> rendered);
 
 // One special token of a vocabulary as llama.cpp's tokenizer partitions text before BPE / SPM
 // (llama-vocab.cpp tokenizer_st_partition at the pin): every token with the CONTROL, UNKNOWN or
@@ -301,19 +304,42 @@ struct ChatFmtSpecialToken {
     bool rstrip = false;  // LLAMA_TOKEN_ATTR_RSTRIP: whitespace after a match is dropped
 };
 
-// Layer 1 of the G0028 guarantee (literal-marker allowlist). A control token can enter the prompt
-// only from template text, and only when the template source contains that token's text verbatim:
-// every other special-token text that template text tokenized with parse_special=true would turn
-// into a control token is moved into its own parse_special=false part. Fusion of template fragments
-// (request data that renders as nothing between them) can then only produce markers the template
-// writes literally anyway, which is the same as the template choosing them by control flow.
+// The G0028 guarantee has two layers. Layer 1 (this filter): text in template parts can only
+// produce allowlisted control tokens. Layer 2 (SI patch 0001, the Jinja engine): request bytes
+// never land in template parts. Both are required, and neither backs up the other's scope: layer 2
+// alone stops request bytes from spelling an allowlisted marker, and layer 1 alone stops template
+// fragments that request data brought together from forming a marker that is not allowlisted.
+// Such fusion can still form an allowlisted marker; the argument there is that fusion only selects
+// template bytes, which is the implicit flow the threat model excludes.
+//
+// The allowlist of a template is every CONTROL or UNKNOWN token whose text occurs verbatim in its
+// source, plus the BOS / EOS texts and the handler's prompt literals. A marker found only in a
+// comment or an unreachable string literal is authorised by its presence in the source: a
+// source-level grant, acceptable because the template is trusted, and not the same as the
+// template reaching it by control flow.
+//
+// A special-token text that a template part tokenized with parse_special=true could turn into a
+// CONTROL or UNKNOWN token not on the allowlist is moved into a parse_special=false part. Several
+// tokens may share one text: the text is blocked when any of them is a CONTROL or UNKNOWN token not
+// on the allowlist. Upstream orders equal-length special tokens with an unstable sort, so which of
+// two overlapping equal-length texts wins depends on the standard library; a blocked occurrence is
+// moved whenever some order lets it win.
+//
+// USER_DEFINED tokens match with parse_special=false too (upstream tokenizer behaviour), so neither
+// layer stops request text from producing them. In the Gemma 4 fixture vocabulary these include
+// <|tool_call>, <tool_call|>, <tool_response|>, <|channel>, <channel|> and <|"|> (<|tool_response>
+// is USER_DEFINED in the GGUF too, but the loader adds CONTROL to it as an EOG text).
 //
 // Immutable after construction; Allowlist and Apply are const and safe to call concurrently. Cost:
-// the constructor builds an Aho-Corasick automaton over the special-token texts once (nodes <= the
-// total text bytes); Apply scans each template part once (linear in its length plus the number of
-// special-token occurrences) and, only for a part holding a blocked occurrence, replays the
-// tokenizer's partition over that part's occurrences (sorted, longest text first). No allocation
-// for a part without occurrences beyond the scan state.
+// the constructor builds an Aho-Corasick automaton over the distinct special-token texts once
+// (nodes <= their total bytes). Apply scans each template part with it (linear in the part plus
+// the number of occurrences); a part with no blocked occurrence is done after that one scan. A
+// part holding one is checked against the tokenizer's partition (occurrences sorted, longest text
+// first, per length class), the blocked texts are moved, and the pieces around them are scanned
+// and checked again from an explicit worklist, with no depth limit, until no piece holds one.
+// Every pass moves at least one byte, so the worst case is quadratic in the part's length; beyond
+// one rescan of the pieces, a pass happens only when a moved text exposed a match that a longer
+// one had hidden.
 class ChatFmtMarkerFilter {
 public:
     ChatFmtMarkerFilter() = default;
@@ -324,11 +350,13 @@ public:
     // The tokens Allowlist allowed that need parse_special (the size ChatTemplateInfo reports).
     [[nodiscard]] std::size_t CountAllowed(const std::vector<bool>& allowed) const;
 
-    // `parts` with every special-token text that a template part would tokenize to a CONTROL or
+    // `parts` with every special-token text that a template part could tokenize to a CONTROL or
     // UNKNOWN token not in `allowed` moved into a parse_special=false part. Template parts are
     // never merged with each other; a moved text next to an input part joins it. `blocked`
-    // receives the number of moved texts. Empty `allowed` (no vocabulary) changes nothing.
-    [[nodiscard]] std::vector<ChatFmtPromptPart> Apply(const std::vector<ChatFmtPromptPart>& parts,
+    // receives the number of moved special-token occurrences. A filter without tokens (a
+    // vocabulary without special tokens) changes nothing. An `allowed` whose size does not match
+    // tokens() fails closed: every template part becomes parse_special=false (each counts as one).
+    [[nodiscard]] std::vector<ChatFmtPromptPart> Apply(std::vector<ChatFmtPromptPart> parts,
                                                        const std::vector<bool>& allowed, std::size_t& blocked) const;
 
     [[nodiscard]] const std::vector<ChatFmtSpecialToken>& tokens() const noexcept { return tokens_; }
@@ -337,20 +365,34 @@ private:
     struct Node {
         std::vector<std::pair<unsigned char, std::int32_t>> next;  // sorted by byte
         std::int32_t fail = 0;
-        std::int32_t term = -1;  // token index whose text ends here (the lowest id for a shared text)
+        std::int32_t term = -1;  // index into groups_ of the text that ends here
         std::int32_t out = -1;   // nearest node on the fail chain with a term
+    };
+    // One distinct special-token text and every token that has it.
+    struct Group {
+        std::size_t len = 0;
+        std::vector<std::int32_t> tokens;  // indices into tokens_
+        bool lstrip_any = false;           // some token with the text has LSTRIP
+        bool rstrip_any = false;           // some token with the text has RSTRIP
     };
     struct Occurrence {
         std::size_t begin;
         std::size_t len;
-        std::int32_t token;
+        std::int32_t group;
     };
     [[nodiscard]] std::int32_t Child(std::int32_t node, unsigned char c) const noexcept;
     void Scan(std::string_view text, std::vector<Occurrence>& out) const;
-    void SplitPart(const std::string& text, const std::vector<bool>& allowed, std::vector<ChatFmtPromptPart>& out,
-                   std::size_t& blocked, int depth) const;
+    [[nodiscard]] bool GroupBlocked(std::int32_t group, const std::vector<bool>& allowed) const;
+    // Fills `cuts` with the spans of `text` (sorted, disjoint) to move and returns the number of
+    // blocked occurrences in them; 0 (and no cuts) only when no order of upstream's partition can
+    // emit a blocked token from `text` tokenized on its own. `occ` is scratch space.
+    std::size_t Cuts(std::string_view text, const std::vector<bool>& allowed, std::vector<Occurrence>& occ,
+                     std::vector<std::pair<std::size_t, std::size_t>>& cuts) const;
+    void SplitPart(std::string text, const std::vector<bool>& allowed, std::vector<ChatFmtPromptPart>& out,
+                   std::size_t& blocked) const;
 
     std::vector<ChatFmtSpecialToken> tokens_;
+    std::vector<Group> groups_;
     std::vector<Node> nodes_;
 };
 
