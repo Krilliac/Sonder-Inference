@@ -308,17 +308,21 @@ private:
             // Lockstep batch iteration across all active slots on this SINGLE worker thread.
             for (std::size_t i = 0; i < active.size();) {
                 auto& s = *active[i];
+                // Every completion below releases the slot (erase + store) BEFORE fulfilling the
+                // promise, so a waiter woken by the future never observes a stale slot count.
                 if (s.cancel->cancelled()) {
-                    s.promise.set_value(Status(ErrorCode::cancelled, "cancelled"));
+                    auto done = std::move(active[i]);
                     active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
                     active_slots_.store(active.size(), std::memory_order_release);
+                    done->promise.set_value(Status(ErrorCode::cancelled, "cancelled"));
                     continue;
                 }
                 if (s.produced_this_call >= s.max_steps) {
                     s.stats.stop_reason = StopReason::max_tokens;
-                    s.promise.set_value(s.stats);
+                    auto done = std::move(active[i]);
                     active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
                     active_slots_.store(active.size(), std::memory_order_release);
+                    done->promise.set_value(done->stats);
                     continue;
                 }
 
@@ -350,10 +354,11 @@ private:
                             }
                         }
                         s.stats.stop_reason = StopReason::suspended;
-                        s.promise.set_value(s.stats);
+                        auto done = std::move(active[i]);
                         active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
                         active_slots_.store(active.size(), std::memory_order_release);
                         reclaimed_slots_.fetch_add(1, std::memory_order_acq_rel);
+                        done->promise.set_value(done->stats);
                         continue;
                     }
                 }
@@ -371,9 +376,10 @@ private:
                 TokenChunk chunk{piece, s.stats.chunks++};
                 if (*s.on_chunk && !(*s.on_chunk)(chunk)) {
                     s.stats.stop_reason = StopReason::callback;
-                    s.promise.set_value(s.stats);
+                    auto done = std::move(active[i]);
                     active.erase(active.begin() + static_cast<std::ptrdiff_t>(i));
                     active_slots_.store(active.size(), std::memory_order_release);
+                    done->promise.set_value(done->stats);
                     continue;
                 }
                 ++i;
