@@ -1,15 +1,16 @@
 #include "serve_options.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <charconv>
 #include <cmath>
-#include <system_error>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
 #include <locale>
 #include <sstream>
+#include <system_error>
 
 #if !defined(_WIN32)
 #  include <sys/stat.h>
@@ -152,7 +153,8 @@ Backend:
                           (repeatable; default the --model-dir directories)
   --lora-alias A=BASE=PATH[@SCALE]  llama.cpp: serve model id A as base model BASE
                           plus the LoRA adapter at PATH (repeat the alias for more
-                          adapters; scale default 1.0)
+                          adapters; scale 0..4, default 1.0; also serve A via
+                          --model A)
   --graph-telemetry-sample-every N  llama.cpp: sample every Nth graph eval at
                           --telemetry-level deep (1..1000000, default 1)
   --no-graph-telemetry-timings  llama.cpp: count layers/ops at deep without timing them
@@ -189,7 +191,8 @@ Telemetry (Observatory envelope v1; live at /v1/telemetry/sse and /v1/telemetry/
                           default 5; 0 disables candidate events)
   --native-token-probabilities  llamacpp: read full-vocab logits at standard level
                           for token probabilities (default off, costs CPU time)
-  --token-candidates-stride N  emit candidates every Nth token (0..1000000, default 1)
+  --token-candidates-stride N  emit candidates every Nth token (0..1000000, default 1;
+                          0 is read as 1)
   --token-candidates-max-events N  candidate events per request (0..1000000, default
                           256; 0 = no cap)
   --text-capture P        telemetry text capture policy: off (default), on (generated
@@ -309,6 +312,44 @@ bool parse_positive_double(const std::string& text, double max, double& out) {
     const char* const last = text.data() + text.size();
     const auto [ptr, ec] = std::from_chars(text.data(), last, value);
     if (ec != std::errc{} || ptr != last || !std::isfinite(value) || value <= 0.0 || value > max) return false;
+    out = value;
+    return true;
+}
+
+// LoRA adapter scale bounds. Mirrors kMinLoraScale / kMaxLoraScale in
+// src/backends/llamacpp/lora_registry.hpp, which cannot be included here
+// without pulling in the llama.cpp backend headers.
+constexpr double kLoraScaleMin = 0.0;
+constexpr double kLoraScaleMax = 4.0;
+
+// True when the text after a '@' in --lora-alias reads as an attempted scale
+// (empty, only sign/digits/'.'/'e'/'E', or nan/inf/infinity in any case); such
+// text must then parse as a scale. Anything else leaves the '@' in the path.
+bool looks_like_lora_scale(const std::string& text) {
+    if (text.empty()) return true;
+    if (text.find_first_not_of("0123456789.eE+-") == std::string::npos) return true;
+    std::string_view word(text);
+    if (word.front() == '+' || word.front() == '-') word.remove_prefix(1);
+    std::string lower;
+    for (const char c : word) lower.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+    return lower == "nan" || lower == "inf" || lower == "infinity";
+}
+
+// Finite scale in [kLoraScaleMin, kLoraScaleMax]; rejects a nonzero value that
+// underflows to 0.0f.
+bool parse_lora_scale(const std::string& text, double& out) {
+    if (text.empty() || text.size() > 32) return false;
+    const bool negative = text.front() == '-';
+    const std::size_t skip = (text.front() == '-' || text.front() == '+') ? 1 : 0;
+    if (text.size() == skip) return false;
+    double value = 0.0;
+    const char* const first = text.data() + skip;
+    const char* const last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(first, last, value, std::chars_format::general);
+    if (ec != std::errc{} || ptr != last || !std::isfinite(value)) return false;
+    if (negative) value = -value;
+    if (value < kLoraScaleMin || value > kLoraScaleMax) return false;
+    if (value != 0.0 && static_cast<float>(value) == 0.0f) return false;
     out = value;
     return true;
 }
@@ -854,11 +895,13 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         std::string path = spec_item.substr(second + 1);
         double scale = 1.0;
         if (const auto at = path.rfind('@'); at != std::string::npos) {
-            // "@SCALE" counts only when what follows is a number; otherwise the
-            // '@' belongs to the path.
-            double parsed_scale = 0.0;
-            if (parse_positive_double(path.substr(at + 1), 1000.0, parsed_scale)) {
-                scale = parsed_scale;
+            // Text that reads as an attempted scale must be a valid scale;
+            // anything else (e.g. "D:/x@y/a.gguf") keeps the '@' in the path.
+            const std::string tail = path.substr(at + 1);
+            if (looks_like_lora_scale(tail)) {
+                if (!parse_lora_scale(tail, scale)) {
+                    return usage_error("--lora-alias scale after '@' must be a finite number from 0 to 4");
+                }
                 path.resize(at);
             }
         }
@@ -1185,7 +1228,12 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         if (!parse_uint(*v, 600000, n)) return usage_error("--stream-keepalive-ms must be from 0 to 600000");
         o.stream_keepalive_interval = std::chrono::milliseconds(n);
     }
-    if (a.flags.count("no-keep-alive") != 0) o.keep_alive = false;
+    if (a.flags.count("no-keep-alive") != 0) {
+        if (a.get("keep-alive-timeout-ms") || a.get("max-keep-alive-requests")) {
+            return usage_error("--no-keep-alive conflicts with --keep-alive-timeout-ms and --max-keep-alive-requests");
+        }
+        o.keep_alive = false;
+    }
     if (auto v = a.get("keep-alive-timeout-ms")) {
         if (!parse_uint(*v, 3600000, n) || n == 0) {
             return usage_error("--keep-alive-timeout-ms must be from 1 to 3600000");
@@ -1212,6 +1260,10 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     }
     {
         const bool spill = a.flags.count("spill-preemption") != 0;
+        if (spill && o.backend.backend != "llamacpp") {
+            return usage_error("option --spill-preemption applies only to --backend llamacpp (only the llamacpp "
+                               "backend can suspend and restore KV state)");
+        }
         if (spill) o.spill_preemption = true;
         for (const char* flag : {"spill-min-tokens", "kv-bytes-per-token", "prefill-tokens-per-sec",
                                  "spill-bandwidth-mib-per-sec", "restore-bandwidth-mib-per-sec"}) {
@@ -1254,7 +1306,13 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
             o.restore_bandwidth_bytes_per_sec = rate * 1024.0 * 1024.0;
         }
     }
-    if (a.flags.count("stage-profiling") != 0) o.stage_profiling = true;
+    if (a.flags.count("stage-profiling") != 0) {
+        if (o.backend.backend == "remote-mock") {
+            return usage_error("option --stage-profiling is not supported with --backend remote-mock "
+                               "(the worker protocol refuses per-request profiling)");
+        }
+        o.stage_profiling = true;
+    }
     if (a.flags.count("native-token-probabilities") != 0) o.native_token_probabilities = true;
     if (auto v = a.get("token-probability-top-k")) {
         if (!parse_uint(*v, static_cast<std::uint64_t>(kMaxTelemetryTopK), n)) {
