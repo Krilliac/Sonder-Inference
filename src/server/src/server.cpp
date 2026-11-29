@@ -91,6 +91,11 @@ struct Server::Impl {
 
     mutable std::mutex engine_mu;
     std::unique_ptr<Engine> engine;
+    // Scheduler/KV health block, refreshed at most once a second so polling
+    // never rescans the KV block table. Guarded by engine_mu.
+    SchedulerHealth sched_health_cache;
+    std::chrono::steady_clock::time_point sched_health_at{};
+    bool sched_health_valid = false;
     std::shared_ptr<Backend> backend;
     // Served models: registered during start(), loaded eagerly (default) or
     // on first use, pinned by in-flight requests, optionally evicted when
@@ -346,18 +351,34 @@ struct Server::Impl {
         std::shared_ptr<Backend> b;
         std::uint64_t emitted = 0;
         std::uint64_t dropped = 0;
+        SchedulerHealth sched;
         {
+            // Lock order: engine_mu, then the runtime's mu_ (inside the
+            // engine calls). The runtime never calls back into the server.
             std::lock_guard<std::mutex> lock(engine_mu);
             b = backend;
             if (engine) {
                 emitted = engine->telemetry().emitted_events();
                 dropped = engine->telemetry().dropped_events();
+                const auto now = std::chrono::steady_clock::now();
+                if (!sched_health_valid || now - sched_health_at >= std::chrono::seconds(1)) {
+                    SchedulerHealth fresh;
+                    fresh.active = engine->scheduling_active();
+                    if (fresh.active) {
+                        fresh.kv = engine->kv_usage();
+                        fresh.counters = engine->scheduler_counters();
+                    }
+                    sched_health_cache = std::move(fresh);
+                    sched_health_at = now;
+                    sched_health_valid = true;
+                }
+                sched = sched_health_cache;
             }
         }
         const HealthSnapshot snapshot{
             opts, s, available, std::move(version), std::move(b), *residency, hub->stats(), emitted, dropped,
             admission.queued(), log_queue.stats(), instance_id, node_id, started_at, synthetic,
-            grammar_cache.stats()};
+            grammar_cache.stats(), std::move(sched)};
         write_json(ex, s == State::ready ? 200 : 503, build_health_body(snapshot));
     }
 

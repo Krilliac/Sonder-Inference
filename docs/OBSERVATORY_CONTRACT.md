@@ -175,6 +175,12 @@ either cumulative token counter; health remains `ready` and records monotonic
 budget; attach mode warns only. `backend.restart` records
 `reason: "backend_stalled"` and the attempt number.
 
+`GET /v1/sonder/health` additionally carries an additive `scheduler` object
+(`mode`, `active`, and `kv` / `counters`, both `null` whenever `active` is
+false: scheduler off, server starting or draining, or scheduling not built) with the logical KV pool and the scheduler counters, cached for 1 s.
+`counters.queued_sequences` is the scheduler waiting list and differs from
+`queued_by_class` (admission tickets); see `docs/SERVER.md`.
+
 Runtime diagnostics expose additive `diagnostics.offload` states
 `blind`/`pending`/`ok`/`partial`. Offload and CPU-buffer diagnostics require
 child `-lv 4` or higher. Backend request events may add

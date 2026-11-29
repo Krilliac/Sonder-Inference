@@ -814,6 +814,67 @@ TEST_CASE("health: gpu_inventory_json serializes discrete NVIDIA, AMD RX XT, Ryz
     CHECK(j_zero.find("effective_free_vram_mib")->as_uint() == 0ull);
 }
 
+TEST_CASE("health: scheduler block reports the KV pool and counters, behind bearer auth") {
+    auto o = Fixture::defaults();
+    o.token = "sched-token";
+    Fixture f(o);
+    check_error(get(f.port, "/v1/sonder/health"), 401, "authentication_error", "unauthorized");
+    const Reply r = get(f.port, "/v1/sonder/health", {{"Authorization", "Bearer sched-token"}});
+    REQUIRE(r.status == 200);
+    const json::Value h = r.json();
+    const json::Value* s = h.find("scheduler");
+    REQUIRE(s != nullptr);
+    REQUIRE(s->is_object());
+    CHECK(s->find("mode")->as_string() == "automatic");
+    CHECK(s->find("active")->as_bool());
+    const json::Value* kv = s->find("kv");
+    REQUIRE(kv != nullptr);
+    REQUIRE(kv->is_object());
+    CHECK(kv->find("scope")->as_string() == "logical");
+    CHECK(kv->find("block_size_tokens")->as_uint() > 0ull);
+    CHECK(kv->find("total_blocks")->as_uint() > 0ull);
+    for (const char* k : {"free_blocks", "cached_blocks", "pinned_blocks", "shared_blocks", "sequences",
+                          "prefix_hit_blocks", "avoided_prefill_tokens", "evictions"}) {
+        const json::Value* v = kv->find(k);
+        REQUIRE_MESSAGE(v != nullptr, k);
+        CHECK_MESSAGE(v->is_integer(), k);
+    }
+    const json::Value* c = s->find("counters");
+    REQUIRE(c != nullptr);
+    REQUIRE(c->is_object());
+    for (const char* k : {"steps", "empty_steps", "prefill_tokens", "decode_tokens", "active_sequences",
+                          "queued_sequences", "oldest_queue_age_ms", "max_starvation_age_ms",
+                          "admission_kv_blocked", "lookahead_admissions", "starvation_promotions"}) {
+        const json::Value* v = c->find(k);
+        REQUIRE_MESSAGE(v != nullptr, k);
+        CHECK_MESSAGE(v->is_integer(), k);
+    }
+    const json::Value* pre = c->find("preemptions");
+    REQUIRE(pre != nullptr);
+    REQUIRE(pre->is_object());
+    for (const char* k : {"kv_pressure", "priority", "recompute", "swap"}) {
+        REQUIRE_MESSAGE(pre->find(k) != nullptr, k);
+    }
+    REQUIRE(c->find("batch_token_occupancy") != nullptr);
+    CHECK(c->find("batch_token_occupancy")->is_number());
+}
+
+TEST_CASE("health: scheduler block with --scheduler off has null kv and counters") {
+    auto o = Fixture::defaults();
+    o.scheduler = srv::SchedulerPolicy::off;
+    Fixture f(o);
+    const Reply r = get(f.port, "/v1/sonder/health");
+    REQUIRE(r.status == 200);
+    const json::Value h = r.json();
+    const json::Value* s = h.find("scheduler");
+    REQUIRE(s != nullptr);
+    REQUIRE(s->is_object());
+    CHECK(s->find("mode")->as_string() == "off");
+    CHECK_FALSE(s->find("active")->as_bool());
+    CHECK(s->find("kv")->is_null());
+    CHECK(s->find("counters")->is_null());
+}
+
 TEST_CASE("health: additive gpus inventory array is present and well-formed on any host") {
     Fixture f;
     const Reply r = get(f.port, "/v1/sonder/health");

@@ -418,6 +418,10 @@ Engine::~Engine() {
 
 KvUsage Engine::kv_usage() const { return runtime_ ? runtime_->kv_usage() : KvUsage{}; }
 
+SchedulerCounters Engine::scheduler_counters() const {
+    return runtime_ ? runtime_->scheduler_counters() : SchedulerCounters{};
+}
+
 TelemetryContext Engine::engine_context() const {
     TelemetryContext ctx;
     ctx.session_id = engine_id_;

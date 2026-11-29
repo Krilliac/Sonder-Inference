@@ -22,6 +22,7 @@
 #include "residency.hpp"
 #include "server_policy.hpp"
 #include "sonder/inference/backend.hpp"
+#include "sonder/inference/engine.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/placement_planner.hpp"
 #include "sonder/inference/server.hpp"
@@ -50,6 +51,15 @@ ApiError load_failure_error(const std::string& id, const Status& st);
 json::Array build_health_models(const ModelResidency& residency);
 json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency);
 
+// Logical KV pool and scheduler counters for /v1/sonder/health. `kv` and
+// `counters` are empty when the engine has no scheduler (mode off, or
+// scheduling modules not built).
+struct SchedulerHealth {
+    bool active = false;
+    std::optional<KvUsage> kv;
+    std::optional<SchedulerCounters> counters;
+};
+
 struct HealthSnapshot {
     const ServerOptions& opts;
     State state = State::starting;
@@ -67,6 +77,7 @@ struct HealthSnapshot {
     std::chrono::steady_clock::time_point started_at;
     bool synthetic = false;
     CompiledGrammarCacheStats grammar_cache{};
+    SchedulerHealth scheduler{};
 };
 
 json::Object build_health_body(const HealthSnapshot& snapshot);

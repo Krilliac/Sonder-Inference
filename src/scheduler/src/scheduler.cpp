@@ -774,7 +774,7 @@ std::vector<RequestTimeline> Scheduler::timelines() const {
     return out;
 }
 
-SchedulerStats Scheduler::stats() const {
+SchedulerStats Scheduler::counters() const {
     SchedulerStats out = counters_;
     out.now = clock_.now();
     out.active_sequences = running_.size();
@@ -786,6 +786,11 @@ SchedulerStats Scheduler::stats() const {
     }
     out.current_oldest_queue_age = oldest;
     out.max_starvation_age = std::max(out.max_starvation_age, oldest);
+    return out;
+}
+
+SchedulerStats Scheduler::stats() const {
+    SchedulerStats out = counters();
 
     PerClass<std::vector<TimeUs>> queue{}, ttft{}, e2e{};
     for (const auto& [id, s] : seqs_) {
