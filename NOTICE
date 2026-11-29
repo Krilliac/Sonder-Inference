@@ -3,10 +3,11 @@ Copyright 2026 Nate Witkowski
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This repository does not vendor third-party source code. The following
-third-party components are fetched at build time, at pinned revisions with
-checked SHA-256 hashes, and remain under their own licenses. Distributions
-that include their code must keep the notices below.
+This repository does not vendor third-party source code, with one exception:
+the test fixture noted at the end of this file (a chat template under the
+Apache License 2.0). The following third-party components are fetched at build
+time, at pinned revisions with checked SHA-256 hashes, and remain under their
+own licenses. Distributions that include their code must keep the notices below.
 
 ------------------------------------------------------------------------------
 llama.cpp / GGML  (optional backend, SONDER_WITH_LLAMA_CPP=ON; statically
@@ -15,6 +16,30 @@ linked into sonder_inference when enabled)
   (commit b1b770d90d94cad9e9ea5b993bdbc383a522fb28)
   License: MIT
   Copyright (c) 2023-2026 The ggml authors
+
+------------------------------------------------------------------------------
+Code compiled from the llama.cpp tree when SONDER_LLAMACPP_CHAT_TEMPLATES=ON
+(default OFF, see docs/LICENSE_REVIEW.md): the tree's common/ chat subset is
+covered by the llama.cpp MIT notice above, and it pulls in the following
+vendored code (paths relative to the llama.cpp tree):
+
+nlohmann/json  (vendor/nlohmann/json.hpp, version 3.12.0)
+  https://github.com/nlohmann/json
+  License: MIT
+  SPDX-FileCopyrightText: 2013 - 2025 Niels Lohmann <https://nlohmann.me>
+
+rotate-bits  (vendor/hash/rotate-bits/rotate-bits.h)
+  License: MIT
+  Copyright (c) 2021 William Casarin <jb55@jb55.com>
+
+xxHash  (vendor/hash/xxhash/xxhash.c, xxhash.h)
+  https://github.com/Cyan4973/xxHash
+  License: BSD-2-Clause
+  Copyright (c) 2012-2021 Yann Collet. All rights reserved.
+  (full text after the MIT License text below)
+
+vendor/hash/sha256/sha256.c (Igor Pavlov, 2010-06-11) and vendor/hash/sha1/sha1.c
+(Steve Reid) are marked public domain in their own headers and need no notice.
 
 ------------------------------------------------------------------------------
 cpp-httplib  (test-only: fake Ollama server in src/backends/ollama tests;
@@ -50,3 +75,43 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+------------------------------------------------------------------------------
+BSD 2-Clause License (applies to xxHash above):
+
+xxHash Library
+Copyright (c) 2012-2021 Yann Collet
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without modification,
+are permitted provided that the following conditions are met:
+
+* Redistributions of source code must retain the above copyright notice, this
+  list of conditions and the following disclaimer.
+
+* Redistributions in binary form must reproduce the above copyright notice, this
+  list of conditions and the following disclaimer in the documentation and/or
+  other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON
+ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+------------------------------------------------------------------------------
+Qwen3.8-27B chat template  (test fixture only; never linked into or shipped
+with sonder_inference)
+  File: src/backends/llamacpp/tests/golden/chat_format/templates/Qwen3.8-27B.jinja
+  Copied from the tokenizer.chat_template metadata of a Qwen3.8-27B GGUF, whose
+  general.license key reads apache-2.0. The GGUF carries no copyright line, so
+  the copyright holder is the model publisher (not recorded in the file).
+  License: Apache License, Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0;
+  the full text is in LICENSE in this repository). The test goldens under
+  src/backends/llamacpp/tests/golden/chat_format/ contain prompt text rendered
+  from that template and from templates in the llama.cpp tree.

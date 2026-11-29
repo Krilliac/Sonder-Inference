@@ -527,6 +527,20 @@ if(_sonder_has_prism_hadamard)
     list(APPEND SONDER_LLAMACPP_FEATURE_DEFS SONDER_LLAMACPP_HAS_PRISM_HADAMARD=1)
 endif()
 
+# Template-aware chat formatting (chat_format.cpp): llama.cpp's own Jinja chat stack, compiled
+# from the pinned common/ sources into sonder_llama_chat (cmake/SonderLlamaChat.cmake) while
+# LLAMA_BUILD_COMMON stays OFF. OFF compiles chat_format.cpp as stubs returning kUnsupported.
+# Default OFF until Nate approves the licence record in docs/LICENSE_REVIEW.md ("llama.cpp common/
+# chat subset", approved: pending), the same rule as SONDER_WITH_LLGUIDANCE.
+option(SONDER_LLAMACPP_CHAT_TEMPLATES
+       "Compile llama.cpp's common/ chat subset (Jinja chat templates, tool-call formats, reasoning parsers) into the llama.cpp backend. Default OFF: licence approval pending (docs/LICENSE_REVIEW.md)"
+       OFF)
+if(SONDER_LLAMACPP_CHAT_TEMPLATES)
+    include(SonderLlamaChat)
+    sonder_add_llama_chat_target()
+    list(APPEND SONDER_LLAMACPP_FEATURE_DEFS SONDER_LLAMACPP_HAS_COMMON_CHAT=1)
+endif()
+
 if(SONDER_LLAMACPP_FEATURE_DEFS)
     message(STATUS "Sonder llamacpp detected features: ${SONDER_LLAMACPP_FEATURE_DEFS}")
 endif()
@@ -626,6 +640,7 @@ endif()
 
 add_library(sonder_backend_llamacpp STATIC
     aux_stream_gate.cpp
+    chat_format.cpp
     device_health.cpp
     gguf_compat.cpp
     kv_policy.cpp
@@ -653,6 +668,20 @@ target_compile_features(sonder_backend_llamacpp PUBLIC cxx_std_20)
 target_link_libraries(sonder_backend_llamacpp PRIVATE llama ggml ${SONDER_LLAMACPP_EXTRA_LIBS} sonder_cuda_prio_state ${SONDER_LLGUIDANCE_LINK_LIBS})
 if(SONDER_WITH_LLGUIDANCE)
     add_dependencies(sonder_backend_llamacpp sonder_llguidance_ext)
+endif()
+if(SONDER_LLAMACPP_CHAT_TEMPLATES)
+    target_link_libraries(sonder_backend_llamacpp PRIVATE sonder_llama_chat)
+    # Upstream common/ headers (and the vendor/ root, for hash/hash.h and nlohmann/json.hpp) are
+    # visible to the seam (chat_format.cpp) alone, and as external/system directories, so SI's
+    # warning level (/W4, /WX in CI) does not apply to them and no other backend file can pick up
+    # common/'s json.h, log.h, ... or llama.cpp's vendor/ headers by accident.
+    if(MSVC)
+        set_source_files_properties(chat_format.cpp PROPERTIES
+            COMPILE_OPTIONS "/external:I${llamacpp_SOURCE_DIR}/common;/external:I${llamacpp_SOURCE_DIR}/vendor;/external:W0")
+    else()
+        set_source_files_properties(chat_format.cpp PROPERTIES
+            COMPILE_OPTIONS "-isystem;${llamacpp_SOURCE_DIR}/common;-isystem;${llamacpp_SOURCE_DIR}/vendor")
+    endif()
 endif()
 target_compile_definitions(sonder_backend_llamacpp
     PUBLIC  ${SONDER_LLAMACPP_FEATURE_DEFS}
