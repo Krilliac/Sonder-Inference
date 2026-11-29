@@ -670,7 +670,15 @@ Request-path extensions (all optional; see the sections below):
   present, both are validated and the canonical field wins. `reasoning_budget_message`
   is a UTF-8 string of at most 512 bytes. `X-Sonder-Reasoning-Budget` accepts
   the integer budget and wins over either body field. Invalid values return
-  400 with the offending field or header named in `param`.
+  400 with the offending field or header named in `param`. llamaserver forwards
+  the budget to llama-server; the in-process `llamacpp` backend enforces it
+  itself: after N reasoning tokens inside the first `<think>` block it stops
+  decoding, appends the optional message plus `</think>` and resumes so the
+  model writes its answer. Without an explicit budget, `enable_thinking=false`
+  means 0 and `reasoning_effort` maps `none`/`minimal`/`low`/`medium`/`high` to
+  0/512/1024/4096/16384 (other values: no cap). A model that never emits
+  `<think>` is unaffected. Multimodal prompts ignore the budget. Other backends
+  drop it with a warning.
 - `messages` assistant entries may include `reasoning_content` (string). The
   field is forwarded to llamaserver history and dropped by other backends.
 
