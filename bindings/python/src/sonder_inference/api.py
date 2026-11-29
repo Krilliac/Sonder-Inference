@@ -276,6 +276,17 @@ def _bias_items(bias: Optional[LogitBiasInput]) -> list[tuple[int, float]]:
 
 
 _EXTENDED_FIELDS = ("typical_p", "presence_penalty", "frequency_penalty", "repeat_last_n", "num_ctx")
+_MAX_STOP_SEQUENCES = 16
+
+
+def _stop_items(stop: Optional[Sequence[str]]) -> list[bytes]:
+    if stop is None:
+        return []
+    if isinstance(stop, (str, bytes, bytearray)) or not isinstance(stop, Sequence):
+        raise TypeError(f"stop must be a sequence of str, got {type(stop).__name__}")
+    if len(stop) > _MAX_STOP_SEQUENCES:
+        raise InvalidArgumentError(f"at most {_MAX_STOP_SEQUENCES} stop sequences are allowed")
+    return [_cstr(f"stop[{i}]", v) for i, v in enumerate(stop)]
 
 
 @dataclass
@@ -286,6 +297,10 @@ class SamplingConfig:
     appended fields (``typical_p``, penalties, ``repeat_last_n``,
     ``num_ctx``, ``logit_bias``) need a library that supports them.
     ``logit_bias`` maps token id -> additive bias (``-math.inf`` bans).
+    ``stop`` lists up to 16 stop sequences; ``logprobs`` / ``top_logprobs``
+    request per-token log probabilities (returned in
+    :attr:`GenerationResult.logprobs`). Those three need a library that
+    supports them (``Library.supports_stop_logprobs``).
     """
 
     temperature: Optional[float] = None
@@ -301,6 +316,9 @@ class SamplingConfig:
     repeat_last_n: Optional[int] = None
     num_ctx: Optional[int] = None
     logit_bias: Optional[LogitBiasInput] = None
+    stop: Optional[Sequence[str]] = None
+    logprobs: Optional[bool] = None
+    top_logprobs: Optional[int] = None
 
     @classmethod
     def greedy(cls, max_tokens: int = 128, seed: int = 42) -> "SamplingConfig":
@@ -329,6 +347,9 @@ class SamplingConfig:
             cfg.frequency_penalty = c.frequency_penalty
             cfg.repeat_last_n = c.repeat_last_n
             cfg.num_ctx = c.num_ctx
+        if lib.supports_stop_logprobs:
+            cfg.logprobs = bool(c.logprobs)
+            cfg.top_logprobs = c.top_logprobs
         return cfg
 
     def replace(self, **changes: Any) -> "SamplingConfig":
@@ -337,14 +358,23 @@ class SamplingConfig:
     def uses_extended_fields(self) -> bool:
         return any(getattr(self, n) is not None for n in _EXTENDED_FIELDS) or bool(self.logit_bias)
 
+    def uses_stop_logprob_fields(self) -> bool:
+        return bool(self.stop) or bool(self.logprobs) or bool(self.top_logprobs)
+
     def _to_c(self, lib: Library, struct_size: Optional[int] = None) -> "_CSampling":
         """Marshal into the C struct. Chooses struct_size by library support
         unless ``struct_size`` is given (tests use this to act as an old caller)."""
         c = S.CSamplingConfig()
         lib.init_sampling(c)
         if struct_size is None:
-            if lib.supports_extended_sampling:
+            if lib.supports_stop_logprobs:
                 struct_size = S.SAMPLING_CONFIG_SIZE
+            elif self.uses_stop_logprob_fields():
+                raise UnsupportedError(
+                    f"{lib.path} predates stop sequences / logprobs; "
+                    "rebuild the library or leave those fields unset")
+            elif lib.supports_extended_sampling:
+                struct_size = S.SAMPLING_CONFIG_EXTENDED_SIZE
             elif self.uses_extended_fields():
                 raise UnsupportedError(
                     f"{lib.path} predates typical_p/penalties/repeat_last_n/num_ctx/logit_bias; "
@@ -372,7 +402,17 @@ class SamplingConfig:
             array = (S.CLogitBias * len(items))(*[S.CLogitBias(t, b) for t, b in items])
             c.logit_bias = ctypes.cast(array, ctypes.POINTER(S.CLogitBias))
             c.logit_bias_count = len(items)
-        return _CSampling(c, array)
+        stop_bytes = _stop_items(self.stop)
+        stop_array = None
+        if stop_bytes:
+            stop_array = (ctypes.c_char_p * len(stop_bytes))(*stop_bytes)
+            c.stop = ctypes.cast(stop_array, ctypes.POINTER(ctypes.c_char_p))
+            c.stop_count = len(stop_bytes)
+        if self.logprobs is not None:
+            c.logprobs = 1 if self.logprobs else 0
+        if self.top_logprobs is not None:
+            c.top_logprobs = _int32("top_logprobs", self.top_logprobs)
+        return _CSampling(c, (array, stop_array, stop_bytes))
 
     def validate(self, library: Optional[Library] = None) -> None:
         """Raise :class:`InvalidArgumentError` if the library rejects the config."""
@@ -383,17 +423,35 @@ class SamplingConfig:
     def to_dict(self) -> dict[str, Any]:
         d = {f.name: getattr(self, f.name) for f in fields(self)}
         d["logit_bias"] = dict(_bias_items(self.logit_bias)) if self.logit_bias else None
+        d["stop"] = list(self.stop) if self.stop else None
         return d
 
 
 @dataclass
 class _CSampling:
     struct: S.CSamplingConfig
-    keepalive: Any = None  # logit_bias array; must outlive the C call
+    keepalive: Any = None  # logit_bias / stop arrays; must outlive the C call
 
 
 # ---------------------------------------------------------------------------
 # Results
+
+
+@dataclass(frozen=True)
+class TopLogprob:
+    """One alternative token and its log probability."""
+
+    token: str
+    logprob: float
+
+
+@dataclass(frozen=True)
+class TokenLogprob:
+    """Log probability of one generated chunk and its top alternatives."""
+
+    token: str
+    logprob: float
+    top_logprobs: tuple[TopLogprob, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -417,6 +475,10 @@ class GenerationResult:
     predicted_tokens_per_second: Optional[float] = None
     draft_tokens: Optional[int] = None
     draft_accepted_tokens: Optional[int] = None
+    #: One entry per delivered chunk when the session's sampling requested
+    #: ``logprobs`` (reported only by the structured ``*_ex`` request path,
+    #: which Session.generate/chat select automatically).
+    logprobs: tuple[TokenLogprob, ...] = ()
 
     @property
     def completed(self) -> bool:
@@ -928,11 +990,86 @@ class Engine(_Handle):
         with self._use() as h:
             _check(self._lib, self._lib.cdll.sonder_engine_register_ollama_backend(h, url))
 
-    def load_model(self, backend: str, model: str) -> "Model":
+    def register_llamacpp_backend(
+            self, model_dirs: Optional[Sequence[PathLike]] = None, *,
+            context_length: Optional[int] = None, batch_size: Optional[int] = None,
+            threads: Optional[int] = None, gpu_layers: Optional[int] = None,
+            main_gpu: Optional[int] = None, devices: Optional[Sequence[str]] = None,
+            split_mode: Optional[str] = None) -> None:
+        """Register the direct llama.cpp backend under the name ``"llamacpp"``.
+
+        ``None`` keeps the library default (context 4096, batch 512, all
+        layers on GPU, automatic devices). ``devices`` are ggml device names
+        such as ``"CUDA0"`` or ``"Vulkan0"``; models only use a GPU when
+        loaded with ``device_id="gpu:0"`` (see :meth:`load_model`). Raises
+        :class:`UnsupportedError` when the library was built without llama.cpp.
+        """
+        if not self._lib.has_symbol("sonder_engine_register_llamacpp_backend"):
+            raise UnsupportedError("this library does not export sonder_engine_register_llamacpp_backend")
+        if isinstance(model_dirs, (str, bytes, os.PathLike)):
+            raise TypeError("model_dirs must be a sequence of paths, not a single path")
+        if isinstance(devices, (str, bytes)):
+            raise TypeError("devices must be a sequence of str, not a single str")
+        opts = S.CLlamaCppOptions()
+        self._lib.cdll.sonder_llamacpp_options_init(ctypes.byref(opts))
+        for name, value in (("context_length", context_length), ("batch_size", batch_size)):
+            if value is not None:
+                v = _int32(name, value)
+                if v < 0:
+                    raise InvalidArgumentError(f"{name} must be >= 0")
+                setattr(opts, name, v)
+        for name, value in (("threads", threads), ("gpu_layers", gpu_layers), ("main_gpu", main_gpu)):
+            if value is not None:
+                setattr(opts, name, _int32(name, value))
+        dirs_b = [_cstr_path("model_dirs", d) for d in (model_dirs or ())]
+        dev_b = [_cstr("devices", d) for d in (devices or ())]
+        dirs_arr = (ctypes.c_char_p * len(dirs_b))(*dirs_b) if dirs_b else None
+        dev_arr = (ctypes.c_char_p * len(dev_b))(*dev_b) if dev_b else None
+        if dirs_arr is not None:
+            opts.model_dirs = ctypes.cast(dirs_arr, ctypes.POINTER(ctypes.c_char_p))
+            opts.model_dir_count = len(dirs_b)
+        if dev_arr is not None:
+            opts.devices = ctypes.cast(dev_arr, ctypes.POINTER(ctypes.c_char_p))
+            opts.device_count = len(dev_b)
+        split_b = _cstr("split_mode", split_mode) if split_mode is not None else None
+        opts.split_mode = split_b
+        with self._use() as h:
+            code = self._lib.cdll.sonder_engine_register_llamacpp_backend(h, ctypes.byref(opts))
+        del dirs_arr, dev_arr, dirs_b, dev_b, split_b  # alive until the call returned
+        _check(self._lib, code)
+
+    def load_model(self, backend: str, model: str, *, device_id: Optional[str] = None,
+                   devices: Optional[Sequence[str]] = None) -> "Model":
+        """Load ``model`` with ``backend``. ``device_id`` (e.g. ``"gpu:0"``) and
+        ``devices`` (ggml device names for this model) select where the
+        llamacpp backend runs it; the default ``"cpu:0"`` offloads no layers."""
         backend_b, model_b = _cstr("backend", backend), _cstr("model", model)
+        if isinstance(devices, (str, bytes)):
+            raise TypeError("devices must be a sequence of str, not a single str")
+        load_opts = None
+        keep: Any = None
+        if device_id is not None or devices:
+            if not self._lib.has_symbol("sonder_model_load_ex"):
+                raise UnsupportedError("this library does not export sonder_model_load_ex")
+            load_opts = S.CModelLoadOptions()
+            self._lib.cdll.sonder_model_load_options_init(ctypes.byref(load_opts))
+            dev_id_b = _cstr("device_id", device_id) if device_id is not None else None
+            dev_b = [_cstr("devices", d) for d in (devices or ())]
+            dev_arr = (ctypes.c_char_p * len(dev_b))(*dev_b) if dev_b else None
+            load_opts.device_id = dev_id_b
+            if dev_arr is not None:
+                load_opts.devices = ctypes.cast(dev_arr, ctypes.POINTER(ctypes.c_char_p))
+                load_opts.device_count = len(dev_b)
+            keep = (dev_id_b, dev_b, dev_arr)
         out = ctypes.c_void_p()
         with self._use() as h:
-            _check(self._lib, self._lib.cdll.sonder_model_load(h, backend_b, model_b, ctypes.byref(out)))
+            if load_opts is None:
+                code = self._lib.cdll.sonder_model_load(h, backend_b, model_b, ctypes.byref(out))
+            else:
+                code = self._lib.cdll.sonder_model_load_ex(h, backend_b, model_b, ctypes.byref(load_opts),
+                                                           ctypes.byref(out))
+            del keep
+            _check(self._lib, code)
             if not out.value:
                 raise InternalError("sonder_model_load returned a null handle")
             # Registered before the call is released, so close() cannot miss it.
@@ -1051,6 +1188,7 @@ class Session(_Handle):
             on_reasoning is not None
             or on_tool_call_delta is not None
             or (metadata is not None and metadata.uses_v1x_controls())
+            or (self.sampling is not None and bool(self.sampling.logprobs))
         )
         if not needs_ex:
             return False
@@ -1081,7 +1219,8 @@ class Session(_Handle):
 
     @staticmethod
     def _result_from_stats(text: str, stats: S.CGenerationStats, *, extended: bool,
-                           reasoning: str = "", tool_calls: tuple[ToolCall, ...] = ()) -> GenerationResult:
+                           reasoning: str = "", tool_calls: tuple[ToolCall, ...] = (),
+                           logprobs: tuple[TokenLogprob, ...] = ()) -> GenerationResult:
         ttft_ms = None if stats.ttft_ms < 0 or math.isnan(stats.ttft_ms) else stats.ttft_ms
         if not extended:
             return GenerationResult(
@@ -1105,6 +1244,7 @@ class Session(_Handle):
             ttft_ms=ttft_ms, total_ms=stats.total_ms,
             reasoning=reasoning,
             tool_calls=tool_calls,
+            logprobs=logprobs,
             cached_tokens=int(stats.cached_tokens) if stats.has_cached_tokens else None,
             stop_reason=stop_reason,
             load_ns=int(stats.load_ns),
@@ -1181,6 +1321,7 @@ class Session(_Handle):
         parts: list[str] = []
         reasoning_parts: list[str] = []
         tc_acc: dict[int, tuple[str, str, list[str]]] = {}
+        logprob_entries: list[TokenLogprob] = []
         error: list[BaseException] = []
         stopped = [False]
 
@@ -1206,6 +1347,14 @@ class Session(_Handle):
                 kind = int(ev.kind)
                 raw_bytes = ctypes.string_at(ev.text, ev.text_length) if ev.text_length and ev.text else b""
                 if kind == int(ChunkKind.TEXT):
+                    # The logprob fields exist only in events at least this large.
+                    if ev.struct_size >= S.CHUNK_EVENT_SIZE and ev.has_logprob:
+                        tops = tuple(
+                            TopLogprob((ev.top_logprobs[i].token or b"").decode("utf-8", "replace"),
+                                       float(ev.top_logprobs[i].logprob))
+                            for i in range(int(ev.top_logprob_count)) if ev.top_logprobs)
+                        logprob_entries.append(TokenLogprob(raw_bytes.decode("utf-8", "replace"),
+                                                            float(ev.logprob), tops))
                     text = text_decoder.decode(raw_bytes) if raw_bytes else ""
                     return deliver_text(text) if text else 0
                 if kind == int(ChunkKind.REASONING):
@@ -1261,6 +1410,7 @@ class Session(_Handle):
         return self._result_from_stats(
             "".join(parts), stats, extended=True,
             reasoning="".join(reasoning_parts), tool_calls=tool_calls,
+            logprobs=tuple(logprob_entries),
         )
 
     def stream(self, prompt: str, *, metadata: Optional[RequestMetadata] = None) -> "TokenStream":

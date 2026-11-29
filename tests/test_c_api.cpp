@@ -269,6 +269,54 @@ TEST_CASE("destroying the engine before its sessions is safe (sessions keep the 
     std::remove(path.c_str());
 }
 
+TEST_CASE("a model handle keeps its engine alive past sonder_engine_destroy") {
+    const std::string path = "c_abi_model_keeps_engine.jsonl";
+    std::remove(path.c_str());
+    sonder_engine_options eo;
+    sonder_engine_options_init(&eo);
+    eo.telemetry_level = SONDER_TELEMETRY_METRICS;
+    eo.telemetry_jsonl_path = path.c_str();
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(&eo, &engine) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(engine) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(engine, "mock", "mock:tiny", &model) == SONDER_OK);
+
+    // Engine first, then the model: a backend model may point into its
+    // engine (the llamacpp graph-telemetry sink holds the engine's bus), so
+    // the engine must not stop until the model handle is released.
+    sonder_engine_destroy(engine);
+    auto read_log = [&] {
+        std::ifstream in(path);
+        std::stringstream buf;
+        buf << in.rdbuf();
+        return buf.str();
+    };
+    CHECK(read_log().find("\"event_type\":\"engine.stopped\"") == std::string::npos);
+    sonder_model_release(model);
+    CHECK(read_log().find("\"event_type\":\"engine.stopped\"") != std::string::npos);
+    std::remove(path.c_str());
+}
+
+TEST_CASE("a session cannot be created from another engine's model") {
+    sonder_engine* a = nullptr;
+    sonder_engine* b = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &a) == SONDER_OK);
+    REQUIRE(sonder_engine_create(nullptr, &b) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(a) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(a, "mock", "mock:tiny", &model) == SONDER_OK);
+    sonder_session* session = nullptr;
+    CHECK(sonder_session_create(b, model, nullptr, &session) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(session == nullptr);
+    CHECK(std::string(sonder_last_error_message()).find("different engine") != std::string::npos);
+    REQUIRE(sonder_session_create(a, model, nullptr, &session) == SONDER_OK);
+    sonder_session_destroy(session);
+    sonder_model_release(model);
+    sonder_engine_destroy(b);
+    sonder_engine_destroy(a);
+}
+
 TEST_CASE("null arguments are rejected") {
     CHECK(sonder_engine_create(nullptr, nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
     CHECK(sonder_session_cancel(nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
@@ -1045,6 +1093,289 @@ TEST_CASE("C ABI v1.x session embed returns deterministic vectors and validates 
     tiny.struct_size = sizeof(sonder_embed_stats) - 1;
     CHECK(sonder_session_embed(session.get(), inputs, 2, nullptr, on_embed, &col, &tiny) ==
           SONDER_ERROR_INVALID_ARGUMENT);
+}
+
+namespace {
+struct LogprobCollector {
+    int text_events = 0;
+    int logprob_events = 0;
+    size_t max_tops = 0;
+    bool top_matches_text = true;
+    bool all_nonpositive = true;
+};
+int on_logprob_chunk(void* user, const sonder_chunk_event* ev) {
+    auto* c = static_cast<LogprobCollector*>(user);
+    if (ev->kind != SONDER_CHUNK_TEXT) {
+        return 0;
+    }
+    ++c->text_events;
+    if (SONDER_CHUNK_EVENT_HAS_LOGPROBS(ev) && ev->has_logprob) {
+        ++c->logprob_events;
+        c->all_nonpositive = c->all_nonpositive && ev->logprob <= 0.0f;
+        c->max_tops = ev->top_logprob_count > c->max_tops ? ev->top_logprob_count : c->max_tops;
+        if (ev->top_logprob_count > 0) {
+            c->top_matches_text = c->top_matches_text && ev->top_logprobs != nullptr &&
+                                  std::string(ev->top_logprobs[0].token) == std::string(ev->text, ev->text_length);
+        }
+    }
+    return 0;
+}
+int collect_text(void* user, const char* text, size_t len) {
+    static_cast<std::vector<std::string>*>(user)->emplace_back(text, len);
+    return 0;
+}
+struct MockSessionFixture {
+    sonder_engine* engine = nullptr;
+    sonder_model* model = nullptr;
+    sonder_session* session = nullptr;
+    sonder_status create(const sonder_sampling_config* sampling) {
+        if (!engine) {
+            if (sonder_engine_create(nullptr, &engine) != SONDER_OK) return SONDER_ERROR_INTERNAL;
+            if (sonder_engine_register_mock_backend(engine) != SONDER_OK) return SONDER_ERROR_INTERNAL;
+            if (sonder_model_load(engine, "mock", "mock:tiny", &model) != SONDER_OK) return SONDER_ERROR_INTERNAL;
+        }
+        if (session) {
+            sonder_session_destroy(session);
+            session = nullptr;
+        }
+        return sonder_session_create(engine, model, sampling, &session);
+    }
+    ~MockSessionFixture() {
+        sonder_session_destroy(session);
+        sonder_model_release(model);
+        sonder_engine_destroy(engine);
+    }
+};
+}  // namespace
+
+TEST_CASE("stop sequences set through the C struct end generation") {
+    MockSessionFixture f;
+    sonder_sampling_config cfg;
+    sonder_sampling_config_init(&cfg);
+    CHECK(cfg.stop == nullptr);
+    CHECK(cfg.stop_count == 0u);
+    CHECK(cfg.logprobs == 0);
+    CHECK(cfg.top_logprobs == 0);
+    cfg.temperature = 0.0f;
+    cfg.seed = 7;
+    cfg.has_seed = 1;
+    cfg.max_tokens = 12;
+    REQUIRE(f.create(&cfg) == SONDER_OK);
+    std::vector<std::string> pieces;
+    sonder_generation_stats stats{};
+    stats.struct_size = sizeof(stats);
+    REQUIRE(sonder_session_generate(f.session, "stop probe", collect_text, &pieces, &stats) == SONDER_OK);
+    REQUIRE(pieces.size() >= 5);
+    CHECK(stats.stop_reason == SONDER_STOP_MAX_TOKENS);
+    std::string full;
+    for (const auto& p : pieces) full += p;
+
+    // A word from the middle of the unconstrained output becomes the stop sequence.
+    std::string stop_word = pieces[3];
+    while (!stop_word.empty() && stop_word.front() == ' ') stop_word.erase(stop_word.begin());
+    while (!stop_word.empty() && stop_word.back() == ' ') stop_word.pop_back();
+    REQUIRE_FALSE(stop_word.empty());
+    const char* stops[] = {stop_word.c_str()};
+    cfg.stop = stops;
+    cfg.stop_count = 1;
+    REQUIRE(sonder_sampling_config_validate(&cfg) == SONDER_OK);
+    REQUIRE(f.create(&cfg) == SONDER_OK);
+    pieces.clear();
+    REQUIRE(sonder_session_generate(f.session, "stop probe", collect_text, &pieces, &stats) == SONDER_OK);
+    std::string stopped;
+    for (const auto& p : pieces) stopped += p;
+    CHECK(stats.stop_reason == SONDER_STOP_STOP_SEQUENCE);
+    CHECK(stopped.size() < full.size());
+    CHECK(stopped.find(stop_word) == std::string::npos);
+    CHECK(full.compare(0, stopped.size(), stopped) == 0);
+
+    // Argument checks.
+    cfg.stop = nullptr;
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(std::string(sonder_last_error_message()).find("stop") != std::string::npos);
+    const char* with_null[] = {"a", nullptr};
+    cfg.stop = with_null;
+    cfg.stop_count = 2;
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_ERROR_INVALID_ARGUMENT);
+    const char* empty_stop[] = {""};
+    cfg.stop = empty_stop;
+    cfg.stop_count = 1;
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_ERROR_INVALID_ARGUMENT);
+    cfg.stop = stops;
+    cfg.stop_count = 17;  // above the 16-entry maximum
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_ERROR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("logprobs set through the C struct come back on chunk events") {
+    MockSessionFixture f;
+    sonder_sampling_config cfg;
+    sonder_sampling_config_init(&cfg);
+    cfg.temperature = 0.0f;
+    cfg.seed = 3;
+    cfg.has_seed = 1;
+    cfg.max_tokens = 6;
+    cfg.logprobs = 1;
+    cfg.top_logprobs = 3;
+    REQUIRE(sonder_sampling_config_validate(&cfg) == SONDER_OK);
+    REQUIRE(f.create(&cfg) == SONDER_OK);
+    LogprobCollector col;
+    REQUIRE(sonder_session_generate_ex(f.session, "logprob probe", nullptr, on_logprob_chunk, &col, nullptr) ==
+            SONDER_OK);
+    CHECK(col.text_events == 6);
+    CHECK(col.logprob_events == col.text_events);
+    CHECK(col.max_tops == 3u);
+    CHECK(col.top_matches_text);
+    CHECK(col.all_nonpositive);
+
+    // Without the request flag no logprobs are reported.
+    cfg.logprobs = 0;
+    cfg.top_logprobs = 0;
+    REQUIRE(f.create(&cfg) == SONDER_OK);
+    LogprobCollector plain;
+    REQUIRE(sonder_session_generate_ex(f.session, "logprob probe", nullptr, on_logprob_chunk, &plain, nullptr) ==
+            SONDER_OK);
+    CHECK(plain.text_events == 6);
+    CHECK(plain.logprob_events == 0);
+
+    // top_logprobs without logprobs is rejected.
+    cfg.top_logprobs = 2;
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_ERROR_INVALID_ARGUMENT);
+}
+
+TEST_CASE("callers built against the pre-stop sampling layout ignore the appended fields") {
+    // Layout that ended after logit_bias_count (before stop/logprobs were appended).
+    constexpr std::size_t kPrev = offsetof(sonder_sampling_config, logit_bias_count) + sizeof(size_t);
+    static_assert(kPrev < sizeof(sonder_sampling_config));
+    sonder_sampling_config cfg;
+    sonder_sampling_config_init(&cfg);
+    cfg.temperature = 0.0f;
+    cfg.has_seed = 1;
+    cfg.seed = 7;
+    cfg.max_tokens = 8;
+    // Garbage in the appended tail must be ignored for a previous-size caller.
+    const char* garbage[] = {nullptr};
+    cfg.stop = garbage;
+    cfg.stop_count = 5;
+    cfg.logprobs = 1;
+    cfg.top_logprobs = 99;
+    cfg.struct_size = static_cast<uint32_t>(kPrev);
+    CHECK(sonder_sampling_config_validate(&cfg) == SONDER_OK);
+    MockSessionFixture f;
+    REQUIRE(f.create(&cfg) == SONDER_OK);
+    LogprobCollector col;
+    REQUIRE(sonder_session_generate_ex(f.session, "prev layout", nullptr, on_logprob_chunk, &col, nullptr) ==
+            SONDER_OK);
+    CHECK(col.text_events == 8);
+    CHECK(col.logprob_events == 0);
+
+    // The sized initializer fills exactly the previous layout for such a caller.
+    alignas(sonder_sampling_config) unsigned char buf[sizeof(sonder_sampling_config) + 16];
+    std::memset(buf, 0xA5, sizeof(buf));
+    sonder_sampling_config_init_sized(reinterpret_cast<sonder_sampling_config*>(buf), kPrev);
+    for (std::size_t i = kPrev; i < sizeof(buf); ++i) {
+        CAPTURE(i);
+        REQUIRE(buf[i] == 0xA5);
+    }
+    sonder_sampling_config prev;
+    std::memset(&prev, 0, sizeof(prev));
+    std::memcpy(&prev, buf, kPrev);
+    CHECK(prev.struct_size == kPrev);
+    CHECK(prev.repeat_last_n == 64);
+    CHECK(prev.typical_p == doctest::Approx(1.0f));
+    CHECK(sonder_sampling_config_validate(reinterpret_cast<const sonder_sampling_config*>(buf)) == SONDER_OK);
+}
+
+TEST_CASE("llamacpp backend registration: unsupported without the module, validated with it") {
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &engine) == SONDER_OK);
+    CHECK(sonder_engine_register_llamacpp_backend(nullptr, nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
+
+    sonder_llamacpp_options opts;
+    std::memset(&opts, 0xAB, sizeof(opts));
+    sonder_llamacpp_options_init(&opts);
+    CHECK(opts.struct_size == sizeof(sonder_llamacpp_options));
+    CHECK(opts.context_length == 4096u);
+    CHECK(opts.gpu_layers == -1);
+    CHECK(opts.model_dirs == nullptr);
+    CHECK(opts.device_count == 0u);
+
+    const char* devices[] = {"Vulkan0"};
+    const char* dirs[] = {"."};
+    opts.devices = devices;
+    opts.device_count = 1;
+    opts.model_dirs = dirs;
+    opts.model_dir_count = 1;
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+    sonder_llamacpp_options bad = opts;
+    bad.split_mode = "bogus";
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
+    bad.struct_size = 4;
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
+    bad.model_dir_count = 2;
+    bad.model_dirs = nullptr;  // count > 0 with a null array
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &opts) == SONDER_OK);
+    // The name is taken now.
+    CHECK(sonder_engine_register_llamacpp_backend(engine, nullptr) != SONDER_OK);
+#else
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &opts) == SONDER_ERROR_UNSUPPORTED);
+    CHECK(sonder_engine_register_llamacpp_backend(engine, nullptr) == SONDER_ERROR_UNSUPPORTED);
+    CHECK(std::string(sonder_last_error_message()).find("llamacpp") != std::string::npos);
+#endif
+    sonder_engine_destroy(engine);
+}
+
+TEST_CASE("model load options carry a device selection and are validated") {
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &engine) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(engine) == SONDER_OK);
+
+    sonder_model_load_options lo;
+    std::memset(&lo, 0xAB, sizeof(lo));
+    sonder_model_load_options_init(&lo);
+    CHECK(lo.struct_size == sizeof(sonder_model_load_options));
+    CHECK(lo.device_id == nullptr);
+    CHECK(lo.devices == nullptr);
+    CHECK(lo.device_count == 0u);
+
+    sonder_model* model = nullptr;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &lo, &model) == SONDER_OK);
+    CHECK(model != nullptr);
+    sonder_model_release(model);
+    model = nullptr;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", nullptr, &model) == SONDER_OK);
+    sonder_model_release(model);
+
+    const char* devices[] = {"CUDA0", "Vulkan0"};
+    lo.device_id = "cpu:0";
+    lo.devices = devices;
+    lo.device_count = 2;
+    model = nullptr;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &lo, &model) == SONDER_OK);
+    sonder_model_release(model);
+
+    model = nullptr;
+    CHECK(sonder_model_load_ex(engine, "nope", "mock:tiny", &lo, &model) == SONDER_ERROR_NOT_FOUND);
+    CHECK(model == nullptr);
+
+    sonder_model_load_options bad = lo;
+    bad.struct_size = 4;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &bad, &model) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = lo;
+    bad.reserved = 1;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &bad, &model) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = lo;
+    bad.devices = nullptr;  // count 2 with a null array
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &bad, &model) == SONDER_ERROR_INVALID_ARGUMENT);
+    const char* with_empty[] = {""};
+    bad = lo;
+    bad.devices = with_empty;
+    bad.device_count = 1;
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", &bad, &model) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(sonder_model_load_ex(engine, "mock", "mock:tiny", nullptr, nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
+    sonder_engine_destroy(engine);
 }
 
 }

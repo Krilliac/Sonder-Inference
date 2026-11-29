@@ -63,6 +63,42 @@ the same `SamplerConfig` as before.
   original size, which is what keeps old binaries working.
 - `logit_bias == NULL` with `logit_bias_count > 0` is rejected with
   `SONDER_ERROR_INVALID_ARGUMENT`.
+- Second append (still ABI version 1): `stop` / `stop_count` (borrowed array
+  of NUL-terminated strings, copied during the call, at most 16 entries),
+  `logprobs` and `top_logprobs` follow `logit_bias_count`. They are read only
+  when `struct_size >= sizeof(sonder_sampling_config)`; a caller built against
+  the layout that ended at `logit_bias_count` (80 bytes) keeps working with no
+  stop sequences and no logprobs. `sonder_sampling_config_init_sized()` fills
+  exactly the layout the caller owns (original, 80-byte, or current).
+  `stop == NULL` / a NULL entry with `stop_count > 0` and `stop_count > 16`
+  are rejected with `SONDER_ERROR_INVALID_ARGUMENT`; the rest (non-empty,
+  <= 256 bytes, `top_logprobs` in [0, 20] and needing `logprobs`) is checked by
+  `validate()`.
+- Logprobs come back on `sonder_chunk_event` (appended `has_logprob`,
+  `logprob`, `top_logprobs`, `top_logprob_count`) for `SONDER_CHUNK_TEXT`
+  events delivered through `sonder_session_generate_ex` / `sonder_session_chat_ex`;
+  the text-only token callback cannot carry them. The `top_logprobs` array and
+  its token strings are valid during the callback only. The library allocates
+  events, so a consumer built against the new header can be loaded with an
+  older library: read the appended fields only when
+  `SONDER_CHUNK_EVENT_HAS_LOGPROBS(event)` is nonzero (`event->struct_size`
+  covers `top_logprob_count`).
+- Detecting support for the sampling tail: after `sonder_sampling_config_init()`
+  an older library leaves `struct_size` below `sizeof(cfg)`; then `stop` and
+  `logprobs` would be silently ignored.
+- Tools passed through `sonder_request_metadata` reach only backends that
+  advertise `tool_calling`. The direct `llamacpp` backend does not, so tools
+  are ignored there (the HTTP server synthesizes tool prompts itself).
+- A C-registered llamacpp backend gets the engine's telemetry level and bus.
+- New backend and device entry points (append-only, `struct_size`-versioned):
+  `sonder_engine_register_llamacpp_backend(engine, const sonder_llamacpp_options*)`
+  (registers `"llamacpp"`; `SONDER_ERROR_UNSUPPORTED` when built without
+  `SONDER_WITH_LLAMA_CPP`) and `sonder_model_load_ex(..., const
+  sonder_model_load_options*, ...)` with `device_id` (`"gpu:N"`) and ggml
+  `devices` names, the same fields as `ModelLoadOptions` / `serve --device`.
+  Initialise both option records with their `*_init()` function (a zeroed
+  `sonder_llamacpp_options` means 0 GPU layers and training context, not the
+  library defaults).
 
 ## Integrator follow-ups (status)
 

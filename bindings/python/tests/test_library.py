@@ -43,7 +43,8 @@ def test_struct_layout_matches_header():
     assert S.CSamplingConfig.typical_p.offset == 44
     assert S.CSamplingConfig.logit_bias.offset == 64
     assert S.SAMPLING_CONFIG_V1_SIZE == 48
-    assert S.SAMPLING_CONFIG_SIZE == 80
+    assert S.SAMPLING_CONFIG_SIZE == 104
+    assert S.SAMPLING_CONFIG_EXTENDED_SIZE == 80
     assert ctypes.sizeof(S.CLogitBias) == 8
     assert S.GENERATION_STATS_V1_SIZE == 48
     assert ctypes.sizeof(S.CGenerationStats) == 136

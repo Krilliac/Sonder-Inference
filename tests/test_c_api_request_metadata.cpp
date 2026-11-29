@@ -149,6 +149,36 @@ TEST_CASE("parent lineage is request local across generate chat cancellation and
     }
 }
 
+TEST_CASE("workload class and priority reach the request as a priority class on generate and chat") {
+    ParentFixture f;
+    sonder_request_metadata metadata{};
+    metadata.struct_size = sizeof(sonder_request_metadata);
+    metadata.workload_class = SONDER_WORKLOAD_BACKGROUND_INDEXING;
+    REQUIRE(sonder_session_generate_with_metadata(f.session.get(), "prio prompt", &metadata, nullptr, nullptr,
+                                                 nullptr) == SONDER_OK);
+    metadata.workload_class = SONDER_WORKLOAD_INTERACTIVE_USER;
+    const sonder_chat_message message{sizeof(sonder_chat_message), "user", "prio chat"};
+    const sonder_chat_message* messages[] = {&message};
+    REQUIRE(sonder_session_chat_with_metadata(f.session.get(), messages, 1, &metadata, nullptr, nullptr,
+                                             nullptr) == SONDER_OK);
+    // A positive priority promotes a research worker (rank 4 - 4 = 0) to interactive.
+    metadata.workload_class = SONDER_WORKLOAD_RESEARCH_WORKER;
+    metadata.priority = 4;
+    REQUIRE(sonder_session_generate_with_metadata(f.session.get(), "prio boost", &metadata, nullptr, nullptr,
+                                                 nullptr) == SONDER_OK);
+    REQUIRE(sonder_session_generate(f.session.get(), "prio none", nullptr, nullptr, nullptr) == SONDER_OK);
+    std::vector<std::string> classes;
+    for (const auto& event : f.events()) {
+        if (event.find("event_type")->as_string() != "request.queued") {
+            continue;
+        }
+        const auto* cls = event.find("attributes")->find("priority_class");
+        classes.push_back(cls ? cls->as_string() : std::string("<none>"));
+    }
+    const std::vector<std::string> expected{"background", "interactive", "interactive", "<none>"};
+    CHECK(classes == expected);
+}
+
 TEST_CASE("parent metadata rejects incomplete prefixes and invalid IDs before submission") {
     ParentFixture f;
     sonder_request_metadata metadata{};
