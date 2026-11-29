@@ -28,6 +28,17 @@
 
 using namespace sonder::backends::llamacpp;
 
+TEST_CASE("llamacpp frontier: preemption limit option defaults match the cost-param defaults") {
+    namespace si = sonder::inference;
+    const PhysicalPreemptionCostParams defaults;
+    const si::LlamaCppBackendOptions opts;
+    CHECK(opts.preempt_max_requeue_count == defaults.max_requeue_count);
+    CHECK(opts.preempt_anti_starvation_cap == defaults.anti_starvation_cap);
+    const LoadOptions load;
+    CHECK(load.preempt_max_requeue_count == defaults.max_requeue_count);
+    CHECK(load.preempt_anti_starvation_cap == defaults.anti_starvation_cap);
+}
+
 TEST_CASE("llamacpp frontier: SuffixMatcher exact, variable-length, and confidence-scored drafting") {
     SuffixMatcher matcher(/*session_ring_capacity=*/4096, /*active_capacity=*/4096);
 

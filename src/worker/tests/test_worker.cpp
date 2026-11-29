@@ -910,6 +910,37 @@ TEST_CASE("worker: plain chat preserves the server reasoning split hint") {
     }
 }
 
+TEST_CASE("worker: chat priority_rank round-trips and is optional from older peers") {
+    si::ChatRequest request;
+    si::ChatMessage message;
+    message.role = "user";
+    message.content = "ranked chat";
+    request.messages.push_back(message);
+    request.priority_rank = 7;
+    const auto encoded = wk::chat_to_json(request);
+    REQUIRE_MESSAGE(encoded.ok(), encoded.status().to_string());
+    const auto parsed = si::json::parse(encoded->dump());
+    REQUIRE(parsed.ok());
+    const auto decoded = wk::chat_from_json(parsed.value());
+    REQUIRE_MESSAGE(decoded.ok(), decoded.status().to_string());
+    CHECK(decoded->priority_rank == 7);
+
+    // An older peer omits the field entirely: still accepted, rank defaults to 0.
+    auto legacy = si::json::parse(encoded->dump());
+    REQUIRE(legacy.ok());
+    si::json::Object legacy_object;
+    for (const auto& [key, value] : legacy.value().as_object()) {
+        if (key != "priority_rank") legacy_object.set(key, value);
+    }
+    const auto legacy_decoded = wk::chat_from_json(si::json::Value(std::move(legacy_object)));
+    REQUIRE_MESSAGE(legacy_decoded.ok(), legacy_decoded.status().to_string());
+    CHECK(legacy_decoded->priority_rank == 0);
+
+    auto malformed = encoded->as_object();
+    malformed.set("priority_rank", si::json::Value("high"));
+    CHECK_FALSE(wk::chat_from_json(si::json::Value(std::move(malformed))).ok());
+}
+
 TEST_CASE("worker: server reasoning split hint does not enable unsupported chat features") {
     si::ChatRequest plain;
     si::ChatMessage message;

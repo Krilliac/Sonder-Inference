@@ -266,6 +266,13 @@ struct LoadOptions {
     // are unaffected (named after upstream llama.cpp PR #30992's
     // --prefill-budget-busy, which the pinned llama.cpp does not have).
     std::uint32_t prefill_budget_busy = 0;
+    // Physical (batch-slot) preemption limits; defaults match
+    // PhysicalPreemptionCostParams. Carried through to those params only: they
+    // have NO runtime effect yet. Nothing assigns a real requeue_count (it is
+    // always 0), and nothing acts on PhysicalPreemptionChoice::hit_requeue_limit
+    // (the preemption loop always suspends the chosen victim).
+    std::uint32_t preempt_max_requeue_count = 8;
+    std::uint32_t preempt_anti_starvation_cap = 3;
     // Consecutive sustained single-request decode steps required after batch
     // suspension before reactivating per-request speculation (0..1024).
     std::uint32_t spec_reactivation_cooldown_steps = 4;

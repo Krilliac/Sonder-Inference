@@ -237,6 +237,9 @@ struct GenerateRequest {
     int priority_rank = 0;
     // Allow cost-aware spill-to-checkpoint when selectively preempted under pressure.
     bool allow_preempt_spill = false;
+    // Times this request has already been preempted (0 when unknown); feeds the
+    // physical preemption anti-starvation / requeue-limit checks.
+    std::uint32_t requeue_count = 0;
     // The caller requires on-premises execution. Remote providers (e.g.
     // ollama_cloud) refuse such a request before any network I/O.
     bool local_only = false;
@@ -600,6 +603,13 @@ struct ChatRequest {
     std::uint32_t telemetry_candidates_stride = 1;
     std::uint32_t telemetry_candidates_max_events = 0;  // 0 = uncapped
     bool telemetry_capture_text = false;
+    // Same meaning as GenerateRequest::priority_rank / allow_preempt_spill:
+    // higher rank = less urgent = preferred physical-preemption victim.
+    int priority_rank = 0;
+    bool allow_preempt_spill = false;
+    // Times this request has already been preempted; feeds the physical
+    // preemption anti-starvation / requeue-limit checks. 0 when unknown.
+    std::uint32_t requeue_count = 0;
 };
 
 // True for "system", "user", "assistant" and "tool".

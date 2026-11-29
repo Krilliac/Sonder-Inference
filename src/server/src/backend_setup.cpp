@@ -86,6 +86,12 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     if (setup.llamacpp_mmproj_path) lo.mmproj_path = *setup.llamacpp_mmproj_path;
     if (setup.llamacpp_swa_kv_mode) lo.swa_kv_mode = *setup.llamacpp_swa_kv_mode;
     if (setup.llamacpp_prefill_budget_busy) lo.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
+    if (setup.llamacpp_preempt_max_requeue_count) {
+        lo.preempt_max_requeue_count = *setup.llamacpp_preempt_max_requeue_count;
+    }
+    if (setup.llamacpp_preempt_anti_starvation_cap) {
+        lo.preempt_anti_starvation_cap = *setup.llamacpp_preempt_anti_starvation_cap;
+    }
     lo.spec_route_rules = setup.llamacpp_spec_route_rules;
     if (setup.llamacpp_use_mlock) lo.use_mlock = *setup.llamacpp_use_mlock;
     if (setup.llamacpp_prefix_coalesce) lo.prefix_coalesce = *setup.llamacpp_prefix_coalesce;

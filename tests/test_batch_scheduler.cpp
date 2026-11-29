@@ -543,6 +543,40 @@ TEST_CASE("batch scheduler: Session forwards priority_class and latency targets 
               std::optional<si::RequestPriority>(si::RequestPriority::background));
         CHECK(non_native->last_generate->target_ttft_ms == std::optional<double>(250.0));
         CHECK(non_native->last_generate->target_itl_ms == std::optional<double>(80.0));
+
+        // The non-native fallback also forwards the scheduling-rank fields.
+        cr.priority_rank = 4;
+        cr.allow_preempt_spill = true;
+        cr.requeue_count = 2;
+        REQUIRE(non_native->chat(cr, {}, {}).ok());
+        CHECK(non_native->last_generate->priority_rank == 4);
+        CHECK(non_native->last_generate->allow_preempt_spill);
+        CHECK(non_native->last_generate->requeue_count == 2u);
+    }
+
+    // 4. Session::chat forwards priority_rank = workload - priority, but never
+    //    requests spill (the chat path has no resume yet).
+    {
+        si::SessionOptions so;
+        so.workload = si::WorkloadClass::background_indexing;
+        so.priority = 2;
+        auto sess = engine.create_session(loaded.value(), so);
+        REQUIRE(sess.ok());
+
+        si::RequestOptions ro;
+        ro.allow_preempt_spill = true;
+        REQUIRE(sess.value()->chat({si::ChatMessage{"user", "hi"}}, {}, std::nullopt, ro).ok());
+        REQUIRE(model->last_chat.has_value());
+        CHECK(model->last_chat->priority_rank == static_cast<int>(si::WorkloadClass::background_indexing) - 2);
+        CHECK(model->last_chat->priority_rank != 0);
+        CHECK_FALSE(model->last_chat->allow_preempt_spill);
+        CHECK(model->last_chat->requeue_count == 0u);
+
+        // generate() keeps forwarding the spill request.
+        REQUIRE(sess.value()->generate("hello", {}, std::nullopt, ro).ok());
+        REQUIRE(model->last_generate.has_value());
+        CHECK(model->last_generate->priority_rank == static_cast<int>(si::WorkloadClass::background_indexing) - 2);
+        CHECK(model->last_generate->allow_preempt_spill);
     }
 }
 

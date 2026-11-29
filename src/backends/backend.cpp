@@ -476,6 +476,9 @@ Result<GenerateStats> BackendModel::chat(const ChatRequest& request, const Cance
     g.target_ttft_ms = request.target_ttft_ms;
     g.target_itl_ms = request.target_itl_ms;
     g.enable_stage_profiling = request.enable_stage_profiling;
+    g.priority_rank = request.priority_rank;
+    g.allow_preempt_spill = request.allow_preempt_spill;
+    g.requeue_count = request.requeue_count;
     return generate(g, cancel, on_chunk);
 }
 

@@ -155,7 +155,7 @@ itself.
 | `--log-format text\|json` | `text` | Banner, access log and diagnostics on stderr. |
 | `--scheduler automatic\|gate\|account\|off` | `automatic` | Engine scheduling, see [Scheduling](#scheduling). `automatic` gates in-process backends per token and only admits and accounts remote-process backends (llamaserver, ollama); `off` disables the scheduler and the logical KV pool. |
 | `--kv-pool-tokens N` | `65536` | Logical KV pool size in tokens (16 to 16777216, rounded up to 16-token blocks). |
-| `--spill-preemption` | off | Enable cost-aware spill preemption (`SchedulingOptions::enable_spill_preemption`): a preempted request spills to a checkpoint instead of recomputing when spill plus restore is cheaper. `llamacpp` only (other backends cannot suspend and restore KV state). Conflicts with `--scheduler off`. |
+| `--spill-preemption` | off | Enable cost-aware spill preemption (`SchedulingOptions::enable_spill_preemption`): a preempted request spills to a checkpoint instead of recomputing when spill plus restore is cheaper. `llamacpp` only (other backends cannot suspend and restore KV state). Conflicts with `--scheduler off`. Over HTTP a spilled request ends in 503 `preempted`: the server does not resume the checkpoint. |
 | `--spill-min-tokens N` | `1024` | 1 to 16777216. Smallest request considered for spilling. Needs `--spill-preemption`. |
 | `--kv-bytes-per-token N` | `4096` | 1 to 16777216. KV size per token used by the spill cost model. Needs `--spill-preemption`. |
 | `--prefill-tokens-per-sec F` | `2000` | Greater than 0, at most 1e9. Recompute speed used by the cost model. Needs `--spill-preemption`. |
@@ -437,7 +437,7 @@ reject with `never_fits` or `invalid_request`, both caller errors (400).
 | 429 | `rate_limit_error` | `overloaded` (the telemetry subscriber cap; also reserved for an engine scheduler rejection before execution, which the current request runtime cannot produce, see below), `Retry-After: 1` |
 | 500 | `server_error` | `internal_error` |
 | 501 | `not_implemented_error` | `not_implemented` |
-| 503 | `service_unavailable` | `not_ready`: returned only before admission, nothing executed, safe to send elsewhere. `backend_unavailable`: the backend failed while executing, not safe to replay. `overloaded`: connection cap |
+| 503 | `service_unavailable` | `not_ready`: returned only before admission, nothing executed, safe to send elsewhere. `backend_unavailable`: the backend failed while executing, not safe to replay. `overloaded`: connection cap. `preempted`, `Retry-After: 1`: the request was suspended before it finished, either by the scheduler (priority admission or KV pressure; generate paths only) or physically under KV pressure (chat as well); the server has no resume path, so chat, completions and Responses return this error instead of a truncated reply, safe to retry. When the stream has already started it arrives as the usual mid-stream error event (`data: {"error":...}`, `event: error` on the Anthropic and Responses streams) and the stream never ends with `finish_reason` `"stop"` |
 
 ## Routes
 

@@ -3088,6 +3088,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 chat_request.telemetry_candidates_stride = static_cast<std::uint32_t>(candidates_stride);
                 chat_request.telemetry_candidates_max_events = candidates_cap;
                 chat_request.telemetry_capture_text = capture_text;
+                chat_request.priority_rank = request.priority_rank;
+                // Spill is deliberately not requested for chat: the chat path has
+                // no resume (suspended_state is null), so a spilled blob would be
+                // discarded. allow_preempt_spill stays false until chat can resume.
+                chat_request.requeue_count = request.requeue_count;
                 generated = backend_model.chat(chat_request, token, on_backend_chunk);
             } else {
                 generated = backend_model.generate(request, token, on_backend_chunk);

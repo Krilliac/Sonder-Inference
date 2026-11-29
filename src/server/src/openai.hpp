@@ -215,6 +215,14 @@ std::optional<WorkloadClass> parse_workload(std::string_view name) noexcept;
 // backend_unavailable (executed, not safe to replay); anything else -> 500.
 ApiError map_session_failure(const Status& status, bool scheduler_rejected);
 
+// True when the engine suspended (physically preempted) the request. The server
+// has no resume path, so the partial output must never be reported as a normal
+// completion.
+bool is_preempted(const GenerationResult& result) noexcept;
+// 503 "preempted" with Retry-After 1: the request was preempted under memory
+// pressure and can be retried.
+ApiError preempted_error();
+
 // "stop" | "length" | "cancelled".
 const char* finish_reason(const GenerationResult& result) noexcept;
 // prompt/completion/total_tokens, plus prompt_tokens_details.cached_tokens
