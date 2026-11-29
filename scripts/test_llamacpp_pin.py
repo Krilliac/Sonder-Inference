@@ -668,7 +668,18 @@ class CMakeExpectedFeaturesTests(unittest.TestCase):
         for name in REQUIRED_DEFAULT_FEATURES:
             self.assertIn(name, entry.get("expected_features", []))
         self.assertEqual(entry.get("patch_dir"), "third_party/ggml-patches")
-        self.assertEqual(entry.get("patches"), [])
+        # The approved SI patch series: every listed patch is on disk with the recorded
+        # SHA-256, and every .patch file on disk is listed (none applied unrecorded).
+        patch_dir = REPO_ROOT / entry["patch_dir"]
+        patches = entry.get("patches")
+        self.assertIsInstance(patches, list)
+        self.assertTrue(patches, "the default manifest lists the SI patch series")
+        listed = [p["file"] for p in patches]
+        self.assertEqual(sorted(listed), sorted(p.name for p in patch_dir.glob("*.patch")))
+        for p in patches:
+            with self.subTest(patch=p["file"]):
+                data = (patch_dir / p["file"]).read_bytes()
+                self.assertEqual(hashlib.sha256(data).hexdigest(), p["sha256"])
 
 
 class HashTests(unittest.TestCase):

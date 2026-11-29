@@ -1,0 +1,21 @@
+diff --git a/common/json-schema-to-grammar.cpp b/common/json-schema-to-grammar.cpp
+index b6ea61fc3..4e5a690c5 100644
+--- a/common/json-schema-to-grammar.cpp
++++ b/common/json-schema-to-grammar.cpp
+@@ -1,5 +1,6 @@
+ #include "json-schema-to-grammar.h"
+ #include "common.h"
++#include "log.h"
+ #include "trie.h"
+ #include "unicode.h"
+ 
+@@ -1046,7 +1047,8 @@ public:
+             throw std::invalid_argument("JSON schema conversion failed:\n" + string_join(_errors, "\n"));
+         }
+         if (!_warnings.empty()) {
+-            fprintf(stderr, "WARNING: JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
++            // through common_log, so the log threshold silences it like every other common/ message
++            LOG_WRN("JSON schema conversion was incomplete: %s\n", string_join(_warnings, "; ").c_str());
+         }
+     }
+ 

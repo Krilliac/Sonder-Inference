@@ -11,6 +11,8 @@
 #                             budget and PlanChat/Unload ordering
 #                             (test_chat_format_hardening.cpp). Regenerate
 #                             goldens only with SONDER_UPDATE_GOLDEN=1.
+#  sonder.llamacpp.jinja provenance: * request-input marking through the Jinja
+#                             engine (SI patch 0001, test_jinja_input_provenance.cpp).
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
 
@@ -42,6 +44,7 @@ sonder_add_module_tests(llamacpp
     test_chat_format_golden.cpp
     test_chat_format_stream.cpp
     test_chat_format_hardening.cpp
+    test_jinja_input_provenance.cpp
 )
 if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)
@@ -52,6 +55,20 @@ if(TARGET sonder_llamacpp_tests)
         SONDER_LLAMACPP_TEMPLATES_DIR="${llamacpp_SOURCE_DIR}/models/templates"
         SONDER_CHAT_FORMAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/chat_format"
         SONDER_EXPECTED_LLAMACPP_TAG="${SONDER_LLAMACPP_RESOLVED_TAG}")
+    # The tests of SI's upstream patches call common/ code compiled into sonder_llama_chat directly
+    # (it reaches the test through sonder_backend_llamacpp's static link closure) and include its
+    # headers as external directories, like chat_format.cpp: the Jinja engine
+    # (test_jinja_input_provenance.cpp) and the JSON-schema converter's warning
+    # (test_chat_format_hardening.cpp). Without the chat subset those cases compile out.
+    if(SONDER_LLAMACPP_CHAT_TEMPLATES)
+        if(MSVC)
+            set_source_files_properties(test_jinja_input_provenance.cpp test_chat_format_hardening.cpp PROPERTIES
+                COMPILE_OPTIONS "/external:I${llamacpp_SOURCE_DIR}/common;/external:W0")
+        else()
+            set_source_files_properties(test_jinja_input_provenance.cpp test_chat_format_hardening.cpp PROPERTIES
+                COMPILE_OPTIONS "-isystem;${llamacpp_SOURCE_DIR}/common")
+        endif()
+    endif()
 endif()
 
 add_executable(sonder_llamacpp_integration test_llamacpp_integration.cpp)
