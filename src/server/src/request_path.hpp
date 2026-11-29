@@ -29,6 +29,14 @@ inline constexpr const char* kRequestPathUsage =
     "                          backends, admission + accounting only for remote ones\n"
     "                          such as llamaserver and ollama), gate, account or off\n"
     "  --kv-pool-tokens N      logical KV pool size in tokens (default 65536)\n"
+    "  --spill-preemption      cost-aware spill preemption: spill a preempted request to a\n"
+    "                          checkpoint when cheaper than recompute (default off)\n"
+    "  --spill-min-tokens N    smallest request considered for spilling (1..16777216, default\n"
+    "                          1024); the options below also need --spill-preemption\n"
+    "  --kv-bytes-per-token N  KV bytes per token in the cost model (1..16777216, default 4096)\n"
+    "  --prefill-tokens-per-sec F  recompute speed in the cost model (default 2000)\n"
+    "  --spill-bandwidth-mib-per-sec F, --restore-bandwidth-mib-per-sec F\n"
+    "                          spill/restore bandwidth in the cost model (default 4096 each)\n"
     "  --pin-enable-thinking on|off  send chat_template_kwargs.enable_thinking (llama-server)\n"
     "                          / think (ollama) on every chat request; a request that\n"
     "                          asks otherwise is overridden and warned (sonder.warnings)\n"
@@ -56,6 +64,11 @@ Status validate_request_path_options(const ServerOptions& o);
 
 // --scheduler and --kv-pool-tokens onto the engine's scheduling options.
 void apply_scheduling(const ServerOptions& o, SchedulingOptions& scheduling);
+
+// Spill-preemption tuning and the telemetry stage/probability knobs onto the
+// engine options (unset ServerOptions fields leave the struct defaults).
+void apply_scheduling_tuning(const ServerOptions& o, SchedulingOptions& scheduling);
+void apply_telemetry_tuning(const ServerOptions& o, TelemetryOptions& telemetry);
 
 // Whether the class admission layer is enabled before backend discovery.
 // Automatic mode is deliberately opt-in through explicit class/queue caps.

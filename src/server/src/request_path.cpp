@@ -154,6 +154,26 @@ void apply_scheduling(const ServerOptions& o, SchedulingOptions& scheduling) {
         const std::uint64_t block = scheduling.kv_block_size_tokens == 0 ? 1 : scheduling.kv_block_size_tokens;
         scheduling.kv_num_blocks = static_cast<std::uint32_t>((o.kv_pool_tokens + block - 1) / block);
     }
+    apply_scheduling_tuning(o, scheduling);
+}
+
+void apply_scheduling_tuning(const ServerOptions& o, SchedulingOptions& scheduling) {
+    if (o.spill_preemption) scheduling.enable_spill_preemption = *o.spill_preemption;
+    if (o.spill_min_tokens) scheduling.spill_min_tokens = *o.spill_min_tokens;
+    if (o.kv_bytes_per_token) scheduling.kv_bytes_per_token = *o.kv_bytes_per_token;
+    if (o.prefill_tokens_per_sec) scheduling.prefill_tokens_per_sec = *o.prefill_tokens_per_sec;
+    if (o.spill_bandwidth_bytes_per_sec) scheduling.spill_bandwidth_bytes_per_sec = *o.spill_bandwidth_bytes_per_sec;
+    if (o.restore_bandwidth_bytes_per_sec) {
+        scheduling.restore_bandwidth_bytes_per_sec = *o.restore_bandwidth_bytes_per_sec;
+    }
+}
+
+void apply_telemetry_tuning(const ServerOptions& o, TelemetryOptions& telemetry) {
+    if (o.stage_profiling) telemetry.enable_stage_profiling = *o.stage_profiling;
+    if (o.token_probability_top_k) telemetry.token_probability_top_k = *o.token_probability_top_k;
+    if (o.native_token_probabilities) telemetry.native_token_probabilities = *o.native_token_probabilities;
+    if (o.token_candidates_stride) telemetry.token_candidates_stride = *o.token_candidates_stride;
+    if (o.token_candidates_max_events) telemetry.token_candidates_max_events = *o.token_candidates_max_events;
 }
 
 bool priority_admission_enabled(const ServerOptions& o) {
