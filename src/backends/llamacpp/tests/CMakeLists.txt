@@ -14,6 +14,7 @@ sonder_add_module_tests(llamacpp
     test_llamacpp_nomodel.cpp
     test_llamacpp_adapter.cpp
     test_llamacpp_chat.cpp
+    test_reasoning_budget.cpp
     test_llamacpp_frontier.cpp
     test_llamacpp_speculative_verifier.cpp
     test_pq2_reblock.cpp
