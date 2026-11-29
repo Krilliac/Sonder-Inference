@@ -1,0 +1,644 @@
+// Hardening of the chat_format seam before any request path uses it (PR3 prerequisites 2-6 in
+// docs/design/NAT-02-abort-barrier.md section 5):
+//   - request byte and nesting limits (ValidateChatFmtRequest), at the limit, one past it, and
+//     100k levels deep (both builds for the validator, PlanChat with the templates built);
+//   - no request text on stderr from the JSON-schema converter's incomplete-conversion warning;
+//   - ChatFmtStream::Finish reports what it could not deliver instead of returning Ok;
+//   - ChatFmtStream::Feed's upstream parse count stays bounded over a 64 KiB response;
+//   - PlanChat keeps the model alive against a concurrent Unload (deterministic, no sleeps).
+#include <algorithm>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#if defined(_WIN32)
+#include <io.h>
+#else
+#include <unistd.h>
+#endif
+
+#include "chat_format_test_util.hpp"
+#include "request_guards.hpp"
+#include <doctest/doctest.h>
+
+using namespace chat_format_test;
+
+namespace {
+
+ChatFmtRequest OneUserTurn() {
+    ChatFmtRequest r;
+    r.messages = {{"user", "Tell me about Paris.", "", {}, "", ""}};
+    r.extract_reasoning = true;
+    return r;
+}
+
+// `depth` nested JSON objects: {"k":{"k":...{"k":"SECRET-MARK"}...}}.
+std::string NestedObjects(std::size_t depth) {
+    std::string s;
+    s.reserve(depth * 6 + 16);
+    for (std::size_t i = 0; i < depth; ++i) s += "{\"k\":";
+    s += "\"SECRET-MARK\"";
+    s.append(depth, '}');
+    return s;
+}
+
+// `depth` nested arrays: [[[...]]].
+std::string NestedArrays(std::size_t depth) { return std::string(depth, '[') + std::string(depth, ']'); }
+
+void CheckRejectedWithoutEcho(const Status& s) {
+    CHECK(s.code == ErrorCode::kInvalidArgument);
+    CHECK(s.message.size() <= kMaxErrorMessageBytes);
+    CHECK(s.message.find("SECRET") == std::string::npos);
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Prerequisite 2: request limits (validator, both builds)
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("chat_format limits: JSON nesting depth at the limit, one past it, and 100k deep") {
+    struct Site {
+        const char* name;
+        void (*set)(ChatFmtRequest&, const std::string&);
+    };
+    const Site sites[] = {
+        {"tool parameters", [](ChatFmtRequest& r, const std::string& j) { r.tools = {{"f", "d", j}}; }},
+        {"tool-call arguments",
+         [](ChatFmtRequest& r, const std::string& j) {
+             ChatFmtMessage a;
+             a.role = "assistant";
+             a.tool_calls = {{"abc123def", "f", j}};
+             r.messages.push_back(a);
+         }},
+        {"json_schema", [](ChatFmtRequest& r, const std::string& j) { r.json_schema = j; }},
+    };
+    for (const Site& site : sites) {
+        const std::string site_name = site.name;
+        CAPTURE(site_name);
+        for (const bool arrays : {false, true}) {
+            CAPTURE(arrays);
+            const auto make = [&](std::size_t depth) { return arrays ? NestedArrays(depth) : NestedObjects(depth); };
+            ChatFmtRequest at = OneUserTurn();
+            site.set(at, make(kMaxChatFmtJsonDepth));
+            CHECK(ValidateChatFmtRequest(at).ok());
+            ChatFmtRequest past = OneUserTurn();
+            site.set(past, make(kMaxChatFmtJsonDepth + 1));
+            const Status sp = ValidateChatFmtRequest(past);
+            CheckRejectedWithoutEcho(sp);
+            CHECK(sp.message.find("depth") != std::string::npos);
+            ChatFmtRequest deep = OneUserTurn();
+            site.set(deep, make(100000));
+            CheckRejectedWithoutEcho(ValidateChatFmtRequest(deep));
+        }
+    }
+}
+
+TEST_CASE("chat_format limits: brackets inside JSON strings do not count as nesting") {
+    ChatFmtRequest r = OneUserTurn();
+    // 1000 brackets and an escaped quote inside one string: depth 1.
+    const std::string in_string = "{\"k\":\"" + std::string(500, '[') + "\\\"" + std::string(500, '{') + "\"}";
+    r.tools = {{"f", "d", in_string}};
+    CHECK(ValidateChatFmtRequest(r).ok());
+    // The escaped quote does not end the string, so the 129 brackets after it are still inside it.
+    r.tools = {{"f", "d", "{\"k\":\"\\\"" + NestedArrays(kMaxChatFmtJsonDepth + 1) + "\"}"}};
+    CHECK(ValidateChatFmtRequest(r).ok());
+    // Closing the string first makes them structure.
+    r.tools = {{"f", "d", "{\"k\":\"x\"," + std::string("\"a\":") + NestedArrays(kMaxChatFmtJsonDepth) + "}"}};
+    CheckRejectedWithoutEcho(ValidateChatFmtRequest(r));
+}
+
+TEST_CASE("chat_format limits: per-field byte limits at the limit and one past it") {
+    const std::string at(kMaxChatFmtFieldBytes, 'x');
+    const std::string past(kMaxChatFmtFieldBytes + 1, 'x');
+    {
+        ChatFmtRequest r = OneUserTurn();
+        r.tools = {{"f", at, ""}};
+        CHECK(ValidateChatFmtRequest(r).ok());
+        r.tools = {{"f", past, ""}};
+        CheckRejectedWithoutEcho(ValidateChatFmtRequest(r));
+    }
+    {
+        // A JSON string padded to exactly the limit.
+        const std::string at_json = "\"" + std::string(kMaxChatFmtFieldBytes - 2, 'x') + "\"";
+        const std::string past_json = "\"" + std::string(kMaxChatFmtFieldBytes - 1, 'x') + "\"";
+        ChatFmtRequest r = OneUserTurn();
+        r.tools = {{"f", "d", at_json}};
+        CHECK(ValidateChatFmtRequest(r).ok());
+        r.tools = {{"f", "d", past_json}};
+        CheckRejectedWithoutEcho(ValidateChatFmtRequest(r));
+
+        ChatFmtRequest h = OneUserTurn();
+        ChatFmtMessage a;
+        a.role = "assistant";
+        a.tool_calls = {{"abc123def", "f", at_json}};
+        h.messages.push_back(a);
+        CHECK(ValidateChatFmtRequest(h).ok());
+        h.messages.back().tool_calls[0].arguments_json = past_json;
+        CheckRejectedWithoutEcho(ValidateChatFmtRequest(h));
+    }
+}
+
+TEST_CASE("chat_format limits: all tools together at 1 MiB and one byte past it") {
+    // Four tools: names t0..t3 (2 bytes each) and descriptions filling the rest of the budget.
+    const std::size_t per_tool = kMaxChatFmtToolsBytes / 4;
+    static_assert(kMaxChatFmtToolsBytes % 4 == 0);
+    ChatFmtRequest r = OneUserTurn();
+    for (int i = 0; i < 4; ++i) {
+        r.tools.push_back({"t" + std::to_string(i), std::string(per_tool - 2, 'd'), ""});
+    }
+    CHECK(ValidateChatFmtRequest(r).ok());
+    r.tools.back().description.push_back('d');
+    CheckRejectedWithoutEcho(ValidateChatFmtRequest(r));
+}
+
+TEST_CASE("chat_format limits: whole request text at 64 MiB and one byte past it") {
+    ChatFmtRequest r;
+    // role "user" counts too.
+    r.messages = {{"user", std::string(kMaxChatFmtRequestBytes - 4, 'c'), "", {}, "", ""}};
+    CHECK(ValidateChatFmtRequest(r).ok());
+    r.messages[0].content.push_back('c');
+    const Status s = ValidateChatFmtRequest(r);
+    CheckRejectedWithoutEcho(s);
+    CHECK(s.message.find("64 MiB") != std::string::npos);
+}
+
+#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+
+namespace {
+
+const TemplateCase& FindCase(const char* name) {
+    for (const TemplateCase& tc : Templates()) {
+        if (std::string(tc.name) == name) return tc;
+    }
+    FAIL("unknown template " << name);
+    return Templates().front();
+}
+
+// Redirects file descriptor 2 to a temporary file for its lifetime and returns what was written.
+// The C runtime's stderr writes through descriptor 2, so upstream fprintf(stderr, ...) lands here.
+class StderrCapture {
+public:
+    StderrCapture() {
+        path_ = (std::filesystem::temp_directory_path() /
+                 ("sonder_stderr_capture_" + std::to_string(reinterpret_cast<std::uintptr_t>(this)) + ".txt"))
+                    .string();
+        std::fflush(stderr);
+#if defined(_WIN32)
+        file_ = std::fopen(path_.c_str(), "w+b");
+        REQUIRE(file_ != nullptr);
+        saved_ = _dup(2);
+        REQUIRE(saved_ >= 0);
+        REQUIRE(_dup2(_fileno(file_), 2) == 0);
+#else
+        file_ = std::fopen(path_.c_str(), "w+b");
+        REQUIRE(file_ != nullptr);
+        saved_ = dup(2);
+        REQUIRE(saved_ >= 0);
+        REQUIRE(dup2(fileno(file_), 2) >= 0);
+#endif
+    }
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    // Restores descriptor 2 and returns the captured bytes. Call once.
+    std::string Finish() {
+        std::fflush(stderr);
+#if defined(_WIN32)
+        _dup2(saved_, 2);
+        _close(saved_);
+#else
+        dup2(saved_, 2);
+        close(saved_);
+#endif
+        saved_ = -1;
+        std::fclose(file_);
+        file_ = nullptr;
+        std::ifstream in(path_, std::ios::binary);
+        std::string out((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        in.close();
+        std::error_code ec;
+        std::filesystem::remove(path_, ec);
+        return out;
+    }
+
+    ~StderrCapture() {
+        if (saved_ >= 0) (void)Finish();
+    }
+
+private:
+    std::string path_;
+    std::FILE* file_ = nullptr;
+    int saved_ = -1;
+};
+
+std::string WithPattern(const std::string& pattern_json_escaped) {
+    return R"({"type":"object","properties":{"code":{"type":"string","pattern":")" + pattern_json_escaped +
+           R"("}},"required":["code"]})";
+}
+
+}  // namespace
+
+TEST_CASE("chat_format limits: PlanChat rejects 100k-deep JSON before upstream and survives the limit") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadCase(FindCase("hermes-3-tool-use"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+
+    ChatFmtRequest r = OneUserTurn();
+    r.tools = {{"f", "d", NestedObjects(100000)}};
+    CheckRejectedWithoutEcho(be.PlanChat(r, plan, stream));
+    CHECK(stream == nullptr);
+
+    r = OneUserTurn();
+    ChatFmtMessage a;
+    a.role = "assistant";
+    a.tool_calls = {{"abc123def", "get_weather", NestedArrays(100000)}};
+    r.messages.push_back(a);
+    r.tools = TwoTools();
+    CheckRejectedWithoutEcho(be.PlanChat(r, plan, stream));
+
+    r = OneUserTurn();
+    r.json_schema = NestedObjects(100000);
+    CheckRejectedWithoutEcho(be.PlanChat(r, plan, stream));
+
+    // At the limit the request reaches upstream, whose own recursion limits (128) may reject it:
+    // either way it returns a bounded status instead of overflowing the stack.
+    r = OneUserTurn();
+    r.tools = {{"f", "d", NestedObjects(kMaxChatFmtJsonDepth)}};
+    const Status at = be.PlanChat(r, plan, stream);
+    CHECK((at.ok() || at.code == ErrorCode::kInvalidArgument));
+    CHECK(at.message.find("SECRET") == std::string::npos);
+    r = OneUserTurn();
+    a.tool_calls = {{"abc123def", "get_weather", NestedArrays(kMaxChatFmtJsonDepth)}};
+    r.messages.push_back(a);
+    r.tools = TwoTools();
+    const Status at_args = be.PlanChat(r, plan, stream);
+    CHECK((at_args.ok() || at_args.code == ErrorCode::kInvalidArgument));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prerequisite 3: no request text on stderr
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("chat_format stderr: an unsupported schema pattern is rejected and nothing reaches stderr") {
+    // hermes-3 builds its tool grammar from the tool schemas (the converter runs for tools);
+    // every template converts json_schema.
+    for (const char* name : {"hermes-3-tool-use", "qwen3.5-4b", "gpt-oss-120b"}) {
+        const std::string tname = name;
+        CAPTURE(tname);
+        LlamaCppBackend be;
+        std::string src;
+        const std::string err = LoadCase(FindCase(name), be, src);
+        REQUIRE_MESSAGE(err.empty(), err);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+
+        // Unanchored (upstream: "not anchored"), \d (unsupported escape), a lookahead
+        // (unsupported group), an empty and a three-value repetition (unsupported bounds).
+        for (const char* pattern : {"SECRET-PAT-[0-9]+", "^SECRET\\\\d+$", "^(?=SECRET)x$", "^SECRETa{}$",
+                                    "^SECRETa{1,2,3}$"}) {
+            const std::string p = pattern;
+            CAPTURE(p);
+            ChatFmtRequest tools_req = OneUserTurn();
+            tools_req.tools = TwoTools();
+            tools_req.tools[0].parameters_json = WithPattern(pattern);
+            ChatFmtRequest schema_req = OneUserTurn();
+            schema_req.json_schema = WithPattern(pattern);
+
+            StderrCapture capture;
+            const Status ts = be.PlanChat(tools_req, plan, stream);
+            const Status ss = be.PlanChat(schema_req, plan, stream);
+            const std::string written = capture.Finish();
+            CHECK_MESSAGE(written.find("SECRET") == std::string::npos, "stderr: " << Escape(written));
+            CHECK_MESSAGE(written.find("JSON schema conversion") == std::string::npos, "stderr: " << Escape(written));
+            CheckRejectedWithoutEcho(ts);
+            CheckRejectedWithoutEcho(ss);
+            CHECK(ts.message.find("pattern") != std::string::npos);
+            CHECK(ss.message.find("pattern") != std::string::npos);
+        }
+
+        // Patterns upstream converts stay accepted, and still print nothing.
+        for (const char* pattern : {"^[A-Z]{2}-[0-9]+$", "^(?:ab|cd)*$", "^\\\\x41{2,}\\\\.txt$", "^a\\\\-b?$"}) {
+            const std::string p = pattern;
+            CAPTURE(p);
+            ChatFmtRequest tools_req = OneUserTurn();
+            tools_req.tools = TwoTools();
+            tools_req.tools[0].parameters_json = WithPattern(pattern);
+            ChatFmtRequest schema_req = OneUserTurn();
+            schema_req.json_schema = WithPattern(pattern);
+            StderrCapture capture;
+            const Status ts = be.PlanChat(tools_req, plan, stream);
+            const Status ss = be.PlanChat(schema_req, plan, stream);
+            const std::string written = capture.Finish();
+            CHECK_MESSAGE(written.empty(), "stderr: " << Escape(written));
+            CHECK_MESSAGE(ts.ok(), ts.message);
+            CHECK_MESSAGE(ss.ok(), ss.message);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prerequisite 4: Finish reports loss
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+// The template's own serialisation of one assistant turn with `calls`, cut at the generation
+// prompt and with the end-of-turn marker removed.
+std::string RenderAssistant(LlamaCppBackend& be, const ChatFmtRequest& base, const ChatFmtMessage& assistant) {
+    ChatFmtPlan a;
+    ChatFmtPlan b;
+    std::unique_ptr<ChatFmtStream> unused;
+    REQUIRE(be.PlanChat(base, a, unused).ok());
+    ChatFmtRequest hist = base;
+    hist.messages.push_back(assistant);
+    hist.add_generation_prompt = false;
+    REQUIRE(be.PlanChat(hist, b, unused).ok());
+    const std::string pa = JoinParts(a);
+    const std::string pb = JoinParts(b);
+    REQUIRE(pb.compare(0, pa.size(), pa) == 0);
+    std::string out = pb.substr(pa.size());
+    for (const char* end : {"<|im_end|>\n", "<|im_end|>"}) {
+        const std::string e = end;
+        if (out.size() >= e.size() && out.compare(out.size() - e.size(), e.size(), e) == 0) out.resize(out.size() - e.size());
+    }
+    return out;
+}
+
+struct Delivered {
+    std::string content;
+    std::string reasoning;
+    std::vector<ChatFmtToolCall> calls;
+};
+
+void Absorb(const ChatFmtDelta& d, Delivered& got) {
+    got.content += d.content;
+    got.reasoning += d.reasoning;
+    for (const ChatFmtToolDelta& t : d.tool_calls) {
+        if (!t.name.empty()) {
+            REQUIRE(t.index == got.calls.size());
+            got.calls.push_back({t.id, t.name, t.arguments_delta});
+        } else {
+            REQUIRE(t.index < got.calls.size());
+            got.calls[t.index].arguments_json += t.arguments_delta;
+        }
+    }
+}
+
+// qwen3.5-4b output with `n` parallel get_weather calls (the template's own call block repeated).
+std::string ManyCalls(LlamaCppBackend& be, std::size_t n) {
+    ChatFmtRequest base = OneUserTurn();
+    base.tools = TwoTools();
+    ChatFmtMessage assistant;
+    assistant.role = "assistant";
+    assistant.tool_calls = {{"abc123def", "get_weather", R"({"location":"Paris"})"}};
+    const std::string one = RenderAssistant(be, base, assistant);
+    const std::size_t open = one.find("<tool_call>");
+    REQUIRE(open != std::string::npos);
+    const std::string block = one.substr(open);
+    std::string out = one;
+    for (std::size_t i = 1; i < n; ++i) out += "\n" + block;
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("chat_format finish: 128 tool calls are delivered, a 129th is reported as dropped") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadCase(FindCase("qwen3.5-4b"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtRequest req = OneUserTurn();
+    req.tools = TwoTools();
+
+    for (const std::size_t n : {kMaxChatFmtStreamToolCalls, kMaxChatFmtStreamToolCalls + 1}) {
+        CAPTURE(n);
+        const std::string output = ManyCalls(be, n);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(req, plan, stream).ok());
+        Delivered got;
+        ChatFmtDelta d;
+        REQUIRE(stream->Feed(output, d).ok());
+        Absorb(d, got);
+        const Status fin = stream->Finish(d);
+        Absorb(d, got);
+        CHECK(got.calls.size() == kMaxChatFmtStreamToolCalls);
+        if (n == kMaxChatFmtStreamToolCalls) {
+            CHECK_MESSAGE(fin.ok(), fin.message);
+            CHECK_FALSE(stream->loss().any());
+        } else {
+            CHECK(fin.code == ErrorCode::kDecodeFailed);
+            CHECK(fin.message.find("128") != std::string::npos);
+            CHECK(stream->loss().tool_calls_dropped);
+            CHECK_FALSE(stream->loss().diverged);
+        }
+        CHECK(stream->raw_text() == output);
+    }
+}
+
+TEST_CASE("chat_format finish: no tool-call name is announced before it is final, nothing diverges") {
+    // Tools whose names are prefixes of each other. For every prefix of the template's own
+    // serialisation of a call to the longer name (and that prefix followed by garbage, which makes
+    // the complete parse fail and Finish fall back to the last partial parse), every announced
+    // name is the full name, never the shorter one or a fragment, and the final parse extends
+    // what Feed delivered. Regression guard: at the pinned upstream the parsers match tool names
+    // literally and partial parses are monotonic, so neither a partial name nor a divergence could
+    // be produced from real template output; the seam's name rule and loss reporting cover a
+    // future pin or parser where they can.
+    for (const char* name : {"qwen3.5-4b", "hermes-3-tool-use", "mistral-nemo", "gpt-oss-120b", "glm-4.6"}) {
+        const std::string tname = name;
+        CAPTURE(tname);
+        LlamaCppBackend be;
+        std::string src;
+        const std::string err = LoadCase(FindCase(name), be, src);
+        REQUIRE_MESSAGE(err.empty(), err);
+        ChatFmtRequest req = OneUserTurn();
+        req.tools = TwoTools();
+        req.tools.push_back({"search", "Search.", R"({"type":"object","properties":{"q":{"type":"string"}}})"});
+        ChatFmtMessage assistant;
+        assistant.role = "assistant";
+        assistant.tool_calls = {{"abc123def", "search_web", R"({"query":"x"})"}};
+        const std::string output = RenderAssistant(be, req, assistant);
+        int announced = 0;
+        for (std::size_t len = 1; len <= output.size(); ++len) {
+            for (const bool garbage : {false, true}) {
+                const std::string in = output.substr(0, len) + (garbage ? std::string(" ]]garbage{{") : std::string());
+                ChatFmtPlan plan;
+                std::unique_ptr<ChatFmtStream> stream;
+                REQUIRE(be.PlanChat(req, plan, stream).ok());
+                ChatFmtDelta d;
+                std::vector<ChatFmtToolDelta> all;
+                for (const char c : in) {
+                    REQUIRE(stream->Feed(std::string(1, c), d).ok());
+                    all.insert(all.end(), d.tool_calls.begin(), d.tool_calls.end());
+                }
+                const Status fin = stream->Finish(d);
+                CHECK((fin.ok() || fin.code == ErrorCode::kDecodeFailed));
+                CHECK_FALSE(stream->loss().diverged);
+                all.insert(all.end(), d.tool_calls.begin(), d.tool_calls.end());
+                for (const ChatFmtToolDelta& t : all) {
+                    if (t.name.empty()) continue;
+                    CHECK_MESSAGE(t.name == "search_web", "announced " << t.name << " for " << Escape(in));
+                    ++announced;
+                }
+            }
+        }
+        // The sweep must reach the call at least for the complete output.
+        CHECK(announced > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prerequisite 5: bounded Feed cost
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("chat_format feed: a 64 KiB response costs a bounded number of upstream parses") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadCase(FindCase("qwen3.5-4b"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtRequest req = OneUserTurn();
+    req.tools = TwoTools();
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+
+    // Reasoning, the end of the think block, then content: 64 KiB in 16-byte chunks (4096 Feeds,
+    // about one token each).
+    constexpr std::size_t kTotal = std::size_t{64} << 10;
+    constexpr std::size_t kChunk = 16;
+    std::string output = "Considering the question about Paris.\n</think>\n\n";
+    const std::string sentence = "Paris is the capital of France and sits on the Seine. ";
+    while (output.size() < kTotal) output += sentence;
+    output.resize(kTotal);
+    Delivered got;
+    ChatFmtDelta d;
+    std::size_t feeds = 0;
+    for (std::size_t pos = 0; pos < output.size(); pos += kChunk) {
+        REQUIRE(stream->Feed(std::string_view(output).substr(pos, kChunk), d).ok());
+        Absorb(d, got);
+        ++feeds;
+    }
+    const std::size_t feed_parses = stream->upstream_parse_count();
+    const Status fin = stream->Finish(d);
+    Absorb(d, got);
+    CHECK_MESSAGE(fin.ok(), fin.message);
+    CHECK_FALSE(stream->loss().any());
+    CHECK(stream->upstream_parse_count() == feed_parses + 1);
+    // Bound from the gate: every Feed parses while the text is shorter than divisor * chunk
+    // (4 KiB here, 256 parses), then sizes grow by 1/divisor per parse:
+    // divisor * ln(64 KiB / 4 KiB) ~ 710 more. An ungated stream parses on all 4096 Feeds.
+    MESSAGE("feeds=" << feeds << " upstream parses=" << feed_parses);
+    CHECK(feeds == kTotal / kChunk);
+    CHECK(feed_parses <= 1000u);
+    CHECK(feed_parses >= 256u);
+    // Nothing is lost to the gating: everything arrives, as reasoning then content.
+    CHECK(got.reasoning == "Considering the question about Paris.");
+    CHECK(got.content == output.substr(output.find("\n\n") + 2));
+}
+
+// ---------------------------------------------------------------------------------------------
+// Prerequisite 6: PlanChat against Unload
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("chat_format plan: Unload waits for a PlanChat in flight before freeing the model") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadCase(FindCase("qwen3.5-4b"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtRequest req = OneUserTurn();
+    req.tools = TwoTools();
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool plan_entered = false;
+    bool release_plan = false;
+    bool unload_waiting = false;
+    bool model_freed = false;
+    bool freed_before_plan_released = false;
+    std::thread::id planner_id;
+
+    struct ObserverGuard {
+        ~ObserverGuard() { SetChatSeamTestObserverForTest({}); }
+    } guard;
+    SetChatSeamTestObserverForTest([&](ChatSeamTestEvent ev) {
+        std::unique_lock<std::mutex> lock(mu);
+        switch (ev) {
+            case ChatSeamTestEvent::kPlanEntered:
+                if (std::this_thread::get_id() != planner_id) return;
+                plan_entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return release_plan || model_freed; });
+                // Without the lock in PlanChat the model is already gone here: stop before
+                // upstream reads the freed vocabulary (the exception becomes Plan's status).
+                if (model_freed) throw std::runtime_error("model freed while Plan was running");
+                return;
+            case ChatSeamTestEvent::kUnloadWaitingForPlans:
+                unload_waiting = true;
+                cv.notify_all();
+                return;
+            case ChatSeamTestEvent::kModelFreeing:
+                model_freed = true;
+                freed_before_plan_released = !release_plan;
+                cv.notify_all();
+                return;
+        }
+    });
+
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    Status plan_status;
+    std::thread planner([&] {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            planner_id = std::this_thread::get_id();
+        }
+        plan_status = be.PlanChat(req, plan, stream);
+    });
+    {
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return plan_entered; });
+    }
+    std::thread unloader([&] { be.Unload(); });
+    {
+        // The unloader either reports that it waits for the plan (fixed) or frees the model
+        // under it (the race); either way the plan is released only then, so the order is fixed.
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait(lock, [&] { return unload_waiting || model_freed; });
+        release_plan = true;
+        cv.notify_all();
+    }
+    planner.join();
+    unloader.join();
+
+    CHECK(unload_waiting);
+    CHECK_FALSE(freed_before_plan_released);
+    CHECK(model_freed);
+    CHECK_MESSAGE(plan_status.ok(), plan_status.message);
+    CHECK_FALSE(plan.parts.empty());
+    CHECK(stream != nullptr);
+    // After the unload: no templates, and the stream from the plan still works.
+    ChatFmtPlan after;
+    std::unique_ptr<ChatFmtStream> after_stream;
+    CHECK(be.PlanChat(req, after, after_stream).code == ErrorCode::kUnsupported);
+    if (stream) {
+        ChatFmtDelta d;
+        CHECK(stream->Feed("done</think>\n\nParis.", d).ok());
+        CHECK(stream->Finish(d).ok());
+    }
+}
+
+#endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

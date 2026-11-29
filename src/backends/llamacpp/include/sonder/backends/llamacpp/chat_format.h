@@ -13,7 +13,9 @@
 // Nothing in the runtime calls this yet (PR1 of the design adds the seam only).
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -24,10 +26,32 @@
 
 namespace sonder::backends::llamacpp {
 
-// Upper bounds enforced by PlanChat before anything reaches the template engine.
+// Upper bounds enforced by PlanChat (ValidateChatFmtRequest) before anything reaches the template
+// engine, the JSON-schema converter or upstream's JSON library, several of which recurse once per
+// nesting level.
 inline constexpr std::size_t kMaxChatFmtTools = 128;                          // kMaxToolsPerRequest
 inline constexpr std::size_t kMaxChatFmtMessages = 4096;
 inline constexpr std::size_t kMaxChatTemplateSourceBytes = std::size_t{256} << 10;  // override source
+// Deepest `[` / `{` nesting allowed in tool `parameters_json`, tool-call `arguments_json` and
+// `json_schema`, measured iteratively. 128 is the server's own body limit (every request body is
+// parsed with json::ParseLimits max_depth 128, so no HTTP request can carry a deeper field) and
+// upstream's own recursion limits (COMMON_RECURSIVE_LIMIT in the schema reader and converter,
+// JINJA_RECURSIVE_LIMIT in the template value conversion, both 128). It also keeps the upstream
+// walks with no limit of their own (nlohmann copies and dumps of the parsed value) this shallow.
+inline constexpr std::size_t kMaxChatFmtJsonDepth = 128;
+// One tool's `parameters_json`, one tool's `description`, one tool call's `arguments_json`: the
+// server's per-call argument cap (kMaxToolCallPayloadBytes, 256 KiB).
+inline constexpr std::size_t kMaxChatFmtFieldBytes = std::size_t{256} << 10;
+// All tools together (names, descriptions, parameters): kMaxGrammarBytes (1 MiB), the ceiling the
+// grammar compiled from those schemas, and `json_schema`, already have.
+inline constexpr std::size_t kMaxChatFmtToolsBytes = std::size_t{1} << 20;
+// Every string in the request together (message content, reasoning, ids, names, tool-call
+// arguments, tools, json_schema), 64 MiB: kMaxSlotContextTokens (16 Mi tokens) at 4 bytes per
+// token. A conversation larger than this cannot fit any context SI allows. Message content has no
+// separate per-message cap; this bound covers it.
+inline constexpr std::size_t kMaxChatFmtRequestBytes = std::size_t{64} << 20;
+// Most tool calls one stream delivers; ChatFmtStream reports any beyond this (ChatFmtStreamLoss).
+inline constexpr std::size_t kMaxChatFmtStreamToolCalls = 128;
 
 struct ChatFmtToolCall {
     std::string id;
@@ -120,9 +144,33 @@ struct ChatFmtDelta {
     [[nodiscard]] bool empty() const noexcept { return content.empty() && reasoning.empty() && tool_calls.empty(); }
 };
 
+// What a stream parsed but could not deliver as deltas (ChatFmtStream::loss()). Set by Finish.
+struct ChatFmtStreamLoss {
+    // The final parse does not extend what Feed delivered: content or reasoning was retracted or
+    // rewritten, a delivered call's name or arguments changed, or a delivered call disappeared.
+    // The difference was not delivered (deltas never retract).
+    bool diverged = false;
+    // The parse held more than kMaxChatFmtStreamToolCalls calls, or the complete parse produced a
+    // call with no name: those calls were not delivered.
+    bool tool_calls_dropped = false;
+
+    [[nodiscard]] bool any() const noexcept { return diverged || tool_calls_dropped; }
+};
+
 // Incremental parser for one generation. Owns a copy of the plan's parser; it does not reference
 // the backend, the model or the template set, so it may outlive all three.
 // Thread affinity: one thread at a time (not internally synchronised). Move-only.
+//
+// Cost: upstream parses the whole accumulated text on every parse, so parsing on every Feed would
+// be O(N^2) over a response. Feed therefore parses only once the bytes fed since the last parse
+// reach 1/kChatFmtStreamParseDivisor of everything fed so far (every Feed while the text is
+// shorter than the divisor). Parse sizes then grow geometrically: about
+// kChatFmtStreamParseDivisor * (1 + ln(N / kChatFmtStreamParseDivisor)) parses for N bytes, a
+// constant ~4 x kChatFmtStreamParseDivisor bytes of parsing per generated token whatever the
+// length, and a delta lag of at most N / kChatFmtStreamParseDivisor bytes. Finish always parses
+// everything.
+inline constexpr std::size_t kChatFmtStreamParseDivisor = 256;
+
 class ChatFmtStream {
 public:
     ~ChatFmtStream();
@@ -131,20 +179,30 @@ public:
     ChatFmtStream(ChatFmtStream&&) noexcept;
     ChatFmtStream& operator=(ChatFmtStream&&) noexcept;
 
-    // Appends generated text and re-parses everything fed so far as a partial message. `out`
-    // receives what became visible since the previous call. A partial parse that fails or goes
-    // backwards yields an empty delta and Ok: nothing already delivered is retracted. Fails with
-    // kInvalidArgument after Finish.
+    // Appends generated text and, when a parse is due (see the cost note above), re-parses
+    // everything fed so far as a partial message. `out` receives what became visible since the
+    // previous delivery; it is empty when no parse ran. A partial parse that fails or goes
+    // backwards yields an empty delta and Ok: nothing already delivered is retracted. A tool
+    // call's first fragment (id and name) waits until its name cannot change: a later call
+    // exists, or the name is one of the request's tools and no other declared tool name extends
+    // it. Fails with kInvalidArgument after Finish.
     Status Feed(std::string_view text, ChatFmtDelta& out) noexcept;
     // Parses the whole output as a complete message and delivers the rest. A second call fails
-    // with kInvalidArgument. When the output does not match the format, returns kDecodeFailed;
-    // `out` still carries the delta up to the last successful partial parse, and raw_text() keeps
-    // every byte fed, so the caller can deliver the unparsed output as content.
+    // with kInvalidArgument. Returns Ok only when every parsed byte was delivered:
+    //  - the output does not match the format: kDecodeFailed ("... does not match the template's
+    //    format"). `out` carries the rest of the last successful partial parse, under the same
+    //    name rule as Feed (no partial name is ever delivered), and raw_text() keeps every byte
+    //    fed, so the caller can deliver the unparsed output as content;
+    //  - the complete parse succeeded but loss().any(): kDecodeFailed with a message naming the
+    //    loss; `out` carries everything that could still be delivered.
     Status Finish(ChatFmtDelta& out) noexcept;
 
     [[nodiscard]] bool saw_tool_call() const noexcept;
     [[nodiscard]] bool finished() const noexcept;
     [[nodiscard]] const std::string& raw_text() const noexcept;
+    [[nodiscard]] ChatFmtStreamLoss loss() const noexcept;
+    // Upstream parses run so far, Finish included (diagnostics; bounded per the cost note above).
+    [[nodiscard]] std::size_t upstream_parse_count() const noexcept;
 
 private:
     friend class ChatTemplateSet;
@@ -168,8 +226,10 @@ struct ChatTemplateInfo {
 
 // Parsed templates for one loaded model. Owned by LlamaCppBackend (shared_ptr<const>); callers use
 // LlamaCppBackend::InitChatTemplates / GetChatTemplateInfo / PlanChat instead.
-// Immutable after Create: Plan is const and safe to call concurrently. Holds the vocab of the
-// model it was created from, so it must be released before that model is freed.
+// Immutable after Create: Plan is const and safe to call concurrently. Holds a raw pointer to the
+// vocabulary of the model it was created from, so that model must outlive every Plan call:
+// LlamaCppBackend holds its model-lifetime lock shared for the whole of PlanChat, and Unload takes
+// it exclusively (waiting for calls in flight) before it drops the set and frees the model.
 class ChatTemplateSet {
 public:
     ~ChatTemplateSet();
@@ -186,7 +246,9 @@ public:
     [[nodiscard]] const ChatTemplateInfo& info() const noexcept;
 
     // Renders `request` and builds its grammar and parser. `stream` receives a fresh parser for
-    // this request's output. kInvalidArgument for a malformed request or a template error.
+    // this request's output. kInvalidArgument for a malformed request (ValidateChatFmtRequest),
+    // for a tool or json_schema regex `pattern` the grammar converter cannot express, or for a
+    // template error.
     [[nodiscard]] Status Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
                               std::unique_ptr<ChatFmtStream>& stream) const noexcept;
 
@@ -198,5 +260,27 @@ private:
 
 // True when this build compiled the llama.cpp chat subset (SONDER_LLAMACPP_CHAT_TEMPLATES=ON).
 [[nodiscard]] bool HasChatTemplateBuildSupport() noexcept;
+
+// The request checks Plan runs first: roles, message / tool / tool-call counts, empty names,
+// reasoning_effort, and the byte and nesting limits above. Pure (no upstream call) and the same in
+// both builds; the JSON fields are scanned iteratively in O(size), so any nesting depth is
+// rejected without recursion. Failures are kInvalidArgument with a fixed message that never
+// contains request text.
+[[nodiscard]] Status ValidateChatFmtRequest(const ChatFmtRequest& request);
+
+// Test-only synchronisation points, so tests can order PlanChat against Unload deterministically
+// (no sleeps). The observer runs on the thread that reaches the point:
+//   kPlanEntered:          ChatTemplateSet::Plan, after validation and before any upstream call;
+//                          an exception the observer throws becomes Plan's error status.
+//   kUnloadWaitingForPlans LlamaCppBackend's unload found a PlanChat / InitChatTemplates call in
+//                          flight and is about to wait for it.
+//   kModelFreeing:         LlamaCppBackend is about to free its model (exceptions are swallowed).
+// An empty observer uninstalls. Process-global; production code never installs one, and the
+// check costs one relaxed atomic load when none is installed.
+enum class ChatSeamTestEvent { kPlanEntered, kUnloadWaitingForPlans, kModelFreeing };
+using ChatSeamTestObserver = std::function<void(ChatSeamTestEvent)>;
+void SetChatSeamTestObserverForTest(ChatSeamTestObserver observer);
+// Called by the seam and the backend at the points above; rethrows what the observer throws.
+void NotifyChatSeamTestEvent(ChatSeamTestEvent event);
 
 }  // namespace sonder::backends::llamacpp

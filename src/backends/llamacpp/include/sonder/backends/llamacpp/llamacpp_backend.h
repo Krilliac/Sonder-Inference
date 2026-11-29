@@ -986,12 +986,15 @@ public:
     // non-empty, and replaces any earlier result; failure is not fatal (GetChatTemplateInfo then
     // reports available=false and a bounded error) and the legacy ApplyChatTemplate path is
     // unaffected. kUnsupported when built without SONDER_LLAMACPP_CHAT_TEMPLATES. Call after
-    // Load(); Unload() drops the templates. Not concurrent with Load/Unload.
+    // Load(); Unload() drops the templates (it waits for a call in flight, which then returns
+    // normally). Not concurrent with Load.
     Status InitChatTemplates(std::string_view template_override_source = {});
     [[nodiscard]] ChatTemplateInfo GetChatTemplateInfo() const;
     // Renders `request` through the initialised templates (kUnsupported before InitChatTemplates
-    // succeeded). Safe to call concurrently with itself and with InitChatTemplates; not with
-    // Unload. `stream` may outlive the backend.
+    // succeeded). Safe to call concurrently with itself, with InitChatTemplates and with Unload:
+    // the call holds the model-lifetime lock shared until it returns, Unload takes it exclusively
+    // before freeing the model, and a call that starts during or after Unload returns
+    // kUnsupported. `stream` may outlive the backend.
     Status PlanChat(const ChatFmtRequest& request, ChatFmtPlan& plan, std::unique_ptr<ChatFmtStream>& stream) const;
 
     GenerateResult Generate(const GenerateRequest& request, const TokenCallback& on_token,

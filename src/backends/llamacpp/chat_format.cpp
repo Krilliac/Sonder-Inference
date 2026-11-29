@@ -10,16 +10,27 @@
 // threshold at -1 no LOG_* macro evaluates its arguments, and the log worker thread is never
 // started. SONDER_LLAMACPP_COMMON_LOG=0..5 raises the threshold for debugging (upstream then logs
 // prompts and model output to stderr from its own thread).
+//
+// One upstream write bypasses common_log: json-schema-to-grammar.cpp's check_errors() prints
+// "WARNING: JSON schema conversion was incomplete: <pattern> ..." with fprintf(stderr) whenever a
+// regex `pattern` has no grammar equivalent, and the text is request data. Plan prevents it without
+// patching upstream: before the session is built it reads every tool schema and json_schema with
+// upstream's own schema reader and rejects the request (kInvalidArgument, no request text) when
+// any pattern would take that path (CheckSchemaPatterns). SI's own GBNF engine rejects unsupported
+// patterns the same way.
 #include "sonder/backends/llamacpp/chat_format.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <new>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -36,6 +47,8 @@
 #include "chat.h"
 #include "common.h"
 #include "hash/hash.h"
+#include "json-schema.h"
+#include "json.h"
 #include "llama.h"
 #include "log.h"
 #include "parsers/parsers.h"
@@ -55,12 +68,180 @@ bool HasChatTemplateBuildSupport() noexcept {
 #endif
 }
 
-#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+static_assert(kMaxChatFmtToolsBytes == kMaxGrammarBytes, "tool budget is documented as kMaxGrammarBytes");
+static_assert(kMaxChatFmtFieldBytes <= kMaxChatFmtToolsBytes && kMaxChatFmtToolsBytes <= kMaxChatFmtRequestBytes,
+              "per-field <= all tools <= whole request");
+
+// ---------------------------------------------------------------------------------------------
+// Request validation (both builds)
+// ---------------------------------------------------------------------------------------------
 
 namespace {
 
 constexpr std::size_t kMaxReasoningEffortBytes = 32;
-constexpr std::size_t kMaxStreamToolCalls = 128;
+
+bool IsKnownRole(std::string_view role) noexcept {
+    return role == "system" || role == "developer" || role == "user" || role == "assistant" || role == "tool";
+}
+
+bool IsReasoningEffortToken(std::string_view s) noexcept {
+    if (s.empty() || s.size() > kMaxReasoningEffortBytes) return false;
+    return std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
+    });
+}
+
+// True when the deepest `[` / `{` nesting of `text`, read as JSON outside string literals, is at
+// most `limit`. One pass, no recursion, stops at the first level past the limit. Not a validator:
+// malformed text is left to upstream's parser, which reads string boundaries the same way for
+// every prefix it accepts, so it never builds anything deeper than this scan measured.
+bool JsonDepthWithin(std::string_view text, std::size_t limit) noexcept {
+    std::size_t depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char c : text) {
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
+        }
+        switch (c) {
+            case '"':
+                in_string = true;
+                break;
+            case '[':
+            case '{':
+                if (++depth > limit) return false;
+                break;
+            case ']':
+            case '}':
+                if (depth > 0) --depth;
+                break;
+            default:
+                break;
+        }
+    }
+    return true;
+}
+
+// Running byte total checked against a ceiling without overflow: each Take compares the new field
+// with the room left, so the sum is never formed past the ceiling.
+class ByteBudget {
+public:
+    explicit ByteBudget(std::size_t ceiling) noexcept : left_(ceiling) {}
+    [[nodiscard]] bool Take(std::size_t n) noexcept {
+        if (n > left_) return false;
+        left_ -= n;
+        return true;
+    }
+
+private:
+    std::size_t left_;
+};
+
+Status Invalid(const char* fixed_message) { return Status::Error(ErrorCode::kInvalidArgument, fixed_message); }
+
+}  // namespace
+
+Status ValidateChatFmtRequest(const ChatFmtRequest& req) {
+    if (req.messages.empty()) return Invalid("chat request has no messages");
+    if (req.messages.size() > kMaxChatFmtMessages) return Invalid("chat request has too many messages");
+    if (req.tools.size() > kMaxChatFmtTools) return Invalid("too many tools (maximum is 128)");
+    if (!req.reasoning_effort.empty() && !IsReasoningEffortToken(req.reasoning_effort)) {
+        return Invalid("reasoning_effort must be a short identifier");
+    }
+
+    ByteBudget request_budget(kMaxChatFmtRequestBytes);
+    constexpr const char* kRequestTooLarge = "chat request text exceeds 64 MiB";
+    constexpr const char* kTooDeep = "JSON nesting exceeds the depth limit of 128";
+    for (const ChatFmtMessage& m : req.messages) {
+        if (!IsKnownRole(m.role)) return Invalid("chat message has an unknown role");
+        if (m.tool_calls.size() > kMaxChatFmtStreamToolCalls) return Invalid("chat message has too many tool calls");
+        if (!request_budget.Take(m.role.size()) || !request_budget.Take(m.content.size()) ||
+            !request_budget.Take(m.reasoning_content.size()) || !request_budget.Take(m.tool_call_id.size()) ||
+            !request_budget.Take(m.tool_name.size())) {
+            return Invalid(kRequestTooLarge);
+        }
+        for (const ChatFmtToolCall& tc : m.tool_calls) {
+            if (tc.name.empty()) return Invalid("tool call in history has no name");
+            if (tc.arguments_json.size() > kMaxChatFmtFieldBytes) {
+                return Invalid("tool call arguments in history exceed 256 KiB");
+            }
+            if (!request_budget.Take(tc.id.size()) || !request_budget.Take(tc.name.size()) ||
+                !request_budget.Take(tc.arguments_json.size())) {
+                return Invalid(kRequestTooLarge);
+            }
+            if (!JsonDepthWithin(tc.arguments_json, kMaxChatFmtJsonDepth)) return Invalid(kTooDeep);
+        }
+    }
+
+    ByteBudget tools_budget(kMaxChatFmtToolsBytes);
+    for (const ChatFmtTool& t : req.tools) {
+        if (t.name.empty()) return Invalid("tool has no name");
+        if (t.parameters_json.size() > kMaxChatFmtFieldBytes) return Invalid("tool parameters exceed 256 KiB");
+        if (t.description.size() > kMaxChatFmtFieldBytes) return Invalid("tool description exceeds 256 KiB");
+        if (!tools_budget.Take(t.name.size()) || !tools_budget.Take(t.description.size()) ||
+            !tools_budget.Take(t.parameters_json.size())) {
+            return Invalid("tool definitions exceed 1 MiB in total");
+        }
+        if (!request_budget.Take(t.name.size()) || !request_budget.Take(t.description.size()) ||
+            !request_budget.Take(t.parameters_json.size())) {
+            return Invalid(kRequestTooLarge);
+        }
+        if (!JsonDepthWithin(t.parameters_json, kMaxChatFmtJsonDepth)) return Invalid(kTooDeep);
+    }
+
+    if (req.json_schema.size() > kMaxGrammarBytes) return Invalid("json_schema exceeds the grammar size limit");
+    if (!request_budget.Take(req.json_schema.size())) return Invalid(kRequestTooLarge);
+    if (!JsonDepthWithin(req.json_schema, kMaxChatFmtJsonDepth)) return Invalid(kTooDeep);
+    return Status::Ok();
+}
+
+// ---------------------------------------------------------------------------------------------
+// Test synchronisation points (both builds)
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+struct TestObserverSlot {
+    std::mutex mu;
+    ChatSeamTestObserver observer;
+    std::atomic<bool> installed{false};
+};
+
+TestObserverSlot& GetTestObserverSlot() {
+    static TestObserverSlot slot;
+    return slot;
+}
+
+}  // namespace
+
+void SetChatSeamTestObserverForTest(ChatSeamTestObserver observer) {
+    TestObserverSlot& slot = GetTestObserverSlot();
+    std::lock_guard<std::mutex> lock(slot.mu);
+    slot.installed.store(static_cast<bool>(observer), std::memory_order_relaxed);
+    slot.observer = std::move(observer);
+}
+
+void NotifyChatSeamTestEvent(ChatSeamTestEvent event) {
+    TestObserverSlot& slot = GetTestObserverSlot();
+    if (!slot.installed.load(std::memory_order_relaxed)) return;
+    ChatSeamTestObserver copy;
+    {
+        std::lock_guard<std::mutex> lock(slot.mu);
+        copy = slot.observer;
+    }
+    if (copy) copy(event);
+}
+
+#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+
+namespace {
 
 void ConfigureUpstreamLogOnce() noexcept {
     static std::once_flag once;
@@ -118,42 +299,271 @@ std::string HandlerName(const common_chat_template& tmpl) {
     return {};
 }
 
-bool IsKnownRole(std::string_view role) noexcept {
-    return role == "system" || role == "developer" || role == "user" || role == "assistant" || role == "tool";
+// --- Regex patterns the grammar converter cannot express ----------------------------------------
+//
+// Mirror of common_chat_schema_converter::_pattern_to_rule (common/json-schema-to-grammar.cpp at
+// the pin). Upstream throws unsupported_pattern there, which _visit_pattern turns into the
+// warning check_errors() prints to stderr, or invalid_pattern, which becomes a conversion error.
+// This walk follows the same character dispatch but builds no rules and keeps one flag per open
+// group instead of recursing; it returns false at every site where upstream throws either
+// exception, so a pattern it accepts converts cleanly. Re-check against upstream on a pin bump
+// (the function is file-static there, so it cannot be called).
+
+// common/json-schema-to-grammar.cpp gbnf_escape_length (file-static upstream).
+std::size_t UpstreamGbnfEscapeLength(const std::string& pattern, std::size_t pos) noexcept {
+    if (pos + 1 >= pattern.length() || pattern[pos] != '\\') return 0;
+    std::size_t n_hex = 0;
+    switch (pattern[pos + 1]) {
+        case 'x':
+            n_hex = 2;
+            break;
+        case 'u':
+            n_hex = 4;
+            break;
+        case 'U':
+            n_hex = 8;
+            break;
+        case 't':
+        case 'r':
+        case 'n':
+        case '\\':
+        case '"':
+        case '[':
+        case ']':
+        case '-':
+            return 2;
+        default:
+            return 0;
+    }
+    if (pos + 2 + n_hex > pattern.length()) return 0;
+    for (std::size_t i = pos + 2; i < pos + 2 + n_hex; ++i) {
+        const char h = pattern[i];
+        if (!((h >= '0' && h <= '9') || (h >= 'a' && h <= 'f') || (h >= 'A' && h <= 'F'))) return 0;
+    }
+    return 2 + n_hex;
 }
 
-bool IsReasoningEffortToken(std::string_view s) noexcept {
-    if (s.empty() || s.size() > kMaxReasoningEffortBytes) return false;
-    return std::all_of(s.begin(), s.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-';
-    });
+// NON_LITERAL_SET and ESCAPED_IN_REGEXPS_BUT_NOT_IN_LITERALS upstream (the same 13 characters).
+bool IsRegexMeta(char c) noexcept {
+    switch (c) {
+        case '|':
+        case '.':
+        case '(':
+        case ')':
+        case '[':
+        case ']':
+        case '{':
+        case '}':
+        case '*':
+        case '+':
+        case '?':
+        case '^':
+        case '$':
+            return true;
+        default:
+            return false;
+    }
 }
 
-Status ValidateRequest(const ChatFmtRequest& req) {
-    if (req.messages.empty()) return Status::Error(ErrorCode::kInvalidArgument, "chat request has no messages");
-    if (req.messages.size() > kMaxChatFmtMessages) {
-        return Status::Error(ErrorCode::kInvalidArgument, "chat request has too many messages");
+// The `{m}` / `{m,n}` / `{m,}` / `{,n}` bounds as upstream reads them: string_split on "," (one
+// part more than there are commas) and std::stoi on each non-empty part, any std::logic_error
+// being "unsupported".
+bool UpstreamCurlyBoundsParse(const std::string& inner) {
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    for (std::size_t comma = inner.find(','); comma != std::string::npos; comma = inner.find(',', start)) {
+        parts.push_back(inner.substr(start, comma - start));
+        start = comma + 1;
     }
-    for (const ChatFmtMessage& m : req.messages) {
-        if (!IsKnownRole(m.role)) return Status::Error(ErrorCode::kInvalidArgument, "chat message has an unknown role");
-        if (m.tool_calls.size() > kMaxStreamToolCalls) {
-            return Status::Error(ErrorCode::kInvalidArgument, "chat message has too many tool calls");
+    parts.push_back(inner.substr(start));
+    if (parts.size() != 1 && parts.size() != 2) return false;
+    try {
+        if (parts.size() == 1) {
+            (void)std::stoi(parts[0]);
+        } else {
+            if (!parts[0].empty()) (void)std::stoi(parts[0]);
+            if (!parts[1].empty()) (void)std::stoi(parts[1]);
         }
-        for (const ChatFmtToolCall& tc : m.tool_calls) {
-            if (tc.name.empty()) return Status::Error(ErrorCode::kInvalidArgument, "tool call in history has no name");
+    } catch (const std::logic_error&) {
+        return false;
+    }
+    return true;
+}
+
+bool PatternConvertsCleanly(const std::string& pattern) {
+    if (pattern.length() < 2 || pattern.front() != '^' || pattern.back() != '$') return false;
+    const std::string sub = pattern.substr(1, pattern.length() - 2);
+    const std::size_t length = sub.length();
+    // One entry per open group, the outermost first: whether that group's sequence has an item
+    // ("nothing to repeat" is checked against it). Upstream's paren_depth is size() - 1.
+    std::vector<bool> seq_has_item{false};
+    std::size_t i = 0;
+    while (i < length) {
+        const char c = sub[i];
+        if (c == '.') {
+            seq_has_item.back() = true;
+            ++i;
+        } else if (c == '(') {
+            ++i;
+            if (i < length && sub[i] == '?') {
+                if (i + 1 < length && sub[i + 1] == ':') {
+                    i += 2;
+                } else {
+                    return false;  // unsupported group syntax
+                }
+            }
+            if (seq_has_item.size() > static_cast<std::size_t>(COMMON_RECURSIVE_LIMIT)) return false;  // nesting
+            seq_has_item.push_back(false);
+        } else if (c == ')') {
+            ++i;
+            if (seq_has_item.size() == 1) return false;  // unbalanced (invalid)
+            seq_has_item.pop_back();
+            seq_has_item.back() = true;  // the parent appends the group
+        } else if (c == '^' || c == '$') {
+            return false;  // anchor inside the pattern
+        } else if (c == '[') {
+            ++i;
+            while (i < length && sub[i] != ']') {
+                if (sub[i] == '\\') {
+                    const std::size_t n = UpstreamGbnfEscapeLength(sub, i);
+                    if (n == 0) return false;  // unsupported escape in a class
+                    i += n;
+                } else {
+                    ++i;
+                }
+            }
+            if (i >= length) return false;  // unterminated class (invalid)
+            ++i;
+            seq_has_item.back() = true;
+        } else if (c == '|') {
+            seq_has_item.back() = true;
+            ++i;
+        } else if (c == '*' || c == '+' || c == '?') {
+            if (!seq_has_item.back()) return false;  // nothing to repeat (invalid)
+            ++i;
+        } else if (c == '{') {
+            ++i;
+            const std::size_t inner_start = i;
+            while (i < length && sub[i] != '}') ++i;
+            if (i >= length) return false;  // unterminated curly brackets
+            const std::string inner = sub.substr(inner_start, i - inner_start);
+            ++i;
+            if (!UpstreamCurlyBoundsParse(inner)) return false;
+            if (!seq_has_item.back()) return false;  // nothing to repeat (invalid)
+        } else {
+            bool literal = false;
+            while (i < length) {
+                if (sub[i] == '\\') {
+                    if (i == length - 1) return false;  // trailing backslash (invalid)
+                    if (IsRegexMeta(sub[i + 1])) {
+                        i += 2;
+                    } else {
+                        const std::size_t n = UpstreamGbnfEscapeLength(sub, i);
+                        if (n == 0) return false;  // unsupported escape
+                        i += n;
+                    }
+                    literal = true;
+                } else if (sub[i] == '"') {
+                    literal = true;
+                    ++i;
+                } else if (!IsRegexMeta(sub[i]) &&
+                           (i == length - 1 || !literal || sub[i + 1] == '.' || !IsRegexMeta(sub[i + 1]))) {
+                    literal = true;
+                    ++i;
+                } else {
+                    break;
+                }
+            }
+            if (!literal) return false;  // a stray ']' or '}'
+            seq_has_item.back() = true;
         }
     }
-    if (req.tools.size() > kMaxChatFmtTools) {
-        return Status::Error(ErrorCode::kInvalidArgument, "too many tools (maximum is 128)");
+    return seq_has_item.size() == 1;  // unbalanced parentheses (invalid) otherwise
+}
+
+// Every string node of a parsed schema (root and $ref targets, which the document owns), walked
+// with an explicit stack: true when each `pattern` converts cleanly.
+bool SchemaPatternsConvert(const common_chat_schema_document& doc) {
+    std::vector<const common_chat_schema*> todo;
+    if (doc.root) todo.push_back(doc.root.get());
+    for (const auto& ref : doc.refs) {
+        if (ref.second) todo.push_back(ref.second.get());
     }
+    const auto push = [&todo](const common_chat_schema_ptr& p) {
+        if (p) todo.push_back(p.get());
+    };
+    while (!todo.empty()) {
+        const common_chat_schema* node = todo.back();
+        todo.pop_back();
+        switch (node->kind()) {
+            case common_chat_schema::KIND_STRING: {
+                const auto& s = static_cast<const common_chat_schema_string&>(*node);
+                if (!s.pattern.empty() && !PatternConvertsCleanly(s.pattern)) return false;
+                break;
+            }
+            case common_chat_schema::KIND_ANY_OF:
+                for (const auto& c : static_cast<const common_chat_schema_any_of&>(*node).children) push(c);
+                break;
+            case common_chat_schema::KIND_ALL_OF:
+                for (const auto& c : static_cast<const common_chat_schema_all_of&>(*node).children) push(c);
+                break;
+            case common_chat_schema::KIND_ARRAY:
+                push(static_cast<const common_chat_schema_array&>(*node).items);
+                break;
+            case common_chat_schema::KIND_TUPLE:
+                for (const auto& c : static_cast<const common_chat_schema_tuple&>(*node).items) push(c);
+                break;
+            case common_chat_schema::KIND_OBJECT: {
+                const auto& o = static_cast<const common_chat_schema_object&>(*node);
+                for (const auto& prop : o.properties) push(prop.schema);
+                push(o.additional_properties);
+                break;
+            }
+            default:  // $ref (targets are in doc.refs), const, enum and the scalar kinds
+                break;
+        }
+    }
+    return true;
+}
+
+// True when `schema_json` reads (through upstream's own schema reader, as the converter does) into
+// a schema whose patterns all convert cleanly. Text that does not parse, or a schema the reader
+// rejects, never reaches the converter, so it cannot print; upstream reports it on its own path.
+bool SchemaTextPatternsConvert(const std::string& schema_json, bool tool_parameters) {
+    common_json parsed;
+    try {
+        parsed = common_json::parse(schema_json);
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception&) {
+        return true;
+    }
+    try {
+        if (tool_parameters) {
+            // The same normalisation the handlers apply (null or {} means "no parameters").
+            common_json function = common_json::object();
+            function["parameters"] = parsed;
+            return SchemaPatternsConvert(common_chat_schema_from_json(common_chat_tool_parameters(function)));
+        }
+        return SchemaPatternsConvert(common_chat_schema_from_json(parsed));
+    } catch (const std::bad_alloc&) {
+        throw;
+    } catch (const std::exception&) {
+        return true;
+    }
+}
+
+Status CheckSchemaPatterns(const ChatFmtRequest& req) {
     for (const ChatFmtTool& t : req.tools) {
-        if (t.name.empty()) return Status::Error(ErrorCode::kInvalidArgument, "tool has no name");
+        if (t.parameters_json.empty()) continue;  // upstream substitutes {}: no pattern
+        if (!SchemaTextPatternsConvert(t.parameters_json, /*tool_parameters=*/true)) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "a tool parameters schema has a regex pattern the grammar converter cannot express");
+        }
     }
-    if (!req.reasoning_effort.empty() && !IsReasoningEffortToken(req.reasoning_effort)) {
-        return Status::Error(ErrorCode::kInvalidArgument, "reasoning_effort must be a short identifier");
-    }
-    if (req.json_schema.size() > kMaxGrammarBytes) {
-        return Status::Error(ErrorCode::kInvalidArgument, "json_schema exceeds the grammar size limit");
+    if (!req.json_schema.empty() && !SchemaTextPatternsConvert(req.json_schema, /*tool_parameters=*/false)) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "json_schema has a regex pattern the grammar converter cannot express");
     }
     return Status::Ok();
 }
@@ -278,47 +688,99 @@ bool AppendIfExtends(std::string& sent, const std::string& cur, std::string& del
 // ---------------------------------------------------------------------------------------------
 
 struct ChatFmtStream::State {
-    explicit State(common_chat_session s) : session(std::move(s)) {}
+    State(common_chat_session s, std::vector<std::string> names)
+        : session(std::move(s)), declared_names(std::move(names)) {}
 
     struct SentCall {
         bool header = false;  // id + name delivered
+        std::string name;
         std::string arguments;
     };
 
+    // How Emit reads a parse: a partial parse (Feed), the successful complete parse, or the last
+    // partial parse after the complete parse failed (Finish's fallback).
+    enum class Pass { kPartial, kComplete, kFailedFinal };
+
     common_chat_session session;
-    std::string raw;  // every byte fed
+    std::vector<std::string> declared_names;  // the request's tool names
+    std::string raw;      // every byte fed
+    std::string pending;  // fed since the last upstream parse (not yet in session)
     std::string sent_content;
     std::string sent_reasoning;
     std::vector<SentCall> sent_calls;
+    std::size_t parses = 0;
+    ChatFmtStreamLoss loss;
     bool finished = false;
     bool saw_tool_call = false;
 
-    // Delivers the part of `cur` not delivered yet. A tool call's first fragment waits until its
-    // name can no longer grow: arguments started, a later call exists, or the parse is final.
-    void Emit(const common_chat_msg& cur, bool final_pass, ChatFmtDelta& out) {
-        AppendIfExtends(sent_reasoning, cur.reasoning_content, out.reasoning);
-        AppendIfExtends(sent_content, cur.content, out.content);
-        const std::size_t n = std::min(cur.tool_calls.size(), kMaxStreamToolCalls);
+    // Feed's parse gate (chat_format.h, kChatFmtStreamParseDivisor): parse once the unparsed bytes
+    // reach 1/divisor of everything fed. While raw is shorter than the divisor the threshold is 0,
+    // so every Feed parses.
+    [[nodiscard]] bool ParseDue() const noexcept {
+        return pending.size() >= raw.size() / kChatFmtStreamParseDivisor;
+    }
+
+    // Whether call `i` of `cur` can be announced (id + name): its name can no longer change.
+    [[nodiscard]] bool NameIsFinal(const common_chat_msg& cur, std::size_t i, Pass pass) const noexcept {
+        if (pass == Pass::kComplete) return true;
+        if (i + 1 < cur.tool_calls.size()) return true;  // the parser has moved past this call
+        // Partial parse, last call: final only when it is a declared tool name that no other
+        // declared name extends (a parser matching names literally can still be inside a longer
+        // one). An undeclared name waits for a later call or the complete parse.
+        const std::string& name = cur.tool_calls[i].name;
+        bool declared = false;
+        for (const std::string& d : declared_names) {
+            if (d == name) {
+                declared = true;
+            } else if (d.size() > name.size() && d.compare(0, name.size(), name) == 0) {
+                return false;
+            }
+        }
+        return declared;
+    }
+
+    // Delivers the part of `cur` not delivered yet. On the final passes, records in `loss` what
+    // the parse holds that the deltas cannot reproduce.
+    void Emit(const common_chat_msg& cur, Pass pass, ChatFmtDelta& out) {
+        const bool final_pass = pass != Pass::kPartial;
+        const bool reasoning_extends = AppendIfExtends(sent_reasoning, cur.reasoning_content, out.reasoning);
+        const bool content_extends = AppendIfExtends(sent_content, cur.content, out.content);
+        if (final_pass && (!reasoning_extends || !content_extends)) loss.diverged = true;
+
+        const std::size_t n = std::min(cur.tool_calls.size(), kMaxChatFmtStreamToolCalls);
+        if (final_pass) {
+            if (cur.tool_calls.size() > kMaxChatFmtStreamToolCalls) loss.tool_calls_dropped = true;
+            for (std::size_t i = n; i < sent_calls.size(); ++i) {
+                if (sent_calls[i].header) loss.diverged = true;  // a delivered call is gone
+            }
+        }
         if (sent_calls.size() < n) sent_calls.resize(n);
         for (std::size_t i = 0; i < n; ++i) {
             const common_chat_tool_call& tc = cur.tool_calls[i];
             SentCall& sc = sent_calls[i];
             if (!sc.header) {
-                const bool name_final = !tc.arguments.empty() || i + 1 < cur.tool_calls.size() || final_pass;
-                if (tc.name.empty() || !name_final) break;  // later calls wait for this one
+                if (tc.name.empty() || !NameIsFinal(cur, i, pass)) {
+                    // Later calls wait for this one, so indices are announced in order.
+                    if (pass == Pass::kComplete) loss.tool_calls_dropped = true;
+                    break;
+                }
                 ChatFmtToolDelta d;
                 d.index = static_cast<std::uint32_t>(i);
                 d.id = tc.id;
                 d.name = tc.name;
                 d.arguments_delta = tc.arguments;
                 sc.header = true;
+                sc.name = tc.name;
                 sc.arguments = tc.arguments;
                 saw_tool_call = true;
                 out.tool_calls.push_back(std::move(d));
                 continue;
             }
+            if (final_pass && tc.name != sc.name) loss.diverged = true;
             std::string add;
-            if (AppendIfExtends(sc.arguments, tc.arguments, add) && !add.empty()) {
+            const bool args_extend = AppendIfExtends(sc.arguments, tc.arguments, add);
+            if (final_pass && !args_extend) loss.diverged = true;
+            if (!add.empty()) {
                 ChatFmtToolDelta d;
                 d.index = static_cast<std::uint32_t>(i);
                 d.arguments_delta = std::move(add);
@@ -347,11 +809,18 @@ Status ChatFmtStream::Feed(std::string_view text, ChatFmtDelta& out) noexcept {
     if (state_->finished) return Status::Error(ErrorCode::kInvalidArgument, "chat stream: Feed after Finish");
     if (text.empty()) return Status::Ok();
     return RunGuarded(ErrorCode::kDecodeFailed, "chat_stream_feed", [&]() -> Status {
-        state_->raw.append(text);
+        State& st = *state_;
+        st.raw.append(text);
+        st.pending.append(text);
+        if (!st.ParseDue()) return Status::Ok();
+        // The bytes leave `pending` before the call: session.feed() appends them to its own input
+        // before parsing, so they are kept for Finish even when the partial parse throws.
+        std::string chunk;
+        chunk.swap(st.pending);
+        ++st.parses;
         try {
-            // session.feed() appends before parsing, so text survives a failed partial parse.
-            const common_chat_msg& cur = state_->session.feed(common_chat_input(std::string(text)));
-            state_->Emit(cur, /*final_pass=*/false, out);
+            const common_chat_msg& cur = st.session.feed(common_chat_input(std::move(chunk)));
+            st.Emit(cur, State::Pass::kPartial, out);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception&) {
@@ -369,19 +838,32 @@ Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept {
     if (state_->finished) return Status::Error(ErrorCode::kInvalidArgument, "chat stream: Finish called twice");
     state_->finished = true;
     return RunGuarded(ErrorCode::kDecodeFailed, "chat_stream_finish", [&]() -> Status {
+        State& st = *state_;
+        std::string chunk;
+        chunk.swap(st.pending);
+        ++st.parses;
         try {
-            const common_chat_msg& cur = state_->session.finish();
-            state_->Emit(cur, /*final_pass=*/true, out);
-            return Status::Ok();
+            const common_chat_msg& cur = st.session.finish(common_chat_input(std::move(chunk)));
+            st.Emit(cur, State::Pass::kComplete, out);
         } catch (const std::bad_alloc&) {
             throw;
         } catch (const std::exception&) {
-            // The complete parse failed; msg() is still the last successful partial parse.
+            // The complete parse failed; msg() is still the last successful partial parse, which
+            // is read as partial: a call's name is announced only if it cannot change.
             ClearDelta(out);
-            state_->Emit(state_->session.msg(), /*final_pass=*/true, out);
+            st.Emit(st.session.msg(), State::Pass::kFailedFinal, out);
             return Status::Error(ErrorCode::kDecodeFailed,
                                  "chat_stream_finish: model output does not match the template's format");
         }
+        if (st.loss.diverged) {
+            return Status::Error(ErrorCode::kDecodeFailed,
+                                 "chat_stream_finish: the complete parse diverged from the delivered deltas");
+        }
+        if (st.loss.tool_calls_dropped) {
+            return Status::Error(ErrorCode::kDecodeFailed,
+                                 "chat_stream_finish: tool calls beyond 128 (or without a name) were not delivered");
+        }
+        return Status::Ok();
     });
 }
 
@@ -391,6 +873,8 @@ const std::string& ChatFmtStream::raw_text() const noexcept {
     static const std::string kEmpty;
     return state_ ? state_->raw : kEmpty;
 }
+ChatFmtStreamLoss ChatFmtStream::loss() const noexcept { return state_ ? state_->loss : ChatFmtStreamLoss{}; }
+std::size_t ChatFmtStream::upstream_parse_count() const noexcept { return state_ ? state_->parses : 0; }
 
 // ---------------------------------------------------------------------------------------------
 // ChatTemplateSet
@@ -504,7 +988,11 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
                              std::unique_ptr<ChatFmtStream>& stream) const noexcept {
     stream.reset();
     plan = ChatFmtPlan{};
-    if (Status v = ValidateRequest(request); !v.ok()) return v;
+    if (Status v = RunGuarded(ErrorCode::kInvalidArgument, "chat_request_validate",
+                              [&]() -> Status { return ValidateChatFmtRequest(request); });
+        !v.ok()) {
+        return v;
+    }
     if (!impl_ || !impl_->tmpls) {
         // Guards upstream's GGML_ASSERT(tmpls != nullptr) in common_chat_templates_apply.
         return Status::Error(ErrorCode::kUnsupported, "chat templates not initialised");
@@ -512,6 +1000,9 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
     return RunGuarded(
         ErrorCode::kInvalidArgument, "chat_template_plan",
         [&]() -> Status {
+            NotifyChatSeamTestEvent(ChatSeamTestEvent::kPlanEntered);
+            // Before the session: its grammar build would print an unsupported pattern to stderr.
+            if (Status p = CheckSchemaPatterns(request); !p.ok()) return p;
             const common_chat_templates_inputs in = BuildInputs(request);
             common_chat_session session(impl_->tmpls.get(), impl_->vocab, in);
             common_params_sampling sampling;
@@ -563,8 +1054,11 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
                 plan.grammar_prefill = PrefillTokens(impl_->vocab, plan.generation_prompt);
             }
 
-            stream = std::unique_ptr<ChatFmtStream>(
-                new ChatFmtStream(std::make_unique<ChatFmtStream::State>(std::move(session))));
+            std::vector<std::string> names;
+            names.reserve(request.tools.size());
+            for (const ChatFmtTool& t : request.tools) names.push_back(t.name);
+            stream = std::unique_ptr<ChatFmtStream>(new ChatFmtStream(
+                std::make_unique<ChatFmtStream::State>(std::move(session), std::move(names))));
             return Status::Ok();
         },
         ErrorCode::kDecodeFailed);
@@ -597,6 +1091,8 @@ const std::string& ChatFmtStream::raw_text() const noexcept {
     static const std::string kEmpty;
     return kEmpty;
 }
+ChatFmtStreamLoss ChatFmtStream::loss() const noexcept { return {}; }
+std::size_t ChatFmtStream::upstream_parse_count() const noexcept { return 0; }
 
 struct ChatTemplateSet::Impl {
     ChatTemplateInfo info;

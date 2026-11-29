@@ -6,8 +6,11 @@
 #  sonder.llamacpp.chat_format_* chat_format seam: golden renders of the pinned
 #                             tree's templates (models/templates) and of
 #                             golden/chat_format/templates, plus streaming parse
-#                             round trips. Regenerate goldens only with
-#                             SONDER_UPDATE_GOLDEN=1.
+#                             round trips, and the seam's request limits,
+#                             stderr silence, stream loss reporting, parse
+#                             budget and PlanChat/Unload ordering
+#                             (test_chat_format_hardening.cpp). Regenerate
+#                             goldens only with SONDER_UPDATE_GOLDEN=1.
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
 
@@ -38,6 +41,7 @@ sonder_add_module_tests(llamacpp
     test_embed_ctx_clamp.cpp
     test_chat_format_golden.cpp
     test_chat_format_stream.cpp
+    test_chat_format_hardening.cpp
 )
 if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)

@@ -106,9 +106,10 @@ yet, so default request handling is unchanged.
   `SONDER_TEST_BONSAI_GGUF=<Ternary-Bonsai GGUF>` runs the reasoning-template shape checks against
   the GGUF's own template (skipped when unset); the Bonsai template is not vendored (licence
   unverified).
-- PR3 prerequisites: see docs/design/NAT-02-abort-barrier.md section 5, "PR3 prerequisites"
-  (`tojson` input-mark loss, no size/depth bound in `ValidateRequest`, a stderr write outside
-  `common_log`, `ChatFmtStream::Finish` data loss, O(N^2) `Feed`, `Impl::vocab` vs `Unload`).
+- PR3 prerequisites: see docs/design/NAT-02-abort-barrier.md section 5, "PR3 prerequisites".
+  Open: `tojson` input-mark loss. Resolved (`test_chat_format_hardening.cpp`): request byte and
+  nesting limits, the converter's stderr warning, `ChatFmtStream::Finish` loss reporting, the
+  bounded `Feed` parse cost, and `PlanChat` vs `Unload`.
 - Cold cost (MSVC 14.44 Debug, Ninja `-j 4`, sccache forced to recompile, 2026-11-29): 50 TUs,
   70.0 s summed compile time, 18.3 s wall, archive 0.6 s; system commit rose from 55.7 GB to a
   57.4 GB peak during the build.
