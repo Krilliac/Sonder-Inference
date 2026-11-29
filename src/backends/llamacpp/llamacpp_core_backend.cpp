@@ -1322,7 +1322,8 @@ public:
                                       /*checkpoint=*/nullptr, {}, {}, {}, request.priority_class,
                                       request.target_ttft_ms, request.target_itl_ms,
                                       request.enable_stage_profiling, {}, nullptr, nullptr,
-                                      request.priority_rank, request.allow_preempt_spill,
+                                      // Chat has no resume path yet: never spill.
+                                      request.priority_rank, /*allow_preempt_spill=*/false,
                                       /*start_in_thinking=*/false, std::move(llg_schema),
                                       lc::ClassifyChatRequest(request), request.telemetry_top_k,
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
@@ -1363,7 +1364,8 @@ public:
                           std::move(plan.media_blobs), {}, std::move(plan.media_prompt_parts),
                           request.priority_class, request.target_ttft_ms, request.target_itl_ms,
                           request.enable_stage_profiling, {}, nullptr, nullptr, request.priority_rank,
-                          request.allow_preempt_spill, request.separate_reasoning && prompt_in_thinking,
+                          // Chat has no resume path yet: never spill.
+                          /*allow_preempt_spill=*/false, request.separate_reasoning && prompt_in_thinking,
                           std::move(llg_schema), lc::ClassifyChatRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
