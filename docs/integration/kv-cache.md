@@ -72,4 +72,7 @@ break.
   `src/engine/kv_capacity_adapter.hpp` (`KvCacheCapacityAdapter`) implements
   `scheduler::KvCapacity` on top of `KvCacheManager`, compiled only when both
   `SONDER_HAS_KV_CACHE` and `SONDER_HAS_SCHEDULER` are defined. Tests:
-  `tests/test_kv_capacity_adapter.cpp`. It is not yet used by `Engine`.
+  `tests/test_kv_capacity_adapter.cpp`. `Engine` uses it: the request runtime
+  (`src/engine/request_runtime.cpp`) owns a `KvCacheManager` (default
+  `PriorityAwareEvictionPolicy`), this adapter and the scheduler whenever the
+  scheduler is on (every `--scheduler` mode except `off`).

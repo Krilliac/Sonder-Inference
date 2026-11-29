@@ -40,7 +40,7 @@ def test_all_c_abi_struct_layouts_and_sizes():
         assert S.CLogitBias.bias.offset == 4
 
         assert ctypes.sizeof(S.CSamplingConfigV1) == S.SAMPLING_CONFIG_V1_SIZE == 48
-        assert ctypes.sizeof(S.CSamplingConfig) == S.SAMPLING_CONFIG_SIZE == 80
+        assert ctypes.sizeof(S.CSamplingConfig) == S.SAMPLING_CONFIG_SIZE == 104
         assert S.CSamplingConfig.struct_size.offset == 0
         assert S.CSamplingConfig.has_seed.offset == 24
         assert S.CSamplingConfig.seed.offset == 32

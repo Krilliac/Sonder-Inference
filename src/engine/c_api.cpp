@@ -1,6 +1,7 @@
 // C ABI implementation (include/sonder_inference.h).
 #include "sonder_inference.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <exception>
@@ -19,6 +20,9 @@
 #include "sonder/inference/telemetry.hpp"
 #if defined(SONDER_HAS_OLLAMA_BACKEND)
 #include "sonder/inference/backends/ollama.hpp"
+#endif
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+#include "sonder/inference/backends/llamacpp.hpp"
 #endif
 
 using namespace sonder::inference;
@@ -108,6 +112,11 @@ struct sonder_engine {
     std::shared_ptr<detail::CabiTelemetryCallbackSink> telemetry_sink;
 };
 struct sonder_model {
+    // Declared first: destroyed after `model`. A loaded backend model may hold
+    // raw pointers into its engine (the llamacpp graph-telemetry sink points at
+    // the engine's TelemetryBus), so the model handle keeps that engine alive
+    // the same way a session handle does.
+    std::shared_ptr<Engine> engine;
     std::shared_ptr<Model> model;
 };
 struct sonder_session {
@@ -156,7 +165,19 @@ static_assert(sizeof(sonder_sampling_config) > sizeof(sonder_sampling_config_v1)
 
 constexpr std::size_t kSamplingConfigMinSize = sizeof(sonder_sampling_config_v1);
 
+// Second layout: through logit_bias_count (no tail padding: size_t is last).
+constexpr std::size_t kSamplingConfigExtendedSize =
+    offsetof(sonder_sampling_config, logit_bias_count) + sizeof(std::size_t);
+static_assert(kSamplingConfigExtendedSize > kSamplingConfigMinSize);
+static_assert(sizeof(sonder_sampling_config) > kSamplingConfigExtendedSize);
+static_assert(offsetof(sonder_sampling_config, stop) == kSamplingConfigExtendedSize);
+
 bool has_extended_sampling_fields(const sonder_sampling_config& c) {
+    return c.struct_size >= kSamplingConfigExtendedSize;
+}
+
+// stop / logprobs / top_logprobs were appended after logit_bias_count.
+bool has_stop_logprob_fields(const sonder_sampling_config& c) {
     return c.struct_size >= sizeof(sonder_sampling_config);
 }
 
@@ -170,6 +191,19 @@ const char* check_c_sampling(const sonder_sampling_config& c) {
     }
     if (has_extended_sampling_fields(c) && c.logit_bias_count > SamplingConfig::kMaxLogitBiasEntries) {
         return "sonder_sampling_config.logit_bias_count exceeds the maximum";
+    }
+    if (has_stop_logprob_fields(c)) {
+        if (c.stop_count > 0 && c.stop == nullptr) {
+            return "sonder_sampling_config.stop is null but stop_count > 0";
+        }
+        if (c.stop_count > SamplingConfig::kMaxStopSequences) {
+            return "sonder_sampling_config.stop_count exceeds the maximum";
+        }
+        for (std::size_t i = 0; i < c.stop_count; ++i) {
+            if (c.stop[i] == nullptr) {
+                return "sonder_sampling_config.stop contains a null entry";
+            }
+        }
     }
     return nullptr;
 }
@@ -195,6 +229,14 @@ SamplingConfig from_c(const sonder_sampling_config& c) {
         for (std::size_t i = 0; i < c.logit_bias_count; ++i) {
             s.logit_bias.push_back(TokenLogitBias{c.logit_bias[i].token, c.logit_bias[i].bias});
         }
+    }
+    if (has_stop_logprob_fields(c)) {
+        s.stop.reserve(c.stop_count);
+        for (std::size_t i = 0; i < c.stop_count; ++i) {
+            s.stop.emplace_back(c.stop[i]);
+        }
+        s.logprobs = c.logprobs != 0;
+        s.top_logprobs = c.top_logprobs;
     }
     return s;
 }
@@ -269,6 +311,15 @@ static_assert(offsetof(sonder_request_metadata, parent_request_id) ==
 static_assert(sizeof(sonder_request_metadata) > sizeof(sonder_request_metadata_v1_sched));
 static_assert(offsetof(sonder_request_metadata, workload_class) >= sizeof(sonder_request_metadata_v1));
 static_assert(offsetof(sonder_request_metadata, grammar) >= sizeof(sonder_request_metadata_v1_sched));
+
+// Layout pins (LP64/LLP64; skipped on 32-bit where pointers are smaller).
+static_assert(offsetof(sonder_chunk_event, has_logprob) == offsetof(sonder_chunk_event, tool_call_name) + sizeof(void*));
+static_assert(offsetof(sonder_sampling_config, stop) ==
+              offsetof(sonder_sampling_config, logit_bias_count) + sizeof(std::size_t));
+static_assert(offsetof(sonder_llamacpp_options, model_dirs) == 24 || sizeof(void*) != 8);
+static_assert(sizeof(void*) != 8 || (sizeof(sonder_chunk_event) == 72 && sizeof(sonder_sampling_config) == 104 &&
+                                     sizeof(sonder_llamacpp_options) == 64 &&
+                                     sizeof(sonder_model_load_options) == 32 && sizeof(sonder_top_logprob) == 16));
 
 static_assert(std::is_standard_layout_v<sonder_gpu_info>);
 static_assert(std::is_trivial_v<sonder_gpu_info>);
@@ -442,6 +493,32 @@ const char* request_options_from_c(const sonder_request_metadata* metadata, Requ
     return nullptr;
 }
 
+constexpr std::size_t kMaxStringArrayEntries = 64;
+
+// Copies a borrowed array of NUL-terminated strings into `out`. Returns an
+// error message or nullptr; `out` is untouched on error.
+const char* copy_string_array(const char* const* values, std::size_t count, std::vector<std::string>& out) {
+    if (count == 0) {
+        return nullptr;
+    }
+    if (values == nullptr) {
+        return "string array is null but its count is > 0";
+    }
+    if (count > kMaxStringArrayEntries) {
+        return "string array count exceeds the maximum of 64";
+    }
+    std::vector<std::string> tmp;
+    tmp.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (values[i] == nullptr || values[i][0] == '\0') {
+            return "string array entries must be non-null and non-empty";
+        }
+        tmp.emplace_back(values[i]);
+    }
+    out = std::move(tmp);
+    return nullptr;
+}
+
 TokenCallback c_callback(sonder_token_callback callback, void* user_data) {
     if (!callback) {
         return {};
@@ -467,13 +544,27 @@ TokenCallback c_chunk_callback(sonder_chunk_callback callback, void* user_data) 
                 return false;
             }
         }
-        if (!chunk.text.empty()) {
+        if (!chunk.text.empty() || chunk.logprob.has_value()) {
             sonder_chunk_event ev{};
             ev.struct_size = sizeof(sonder_chunk_event);
             ev.kind = SONDER_CHUNK_TEXT;
             ev.index = chunk.index;
             ev.text = chunk.text.data();
             ev.text_length = chunk.text.size();
+            std::array<sonder_top_logprob, SamplingConfig::kMaxTopLogprobs> tops;
+            if (chunk.logprob.has_value()) {
+                ev.has_logprob = 1;
+                ev.logprob = *chunk.logprob;
+                std::size_t n = 0;
+                for (const auto& t : chunk.top_logprobs) {
+                    if (n == tops.size()) {
+                        break;
+                    }
+                    tops[n++] = sonder_top_logprob{t.token.c_str(), t.logprob};
+                }
+                ev.top_logprobs = n == 0 ? nullptr : tops.data();
+                ev.top_logprob_count = n;
+            }
             if (callback(user_data, &ev) != 0) {
                 return false;
             }
@@ -749,8 +840,76 @@ sonder_status sonder_engine_register_ollama_backend(sonder_engine* engine, const
     });
 }
 
+void sonder_llamacpp_options_init(sonder_llamacpp_options* options) {
+    if (!options) {
+        return;
+    }
+    *options = sonder_llamacpp_options{};
+    options->struct_size = sizeof(sonder_llamacpp_options);
+    options->context_length = 4096;  // LlamaCppBackendOptions defaults
+    options->batch_size = 512;
+    options->threads = 0;
+    options->gpu_layers = -1;
+    options->main_gpu = 0;
+}
+
+sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, const sonder_llamacpp_options* options) {
+    return guarded([&] {
+        if (!engine) {
+            return fail(SONDER_ERROR_INVALID_ARGUMENT, "engine is null");
+        }
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+        LlamaCppBackendOptions o;
+        if (options) {
+            if (options->struct_size < sizeof(sonder_llamacpp_options)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_llamacpp_options.struct_size too small");
+            }
+            o.context_length = options->context_length;
+            o.batch_size = options->batch_size;
+            o.threads = options->threads;
+            o.gpu_layers = options->gpu_layers;
+            o.main_gpu = options->main_gpu;
+            if (const char* err = copy_string_array(options->model_dirs, options->model_dir_count, o.model_dirs)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+            if (const char* err = copy_string_array(options->devices, options->device_count, o.devices)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+            if (options->split_mode && options->split_mode[0] != '\0') {
+                o.split_mode = options->split_mode;
+            }
+        }
+        if (const Status vst = validate_llamacpp_options(o); !vst.ok()) {
+            return fail(vst);
+        }
+        // Same wiring as the server: the bus is non-owning and the engine that
+        // owns the backend also owns the bus.
+        o.telemetry_level = engine->engine->telemetry().options().level;
+        o.telemetry_bus = &engine->engine->telemetry();
+        auto st = engine->engine->register_backend(make_llamacpp_backend(std::move(o)));
+        return st.ok() ? ok() : fail(st);
+#else
+        (void)options;
+        return fail(SONDER_ERROR_UNSUPPORTED, "built without the llamacpp module (src/backends/llamacpp)");
+#endif
+    });
+}
+
 sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name, const char* model_name,
                                 sonder_model** out_model) {
+    return sonder_model_load_ex(engine, backend_name, model_name, nullptr, out_model);
+}
+
+void sonder_model_load_options_init(sonder_model_load_options* options) {
+    if (!options) {
+        return;
+    }
+    *options = sonder_model_load_options{};
+    options->struct_size = sizeof(sonder_model_load_options);
+}
+
+sonder_status sonder_model_load_ex(sonder_engine* engine, const char* backend_name, const char* model_name,
+                                   const sonder_model_load_options* options, sonder_model** out_model) {
     return guarded([&] {
         if (!engine || !backend_name || !model_name || !out_model) {
             return fail(SONDER_ERROR_INVALID_ARGUMENT, "null argument");
@@ -758,11 +917,25 @@ sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name,
         *out_model = nullptr;
         ModelLoadOptions lo;
         lo.model = model_name;
+        if (options) {
+            if (options->struct_size < sizeof(sonder_model_load_options)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_model_load_options.struct_size too small");
+            }
+            if (options->reserved != 0) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_model_load_options.reserved must be 0");
+            }
+            if (options->device_id && options->device_id[0] != '\0') {
+                lo.device_id = options->device_id;
+            }
+            if (const char* err = copy_string_array(options->devices, options->device_count, lo.devices)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+        }
         auto loaded = engine->engine->load_model(backend_name, lo);
         if (!loaded.ok()) {
             return fail(loaded.status());
         }
-        *out_model = new sonder_model{std::move(loaded).value()};
+        *out_model = new sonder_model{engine->engine, std::move(loaded).value()};
         return ok();
     });
 }
@@ -795,8 +968,18 @@ void sonder_sampling_config_init_sized(sonder_sampling_config* config, size_t si
     full.num_ctx = d.num_ctx;
     full.logit_bias = nullptr;
     full.logit_bias_count = 0;
+    full.stop = nullptr;
+    full.stop_count = 0;
+    full.logprobs = d.logprobs ? 1 : 0;
+    full.top_logprobs = d.top_logprobs;
     if (size >= sizeof(sonder_sampling_config)) {
         *config = full;
+        return;
+    }
+    if (size >= kSamplingConfigExtendedSize) {
+        // Caller built against the layout before stop/logprobs were appended.
+        full.struct_size = static_cast<uint32_t>(kSamplingConfigExtendedSize);
+        std::memcpy(config, &full, kSamplingConfigExtendedSize);
         return;
     }
     full.struct_size = static_cast<uint32_t>(kSamplingConfigMinSize);
@@ -838,6 +1021,9 @@ sonder_status sonder_session_create_with_metadata(sonder_engine* engine, sonder_
             return fail(SONDER_ERROR_INVALID_ARGUMENT, "null argument");
         }
         *out_session = nullptr;
+        if (model->engine != engine->engine) {
+            return fail(SONDER_ERROR_INVALID_ARGUMENT, "model belongs to a different engine");
+        }
         SessionOptions so;
         if (metadata) {
             constexpr std::size_t min_size = offsetof(sonder_session_metadata, task_id) + sizeof(const char*);

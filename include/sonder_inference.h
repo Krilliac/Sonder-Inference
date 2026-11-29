@@ -117,6 +117,20 @@ typedef struct sonder_sampling_config {
      * May be NULL when logit_bias_count is 0. */
     const sonder_logit_bias* logit_bias;
     size_t logit_bias_count;
+    /* ---- Appended stop sequences and logprobs (still ABI version 1). Read only
+     * when struct_size >= sizeof(sonder_sampling_config) of this header; callers
+     * built against the previous layout (struct_size ending after
+     * logit_bias_count) keep working with no stop sequences and no logprobs. ---- */
+    /* Borrowed array of stop_count NUL-terminated UTF-8 strings (copied by the
+     * library); each non-empty, at most 16 entries of at most 256 bytes. May
+     * be NULL when stop_count is 0. */
+    const char* const* stop;
+    size_t stop_count;
+    /* Detecting library support: sonder_sampling_config_init() writes only the
+     * layout the library knows. After init, cfg.struct_size < sizeof(cfg) means
+     * the library predates stop/logprobs and would silently ignore them. */
+    int32_t logprobs;      /* nonzero: report per-token log probabilities */
+    int32_t top_logprobs;  /* [0, 20] alternatives per token; > 0 requires logprobs */
 } sonder_sampling_config;
 
 typedef struct sonder_generation_stats {
@@ -156,7 +170,7 @@ SONDER_API const char* sonder_last_error_message(void);
 SONDER_API void sonder_engine_options_init(sonder_engine_options* options);
 SONDER_API sonder_status sonder_engine_create(const sonder_engine_options* options, sonder_engine** out_engine);
 /* Releases the caller's handle. The engine stops now, or when its last
- * session handle is destroyed if sessions remain. */
+ * session or model handle is released if any remain. */
 SONDER_API void sonder_engine_destroy(sonder_engine* engine);
 SONDER_API size_t sonder_engine_device_count(const sonder_engine* engine);
 
@@ -166,15 +180,64 @@ SONDER_API sonder_status sonder_engine_register_mock_backend(sonder_engine* engi
  * Returns SONDER_ERROR_UNSUPPORTED when built without the ollama module. */
 SONDER_API sonder_status sonder_engine_register_ollama_backend(sonder_engine* engine, const char* base_url);
 
+/* Additive ABI-v1 direct llama.cpp backend, registered under name "llamacpp".
+ * Always initialise with sonder_llamacpp_options_init(): an all-zero record
+ * means gpu_layers 0 and context_length 0, not the library defaults. Strings
+ * and arrays are borrowed for the call and copied. Device names are ggml names
+ * such as "CUDA0" or "Vulkan0" (empty = automatic: discrete GPUs only). */
+typedef struct sonder_llamacpp_options {
+    uint32_t struct_size;               /* sizeof(sonder_llamacpp_options) */
+    uint32_t context_length;            /* 0 = model training context; default 4096 */
+    uint32_t batch_size;                /* max prompt tokens per decode; default 512 */
+    int32_t threads;                    /* 0 = llama.cpp default */
+    int32_t gpu_layers;                 /* layers offloaded for gpu:* devices, -1 = all (default) */
+    int32_t main_gpu;                   /* primary GPU index (>= 0); default 0 */
+    const char* const* model_dirs;      /* directories scanned for *.gguf; may be NULL */
+    size_t model_dir_count;
+    const char* const* devices;         /* backend-wide ggml device allowlist; may be NULL */
+    size_t device_count;
+    const char* split_mode;             /* "layer" (default), "none" or "row"; NULL = default */
+} sonder_llamacpp_options;
+
+SONDER_API void sonder_llamacpp_options_init(sonder_llamacpp_options* options);
+/* options may be NULL for the defaults. Returns SONDER_ERROR_UNSUPPORTED when
+ * built without the llamacpp module (src/backends/llamacpp) and
+ * SONDER_ERROR_INVALID_ARGUMENT for rejected option values. */
+SONDER_API sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine,
+                                                                 const sonder_llamacpp_options* options);
+
+/* The model handle keeps its engine alive until sonder_model_release(), and
+ * may be used only to create sessions on that same engine (another engine
+ * returns SONDER_ERROR_INVALID_ARGUMENT). */
 SONDER_API sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name, const char* model_name,
                                            sonder_model** out_model);
+
+/* Additive ABI-v1 per-model load options. Initialise with
+ * sonder_model_load_options_init(). device_id "gpu:N" offloads to a GPU (the
+ * llamacpp backend offloads nothing for "cpu:*", the default); devices
+ * overrides the backend-wide ggml device list for this model. */
+typedef struct sonder_model_load_options {
+    uint32_t struct_size;          /* sizeof(sonder_model_load_options) */
+    uint32_t reserved;             /* must be 0 */
+    const char* device_id;         /* "cpu:0" (default), "gpu:0", ...; NULL = default */
+    const char* const* devices;    /* ggml device names for this model; may be NULL */
+    size_t device_count;
+} sonder_model_load_options;
+
+SONDER_API void sonder_model_load_options_init(sonder_model_load_options* options);
+/* options may be NULL (identical to sonder_model_load). */
+SONDER_API sonder_status sonder_model_load_ex(sonder_engine* engine, const char* backend_name,
+                                              const char* model_name, const sonder_model_load_options* options,
+                                              sonder_model** out_model);
 SONDER_API void sonder_model_release(sonder_model* model);
 
 /* Fills `config` with the library defaults, writing at most `size` bytes
  * (pass sizeof(*config)). A size covering this header's struct sets every
  * field and struct_size = sizeof(sonder_sampling_config); a size covering only
- * the original layout (fields up to max_tokens) sets those and a matching
- * struct_size; anything smaller is left untouched. */
+ * the layout through logit_bias_count (before stop/logprobs) sets those and a
+ * matching struct_size; a size covering only the original layout (fields up to
+ * max_tokens) sets those and a matching struct_size; anything smaller is left
+ * untouched. */
 SONDER_API void sonder_sampling_config_init_sized(sonder_sampling_config* config, size_t size);
 /* Original entry point, kept for binaries built against the original header:
  * it initialises only the original layout (it cannot know how much the caller
@@ -280,6 +343,10 @@ typedef enum sonder_tool_choice_mode {
     SONDER_TOOL_CHOICE_FUNCTION = 4
 } sonder_tool_choice_mode;
 
+/* Tools reach only backends that advertise tool_calling (e.g. mock, remote
+ * llama-server). The direct "llamacpp" backend does not, so tools passed here
+ * are ignored for it: the HTTP server synthesizes tool prompts itself and the
+ * C API does not (yet). */
 typedef struct sonder_request_metadata {
     uint32_t struct_size;  /* sizeof(sonder_request_metadata) */
     const char* parent_request_id;
@@ -331,6 +398,12 @@ typedef enum sonder_chunk_kind {
     SONDER_CHUNK_TOOL_CALL_DELTA = 2
 } sonder_chunk_kind;
 
+/* One top-alternative token log probability (see sonder_chunk_event). */
+typedef struct sonder_top_logprob {
+    const char* token;  /* NUL-terminated UTF-8, valid during the callback only */
+    float logprob;
+} sonder_top_logprob;
+
 typedef struct sonder_chunk_event {
     uint32_t struct_size;       /* sizeof(sonder_chunk_event) */
     sonder_chunk_kind kind;
@@ -339,7 +412,22 @@ typedef struct sonder_chunk_event {
     size_t text_length;
     const char* tool_call_id;   /* NUL-terminated UTF-8 when kind == TOOL_CALL_DELTA, else NULL */
     const char* tool_call_name; /* NUL-terminated UTF-8 when kind == TOOL_CALL_DELTA, else NULL */
+    /* ---- Appended (still ABI version 1). The LIBRARY allocates events, so a
+     * consumer built against this header may be loaded with an older library
+     * whose events end before these fields. Read them ONLY when
+     * SONDER_CHUNK_EVENT_HAS_LOGPROBS(event) is nonzero (struct_size covers
+     * them); otherwise they are past the end of the object. Set on
+     * SONDER_CHUNK_TEXT events when the request enabled sonder_sampling_config
+     * .logprobs and the backend reported them; zero/NULL otherwise. The
+     * top_logprobs array is valid during the callback only. ---- */
+    int32_t has_logprob;
+    float logprob;
+    const sonder_top_logprob* top_logprobs;
+    size_t top_logprob_count;
 } sonder_chunk_event;
+
+/* Nonzero when `ev` (a const sonder_chunk_event*) carries the logprob fields. */
+#define SONDER_CHUNK_EVENT_HAS_LOGPROBS(ev)     ((ev)->struct_size >= offsetof(sonder_chunk_event, top_logprob_count) + sizeof((ev)->top_logprob_count))
 
 typedef int (*sonder_chunk_callback)(void* user_data, const sonder_chunk_event* event);
 
