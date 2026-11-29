@@ -732,6 +732,38 @@ TEST_CASE("cancelling a running request frees its cache blocks") {
     CHECK(freed_cancelled);
 }
 
+TEST_CASE("scheduler counters return to idle after requests finish") {
+    MockBackendOptions mock;
+    mock.default_completion_tokens = 6;
+    Rig rig(mock, {});
+    REQUIRE(rig.model);
+    const auto before = rig.engine->scheduler_counters();
+    CHECK(before.active);
+    CHECK(before.steps == 0);
+    CHECK(before.active_sequences == 0);
+
+    auto res = rig.session()->generate("hello counters");
+    REQUIRE(res.ok());
+    CHECK(res.value().outcome == RequestOutcome::completed);
+
+    const auto after = rig.engine->scheduler_counters();
+    CHECK(after.active);
+    CHECK(after.steps > 0);
+    CHECK(after.prefill_tokens > 0);
+    CHECK(after.decode_tokens > 0);
+    CHECK(after.active_sequences == 0);
+    CHECK(after.queued_sequences == 0);
+    CHECK(after.oldest_queue_age_us == 0);
+    CHECK(after.batch_token_occupancy > 0.0);
+
+    SchedulingOptions off;
+    off.enabled = false;
+    Rig r2({}, off);
+    const auto inactive = r2.engine->scheduler_counters();
+    CHECK_FALSE(inactive.active);
+    CHECK(inactive.steps == 0);
+}
+
 TEST_CASE("cancelling a queued request releases it without admission") {
     MockBackendOptions mock;
     mock.token_delay = 10ms;

@@ -145,6 +145,10 @@ public:
     [[nodiscard]] std::uint32_t requeue_count(RequestId id) const noexcept;
 
     [[nodiscard]] SchedulerStats stats() const;
+    /// Cheap snapshot: the live counters plus `now`, running/waiting counts and
+    /// the oldest queue age. The per-class latency summaries are left empty
+    /// (stats() sorts samples to build them). Overlapping fields equal stats().
+    [[nodiscard]] SchedulerStats counters() const;
     [[nodiscard]] const SchedulerConfig& config() const noexcept { return config_; }
 
 private:

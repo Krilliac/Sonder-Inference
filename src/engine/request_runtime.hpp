@@ -227,6 +227,8 @@ public:
     [[nodiscard]] virtual CheckpointStoreUsage checkpoint_store_usage() const { return {}; }
 
     [[nodiscard]] virtual KvUsage kv_usage() const = 0;
+    // Live scheduler counters; inactive/empty by default.
+    [[nodiscard]] virtual SchedulerCounters scheduler_counters() const { return {}; }
     // Requests the runtime and its scheduler still hold state for. Returns to
     // zero once every submitted request has finished (no per-request leak).
     [[nodiscard]] virtual std::size_t tracked_requests() const = 0;

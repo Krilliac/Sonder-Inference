@@ -974,3 +974,42 @@ TEST_CASE("anti_starvation_preemption_cap_shields_requeued_victim_from_starvatio
     CHECK(sched.state(2) == RequestState::Completed);
     CHECK(sched.state(3) == RequestState::Completed);
 }
+
+TEST_CASE("counters_match_stats_on_overlapping_fields") {
+    SchedulerConfig cfg;
+    cfg.enable_priority_preemption = false;
+    SimClock clock;
+    FixedKvCapacity kv(10, 16);
+    Scheduler sched(cfg, clock, kv);
+    CHECK(sched.submit(spec(1, WorkloadClass::ImplementationWorker, 64, 30)).accepted);
+    step(sched, clock);
+    // Does not fit beside request 1, so it stays queued and ages.
+    CHECK(sched.submit(spec(2, WorkloadClass::ImplementationWorker, 120, 4)).accepted);
+    step(sched, clock);
+    step(sched, clock);
+
+    const auto c = sched.counters();
+    const auto s = sched.stats();
+    CHECK_EQ(c.now, s.now);
+    CHECK_EQ(c.steps, s.steps);
+    CHECK_EQ(c.empty_steps, s.empty_steps);
+    CHECK_EQ(c.prefill_tokens, s.prefill_tokens);
+    CHECK_EQ(c.decode_tokens, s.decode_tokens);
+    CHECK_EQ(c.active_sequences, s.active_sequences);
+    CHECK_EQ(c.queued_sequences, s.queued_sequences);
+    CHECK_EQ(c.current_oldest_queue_age, s.current_oldest_queue_age);
+    CHECK_EQ(c.max_starvation_age, s.max_starvation_age);
+    CHECK_EQ(c.admission_kv_blocked, s.admission_kv_blocked);
+    CHECK_EQ(c.lookahead_admissions, s.lookahead_admissions);
+    CHECK_EQ(c.starvation_promotions, s.starvation_promotions);
+    CHECK_EQ(c.preemptions_kv_pressure, s.preemptions_kv_pressure);
+    CHECK_EQ(c.preemptions_priority, s.preemptions_priority);
+    CHECK_EQ(c.preemptions_recompute, s.preemptions_recompute);
+    CHECK_EQ(c.preemptions_swap, s.preemptions_swap);
+    CHECK_EQ(c.batch_token_occupancy(), s.batch_token_occupancy());
+    CHECK_GT(c.steps, 0u);
+    CHECK_EQ(c.active_sequences, 1u);
+    CHECK_EQ(c.queued_sequences, 1u);
+    // Latency summaries are not computed by counters().
+    for (const auto& pc : c.per_class) CHECK_EQ(pc.ttft.count, 0u);
+}

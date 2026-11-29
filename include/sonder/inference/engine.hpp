@@ -96,6 +96,29 @@ struct KvUsage {
     std::uint64_t evictions = 0;
 };
 
+// Cheap snapshot of the scheduler's live counters (no latency summaries).
+// Ages are microseconds on the scheduler clock. `active` is false when the
+// engine runs without a scheduler (all fields zero).
+struct SchedulerCounters {
+    bool active = false;
+    std::uint64_t steps = 0;
+    std::uint64_t empty_steps = 0;
+    std::uint64_t prefill_tokens = 0;
+    std::uint64_t decode_tokens = 0;
+    std::uint64_t active_sequences = 0;  // admitted and holding KV
+    std::uint64_t queued_sequences = 0;  // scheduler waiting list (incl. preempted)
+    std::uint64_t oldest_queue_age_us = 0;
+    std::uint64_t max_starvation_age_us = 0;
+    std::uint64_t admission_kv_blocked = 0;
+    std::uint64_t lookahead_admissions = 0;
+    std::uint64_t starvation_promotions = 0;
+    std::uint64_t preemptions_kv_pressure = 0;
+    std::uint64_t preemptions_priority = 0;
+    std::uint64_t preemptions_recompute = 0;
+    std::uint64_t preemptions_swap = 0;
+    double batch_token_occupancy = 0.0;
+};
+
 namespace detail {
 class RequestRuntime;
 }
@@ -167,6 +190,7 @@ public:
     [[nodiscard]] bool scheduling_active() const noexcept { return runtime_ != nullptr; }
     [[nodiscard]] const SchedulingOptions& scheduling_options() const noexcept { return options_.scheduling; }
     [[nodiscard]] KvUsage kv_usage() const;
+    [[nodiscard]] SchedulerCounters scheduler_counters() const;
 
     // Internal: request runtime used by Session (null when inactive).
     [[nodiscard]] detail::RequestRuntime* request_runtime() noexcept { return runtime_.get(); }

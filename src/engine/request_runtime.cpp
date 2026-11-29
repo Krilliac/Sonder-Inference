@@ -717,6 +717,30 @@ public:
         return u;
     }
 
+    SchedulerCounters scheduler_counters() const override {
+        std::lock_guard<std::mutex> lock(mu_);
+        const sch::SchedulerStats s = scheduler_.counters();
+        SchedulerCounters c;
+        c.active = true;
+        c.steps = s.steps;
+        c.empty_steps = s.empty_steps;
+        c.prefill_tokens = s.prefill_tokens;
+        c.decode_tokens = s.decode_tokens;
+        c.active_sequences = s.active_sequences;
+        c.queued_sequences = s.queued_sequences;
+        c.oldest_queue_age_us = s.current_oldest_queue_age < 0 ? 0 : static_cast<std::uint64_t>(s.current_oldest_queue_age);
+        c.max_starvation_age_us = s.max_starvation_age < 0 ? 0 : static_cast<std::uint64_t>(s.max_starvation_age);
+        c.admission_kv_blocked = s.admission_kv_blocked;
+        c.lookahead_admissions = s.lookahead_admissions;
+        c.starvation_promotions = s.starvation_promotions;
+        c.preemptions_kv_pressure = s.preemptions_kv_pressure;
+        c.preemptions_priority = s.preemptions_priority;
+        c.preemptions_recompute = s.preemptions_recompute;
+        c.preemptions_swap = s.preemptions_swap;
+        c.batch_token_occupancy = s.batch_token_occupancy();
+        return c;
+    }
+
 private:
     class ScopedReleaseReason {
     public:

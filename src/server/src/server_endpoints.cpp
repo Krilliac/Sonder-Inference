@@ -462,6 +462,62 @@ void attribute_effective_execution(std::optional<BackendRuntimeStatus>& runtime,
 
 }  // namespace
 
+namespace {
+
+json::Object kv_usage_json(const KvUsage& k) {
+    return json::Object{{"scope", "logical"},
+                        {"block_size_tokens", static_cast<std::uint64_t>(k.block_size_tokens)},
+                        {"total_blocks", k.total_blocks},
+                        {"free_blocks", k.free_blocks},
+                        {"cached_blocks", k.cached_blocks},
+                        {"pinned_blocks", k.pinned_blocks},
+                        {"shared_blocks", k.shared_blocks},
+                        {"sequences", k.sequences},
+                        {"prefix_hit_blocks", k.prefix_hit_blocks},
+                        {"avoided_prefill_tokens", k.avoided_prefill_tokens},
+                        {"evictions", k.evictions}};
+}
+
+json::Object scheduler_counters_json(const SchedulerCounters& c) {
+    return json::Object{
+        {"steps", c.steps},
+        {"empty_steps", c.empty_steps},
+        {"prefill_tokens", c.prefill_tokens},
+        {"decode_tokens", c.decode_tokens},
+        {"active_sequences", c.active_sequences},
+        {"queued_sequences", c.queued_sequences},
+        {"oldest_queue_age_ms", c.oldest_queue_age_us / 1000},
+        {"max_starvation_age_ms", c.max_starvation_age_us / 1000},
+        {"admission_kv_blocked", c.admission_kv_blocked},
+        {"lookahead_admissions", c.lookahead_admissions},
+        {"starvation_promotions", c.starvation_promotions},
+        {"preemptions", json::Object{{"kv_pressure", c.preemptions_kv_pressure},
+                                     {"priority", c.preemptions_priority},
+                                     {"recompute", c.preemptions_recompute},
+                                     {"swap", c.preemptions_swap}}},
+        {"batch_token_occupancy", c.batch_token_occupancy}};
+}
+
+const char* scheduler_mode_name(SchedulerPolicy p) noexcept {
+    switch (p) {
+        case SchedulerPolicy::automatic: return "automatic";
+        case SchedulerPolicy::gate: return "gate";
+        case SchedulerPolicy::account: return "account";
+        case SchedulerPolicy::off: return "off";
+    }
+    return "off";
+}
+
+json::Object build_scheduler_health(const ServerOptions& opts, const SchedulerHealth& h) {
+    return json::Object{{"mode", scheduler_mode_name(opts.scheduler)},
+                        {"active", h.active},
+                        {"kv", h.kv ? json::Value(kv_usage_json(*h.kv)) : json::Value(nullptr)},
+                        {"counters", h.counters ? json::Value(scheduler_counters_json(*h.counters))
+                                                : json::Value(nullptr)}};
+}
+
+}  // namespace
+
 json::Object build_health_body(const HealthSnapshot& s) {
     std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
     // Health speaks for the default model (the first --model).
@@ -513,6 +569,7 @@ json::Object build_health_body(const HealthSnapshot& s) {
                              {"written", s.log_stats.written},
                              {"dropped", s.log_stats.dropped}}},
         {"gpus", gpu_inventory_json(cached_gpu_inventory())},
+        {"scheduler", build_scheduler_health(s.opts, s.scheduler)},
         {"grammar_cache", json::Object{{"entries", static_cast<std::uint64_t>(s.grammar_cache.entries)},
                                        {"used_bytes", static_cast<std::uint64_t>(s.grammar_cache.used_bytes)},
                                        {"max_entries", static_cast<std::uint64_t>(s.grammar_cache.max_entries)},

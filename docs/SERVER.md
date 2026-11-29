@@ -461,6 +461,16 @@ reject with `never_fits` or `invalid_request`, both caller errors (400).
           "device_id":11269,"dedicated_total_mib":15995,"dedicated_free_mib":14200,"shared_total_mib":15826,
           "effective_vram_mib":15995,"effective_free_vram_mib":14200,"is_integrated_uma":false,
           "backend_hint":"cuda","source":"dxgi"}],
+ "scheduler":{"mode":"automatic","active":true,
+              "kv":{"scope":"logical","block_size_tokens":16,"total_blocks":4096,"free_blocks":4096,
+                    "cached_blocks":0,"pinned_blocks":0,"shared_blocks":0,"sequences":0,
+                    "prefix_hit_blocks":0,"avoided_prefill_tokens":0,"evictions":0},
+              "counters":{"steps":0,"empty_steps":0,"prefill_tokens":0,"decode_tokens":0,
+                          "active_sequences":0,"queued_sequences":0,"oldest_queue_age_ms":0,
+                          "max_starvation_age_ms":0,"admission_kv_blocked":0,"lookahead_admissions":0,
+                          "starvation_promotions":0,
+                          "preemptions":{"kv_pressure":0,"priority":0,"recompute":0,"swap":0},
+                          "batch_token_occupancy":0.0}},
  "sonder":{"api_version":1,"features":[],"pins":{"mode":"override"}}}
 ```
 
@@ -483,6 +493,19 @@ NVML, honoring `uma_mode`), `context`, `warnings`, and (when live adaptive
 speculation is active) `diagnostics.adaptive_speculation`
 ([vram-spill](integration/vram-spill.md), [GPU_SUPPORT.md](GPU_SUPPORT.md));
 other backends' entries are unchanged.
+`scheduler` (additive, integers and one float, no request ids, prompts or
+paths) reports the logical KV pool and the scheduler's live counters, which
+were previously visible only to in-process tests. `mode` is the `--scheduler`
+policy (`automatic`, `gate`, `account` or `off`); `active` is whether the
+engine runs a scheduler. `kv` (a logical block pool, not device memory) and
+`counters` are `null` when `active` is false (`--scheduler off`), and the
+object is present on the 503 responses too. The block is cached for 1 s, so
+polling never scans the KV block table more than once a second.
+`counters.queued_sequences` is the scheduler's waiting list (requests that
+passed admission and wait for KV or a batch slot, including preempted ones);
+it is not `queued_by_class`, which counts admission tickets still waiting
+for a slot before they reach the scheduler, so the two differ. Ages are
+reported in milliseconds.
 `telemetry.emitted` and `telemetry.dropped` are the bus counters;
 `subscriber_dropped_events` counts events lost by slow live subscribers.
 `log` (additive) describes the access-log queue: `queued` lines are waiting
