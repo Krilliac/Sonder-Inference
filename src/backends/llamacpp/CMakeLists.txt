@@ -530,11 +530,11 @@ endif()
 # Template-aware chat formatting (chat_format.cpp): llama.cpp's own Jinja chat stack, compiled
 # from the pinned common/ sources into sonder_llama_chat (cmake/SonderLlamaChat.cmake) while
 # LLAMA_BUILD_COMMON stays OFF. OFF compiles chat_format.cpp as stubs returning kUnsupported.
-# Default OFF until Nate approves the licence record in docs/LICENSE_REVIEW.md ("llama.cpp common/
-# chat subset", approved: pending), the same rule as SONDER_WITH_LLGUIDANCE.
+# Default ON since Nate approved the licence record in docs/LICENSE_REVIEW.md ("llama.cpp common/
+# chat subset", approved 2026-11-29). OFF opts out.
 option(SONDER_LLAMACPP_CHAT_TEMPLATES
-       "Compile llama.cpp's common/ chat subset (Jinja chat templates, tool-call formats, reasoning parsers) into the llama.cpp backend. Default OFF: licence approval pending (docs/LICENSE_REVIEW.md)"
-       OFF)
+       "Compile llama.cpp's common/ chat subset (Jinja chat templates, tool-call formats, reasoning parsers) into the llama.cpp backend (licence record: docs/LICENSE_REVIEW.md)"
+       ON)
 if(SONDER_LLAMACPP_CHAT_TEMPLATES)
     include(SonderLlamaChat)
     sonder_add_llama_chat_target()
