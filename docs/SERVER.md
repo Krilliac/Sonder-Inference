@@ -678,9 +678,13 @@ Request-path extensions (all optional; see the sections below):
   means 0 and `reasoning_effort` maps `none`/`minimal`/`low`/`medium`/`high` to
   0/512/1024/4096/16384 (other values: no cap). A model that never emits
   `<think>` (or opens it after visible text) is unaffected. The cap trips on a UTF-8
-  character boundary. The injected closer/message tokens count toward neither
-  `completion_tokens` nor `max_tokens`; if prompt + reasoning + closer does not
-  fit the context the request ends with `finish_reason` length. A message
+  character boundary and outside a partially written `</think>`, so thinking may
+  overrun the budget by up to 3 tokens; a partial `</think>` cut by the cap is
+  dropped rather than streamed before the injected one. The injected
+  closer/message tokens are not counted in `completion_tokens` but use part of
+  the `max_tokens` headroom; if nothing is left, or prompt + reasoning + closer
+  does not fit the context (the smaller of the loaded context and `num_ctx`),
+  the request ends with `finish_reason` length and no closer is sent. A message
   containing `</think>` is rejected. Multimodal prompts ignore the budget. Other backends
   drop it with a warning.
 - `messages` assistant entries may include `reasoning_content` (string). The

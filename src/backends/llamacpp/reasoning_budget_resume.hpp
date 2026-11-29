@@ -4,19 +4,27 @@
 //
 // Accounting rules (kept in one place):
 //   * The budget closer ("\n<message>\n</think>\n\n") is injected prompt-side
-//     text. Its tokens count toward neither completion_tokens nor max_tokens;
-//     they only occupy context.
-//   * `generated` holds the sampled tokens of the first phase (valid ids only),
-//     all of which count toward max_tokens. Resumed max_tokens is
-//     max_tokens - generated.size(), so the merged completion_tokens never
-//     exceeds the caller's max_tokens.
-//   * Resuming needs prompt + generated + closer + 1 positions. When that does
-//     not fit the context window the request ends as StopReason::max_tokens
-//     (what it would have done without a budget) instead of an error.
+//     text. Its tokens are not completion_tokens, but they use part of the
+//     max_tokens reservation: the engine sized prompt + max_tokens to fit the
+//     context and the KV pool, and the closer has to stay inside that footprint.
+//   * `generated` holds the sampled tokens of the first phase that are re-fed
+//     (valid ids only); `dropped_tail_tokens` counts sampled tokens that are not
+//     (a character or partial "</think>" still open at the trip). Both count
+//     toward max_tokens. Resumed max_tokens is
+//     max_tokens - generated - dropped_tail_tokens - closer, further limited so
+//     prompt + generated + closer + resumed fits `context_limit`. The merged
+//     completion_tokens never exceeds the caller's max_tokens.
+//   * These checks run before the closer is delivered. When nothing is left
+//     (max_tokens spent, or prompt + generated + closer + 1 does not fit
+//     `context_limit`) the request ends as StopReason::max_tokens (what it
+//     would have done without a budget) instead of an error, and the closer is
+//     neither injected nor delivered.
 //   * Chunk indices of the resumed phase are shifted so the stream stays
 //     contiguous across the injected closer.
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <string>
@@ -45,9 +53,10 @@ struct BudgetResumeHooks {
 
 struct BudgetResumeArgs {
     std::vector<std::int32_t> prompt;     // phase-1 prompt, consumed
-    std::vector<std::int32_t> generated;  // phase-1 sampled tokens (ids >= 0 only)
+    std::vector<std::int32_t> generated;  // phase-1 sampled tokens to re-feed (ids >= 0 only)
+    std::size_t dropped_tail_tokens = 0;  // sampled in phase 1, not re-fed
     std::int32_t max_tokens = 0;          // caller's total cap
-    std::uint64_t n_ctx = 0;              // 0 = unknown, skip the fit check
+    std::uint64_t context_limit = 0;      // min(loaded per-sequence context, request num_ctx); 0 = unknown
     std::string_view message;             // budget message ("" = none)
     bool separate_reasoning = false;
     GenerateStats stats;                  // phase-1 stats, returned/merged
@@ -68,6 +77,22 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
         closer.insert(closer.end(), piece_tokens.begin(), piece_tokens.end());
         closer_text += seg.text;
     }
+    const std::uint64_t prefix =
+        static_cast<std::uint64_t>(args.prompt.size()) + args.generated.size() + closer.size();
+    std::int64_t remaining = static_cast<std::int64_t>(args.max_tokens) -
+                             static_cast<std::int64_t>(args.generated.size() + args.dropped_tail_tokens) -
+                             static_cast<std::int64_t>(closer.size());
+    if (args.context_limit > 0) {
+        if (prefix + 1u > args.context_limit) {
+            remaining = 0;
+        } else {
+            remaining = std::min<std::int64_t>(remaining, static_cast<std::int64_t>(args.context_limit - prefix));
+        }
+    }
+    if (remaining <= 0) {
+        stats.stop_reason = StopReason::max_tokens;  // closer neither injected nor delivered
+        return stats;
+    }
     bool keep_going = true;
     if (args.separate_reasoning) {
         if (!args.message.empty()) {
@@ -78,18 +103,6 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
     }
     if (!keep_going) {
         stats.stop_reason = StopReason::callback;
-        return stats;
-    }
-    const std::int64_t remaining =
-        static_cast<std::int64_t>(args.max_tokens) - static_cast<std::int64_t>(args.generated.size());
-    if (remaining <= 0) {
-        stats.stop_reason = StopReason::max_tokens;
-        return stats;
-    }
-    const std::uint64_t needed = static_cast<std::uint64_t>(args.prompt.size()) + args.generated.size() +
-                                 closer.size() + 1u;
-    if (args.n_ctx > 0 && needed > args.n_ctx) {
-        stats.stop_reason = StopReason::max_tokens;
         return stats;
     }
     std::vector<std::int32_t> next_prompt = std::move(args.prompt);

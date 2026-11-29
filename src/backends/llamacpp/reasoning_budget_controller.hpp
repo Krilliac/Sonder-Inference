@@ -7,7 +7,11 @@
 //   * ResolveReasoningBudget() turns the request into a token cap
 //     (explicit budget > enable_thinking=false > reasoning_effort mapping).
 //   * ReasoningBudgetController watches the generated text pieces, tracks the
-//     first <think>...</think> span and reports when the cap is reached.
+//     first <think>...</think> span and reports when the cap is reached, on a
+//     UTF-8 character boundary and outside a partial "</think>".
+//   * BudgetTokenGate wraps it for the Generate callback: it decides per token
+//     event what is delivered, collects the sampled ids to re-feed and drops
+//     what must not follow a trip.
 //   * The adapter then stops decoding, appends BuildBudgetCloseSegments() (the
 //     optional budget message plus "</think>") to prompt + generated tokens and
 //     resumes decoding so the model writes its visible answer.
@@ -16,11 +20,13 @@
 // the single thread that runs the generation callback.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "llamacpp_internal.hpp"
@@ -87,20 +93,6 @@ inline bool ApplyBudgetZeroClose(std::vector<ChatPromptSegment>& segments, std::
     return true;
 }
 
-// Number of trailing bytes of `s` that form an incomplete UTF-8 sequence (0 when
-// `s` ends on a character boundary or in bytes that cannot start a sequence).
-inline std::size_t Utf8IncompleteTail(std::string_view s) noexcept {
-    const std::size_t n = s.size();
-    const std::size_t max_back = n < 3 ? n : 3;
-    for (std::size_t back = 1; back <= max_back; ++back) {
-        const auto c = static_cast<unsigned char>(s[n - back]);
-        if ((c & 0xC0u) == 0x80u) continue;  // continuation byte, look further back
-        const std::size_t need = c >= 0xF0u ? 4u : c >= 0xE0u ? 3u : c >= 0xC0u ? 2u : 1u;
-        return need > back ? back : 0u;
-    }
-    return 0;
-}
-
 inline bool HasNonWhitespace(std::string_view s) noexcept {
     for (const char c : s) {
         if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
@@ -112,6 +104,12 @@ inline bool BudgetMessageContainsCloseTag(std::string_view message) noexcept {
     return message.find("</think>") != std::string_view::npos;
 }
 
+// Tokens the budget trip may be delayed past the budget so it lands on a clean
+// boundary: the end of a UTF-8 character and not inside a partial "</think>".
+// A valid 4-byte character sent one byte per token completes on exactly the
+// third extra token, so valid text never reaches the bound.
+inline constexpr int kBudgetUtf8WaitTokens = 3;
+
 class ReasoningBudgetController {
 public:
     enum class Action { kContinue, kForceClose };
@@ -119,18 +117,26 @@ public:
     ReasoningBudgetController(std::int64_t budget_tokens, bool start_in_thinking)
         : budget_(budget_tokens < 0 ? 0 : budget_tokens), tracker_(start_in_thinking) {}
 
-    // Feed the text piece of each generated token, in order. kForceClose is
-    // returned once, on the token that exhausts the budget while the first
-    // reasoning span is still open and the text so far ends on a UTF-8
-    // character boundary (a budget that is exhausted mid-character waits for
-    // the token that completes it); afterwards the controller is inert.
+    // Feed each generated token in order. `text` is the UTF-8-complete text the
+    // token released (TokenEvent::text) and `utf8_pending_bytes` the bytes of an
+    // incomplete character the runtime still holds back after it
+    // (TokenEvent::utf8_pending_bytes).
+    //
+    // kForceClose is returned once, while the first reasoning span is still
+    // open, on the first token at or past the budget that leaves no pending
+    // UTF-8 bytes and no partial "</think>" held by the splitter. The trip is at
+    // most kBudgetUtf8WaitTokens tokens late; when the bound expires it trips
+    // anyway (tripped_mid_character() / held_close_tag_bytes() report it). If
+    // the model completes "</think>" during the wait it closed its own block and
+    // there is no trip. Afterwards the controller is inert.
     // When the prompt did not open <think>, only a block that opens at the
     // start of the completion (leading whitespace allowed) is budgeted.
-    Action OnToken(std::string_view piece) {
+    Action OnToken(std::string_view text, std::size_t utf8_pending_bytes) {
         if (finished_) return Action::kContinue;
         const bool was_thinking = tracker_.in_thinking();
-        const ThinkingSplitResult split = tracker_.Push(piece);
+        const ThinkingSplitResult split = tracker_.Push(text);
         const bool is_thinking = tracker_.in_thinking();
+        held_close_tag_bytes_ = 0;
         if (!was_thinking && HasNonWhitespace(split.text)) {
             finished_ = true;  // visible text before any <think>: not a leading reasoning block
             return Action::kContinue;
@@ -140,29 +146,138 @@ public:
             return Action::kContinue;
         }
         if (was_thinking) ++thinking_tokens_;
-        if (is_thinking) {
-            utf8_tail_.append(piece);
-            const std::size_t keep = Utf8IncompleteTail(utf8_tail_);
-            if (keep < utf8_tail_.size()) utf8_tail_.erase(0, utf8_tail_.size() - keep);
-            if (thinking_tokens_ >= budget_ && utf8_tail_.empty()) {
+        if (!is_thinking) return Action::kContinue;
+        // Inside the block the splitter holds back nothing but a proper prefix of "</think>".
+        held_close_tag_bytes_ = tracker_.pending();
+        if (thinking_tokens_ >= budget_) {
+            const bool clean = utf8_pending_bytes == 0 && held_close_tag_bytes_ == 0;
+            if (clean || boundary_wait_ >= kBudgetUtf8WaitTokens) {
                 finished_ = true;
                 tripped_ = true;
+                tripped_mid_character_ = utf8_pending_bytes != 0;
                 return Action::kForceClose;
             }
+            ++boundary_wait_;
         }
         return Action::kContinue;
     }
 
     [[nodiscard]] bool tripped() const noexcept { return tripped_; }
+    [[nodiscard]] bool finished() const noexcept { return finished_; }
+    // The trip came from the wait bound with UTF-8 bytes still pending.
+    [[nodiscard]] bool tripped_mid_character() const noexcept { return tripped_mid_character_; }
+    // Bytes of a partial "</think>" the splitter held after the last budgeted
+    // token (0 outside the budgeted block and once the block is no longer
+    // budgeted). After a trip: the partial tag held at the trip, which the
+    // closer replaces.
+    [[nodiscard]] std::size_t held_close_tag_bytes() const noexcept { return held_close_tag_bytes_; }
     [[nodiscard]] std::int64_t thinking_tokens() const noexcept { return thinking_tokens_; }
 
 private:
     std::int64_t budget_;
     ThinkingStreamSplitter tracker_;
     std::int64_t thinking_tokens_ = 0;
-    std::string utf8_tail_;
+    std::size_t held_close_tag_bytes_ = 0;
+    int boundary_wait_ = 0;
     bool finished_ = false;
     bool tripped_ = false;
+    bool tripped_mid_character_ = false;
+};
+
+// Per-event budget glue for the Generate callback in llamacpp_core_backend.cpp.
+// Call OnEvent first for every lc::TokenEvent and deliver Step::text (not
+// ev.text) downstream.
+//
+// While the budgeted block is open, the bytes of a partial "</think>" are
+// withheld from delivery until the splitter resolves them: they are delivered
+// once the tag completes or turns out not to be a tag, and discarded on a
+// budget trip (the injected closer replaces them, so the tag is never doubled).
+// TakeHeld() returns withheld bytes at the end of a generation that did not trip.
+//
+// Ownership: owns the controller, the sampled-token list and the withheld
+// bytes. One gate per request, used only from the thread that runs the
+// Generate callback.
+class BudgetTokenGate {
+public:
+    enum class Verdict { kDeliver, kDeliverThenStop, kDrop };
+    struct Step {
+        Verdict verdict = Verdict::kDeliver;
+        // Text to deliver for this event. Views either the `text` argument or a
+        // gate-owned buffer: valid until the next OnEvent/TakeHeld call and only
+        // while the `text` argument is alive.
+        std::string_view text;
+    };
+
+    BudgetTokenGate(std::int64_t budget_tokens, bool start_in_thinking, std::size_t max_tokens_hint)
+        : ctl_(budget_tokens, start_in_thinking) {
+        const auto want = static_cast<std::size_t>(std::clamp<std::int64_t>(budget_tokens, 0, 4096)) + 16u;
+        sampled_.reserve(std::min(want, max_tokens_hint));
+    }
+
+    Step OnEvent(std::int32_t token, std::string_view text, std::size_t utf8_pending_bytes) {
+        // After a trip nothing more reaches the consumer. token < 0 is the runtime's
+        // end-of-generation flush of undecoded UTF-8 bytes, which can never be
+        // completed (the closer follows); token >= 0 is defensive, nothing is
+        // sampled after the stop.
+        if (ctl_.tripped()) return {Verdict::kDrop, {}};
+        // Not tripped: the flush is delivered as before, after any withheld bytes.
+        if (token < 0) return {Verdict::kDeliver, Release(text, 0)};
+        if (ctl_.finished()) return {Verdict::kDeliver, Release(text, 0)};  // not budgeted any more
+        sampled_.push_back(token);
+        const auto action = ctl_.OnToken(text, utf8_pending_bytes);
+        const std::size_t held_tag = ctl_.held_close_tag_bytes();
+        open_tail_tokens_ = (utf8_pending_bytes == 0 && held_tag == 0) ? 0u : open_tail_tokens_ + 1u;
+        if (action == ReasoningBudgetController::Action::kForceClose) {
+            const Step step{Verdict::kDeliverThenStop, Release(text, held_tag)};
+            hold_.clear();  // a partial "</think>" at the trip is never delivered
+            return step;
+        }
+        if (ctl_.finished()) {
+            // The model closed its own block (or wrote visible text first): nothing to re-feed.
+            sampled_.clear();
+            sampled_.shrink_to_fit();
+            return {Verdict::kDeliver, Release(text, 0)};
+        }
+        return {Verdict::kDeliver, Release(text, held_tag)};
+    }
+
+    [[nodiscard]] bool tripped() const noexcept { return ctl_.tripped(); }
+    [[nodiscard]] const ReasoningBudgetController& controller() const noexcept { return ctl_; }
+
+    // Withheld partial-tag bytes, for delivery at the end of a generation that
+    // did not trip (always empty after a trip).
+    std::string TakeHeld() { return std::exchange(hold_, std::string{}); }
+
+    // Sampled ids to re-feed after a trip. Trailing tokens that left a character
+    // or a partial "</think>" open at the trip are left out, so neither the open
+    // bytes nor a doubled tag reach the resumed prompt. Call once.
+    std::vector<std::int32_t> TakeResumeTokens() {
+        dropped_tail_tokens_ = std::min(open_tail_tokens_, sampled_.size());
+        sampled_.resize(sampled_.size() - dropped_tail_tokens_);
+        return std::move(sampled_);
+    }
+    // Sampled tokens TakeResumeTokens() left out (they still count toward max_tokens).
+    [[nodiscard]] std::size_t dropped_tail_tokens() const noexcept { return dropped_tail_tokens_; }
+
+private:
+    // Returns hold_ + text minus its last `keep` bytes and makes those bytes the
+    // new hold_. No copy in the common case (nothing withheld before or after).
+    std::string_view Release(std::string_view text, std::size_t keep) {
+        if (hold_.empty() && keep == 0) return text;
+        buf_.assign(hold_);
+        buf_.append(text.data(), text.size());
+        keep = std::min(keep, buf_.size());
+        hold_.assign(buf_, buf_.size() - keep, keep);
+        buf_.resize(buf_.size() - keep);
+        return buf_;
+    }
+
+    ReasoningBudgetController ctl_;
+    std::vector<std::int32_t> sampled_;
+    std::string hold_;  // partial "</think>" bytes withheld from delivery
+    std::string buf_;   // backing store for Step::text when hold_ is involved
+    std::size_t open_tail_tokens_ = 0;
+    std::size_t dropped_tail_tokens_ = 0;
 };
 
 }  // namespace sonder::inference::llamacpp_detail

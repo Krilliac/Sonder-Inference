@@ -1336,10 +1336,10 @@ public:
         // cannot be extended after a mid-generation stop.
         std::optional<llamacpp_detail::ResolvedReasoningBudget> reasoning_budget =
             llamacpp_detail::ResolveReasoningBudget(request);
+        if (!plan.media_blobs.empty() || !plan.media_prompt_parts.empty()) reasoning_budget.reset();
         if (reasoning_budget && llamacpp_detail::BudgetMessageContainsCloseTag(reasoning_budget->message)) {
             return Status(ErrorCode::invalid_argument, "reasoning_budget_message must not contain </think>");
         }
-        if (!plan.media_blobs.empty() || !plan.media_prompt_parts.empty()) reasoning_budget.reset();
         if (reasoning_budget && reasoning_budget->tokens == 0) {
             // The generation prompt already opened <think>: close it up front.
             llamacpp_detail::ApplyBudgetZeroClose(plan.segments, reasoning_budget->message);
@@ -1560,11 +1560,10 @@ private:
         }
         ThinkingStreamSplitter thinking_splitter(start_in_thinking);
         bool callback_stopped = false;
-        std::optional<llamacpp_detail::ReasoningBudgetController> budget_ctl;
-        std::vector<lc::Token> budget_generated;
+        std::optional<llamacpp_detail::BudgetTokenGate> budget_gate;
         if (budget_active) {
-            budget_ctl.emplace(reasoning_budget->tokens, budget_start_in_thinking);
-            budget_generated.reserve(static_cast<std::size_t>(std::clamp(sampling.max_tokens, 0, 65536)));
+            budget_gate.emplace(reasoning_budget->tokens, budget_start_in_thinking,
+                                static_cast<std::size_t>(std::max<std::int32_t>(sampling.max_tokens, 0)));
         }
 
         auto deliver_split = [&](std::string_view text_part, std::string_view reasoning_part,
@@ -1609,6 +1608,16 @@ private:
         const lc::GenerateResult r = runtime_.Generate(
             req,
             [&](const lc::TokenEvent& ev) {
+                using BudgetVerdict = llamacpp_detail::BudgetTokenGate::Verdict;
+                BudgetVerdict budget_verdict = BudgetVerdict::kDeliver;
+                std::string_view event_text = ev.text;
+                if (budget_gate) {
+                    const llamacpp_detail::BudgetTokenGate::Step step =
+                        budget_gate->OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+                    if (step.verdict == BudgetVerdict::kDrop) return false;
+                    budget_verdict = step.verdict;
+                    event_text = step.text;
+                }
                 std::optional<float> lp = ev.has_logprob ? std::optional<float>(ev.logprob) : std::nullopt;
                 std::vector<TopLogprob> top_lps;
                 if (ev.has_logprob && !ev.top_logprobs.empty()) {
@@ -1622,7 +1631,7 @@ private:
                         top_lps.push_back(TopLogprob{std::move(piece), tok_lp});
                     }
                 }
-                const std::string visible_text = stop.Push(ev.text);
+                const std::string visible_text = stop.Push(event_text);
                 SampledTokenProbability sampled_prob;
                 const SampledTokenProbability* sampled_prob_ptr = nullptr;
                 if (!visible_text.empty() && !callback_stopped && ev.has_sampled_probability && ev.token >= 0) {
@@ -1640,14 +1649,7 @@ private:
                     sampled_prob_ptr = &sampled_prob;
                 }
                 deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr);
-                // ev.token < 0 is the cancel-time flush of undecoded UTF-8 bytes,
-                // not a sampled token: it is neither counted nor re-fed.
-                if (budget_ctl && ev.token >= 0) {
-                    budget_generated.push_back(ev.token);
-                    if (budget_ctl->OnToken(ev.text) == llamacpp_detail::ReasoningBudgetController::Action::kForceClose) {
-                        return false;  // resumed below with the reasoning block closed
-                    }
-                }
+                if (budget_verdict == BudgetVerdict::kDeliverThenStop) return false;  // resumed below
                 return !callback_stopped && !stop.matched();
             },
             [&] { return cancel.cancelled(); });
@@ -1682,15 +1684,21 @@ private:
             return ToStatus(r.status);
         }
 
-        if (budget_ctl && budget_ctl->tripped() && r.stop_reason == lc::StopReason::kCancelled &&
+        if (budget_gate && budget_gate->tripped() && r.stop_reason == lc::StopReason::kCancelled &&
             !stop.matched() && !callback_stopped && !cancel.cancelled()) {
             // The reasoning budget was exhausted: close the think block and let
             // the model write its answer from prompt + reasoning so far.
             llamacpp_detail::BudgetResumeArgs resume;
             resume.prompt = std::move(req.prompt);
-            resume.generated = std::move(budget_generated);
+            resume.generated = budget_gate->TakeResumeTokens();
+            resume.dropped_tail_tokens = budget_gate->dropped_tail_tokens();
             resume.max_tokens = sampling.max_tokens;
-            resume.n_ctx = desc_.context_length;
+            std::uint64_t ctx_limit = desc_.context_length;
+            if (sampling.num_ctx > 0) {
+                const auto req_ctx = static_cast<std::uint64_t>(sampling.num_ctx);
+                ctx_limit = ctx_limit == 0 ? req_ctx : std::min(ctx_limit, req_ctx);
+            }
+            resume.context_limit = ctx_limit;
             resume.message = reasoning_budget->message;
             resume.separate_reasoning = separate_reasoning;
             resume.stats = std::move(stats);
@@ -1768,6 +1776,9 @@ private:
         }
         if (stats.stop_reason != StopReason::stop_sequence && stats.stop_reason != StopReason::callback &&
             stats.stop_reason != StopReason::suspended) {
+            // A partial "</think>" the budget gate withheld when generation ended without a trip
+            // (e.g. max_tokens mid-tag) is ordinary text: it goes out as before, through the stop filter.
+            if (budget_gate) deliver(stop.Push(budget_gate->TakeHeld()));
             deliver(stop.Flush());
             if (separate_reasoning && !callback_stopped) {
                 const ThinkingSplitResult tail = thinking_splitter.Flush();
