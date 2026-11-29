@@ -16,6 +16,7 @@
 // the single thread that runs the generation callback.
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -86,6 +87,31 @@ inline bool ApplyBudgetZeroClose(std::vector<ChatPromptSegment>& segments, std::
     return true;
 }
 
+// Number of trailing bytes of `s` that form an incomplete UTF-8 sequence (0 when
+// `s` ends on a character boundary or in bytes that cannot start a sequence).
+inline std::size_t Utf8IncompleteTail(std::string_view s) noexcept {
+    const std::size_t n = s.size();
+    const std::size_t max_back = n < 3 ? n : 3;
+    for (std::size_t back = 1; back <= max_back; ++back) {
+        const auto c = static_cast<unsigned char>(s[n - back]);
+        if ((c & 0xC0u) == 0x80u) continue;  // continuation byte, look further back
+        const std::size_t need = c >= 0xF0u ? 4u : c >= 0xE0u ? 3u : c >= 0xC0u ? 2u : 1u;
+        return need > back ? back : 0u;
+    }
+    return 0;
+}
+
+inline bool HasNonWhitespace(std::string_view s) noexcept {
+    for (const char c : s) {
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n') return true;
+    }
+    return false;
+}
+
+inline bool BudgetMessageContainsCloseTag(std::string_view message) noexcept {
+    return message.find("</think>") != std::string_view::npos;
+}
+
 class ReasoningBudgetController {
 public:
     enum class Action { kContinue, kForceClose };
@@ -95,21 +121,34 @@ public:
 
     // Feed the text piece of each generated token, in order. kForceClose is
     // returned once, on the token that exhausts the budget while the first
-    // reasoning span is still open; afterwards the controller is inert.
+    // reasoning span is still open and the text so far ends on a UTF-8
+    // character boundary (a budget that is exhausted mid-character waits for
+    // the token that completes it); afterwards the controller is inert.
+    // When the prompt did not open <think>, only a block that opens at the
+    // start of the completion (leading whitespace allowed) is budgeted.
     Action OnToken(std::string_view piece) {
         if (finished_) return Action::kContinue;
         const bool was_thinking = tracker_.in_thinking();
-        tracker_.Push(piece);
+        const ThinkingSplitResult split = tracker_.Push(piece);
         const bool is_thinking = tracker_.in_thinking();
+        if (!was_thinking && HasNonWhitespace(split.text)) {
+            finished_ = true;  // visible text before any <think>: not a leading reasoning block
+            return Action::kContinue;
+        }
         if (was_thinking && !is_thinking) {
             finished_ = true;  // the model closed its own reasoning
             return Action::kContinue;
         }
         if (was_thinking) ++thinking_tokens_;
-        if (is_thinking && thinking_tokens_ >= budget_) {
-            finished_ = true;
-            tripped_ = true;
-            return Action::kForceClose;
+        if (is_thinking) {
+            utf8_tail_.append(piece);
+            const std::size_t keep = Utf8IncompleteTail(utf8_tail_);
+            if (keep < utf8_tail_.size()) utf8_tail_.erase(0, utf8_tail_.size() - keep);
+            if (thinking_tokens_ >= budget_ && utf8_tail_.empty()) {
+                finished_ = true;
+                tripped_ = true;
+                return Action::kForceClose;
+            }
         }
         return Action::kContinue;
     }
@@ -121,6 +160,7 @@ private:
     std::int64_t budget_;
     ThinkingStreamSplitter tracker_;
     std::int64_t thinking_tokens_ = 0;
+    std::string utf8_tail_;
     bool finished_ = false;
     bool tripped_ = false;
 };

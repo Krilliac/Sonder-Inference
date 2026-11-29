@@ -677,7 +677,11 @@ Request-path extensions (all optional; see the sections below):
   model writes its answer. Without an explicit budget, `enable_thinking=false`
   means 0 and `reasoning_effort` maps `none`/`minimal`/`low`/`medium`/`high` to
   0/512/1024/4096/16384 (other values: no cap). A model that never emits
-  `<think>` is unaffected. Multimodal prompts ignore the budget. Other backends
+  `<think>` (or opens it after visible text) is unaffected. The cap trips on a UTF-8
+  character boundary. The injected closer/message tokens count toward neither
+  `completion_tokens` nor `max_tokens`; if prompt + reasoning + closer does not
+  fit the context the request ends with `finish_reason` length. A message
+  containing `</think>` is rejected. Multimodal prompts ignore the budget. Other backends
   drop it with a warning.
 - `messages` assistant entries may include `reasoning_content` (string). The
   field is forwarded to llamaserver history and dropped by other backends.

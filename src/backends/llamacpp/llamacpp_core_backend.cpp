@@ -42,6 +42,7 @@
 #include "llamacpp_internal.hpp"
 #include "lora_registry.hpp"
 #include "reasoning_budget_controller.hpp"
+#include "reasoning_budget_resume.hpp"
 #include "tool_grammar_preflight.hpp"
 #include "request_guards.hpp"
 #include "spec_controller.hpp"
@@ -1335,6 +1336,9 @@ public:
         // cannot be extended after a mid-generation stop.
         std::optional<llamacpp_detail::ResolvedReasoningBudget> reasoning_budget =
             llamacpp_detail::ResolveReasoningBudget(request);
+        if (reasoning_budget && llamacpp_detail::BudgetMessageContainsCloseTag(reasoning_budget->message)) {
+            return Status(ErrorCode::invalid_argument, "reasoning_budget_message must not contain </think>");
+        }
         if (!plan.media_blobs.empty() || !plan.media_prompt_parts.empty()) reasoning_budget.reset();
         if (reasoning_budget && reasoning_budget->tokens == 0) {
             // The generation prompt already opened <think>: close it up front.
@@ -1558,7 +1562,10 @@ private:
         bool callback_stopped = false;
         std::optional<llamacpp_detail::ReasoningBudgetController> budget_ctl;
         std::vector<lc::Token> budget_generated;
-        if (budget_active) budget_ctl.emplace(reasoning_budget->tokens, budget_start_in_thinking);
+        if (budget_active) {
+            budget_ctl.emplace(reasoning_budget->tokens, budget_start_in_thinking);
+            budget_generated.reserve(static_cast<std::size_t>(std::clamp(sampling.max_tokens, 0, 65536)));
+        }
 
         auto deliver_split = [&](std::string_view text_part, std::string_view reasoning_part,
                                  std::optional<float> logprob = std::nullopt,
@@ -1633,7 +1640,9 @@ private:
                     sampled_prob_ptr = &sampled_prob;
                 }
                 deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr);
-                if (budget_ctl) {
+                // ev.token < 0 is the cancel-time flush of undecoded UTF-8 bytes,
+                // not a sampled token: it is neither counted nor re-fed.
+                if (budget_ctl && ev.token >= 0) {
                     budget_generated.push_back(ev.token);
                     if (budget_ctl->OnToken(ev.text) == llamacpp_detail::ReasoningBudgetController::Action::kForceClose) {
                         return false;  // resumed below with the reasoning block closed
@@ -1677,74 +1686,48 @@ private:
             !stop.matched() && !callback_stopped && !cancel.cancelled()) {
             // The reasoning budget was exhausted: close the think block and let
             // the model write its answer from prompt + reasoning so far.
-            deliver(stop.Flush());
-            if (separate_reasoning && !callback_stopped) {
-                const ThinkingSplitResult tail = thinking_splitter.Flush();
-                deliver_split(tail.text, tail.reasoning);
-            }
-            if (callback_stopped) {
-                stats.stop_reason = StopReason::callback;
-                return stats;
-            }
-            std::vector<lc::Token> closer;
-            std::string closer_text;
-            for (const auto& seg : llamacpp_detail::BuildBudgetCloseSegments(reasoning_budget->message)) {
-                std::vector<lc::Token> piece_tokens;
-                if (lc::Status s = runtime_.Tokenize(seg.text, /*add_special=*/false, piece_tokens, seg.parse_special);
-                    !s.ok()) {
-                    return ToStatus(s);
-                }
-                closer.insert(closer.end(), piece_tokens.begin(), piece_tokens.end());
-                closer_text += seg.text;
-            }
-            if (separate_reasoning) {
-                if (!reasoning_budget->message.empty()) {
-                    deliver_split(std::string_view{}, "\n" + reasoning_budget->message);
-                }
-            } else {
-                deliver(closer_text);
-            }
-            if (callback_stopped) {
-                stats.stop_reason = StopReason::callback;
-                return stats;
-            }
-            const std::int64_t remaining =
-                static_cast<std::int64_t>(sampling.max_tokens) - static_cast<std::int64_t>(budget_generated.size());
-            if (remaining <= 0) {
-                stats.stop_reason = StopReason::max_tokens;
-                return stats;
-            }
-            std::vector<lc::Token> next_prompt = std::move(req.prompt);
-            next_prompt.insert(next_prompt.end(), budget_generated.begin(), budget_generated.end());
-            next_prompt.insert(next_prompt.end(), closer.begin(), closer.end());
-            SamplingConfig continued_sampling = sampling;
-            continued_sampling.max_tokens = static_cast<decltype(continued_sampling.max_tokens)>(remaining);
-            const std::uint64_t chunk_base = stats.chunks;
-            const TokenCallback shifted = [&on_chunk, chunk_base](const TokenChunk& chunk) {
-                if (!on_chunk) return true;
-                TokenChunk copy = chunk;
-                copy.index += chunk_base;
-                return on_chunk(copy);
+            llamacpp_detail::BudgetResumeArgs resume;
+            resume.prompt = std::move(req.prompt);
+            resume.generated = std::move(budget_generated);
+            resume.max_tokens = sampling.max_tokens;
+            resume.n_ctx = desc_.context_length;
+            resume.message = reasoning_budget->message;
+            resume.separate_reasoning = separate_reasoning;
+            resume.stats = std::move(stats);
+            resume.on_chunk = on_chunk;
+            llamacpp_detail::BudgetResumeHooks hooks;
+            hooks.tokenize = [this](std::string_view text, bool parse_special, std::vector<lc::Token>& out) {
+                const lc::Status s = runtime_.Tokenize(std::string(text), /*add_special=*/false, out, parse_special);
+                return s.ok() ? Status::success() : ToStatus(s);
             };
-            auto resumed = run_tokens(std::move(next_prompt), continued_sampling, cancel, shifted, session_key,
-                                      grammar, separate_reasoning, nullptr, {}, {}, {}, priority_class,
-                                      target_ttft_ms, target_itl_ms, enable_stage_profiling, {}, nullptr, nullptr,
-                                      priority_rank, allow_preempt_spill, /*start_in_thinking=*/false,
-                                      req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
-                                      telemetry_capture_text);
-            if (!resumed.ok()) return resumed;
-            GenerateStats merged = std::move(resumed.value());
-            merged.prompt_tokens = stats.prompt_tokens;
-            merged.completion_tokens += stats.completion_tokens;
-            merged.chunks += stats.chunks;
-            merged.load_ns = stats.load_ns;
-            merged.prompt_eval_ns += stats.prompt_eval_ns;
-            merged.eval_ns += stats.eval_ns;
-            merged.cached_tokens = stats.cached_tokens;
-            merged.backend_timings = stats.backend_timings;
-            merged.stage_timings = stats.stage_timings;
-            merged.effective_execution = stats.effective_execution;
-            return merged;
+            hooks.flush_pending = [&]() {
+                deliver(stop.Flush());
+                if (separate_reasoning && !callback_stopped) {
+                    const ThinkingSplitResult tail = thinking_splitter.Flush();
+                    deliver_split(tail.text, tail.reasoning);
+                }
+                return !callback_stopped;
+            };
+            hooks.deliver = [&](std::string_view visible, std::string_view reasoning) {
+                if (separate_reasoning) {
+                    deliver_split(visible, reasoning);
+                } else {
+                    deliver(visible);
+                }
+                return !callback_stopped;
+            };
+            hooks.run = [&](std::vector<lc::Token> next_prompt, std::int32_t max_tokens,
+                            const TokenCallback& shifted) {
+                SamplingConfig continued_sampling = sampling;
+                continued_sampling.max_tokens = max_tokens;
+                return run_tokens(std::move(next_prompt), continued_sampling, cancel, shifted, session_key, grammar,
+                                  separate_reasoning, nullptr, {}, {}, {}, priority_class, target_ttft_ms,
+                                  target_itl_ms, enable_stage_profiling, {}, nullptr, nullptr, priority_rank,
+                                  allow_preempt_spill, /*start_in_thinking=*/false,
+                                  req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
+                                  telemetry_capture_text);
+            };
+            return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
 
         switch (r.stop_reason) {
