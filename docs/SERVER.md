@@ -493,12 +493,15 @@ NVML, honoring `uma_mode`), `context`, `warnings`, and (when live adaptive
 speculation is active) `diagnostics.adaptive_speculation`
 ([vram-spill](integration/vram-spill.md), [GPU_SUPPORT.md](GPU_SUPPORT.md));
 other backends' entries are unchanged.
-`scheduler` (additive, integers and one float, no request ids, prompts or
-paths) reports the logical KV pool and the scheduler's live counters, which
+`scheduler` (additive; numbers plus the `mode`/`scope` strings and the
+`active` flag; no request ids, prompts or paths) reports the logical KV pool and the scheduler's live counters, which
 were previously visible only to in-process tests. `mode` is the `--scheduler`
 policy (`automatic`, `gate`, `account` or `off`); `active` is whether the
 engine runs a scheduler. `kv` (a logical block pool, not device memory) and
-`counters` are `null` when `active` is false (`--scheduler off`), and the
+`counters` are `null` when `active` is false: with `--scheduler off`, while
+the server is starting or draining (no engine yet or any more), and when the
+scheduling modules are not built; `mode` still names the configured policy
+in those cases. The
 object is present on the 503 responses too. The block is cached for 1 s, so
 polling never scans the KV block table more than once a second.
 `counters.queued_sequences` is the scheduler's waiting list (requests that
