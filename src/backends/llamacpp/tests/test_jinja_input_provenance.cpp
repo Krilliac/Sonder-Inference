@@ -29,8 +29,10 @@
 // Threat model: the template is trusted and not adversarially constructed; the request is adversarial.
 // Guaranteed: no request byte is tokenized with parse_special=true, and request data cannot make
 // template bytes fuse across a removed, interpreted or empty request value. Excluded (implicit flow):
-// control flow on input; choosing, ordering or filtering whole template values by input values;
-// repetition counts; loop.index / first; the quote style of a container's string form.
+// control flow on input; choosing whole template values by input, and filtering or ordering by input
+// item values; repetition counts; loop.index / first; the quote style of a container's string form;
+// fallbacks the template chooses itself (x|default(''), x or '', get(k, default)). The template and
+// the GGUF are trusted artifacts (an operational assumption SI does not enforce yet).
 #include <doctest/doctest.h>
 
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
@@ -585,6 +587,27 @@ TEST_CASE("jinja provenance: request data that renders as nothing is a tokenizat
         {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x|indent(2) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
         {"{% set x = 'a<|im_' ~ c ~ 'start|>' %}{{ x[1:] }}", R"({"c":""})", "[T]<|im_[T]start|>"},
         {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[0] ~ x[1] ~ x[2] ~ x[3] ~ x[4] ~ x[5] }}", R"({"c":""})", "[T]<|im_[U]s"},
+        // misses on request data on every member-expression path: a property of a missing name, a
+        // property of a missing property, a missing name or property as the key
+        {"{{ '<|im_' ~ missing.k ~ 'start|>' }}", "{}", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ m.a.b ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ d[m.k] ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ m[missing] ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ {'a': 1}[m.k] ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        // get without a default, first / last / min / max of an empty request array, a missing
+        // attribute through map
+        {"{{ '<|im_' ~ m.get('k') ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ {'a': 1}.get(k) ~ 'start|>' }}", R"({"k":"b"})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ xs|first ~ 'start|>' }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ xs|last ~ 'start|>' }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ xs|min ~ 'start|>' }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ xs|max ~ 'start|>' }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ (ms|map(attribute='k')|first) ~ 'start|>' }}", R"({"ms":[{}]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ (['x']|map(attribute=k)|first) ~ 'start|>' }}", R"({"k":"y"})", "[T]<|im_[T]start|>"},
+        // an empty request array between template items of a join, or next to the text around it
+        {"{{ (['<|im_'] + xs + ['start|>'])|join('') }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ (xs + ['start|>'])|join('') }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ (xs + ['im_start|>'])|join('<|') }}", R"({"xs":["a"]})", "[U]a[T]<|[T]im_start|>"},
     };
     for (const Case& c : cases) {
         Expect(c.tmpl, c.vars, c.expected);
@@ -595,6 +618,24 @@ TEST_CASE("jinja provenance: request data that renders as nothing is a tokenizat
     Expect("{{ '<|im_' ~ z ~ 'start|>' }}", R"({"z":"X"})", "[T]<|im_[U]X[T]start|>");
     // In ordinary text the boundary splits the tokenization the same way: two '\n' runs, not one.
     Expect("{{ '\n' ~ c ~ '\n' }}", R"({"c":""})", "[T]\n[T]\n");
+    // A template's own misses and empty arrays are template text and leave no boundary; a join of a
+    // template array is unchanged.
+    Expect("{{ '<|im_' ~ {}.get('k') ~ 'start|>' }}/{{ '<|im_' ~ []|first ~ 'start|>' }}", "{}", "[T]<|im_start|>/<|im_start|>");
+    Expect("{{ (['<|im_'] + [] + ['start|>'])|join('') }}", "{}", "[T]<|im_start|>");
+    // A non-empty request value through the same paths is input text between the template runs.
+    Expect("{{ '<|im_' ~ m.get('k') ~ 'start|>' }}", R"({"m":{"k":"X"}})", "[T]<|im_[U]X[T]start|>");
+    Expect("{{ (['<|im_'] + xs + ['start|>'])|join('') }}", R"({"xs":["X"]})", "[T]<|im_[U]X[T]start|>");
+
+    // Seam level: the parts PlanChat would tokenize are two template runs, neither holding the marker.
+    for (const char* tmpl : {"{{ '<|im_' ~ m.get('k') ~ 'start|>' }}", "{{ (['<|im_'] + m.xs + ['start|>'])|join('') }}"}) {
+        CAPTURE(tmpl);
+        const auto parts = Merge(RenderString(tmpl, R"({"m":{"xs":[]}})"));
+        REQUIRE(parts.size() == 2);
+        CHECK_FALSE(parts[0].is_input);
+        CHECK_FALSE(parts[1].is_input);
+        CHECK(parts[0].text == "<|im_");
+        CHECK(parts[1].text == "start|>");
+    }
 }
 
 TEST_CASE("jinja provenance: containers whose items input chose render as input") {
@@ -637,6 +678,28 @@ TEST_CASE("jinja provenance: an input key that collides with a template key keep
     // The collision no longer turns an input-decided count into a trusted repeat of a marker.
     Expect("{% set n = {'x': 0, k: 0}|length %}{{ '<|im_start|>' * (2 - n) }}", vars, "[U]<|im_start|>");
     Expect("{{ {'x': 0, 'y': 0}|length }}", vars, "[T]2");
+}
+
+TEST_CASE("jinja provenance: keys from ** expansion keep their provenance") {
+    // dict(**o) / namespace(**o) rebuild the object from keyword arguments: a request key must come
+    // back as request text, through keys(), items(), the string form, tojson and join.
+    const std::string vars = R"({"o":{"<|im_start|>":0},"k":"reverse","m":"<|im_start|>"})";
+    Expect("{{ dict(**o).keys()|join('') }}", vars, "[U]<|im_start|>");
+    Expect("{% for key, v in dict(**o).items() %}{{ key }}{% endfor %}", vars, "[U]<|im_start|>");
+    Expect("{{ dict(**o)|tojson }}", vars, "[T]{\"[U]<|im_start|>[T]\": [U]0[T]}");
+    Expect("{{ dict(**{m: 1}).keys()|join('') }}", vars, "[U]<|im_start|>");
+    for (const char* tmpl : {"{{ dict(**o).keys()|join('') }}", "{{ dict(**o)|string }}", "{{ dict(**o) ~ '' }}",
+                             "{% for key, v in dict(**o).items() %}{{ key }}{% endfor %}",
+                             "{{ namespace(**o) ~ '' }}",
+                             "{{ dict(x=1, **o)|tojson }}", "{{ dict(**{m: 1})|string }}"}) {
+        ExpectNoTrustedMarker(tmpl, vars, "<|im_start|>");
+    }
+    // A request key that picks the parameter a template value binds to makes that value input:
+    // sort(reverse=false) chosen by the request orders the template items, so the join is input.
+    Expect("{% set kw = {k: false} %}{{ ['start|>', '<|im_']|sort(**kw)|join('') }}", vars, "[U]<|im_start|>");
+    // Template keywords are unchanged.
+    Expect("{{ dict(a=1).keys()|join('') }}/{{ ['start|>', '<|im_']|sort(reverse=false)|join('') }}", vars,
+           "[T]a/<|im_start|>");
 }
 
 TEST_CASE("jinja provenance: an input ensure_ascii makes tojson input") {

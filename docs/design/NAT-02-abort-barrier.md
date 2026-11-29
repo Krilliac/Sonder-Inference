@@ -542,12 +542,23 @@ text). Addressed by SI patch `third_party/ggml-patches/0001-jinja-preserve-input
 Threat model: the template is trusted and not adversarially constructed; the request is
 adversarial. Guaranteed: no request byte is ever tokenized with `parse_special=true`, and request
 data cannot make trusted bytes fuse across a removed, interpreted or empty request value. Excluded
-(implicit flow): control flow on input; choosing, ordering or filtering whole template values by
-input (`sort`/`dictsort`/`selectattr`/`map` by input included); repetition counts; `loop.index` /
-`first`; the quote-style choice in a container repr. A template that writes a marker as fragments
-and recombines them by data-dependent operations is outside this guarantee unless one of the
-barriers below catches it. What the patch and the seam do, by explicit data flow from request data
-to rendered output:
+(implicit flow): control flow on input; choosing whole template values by input, and filtering or
+ordering template values by input item values (input arguments to `sort`, `dictsort`, `select`,
+`reject`, `selectattr`, `rejectattr`, `map` and `unique` do set `structural_input`, below);
+repetition counts (a loop over a container whose size is input included); `loop.index` / `first`;
+the quote-style choice in a container repr. A template that writes a marker as fragments and
+recombines them by data-dependent operations is outside this guarantee unless one of the barriers
+below catches it.
+
+Operational assumption: the GGUF and its chat template are trusted artifacts. If templates can come
+from untrusted models, that has to be enforced operationally (an allowlist or a hash of the
+template), not only documented. SI has no such control today: `ChatTemplateSet::Create` bounds a
+template override (256 KiB, no NUL byte) and records `ChatTemplateInfo::source_sha256`, but nothing
+compares that hash with an allowlist; the weight manifest (`sonder-infer weights`) is evidence about
+files at rest and is not bound to what a backend loads; and `InitChatTemplates` has no caller outside
+the tests yet (PlanChat output does not reach live requests, PR3 prerequisites below).
+
+What the patch and the seam do, by explicit data flow from request data to rendered output:
 
 - Every request byte stays input through `tojson` (escape bytes and `ensure_ascii` escapes
   included; object keys are serialised from their own strings), `join`, `format`, `split`/`rsplit`,
@@ -570,6 +581,30 @@ to rendered output:
   the goldens the empty assistant content of tool-call turns splits `[/INST]` / `[TOOL_CALLS]`,
   `\n\n` / `<tool_call>` and `<｜Assistant｜>` / `<｜end▁of▁sentence｜>`, and Hermes-3 splits
   `(str): ` from the following text where a parameter has no description.
+- Missing values. Every fallback a lookup or filter creates goes through `mk_missing_undefined` /
+  `mk_missing_none` (`common/jinja/value.h`), which make it an input undefined / none (a boundary)
+  when request data decided the miss. Covered: a missing top-level identifier; member access
+  (`.` and `[]`) on every path, when the receiver is input (an input undefined one included: a
+  property of a missing name, a property of a missing property) or the key or index is input (a
+  missing name or property as the key), builtin lookups included; `get` without a default on a
+  request object or with a request key (an input none); `first`, `last`, `min` and `max` of an empty
+  array whose size is input; a missing attribute without an explicit default on a request item or
+  by a request attribute name (`map(attribute=...)`, `selectattr`/`rejectattr`, `sort`, `unique`,
+  `min`/`max`, `join(attribute=...)`); a request null or undefined coerced to `""` by `~` or `+`.
+  Not covered, because the template chooses its own fallback (control flow or a template default):
+  `x|default('')`, `x or ''`, `x if x else ''`, `get(k, default)` and `map(default=...)` render the
+  template's value with no boundary.
+- An array built with an input operand of `+` (`['<|im_'] + xs + ['start|>']`) has an input size
+  (`value_t::is_input`), and `join` of any array whose size is input puts a boundary before and after
+  every item (delimiters and the text around the join included), so `xs = []` leaves two template
+  runs. Template items stay template text; this is the least over-marking option (marking the
+  result `structural_input` would turn the template items into input text).
+- Keys from `**` expansion keep their provenance: `value_kwarg_t::key_val` holds the object key with
+  its parts, `dict(**o)` / `namespace(**o)` reinsert it (an input key marks the object
+  `structural_input`, as in an object literal), `arg_is_input` and test results count an input key,
+  and a keyword argument whose key is input binds a marked copy of its string or scalar value
+  (`func_args::get_kwarg`; a container value is passed as it is). `dict(**o).keys()|join('')` with
+  `o = {"<|im_start|>": 0}` renders an input `<|im_start|>`.
 - The template's own bytes, control markers included, stay template text through those transforms
   (JSON punctuation, delimiters, format literals, replacements inserted into template text, the
   inserted indentation, container punctuation and template-owned keys) as long as no request byte
@@ -613,8 +648,9 @@ to rendered output:
   arguments or default, input `unique` attribute, and an input key in an object literal, `dict()`
   or `namespace()`; containers derived from one (`list`, `reverse`, `+`, `keys`/`values`/`items`,
   further filters) inherit it. `join`, `|string`, `~` and the container repr render such a container
-  as input as a whole, and a loop over it binds its strings (inside tuples and key/value pairs too)
-  as input copies; other item types keep their own provenance. So
+  as input as a whole, and a loop over it binds its string items, the strings inside tuple items
+  and the key / value strings of a structural object as input copies. Dict items of a list are not
+  tainted: their fields keep their own provenance, as do numbers and other items. So
   `['<|im_','X','start|>']|slice(0,3,step)|join('')` with `step = 2` and `a.pop(i)` with `i = 1`
   render input. An input key that may replace an existing entry marks the object input (its
   `length` included: `{'x':0, k:0}|length` with `k = "x"`).
@@ -653,8 +689,9 @@ one). A site a template does not render at all is recorded as `absent`, not as a
 R1-distill templates render no tools; user content is required to be present and clean in every
 template). `test_jinja_input_provenance.cpp` checks the exact part boundaries of each operation,
 including template-owned markers through every mixed transform, every fusion path above (no
-template part holds the fused marker after the seam merge), the boundary, structural-container,
-key-collision, `ensure_ascii` and role paths, the empty-result and container paths and the scalar
+template part holds the fused marker after the seam merge), the boundary, missing-value, `+` /
+`join`, `**`-key, structural-container, key-collision, `ensure_ascii` and role paths, the
+empty-result and container paths and the scalar
 paths; `test_chat_format_hardening.cpp` checks `MergeChatFmtPromptParts` itself. Residual:
 `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds `reasoning_effort` /
 `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits `reasoning_effort` to a
@@ -672,7 +709,9 @@ Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
    input where a transform interprets request bytes or request input chose a container's items, and
    leaves the implicit flows of the threat model untracked; case (g) asserts zero leaks at every
    site a template renders, checks that each such site reaches an input part, and records the
-   others as absent.
+   others as absent. The guarantee assumes trusted templates; SI enforces no template allowlist or
+   hash yet (operational assumption above), which has to be in place before templates from
+   untrusted models can reach PlanChat.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits
