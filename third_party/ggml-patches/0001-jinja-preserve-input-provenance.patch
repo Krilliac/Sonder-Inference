@@ -1,0 +1,570 @@
+diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
+index d60a99d25..cfeeb31ef 100644
+--- a/common/jinja/runtime.cpp
++++ b/common/jinja/runtime.cpp
+@@ -910,9 +910,10 @@ value member_expression::execute_impl(context & ctx) const {
+                     val = arr[index];
+                 }
+             } else { // value_string
+-                auto str = object->as_string().str();
++                const string src = object->as_string();
++                const std::string str = src.str();
+                 if (index >= 0 && index < static_cast<int64_t>(str.size())) {
+-                    val = mk_val<value_string>(std::string(1, str[index]));
++                    val = mk_val<value_string>(string(std::string(1, str[index]), src.has_input_parts()));
+                 }
+             }
+ 
+diff --git a/common/jinja/string.cpp b/common/jinja/string.cpp
+index bde679e4e..69ab0e04b 100644
+--- a/common/jinja/string.cpp
++++ b/common/jinja/string.cpp
+@@ -76,6 +76,15 @@ bool string::all_parts_are_input() const {
+     return true;
+ }
+ 
++bool string::has_input_parts() const {
++    for (const auto & part : parts) {
++        if (part.is_input) {
++            return true;
++        }
++    }
++    return false;
++}
++
+ bool string::is_uppercase() const {
+     for (const auto & part : parts) {
+         if (!part.is_uppercase()) {
+diff --git a/common/jinja/string.h b/common/jinja/string.h
+index 669afb8f1..d7f48c9b5 100644
+--- a/common/jinja/string.h
++++ b/common/jinja/string.h
+@@ -12,7 +12,8 @@ namespace jinja {
+ // transformations should handle this information as follows:
+ // - one-to-one (e.g., uppercase, lowercase): preserve is_input flag
+ // - one-to-many (e.g., strip): if input string is marked as is_input, all resulting parts should be marked as is_input
+-// - many-to-one (e.g., concat): if ALL input parts are marked as is_input, resulting part should be marked as is_input
++// - many-to-one (e.g., concat): keep each source part with its own flag (append), or, where the
++//   parts cannot be kept apart, mark the result as is_input if ANY source part is input
+ struct string_part {
+     bool is_input = false; // may skip parsing special tokens if true
+     std::string val;
+@@ -41,6 +42,7 @@ struct string {
+     size_t length() const;
+     void hash_update(hasher & hash) const noexcept;
+     bool all_parts_are_input() const;
++    bool has_input_parts() const;
+     bool is_uppercase() const;
+     bool is_lowercase() const;
+ 
+diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
+index 333241d7a..96ad2d582 100644
+--- a/common/jinja/value.cpp
++++ b/common/jinja/value.cpp
+@@ -204,67 +204,8 @@ static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t co
+     append_u16(0xDC00 + (codepoint & 0x3FF));
+ }
+ 
+-static std::string json_ensure_ascii_preserving_format(const std::string & json_str) {
+-    std::string output;
+-    output.reserve(json_str.size());
+-
+-    bool in_string = false;
+-    bool escaped = false;
+-
+-    for (size_t pos = 0; pos < json_str.size();) {
+-        const char ch = json_str[pos];
+-        if (!in_string) {
+-            output.push_back(ch);
+-            if (ch == '"') {
+-                in_string = true;
+-            }
+-            ++pos;
+-            continue;
+-        }
+-
+-        if (escaped) {
+-            output.push_back(ch);
+-            escaped = false;
+-            ++pos;
+-            continue;
+-        }
+-
+-        if (ch == '\\') {
+-            output.push_back(ch);
+-            escaped = true;
+-            ++pos;
+-            continue;
+-        }
+-
+-        if (ch == '"') {
+-            output.push_back(ch);
+-            in_string = false;
+-            ++pos;
+-            continue;
+-        }
+-
+-        const unsigned char uch = static_cast<unsigned char>(ch);
+-        if (uch < 0x80) {
+-            output.push_back(ch);
+-            ++pos;
+-            continue;
+-        }
+-
+-        auto parsed = common_parse_utf8_codepoint(json_str, pos);
+-        if (parsed.status != utf8_parse_result::SUCCESS) {
+-            output += "\\ufffd";
+-            ++pos;
+-            continue;
+-        }
+-
+-        append_codepoint_as_ascii_json_escape(output, parsed.codepoint);
+-        pos += parsed.bytes_consumed;
+-    }
+-
+-    return output;
+-}
+-
+ static std::string float_repr(double val);
++static string value_to_json_parts(const value & val, int indent, const string & item_sep, const string & key_sep, bool ensure_ascii);
+ 
+ static value tojson(const func_args & args) {
+     args.ensure_count(1, 5);
+@@ -286,13 +227,10 @@ static value tojson(const func_args & args) {
+     }
+     const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
+     auto separators = (is_val<value_array>(val_separators) ? val_separators : mk_val<value_array>())->as_array();
+-    std::string item_sep = separators.size() > 0 ? separators[0]->as_string().str() : (indent < 0 ? ", " : ",");
+-    std::string key_sep = separators.size() > 1 ? separators[1]->as_string().str() : ": ";
+-    std::string json_str = value_to_json(args.get_pos(0), indent, item_sep, key_sep);
+-    if (ensure_ascii) {
+-        json_str = json_ensure_ascii_preserving_format(json_str);
+-    }
+-    return mk_val<value_string>(json_str);
++    const string item_sep = separators.size() > 0 ? separators[0]->as_string() : string(std::string(indent < 0 ? ", " : ","));
++    const string key_sep = separators.size() > 1 ? separators[1]->as_string() : string(std::string(": "));
++    // keeps the provenance of every serialized string, punctuation is template text
++    return mk_val<value_string>(value_to_json_parts(args.get_pos(0), indent, item_sep, key_sep, ensure_ascii));
+ }
+ 
+ static value & get_attribute(const value & val, const value & attr, value & default_val) {
+@@ -432,12 +370,13 @@ const func_builtins & global_builtins() {
+         }},
+         {"strftime_now", [](const func_args & args) -> value {
+             args.ensure_vals<value_string>();
+-            std::string format = args.get_pos(0)->as_string().str();
++            const string val_format = args.get_pos(0)->as_string();
++            std::string format = val_format.str();
+             // get current time
+             // TODO: make sure this is the same behavior as Python's strftime
+             char buf[100];
+             if (std::strftime(buf, sizeof(buf), format.c_str(), std::localtime(&args.ctx.current_time))) {
+-                return mk_val<value_string>(std::string(buf));
++                return mk_val<value_string>(string(std::string(buf), val_format.has_input_parts()));
+             } else {
+                 throw raised_exception("strftime_now: failed to format time");
+             }
+@@ -814,6 +753,7 @@ const func_builtins & value_string_t::get_builtins() const {
+             if (!is_val<value_string>(val_input)) {
+                 throw raised_exception("split() first argument must be a string");
+             }
++            const bool is_input = val_input->as_string().has_input_parts();
+             std::string str = val_input->as_string().str();
+             // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
+             std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+@@ -826,13 +766,11 @@ const func_builtins & value_string_t::get_builtins() const {
+             std::string token;
+             while ((pos = str.find(delim)) != std::string::npos && maxsplit != 0) {
+                 token = str.substr(0, pos);
+-                result->push_back(mk_val<value_string>(token));
++                result->push_back(mk_val<value_string>(string(token, is_input)));
+                 str.erase(0, pos + delim.length());
+                 --maxsplit;
+             }
+-            auto res = mk_val<value_string>(str);
+-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+-            result->push_back(std::move(res));
++            result->push_back(mk_val<value_string>(string(str, is_input)));
+             return result;
+         }},
+         {"rsplit", [](const func_args & args) -> value {
+@@ -841,6 +779,7 @@ const func_builtins & value_string_t::get_builtins() const {
+             if (!is_val<value_string>(val_input)) {
+                 throw raised_exception("rsplit() first argument must be a string");
+             }
++            const bool is_input = val_input->as_string().has_input_parts();
+             std::string str = val_input->as_string().str();
+             // FIXME: Support non-specified delimiter (split on consecutive (no leading or trailing) whitespace)
+             std::string delim = (args.count() > 1) ? args.get_pos(1)->as_string().str() : " ";
+@@ -853,13 +792,11 @@ const func_builtins & value_string_t::get_builtins() const {
+             std::string token;
+             while ((pos = str.rfind(delim)) != std::string::npos && maxsplit != 0) {
+                 token = str.substr(pos + delim.length());
+-                result->push_back(mk_val<value_string>(token));
++                result->push_back(mk_val<value_string>(string(token, is_input)));
+                 str.erase(pos);
+                 --maxsplit;
+             }
+-            auto res = mk_val<value_string>(str);
+-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
+-            result->push_back(std::move(res));
++            result->push_back(mk_val<value_string>(string(str, is_input)));
+             result->reverse();
+             return result;
+         }},
+@@ -891,7 +828,9 @@ const func_builtins & value_string_t::get_builtins() const {
+                 }
+             }
+             auto res = mk_val<value_string>(str);
+-            res->val_str.mark_input_based_on(args.get_pos(0)->val_str);
++            if (args.get_pos(0)->as_string().has_input_parts() || args.get_pos(2)->as_string().has_input_parts()) {
++                res->mark_input();
++            }
+             return res;
+         }},
+         {"format", [](const func_args & args) -> value {
+@@ -900,7 +839,7 @@ const func_builtins & value_string_t::get_builtins() const {
+                 throw raised_exception("format() first argument must be a string");
+             }
+             const jinja::string & fmt = val_input->as_string();
+-            const bool fmt_is_input = fmt.all_parts_are_input();
++            const bool fmt_is_input = fmt.has_input_parts();
+ 
+             const std::string str = fmt.str();
+             jinja::string result;
+@@ -1006,9 +945,7 @@ const func_builtins & value_string_t::get_builtins() const {
+             }
+             auto input = args.get_pos(0);
+             auto sliced = slice(input->as_string().str(), start, stop, step);
+-            auto res = mk_val<value_string>(sliced);
+-            res->val_str.mark_input_based_on(input->as_string());
+-            return res;
++            return mk_val<value_string>(string(sliced, input->as_string().has_input_parts()));
+         }},
+         {"safe", [](const func_args & args) -> value {
+             // no-op for now
+@@ -1053,9 +990,8 @@ const func_builtins & value_string_t::get_builtins() const {
+                 }
+             }
+ 
+-            auto res = mk_val<value_string>(indented);
+-            res->val_str.mark_input_based_on(val_input->as_string());
+-            return res;
++            const bool width_is_input = is_val<value_string>(val_width) && val_width->as_string().has_input_parts();
++            return mk_val<value_string>(string(indented, val_input->as_string().has_input_parts() || width_is_input));
+         }},
+         {"join", string_join_not_implemented},
+     };
+@@ -1169,8 +1105,8 @@ const func_builtins & value_array_t::get_builtins() const {
+             value attribute = args.get_kwarg_or_pos("attribute", 2);
+             value undef = mk_val<value_undefined>();
+             const auto & arr = args.get_pos(0)->as_array();
+-            const std::string delim = val_delim->is_undefined() ? "" : val_delim->as_string().str();
+-            std::string result;
++            const string delim = val_delim->is_undefined() ? string() : val_delim->as_string();
++            string result;
+             for (size_t i = 0; i < arr.size(); ++i) {
+                 value val_arr = arr[i];
+                 if (!attribute->is_undefined()) {
+@@ -1179,9 +1115,9 @@ const func_builtins & value_array_t::get_builtins() const {
+                 if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
+                     throw raised_exception("join() can only join arrays of strings or numerics");
+                 }
+-                result += val_arr->as_string().str();
++                result.append(val_arr->as_string());
+                 if (i < arr.size() - 1) {
+-                    result += delim;
++                    result.append(delim);
+                 }
+             }
+             return mk_val<value_string>(result);
+@@ -1571,7 +1507,11 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
+     } else if (j.is_object()) {
+         auto obj = mk_val<value_object>();
+         for (auto it = j.begin(); it != j.end(); ++it) {
+-            obj->insert(it.key(), from_json(it.value(), mark_input, depth + 1));
++            auto key = mk_val<value_string>(it.key());
++            if (mark_input) {
++                key->mark_input();
++            }
++            obj->insert(key, from_json(it.value(), mark_input, depth + 1));
+         }
+         return obj;
+     } else {
+@@ -1726,9 +1666,76 @@ static std::string float_json(double val) {
+     return float_repr(val);
+ }
+ 
+-// recursively convert value to JSON string
++// appends text with the given provenance, extending the last part when its flag matches
++static void json_append(string & out, std::string_view text, bool is_input = false) {
++    if (text.empty()) {
++        return;
++    }
++    if (!out.parts.empty() && out.parts.back().is_input == is_input) {
++        out.parts.back().val.append(text);
++    } else {
++        out.parts.push_back({is_input, std::string(text)});
++    }
++}
++
++static void json_append_parts(string & out, const string & text) {
++    for (const auto & part : text.parts) {
++        json_append(out, part.val, part.is_input);
++    }
++}
++
++// a JSON string literal; every emitted byte, escape sequences included, keeps the flag of the
++// source byte(s) it encodes, the quotes are template text
++static void json_append_quoted(string & out, const string & src, bool ensure_ascii) {
++    json_append(out, "\"");
++    const std::string str = src.str();
++    // flag of each source byte: a codepoint can span two parts, so escaping works on the whole string
++    std::vector<char> byte_is_input;
++    byte_is_input.reserve(str.size());
++    for (const auto & part : src.parts) {
++        byte_is_input.insert(byte_is_input.end(), part.val.size(), part.is_input ? 1 : 0);
++    }
++    std::string esc;
++    for (size_t pos = 0; pos < str.size();) {
++        const char c = str[pos];
++        size_t n = 1;
++        esc.clear();
++        switch (c) {
++            case '"': esc = "\\\""; break;
++            case '\\': esc = "\\\\"; break;
++            case '\b': esc = "\\b"; break;
++            case '\f': esc = "\\f"; break;
++            case '\n': esc = "\\n"; break;
++            case '\r': esc = "\\r"; break;
++            case '\t': esc = "\\t"; break;
++            default:
++                if (static_cast<unsigned char>(c) < 0x20) {
++                    char buf[7];
++                    snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
++                    esc = buf;
++                } else if (ensure_ascii && static_cast<unsigned char>(c) >= 0x80) {
++                    auto parsed = common_parse_utf8_codepoint(str, pos);
++                    if (parsed.status != utf8_parse_result::SUCCESS) {
++                        esc = "\\ufffd";
++                    } else {
++                        append_codepoint_as_ascii_json_escape(esc, parsed.codepoint);
++                        n = parsed.bytes_consumed;
++                    }
++                } else {
++                    esc.push_back(c);
++                }
++        }
++        const auto first = byte_is_input.begin() + pos;
++        const bool is_input = std::find(first, first + n, 1) != first + n;
++        json_append(out, esc, is_input);
++        pos += n;
++    }
++    json_append(out, "\"");
++}
++
++// recursively convert value to JSON, keeping the provenance of every string (keys included)
+ // TODO: avoid circular references
+-static void value_to_json_internal(std::ostringstream & oss, const value & val, int curr_lvl, int indent, const std::string_view item_sep, const std::string_view key_sep) {
++static void value_to_json_internal(string & out, const value & val, int curr_lvl, int indent, const string & item_sep, const string & key_sep, bool ensure_ascii) {
+     auto indent_str = [indent, curr_lvl]() -> std::string {
+         return (indent > 0) ? std::string(curr_lvl * indent, ' ') : "";
+     };
+@@ -1737,84 +1744,93 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val,
+     };
+ 
+     if (is_val<value_none>(val) || val->is_undefined()) {
+-        oss << "null";
++        json_append(out, "null");
+     } else if (is_val<value_bool>(val)) {
+-        oss << (val->as_bool() ? "true" : "false");
++        json_append(out, val->as_bool() ? "true" : "false");
+     } else if (is_val<value_int>(val)) {
+-        oss << val->as_int();
++        json_append(out, std::to_string(val->as_int()));
+     } else if (is_val<value_float>(val)) {
+-        oss << float_json(val->as_float());
++        json_append(out, float_json(val->as_float()));
+     } else if (is_val<value_string>(val)) {
+-        oss << "\"";
+-        for (char c : val->as_string().str()) {
+-            switch (c) {
+-                case '"': oss << "\\\""; break;
+-                case '\\': oss << "\\\\"; break;
+-                case '\b': oss << "\\b"; break;
+-                case '\f': oss << "\\f"; break;
+-                case '\n': oss << "\\n"; break;
+-                case '\r': oss << "\\r"; break;
+-                case '\t': oss << "\\t"; break;
+-                default:
+-                    if (static_cast<unsigned char>(c) < 0x20) {
+-                        char buf[7];
+-                        snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned char>(c));
+-                        oss << buf;
+-                    } else {
+-                        oss << c;
+-                    }
+-            }
+-        }
+-        oss << "\"";
++        json_append_quoted(out, val->as_string(), ensure_ascii);
+     } else if ((is_val<value_array>(val) || is_val<value_object>(val)) && curr_lvl >= JINJA_RECURSIVE_LIMIT) {
+         throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
+     } else if (is_val<value_array>(val)) {
+         const auto & arr = val->as_array();
+-        oss << "[";
++        json_append(out, "[");
+         if (!arr.empty()) {
+-            oss << newline();
++            json_append(out, newline());
+             for (size_t i = 0; i < arr.size(); ++i) {
+-                oss << indent_str() << (indent > 0 ? std::string(indent, ' ') : "");
+-                value_to_json_internal(oss, arr[i], curr_lvl + 1, indent, item_sep, key_sep);
++                json_append(out, indent_str() + (indent > 0 ? std::string(indent, ' ') : ""));
++                value_to_json_internal(out, arr[i], curr_lvl + 1, indent, item_sep, key_sep, ensure_ascii);
+                 if (i < arr.size() - 1) {
+-                    oss << item_sep;
++                    json_append_parts(out, item_sep);
+                 }
+-                oss << newline();
++                json_append(out, newline());
+             }
+-            oss << indent_str();
++            json_append(out, indent_str());
+         }
+-        oss << "]";
++        json_append(out, "]");
+     } else if (is_val<value_object>(val)) {
+         const auto & obj = val->as_ordered_object(); // IMPORTANT: need to keep exact order
+-        oss << "{";
++        json_append(out, "{");
+         if (!obj.empty()) {
+-            oss << newline();
++            json_append(out, newline());
+             size_t i = 0;
+             for (const auto & pair : obj) {
+-                oss << indent_str() << (indent > 0 ? std::string(indent, ' ') : "");
+-                const std::string key = is_val<value_float>(pair.first) ? float_json(pair.first->as_float()) : pair.first->as_string().str();
+-                value_to_json_internal(oss, mk_val<value_string>(key), curr_lvl + 1, indent, item_sep, key_sep);
+-                oss << key_sep;
+-                value_to_json_internal(oss, pair.second, curr_lvl + 1, indent, item_sep, key_sep);
++                json_append(out, indent_str() + (indent > 0 ? std::string(indent, ' ') : ""));
++                // the key is serialized from its own string, so a key from the input stays input
++                const string key = is_val<value_float>(pair.first) ? string(float_json(pair.first->as_float())) : pair.first->as_string();
++                json_append_quoted(out, key, ensure_ascii);
++                json_append_parts(out, key_sep);
++                value_to_json_internal(out, pair.second, curr_lvl + 1, indent, item_sep, key_sep, ensure_ascii);
+                 if (i < obj.size() - 1) {
+-                    oss << item_sep;
++                    json_append_parts(out, item_sep);
+                 }
+-                oss << newline();
++                json_append(out, newline());
+                 ++i;
+             }
+-            oss << indent_str();
++            json_append(out, indent_str());
+         }
+-        oss << "}";
++        json_append(out, "}");
+     } else {
+-        oss << "null";
++        json_append(out, "null");
+     }
+ }
+ 
++static string value_to_json_parts(const value & val, int indent, const string & item_sep, const string & key_sep, bool ensure_ascii) {
++    string out;
++    value_to_json_internal(out, val, 0, indent, item_sep, key_sep, ensure_ascii);
++    return out;
++}
++
+ std::string value_to_json(const value & val, int indent, const std::string_view item_sep, const std::string_view key_sep) {
+-    std::ostringstream oss;
+-    value_to_json_internal(oss, val, 0, indent, item_sep, key_sep);
+-    JJ_DEBUG("value_to_json: result=%s", oss.str().c_str());
+-    return oss.str();
++    const std::string res = value_to_json_parts(val, indent, string(std::string(item_sep)), string(std::string(key_sep)), false).str();
++    JJ_DEBUG("value_to_json: result=%s", res.c_str());
++    return res;
++}
++
++bool value_has_input(const value & val, int depth) {
++    if (is_val<value_string>(val)) {
++        return val->val_str.has_input_parts();
++    }
++    if ((is_val<value_array>(val) || is_val<value_object>(val)) && depth >= JINJA_RECURSIVE_LIMIT) {
++        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
++    }
++    if (is_val<value_array>(val)) {
++        for (const auto & item : val->val_arr) {
++            if (value_has_input(item, depth + 1)) {
++                return true;
++            }
++        }
++    } else if (is_val<value_object>(val)) {
++        for (const auto & pair : val->val_obj) {
++            if (value_has_input(pair.first, depth + 1) || value_has_input(pair.second, depth + 1)) {
++                return true;
++            }
++        }
++    }
++    return false;
+ }
+ 
+ // TODO: avoid circular references
+diff --git a/common/jinja/value.h b/common/jinja/value.h
+index 8fdff884e..4e644321b 100644
+--- a/common/jinja/value.h
++++ b/common/jinja/value.h
+@@ -182,6 +182,9 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
+ 
+ std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ");
+ 
++// true if val is, or recursively contains (array items, object keys and values), a string with an input part
++bool value_has_input(const value & val, int depth = 0);
++
+ // Note: only used for debugging purposes
+ std::string value_to_string_repr(const value & val);
+ 
+@@ -403,17 +406,20 @@ struct value_array_t : public value_t {
+     virtual string as_string() const override {
+         const bool immutable = is_immutable();
+         std::ostringstream ss;
++        bool has_input = false;
+         ss << (immutable ? "(" : "[");
+         for (size_t i = 0; i < val_arr.size(); i++) {
+             if (i > 0) ss << ", ";
+             value val = val_arr.at(i);
+             ss << value_to_string_repr(val);
++            has_input = has_input || value_has_input(val);
+         }
+         if (immutable && val_arr.size() == 1) {
+             ss << ",";
+         }
+         ss << (immutable ? ")" : "]");
+-        return ss.str();
++        // the representation cannot keep part boundaries: it is input if any item is
++        return string(ss.str(), has_input);
+     }
+     virtual bool as_bool() const override {
+         return !val_arr.empty();
+@@ -517,14 +523,17 @@ struct value_object_t : public value_t {
+     virtual const std::vector<std::pair<value, value>> & as_ordered_object() const override { return val_obj; }
+     virtual string as_string() const override {
+         std::ostringstream ss;
++        bool has_input = false;
+         ss << "{";
+         for (size_t i = 0; i < val_obj.size(); i++) {
+             if (i > 0) ss << ", ";
+             auto & [key, val] = val_obj.at(i);
+             ss << value_to_string_repr(key) << ": " << value_to_string_repr(val);
++            has_input = has_input || value_has_input(key) || value_has_input(val);
+         }
+         ss << "}";
+-        return ss.str();
++        // the representation cannot keep part boundaries: it is input if any key or value is
++        return string(ss.str(), has_input);
+     }
+     virtual bool as_bool() const override {
+         return !unordered.empty();

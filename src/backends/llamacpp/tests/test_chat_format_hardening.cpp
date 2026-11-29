@@ -30,6 +30,14 @@
 #include "request_guards.hpp"
 #include <doctest/doctest.h>
 
+#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+// Upstream common/ headers, external directories set by tests/CMakeLists.txt: the converter and the
+// log threshold, for the SI patch 0002 check.
+#include "json-schema-to-grammar.h"
+#include "json.h"
+#include "log.h"
+#endif
+
 using namespace chat_format_test;
 
 namespace {
@@ -347,6 +355,34 @@ TEST_CASE("chat_format stderr: an unsupported schema pattern is rejected and not
             CHECK_MESSAGE(ss.ok(), ss.message);
         }
     }
+}
+
+// SI patch 0002 (third_party/ggml-patches/0002-json-schema-warning-to-log.patch): the converter's
+// incomplete-conversion warning goes through common_log, whose threshold the seam sets to -1, instead
+// of fprintf(stderr). PlanChat rejects such patterns before the converter runs (above), so this calls
+// the converter directly to run the warning path itself.
+TEST_CASE("chat_format stderr: the converter's incomplete-conversion warning goes through common_log") {
+    LlamaCppBackend be;
+    std::string src;
+    // InitChatTemplates sets the seam's upstream log threshold (once per process).
+    const std::string err = LoadCase(FindCase("hermes-3-tool-use"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    REQUIRE_MESSAGE(common_log_get_verbosity_thold() < LOG_LEVEL_WARN,
+                    "SONDER_LLAMACPP_COMMON_LOG raises the upstream log threshold: unset it for this test");
+
+    StderrCapture capture;
+    std::string grammar;
+    bool threw = false;
+    try {
+        // \d has no grammar equivalent upstream: _visit_pattern records a warning and converts loosely.
+        grammar = json_schema_to_grammar(common_json::parse(WithPattern("^SECRET\\\\d+$")));
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    const std::string written = capture.Finish();
+    CHECK_MESSAGE(written.empty(), "stderr: " << Escape(written));
+    CHECK_FALSE(threw);
+    CHECK_FALSE(grammar.empty());
 }
 
 // ---------------------------------------------------------------------------------------------

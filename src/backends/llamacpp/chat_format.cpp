@@ -11,12 +11,14 @@
 // started. SONDER_LLAMACPP_COMMON_LOG=0..5 raises the threshold for debugging (upstream then logs
 // prompts and model output to stderr from its own thread).
 //
-// One upstream write bypasses common_log: json-schema-to-grammar.cpp's check_errors() prints
-// "WARNING: JSON schema conversion was incomplete: <pattern> ..." with fprintf(stderr) whenever a
-// regex `pattern` has no grammar equivalent, and the text is request data. Plan prevents it without
-// patching upstream: before the session is built it reads every tool schema and json_schema with
-// upstream's own schema reader and rejects the request (kInvalidArgument, no request text) when
-// any pattern would take that path (CheckSchemaPatterns). SI's own GBNF engine rejects unsupported
+// At the pin one upstream write bypassed common_log: json-schema-to-grammar.cpp's check_errors()
+// printed "WARNING: JSON schema conversion was incomplete: <pattern> ..." with fprintf(stderr)
+// whenever a regex `pattern` has no grammar equivalent, and the text is request data. SI patch 0002
+// (third_party/ggml-patches) sends it through common_log, which is silenced above. Plan still
+// rejects such patterns before the session is built: it reads every tool schema and json_schema
+// with upstream's own schema reader and returns kInvalidArgument (no request text) when any
+// pattern would take that path (CheckSchemaPatterns), because upstream then "accepts any string"
+// and the grammar would no longer enforce the pattern. SI's own GBNF engine rejects unsupported
 // patterns the same way.
 #include "sonder/backends/llamacpp/chat_format.h"
 

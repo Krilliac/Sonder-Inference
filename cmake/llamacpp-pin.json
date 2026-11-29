@@ -9,7 +9,20 @@
       "url": "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.0.0.tar.gz",
       "sha256": "3f5f750e36326aea4d65c7623e7d597a33e395d65f4d76e5e0532171f252532b",
       "patch_dir": "third_party/ggml-patches",
-      "patches": [],
+      "patches": [
+        {
+          "file": "0001-jinja-preserve-input-provenance.patch",
+          "sha256": "3cf5dd403e79dc3af89fce09583f97cb06cdfa104bac98de1601ac19b9ab6b5d",
+          "summary": "Jinja engine (common/jinja): request-input marking survives every string-producing operation, so request text can never be tokenized as template text with special tokens enabled. tojson serializes to parts (JSON punctuation is template text; each string and object key keeps its flag on every byte, escapes and ensure_ascii included); from_json marks nested object keys; join keeps each item's and the delimiter's parts; split/rsplit, replace (source or replacement), format literals, string slicing and indexing, indent (source or width), strftime_now and array/object string forms (|string and implicit coercion) are input when any input went in. Adds jinja::string::has_input_parts() and jinja::value_has_input(). Flattened output is unchanged.",
+          "upstream": "sonder-owned"
+        },
+        {
+          "file": "0002-json-schema-warning-to-log.patch",
+          "sha256": "9b96496c7d771e99a8ac19eb92f2417b6c4a4e64328884770948c248721a058b",
+          "summary": "common/json-schema-to-grammar.cpp: the \"JSON schema conversion was incomplete\" warning goes through common_log (LOG_WRN) instead of fprintf(stderr), so the log threshold SI sets to -1 silences it; the message can carry request schema text (a regex pattern).",
+          "upstream": "sonder-owned"
+        }
+      ],
       "expected_features": [
         "SONDER_LLAMACPP_HAS_MTP",
         "SONDER_LLAMACPP_HAS_NEXTN_LAYER_OFFSET",

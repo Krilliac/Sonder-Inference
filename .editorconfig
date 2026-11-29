@@ -10,3 +10,7 @@ trim_trailing_whitespace = true
 
 [*.md]
 trim_trailing_whitespace = false
+
+# Patch files keep the blank context lines (" ") of the diff, and their SHA-256 is pinned.
+[*.patch]
+trim_trailing_whitespace = false

@@ -507,48 +507,71 @@ Abort sites in the compiled subset checked for reachability (design U6):
 
 Known output leaks (not aborts):
 
-- `json-schema-to-grammar.cpp:1049` writes `WARNING: JSON schema conversion was incomplete: ...`
-  to stderr with `fprintf`, outside `common_log`, so the log threshold does not silence it. The
+- `json-schema-to-grammar.cpp:1049` wrote `WARNING: JSON schema conversion was incomplete: ...`
+  to stderr with `fprintf`, outside `common_log`, so the log threshold did not silence it. The
   message can include parts of a request's tool schema (for example a `pattern`). The only source
-  is `_visit_pattern` catching `unsupported_pattern`. Plan prevents it without patching upstream:
-  `CheckSchemaPatterns` reads each tool schema and `json_schema` with upstream's own
-  `common_chat_schema_from_json`, walks every string node, and rejects the request
-  (`kInvalidArgument`, no request text) when a pattern would take that path. The check mirrors
-  `_pattern_to_rule` (file-static upstream) and must be re-read on a pin bump;
-  `test_chat_format_hardening.cpp` captures descriptor 2 around PlanChat and asserts nothing is
-  written.
+  is `_visit_pattern` catching `unsupported_pattern`. Resolved by SI patch
+  `third_party/ggml-patches/0002-json-schema-warning-to-log.patch`: the warning is a `LOG_WRN`, so
+  the seam's threshold (-1) drops it before formatting; `test_chat_format_hardening.cpp` calls the
+  converter directly with an unsupported pattern and asserts descriptor 2 stays empty. Plan still
+  rejects such patterns first: `CheckSchemaPatterns` reads each tool schema and `json_schema` with
+  upstream's own `common_chat_schema_from_json`, walks every string node, and returns
+  `kInvalidArgument` (no request text) when a pattern would take that path, because upstream then
+  "accepts any string" and the grammar would not enforce the pattern. The check mirrors
+  `_pattern_to_rule` (file-static upstream) and must be re-read on a pin bump; the hardening test
+  also captures descriptor 2 around those PlanChat rejections.
 - `common_log` itself is silenced: the seam sets the verbosity threshold to -1 once
   (`std::call_once`), so `LOG_*` macros return before formatting and no log worker thread starts
   (static reading of `common/log.h`; `SONDER_LLAMACPP_COMMON_LOG=0..5` re-enables it for
   debugging).
 
-Input marking (G0028 boundary) at this pin, measured by
-`src/backends/llamacpp/tests/test_chat_format_golden.cpp` case (g) and pinned in the goldens:
-user message content always stays in input parts (tokenized with `parse_special=false`). Tool
-results and tool definitions do not when a template passes them through `tojson`: upstream
-`common/jinja/value.cpp` (`tojson` function at :269, its `return mk_val<value_string>(json_str)` at :295), which drops the
-input marking of every string it serialises. Of the 16 templates tested, tool descriptions reach
-template parts in 10 (Qwen3.5-4B, the sonder-reasoning-standin template (it replaced Ternary-Bonsai-2-27B on 2026-11-29; its regenerated golden shows tool descriptions reaching template parts, user content and tool results not), Qwen3.8-27B, GLM-4.6, GLM-4.7-Flash, Llama 3.1, Llama
-3.3, Mistral-Small-3.2, Ministral-3, Qwen2.5) and tool results in 3 (gpt-oss, Llama 3.1, Llama
-3.3). In those templates control-token text in a tool result or tool description would be
-tokenized as real control tokens. This must be fixed (for example an SI patch making `tojson`
-input-mark its result when any serialised string was input) or contained before PlanChat output
-is tokenized for requests whose tool results or tool definitions are untrusted (blocking for PR3).
+Input marking (G0028 boundary). Request strings enter upstream's Jinja engine marked as input and
+SI tokenizes input parts with `parse_special=false`. At the unpatched pin several string-producing
+operations dropped that mark: `tojson` (`common/jinja/value.cpp` :269, it returned
+`mk_val<value_string>(json_str)` at :295), nested JSON object keys (`from_json`), `join`,
+`split`/`rsplit` (all pieces but the remainder), `replace` (replacement ignored), `format` literals of
+a mixed format string, string slicing and indexing, `indent` (width ignored), `strftime_now`, and
+array/object string forms (`|string`, implicit coercion). Measured by case (g) of
+`src/backends/llamacpp/tests/test_chat_format_golden.cpp` before the fix: user content never
+leaked, but tool descriptions reached template parts in 10 of the 16 templates (Qwen3.5-4B, the
+sonder-reasoning-standin template, Qwen3.8-27B, GLM-4.6, GLM-4.7-Flash, Llama 3.1, Llama 3.3,
+Mistral-Small-3.2, Ministral-3, Qwen2.5) and tool results in 3 (gpt-oss, Llama 3.1, Llama 3.3), so
+control-token text there would have been tokenized as real control tokens. Resolved by SI patch
+`third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch`: `tojson` and `join` keep part
+boundaries (JSON punctuation and template delimiters stay template text; every request byte,
+escape bytes and `ensure_ascii` escapes included, stays input; object keys are serialised from
+their own strings), `from_json` marks nested object keys (top-level context names stay template
+names), and the other operations mark their result as input when any input went in (conservative:
+a mixed result becomes input as a whole). Flattened output is byte-identical to upstream. Case (g)
+now asserts, for all 16 templates, that no request text reaches template parts from any of eight
+independently neutralised sites (user content, tool result, tool description, tool-call argument
+value and key, schema property name, schema description/enum/default value, nested schema value;
+the JSON-carried sites also carry the adversarial corpus: marker pieces, `\u003c` source escapes,
+the literal backslash form, Unicode lookalikes, zero-width variants, quotes, backslashes, newlines
+and non-ASCII text), that the adversarial text occurs in no template part, and that each template's
+own role and turn markers are still template parts (and still tokenize to the control id where the
+fixture vocabulary has it). `test_jinja_input_provenance.cpp` checks the exact part boundaries of
+each operation. Residual: `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds
+`reasoning_effort` / `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits
+`reasoning_effort` to a short charset and length, so it cannot carry control-token text.
 
 PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests).
-Items 2 to 6 are resolved (branch `feat/chat-seam-hardening`, tests in
-`src/backends/llamacpp/tests/test_chat_format_hardening.cpp`); item 1 is open:
+All six are resolved: items 2 to 6 on branch `feat/chat-seam-hardening` (tests in
+`src/backends/llamacpp/tests/test_chat_format_hardening.cpp`), item 1 on branch
+`feat/jinja-input-provenance`:
 
-1. `tojson` input-mark loss, described above: tool results and tool definitions reach template parts
-   as trusted text in the listed templates.
+1. `tojson` input-mark loss, described above: tool results and tool definitions reached template
+   parts as trusted text in the listed templates. Resolved: SI patch 0001 (above), together with
+   every other provenance-loss path in the engine; case (g) asserts zero leaks.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits
    before untrusted callers reach PlanChat. Resolved: `ValidateChatFmtRequest` (limits and their
    rationale in `chat_format.h`).
 3. `common/json-schema-to-grammar.cpp:1049` writes to stderr outside `common_log`, so the seam's
-   log silencing does not cover it (No-Capture rule): suppress or patch it. Resolved without a
-   patch: `CheckSchemaPatterns`, above.
+   log silencing does not cover it (No-Capture rule): suppress or patch it. Resolved:
+   `CheckSchemaPatterns` keeps such patterns from the converter, and SI patch 0002 sends the
+   warning through `common_log` (above).
 4. `ChatFmtStream::Finish` drops diverging data and calls beyond 128 while returning `Ok`, and its
    failure path parses with `final_pass=true`, which can emit truncated tool-call names. It must
    report these cases and must not emit a partial name. Resolved: `ChatFmtStreamLoss`, and a call's

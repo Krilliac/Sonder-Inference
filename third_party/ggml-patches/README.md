@@ -39,7 +39,21 @@ hash-verified patch series from this directory at configure time via
 
 ## Current series
 
-Empty (`"patches": []`). Stock `v1.0.0` already includes `GGML_TYPE_Q2_0`
+Two SI-owned patches (`"upstream": "sonder-owned"`), both on llama.cpp's `common/` chat subset
+compiled into `sonder_llama_chat`; the ggml/llama kernels and loaders are unpatched.
+
+| Patch | Files | What and why | Tests |
+|---|---|---|---|
+| `0001-jinja-preserve-input-provenance.patch` | `common/jinja/string.{h,cpp}`, `value.{h,cpp}`, `runtime.cpp` | Request strings enter the Jinja engine marked as input, and SI tokenizes input parts with `parse_special=false`. At the pin `tojson`, nested JSON object keys, `join`, `split`/`rsplit`, `replace`, `format`, string slicing and indexing, `indent`, `strftime_now` and array/object string forms dropped that mark, so tool definitions, tool results and tool-call arguments rendered through them were tokenized as template text with special tokens enabled (prompt-structure injection). `tojson` and `join` now keep part boundaries (punctuation and delimiters keep their own flag, every request byte stays input, escapes and `ensure_ascii` included); the others mark their result as input when any input went in. Flattened output is byte-identical. | `test_jinja_input_provenance.cpp`, `test_chat_format_golden.cpp` case (g) |
+| `0002-json-schema-warning-to-log.patch` | `common/json-schema-to-grammar.cpp` | The "JSON schema conversion was incomplete" warning, which can carry a request's regex pattern, goes through `common_log` (silenced by the chat seam) instead of `fprintf(stderr)`. | `test_chat_format_hardening.cpp` |
+
+Stock `v1.0.0` already includes `GGML_TYPE_Q2_0`
 (group 64), `GGML_TYPE_Q1_0`, `GGML_TYPE_NVFP4`, `GGML_TYPE_F8_E4M3`, the
 `prism.hadamard.*` loader, and CPU/CUDA/Vulkan FWHT kernels; `PQ2_0` (group 128)
 checkpoints convert losslessly to stock `Q2_0` via `sonder-infer reblock-pq2`.
+
+Existing build trees: a pristine `_deps/llamacpp-src` (no `.sonder-patches-applied` stamp) gets
+the series applied at the next configure (`src/backends/llamacpp/CMakeLists.txt` runs
+`ApplyGgmlPatches.cmake` on it before FetchContent). A tree whose stamp records a different series
+fails that configure: delete its `_deps/llamacpp-src` and `_deps/llamacpp-subbuild` so FetchContent
+re-extracts the pristine archive and applies the current series.
