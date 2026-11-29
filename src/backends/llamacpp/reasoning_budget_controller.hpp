@@ -297,7 +297,9 @@ private:
     std::string hold_;  // partial "</think>" bytes withheld from delivery
     std::string buf_;   // backing store for Step::text when hold_ is involved
     // Raw-stream end offset of each trailing token since the last moment nothing
-    // was unreleased; cleared at every clean token, so it stays a few entries long.
+    // was unreleased; cleared at every clean token. Usually a few entries, but a
+    // stream that keeps one byte unreleased on every token (e.g. "<<<<") grows it
+    // by one per token, bounded like sampled_ by the budget plus the UTF-8 wait.
     std::vector<std::uint64_t> open_token_ends_;
     std::uint64_t raw_bytes_ = 0;          // raw bytes of all budgeted tokens so far
     std::size_t prev_pending_ = 0;         // utf8_pending_bytes after the previous token

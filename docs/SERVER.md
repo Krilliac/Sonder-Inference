@@ -689,9 +689,11 @@ Request-path extensions (all optional; see the sections below):
   drop it with a warning. While a budget is in effect on `llamacpp` and the
   first `<think>` block is still open, a token that ends in a prefix of
   `</think>` (such as `</th`) is held until the next token shows whether it is
-  the tag, usually one token. Its text, `logprob` and `top_logprobs` are then
-  merged into the next chunk, and a stop sequence that begins like `</think>`
-  can match a token or two later than without a budget. A budget is in effect
+  the tag, usually one token. Its text is then sent at the front of the next
+  chunk, which carries only the next token's `logprob` and `top_logprobs`; the
+  held token's own logprobs are not reported (text released when generation
+  ends carries none). A stop sequence that begins like `</think>` can match a
+  token or two later than without a budget. A budget is in effect
   whenever one resolves from the rules above: `reasoning_budget_tokens` (body,
   alias, header or `--pin-reasoning-budget`) of 0 or more,
   `enable_thinking=false` (or `think: false`) without an explicit budget, or
