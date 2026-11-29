@@ -100,9 +100,7 @@ letting the library silently ignore it.
 ## Stop sequences, logprobs, llama.cpp and devices
 
 ```python
-cfg = si.SamplingConfig(stop=["
-
-"], logprobs=True, top_logprobs=3)
+cfg = si.SamplingConfig(stop=["END"], logprobs=True, top_logprobs=3)
 with engine.create_session(model, cfg) as session:
     result = session.generate("hello")
     result.stop_reason            # StopReason.STOP_SEQUENCE when a stop matched

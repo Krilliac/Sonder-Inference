@@ -1061,7 +1061,7 @@ int on_logprob_chunk(void* user, const sonder_chunk_event* ev) {
         return 0;
     }
     ++c->text_events;
-    if (ev->has_logprob) {
+    if (SONDER_CHUNK_EVENT_HAS_LOGPROBS(ev) && ev->has_logprob) {
         ++c->logprob_events;
         c->all_nonpositive = c->all_nonpositive && ev->logprob <= 0.0f;
         c->max_tops = ev->top_logprob_count > c->max_tops ? ev->top_logprob_count : c->max_tops;

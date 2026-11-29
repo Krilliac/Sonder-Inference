@@ -1,6 +1,7 @@
 // C ABI implementation (include/sonder_inference.h).
 #include "sonder_inference.h"
 
+#include <array>
 #include <cstddef>
 #include <cstring>
 #include <exception>
@@ -306,6 +307,15 @@ static_assert(sizeof(sonder_request_metadata) > sizeof(sonder_request_metadata_v
 static_assert(offsetof(sonder_request_metadata, workload_class) >= sizeof(sonder_request_metadata_v1));
 static_assert(offsetof(sonder_request_metadata, grammar) >= sizeof(sonder_request_metadata_v1_sched));
 
+// Layout pins (LP64/LLP64; skipped on 32-bit where pointers are smaller).
+static_assert(offsetof(sonder_chunk_event, has_logprob) == offsetof(sonder_chunk_event, tool_call_name) + sizeof(void*));
+static_assert(offsetof(sonder_sampling_config, stop) ==
+              offsetof(sonder_sampling_config, logit_bias_count) + sizeof(std::size_t));
+static_assert(offsetof(sonder_llamacpp_options, model_dirs) == 24 || sizeof(void*) != 8);
+static_assert(sizeof(void*) != 8 || (sizeof(sonder_chunk_event) == 72 && sizeof(sonder_sampling_config) == 104 &&
+                                     sizeof(sonder_llamacpp_options) == 64 &&
+                                     sizeof(sonder_model_load_options) == 32 && sizeof(sonder_top_logprob) == 16));
+
 static_assert(std::is_standard_layout_v<sonder_gpu_info>);
 static_assert(std::is_trivial_v<sonder_gpu_info>);
 static_assert(std::is_trivially_copyable_v<sonder_gpu_info>);
@@ -536,16 +546,19 @@ TokenCallback c_chunk_callback(sonder_chunk_callback callback, void* user_data) 
             ev.index = chunk.index;
             ev.text = chunk.text.data();
             ev.text_length = chunk.text.size();
-            std::vector<sonder_top_logprob> tops;
+            std::array<sonder_top_logprob, SamplingConfig::kMaxTopLogprobs> tops;
             if (chunk.logprob.has_value()) {
                 ev.has_logprob = 1;
                 ev.logprob = *chunk.logprob;
-                tops.reserve(chunk.top_logprobs.size());
+                std::size_t n = 0;
                 for (const auto& t : chunk.top_logprobs) {
-                    tops.push_back(sonder_top_logprob{t.token.c_str(), t.logprob});
+                    if (n == tops.size()) {
+                        break;
+                    }
+                    tops[n++] = sonder_top_logprob{t.token.c_str(), t.logprob};
                 }
-                ev.top_logprobs = tops.empty() ? nullptr : tops.data();
-                ev.top_logprob_count = tops.size();
+                ev.top_logprobs = n == 0 ? nullptr : tops.data();
+                ev.top_logprob_count = n;
             }
             if (callback(user_data, &ev) != 0) {
                 return false;
@@ -864,6 +877,10 @@ sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, con
         if (const Status vst = validate_llamacpp_options(o); !vst.ok()) {
             return fail(vst);
         }
+        // Same wiring as the server: the bus is non-owning and the engine that
+        // owns the backend also owns the bus.
+        o.telemetry_level = engine->engine->telemetry().options().level;
+        o.telemetry_bus = &engine->engine->telemetry();
         auto st = engine->engine->register_backend(make_llamacpp_backend(std::move(o)));
         return st.ok() ? ok() : fail(st);
 #else

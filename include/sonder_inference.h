@@ -126,6 +126,9 @@ typedef struct sonder_sampling_config {
      * be NULL when stop_count is 0. */
     const char* const* stop;
     size_t stop_count;
+    /* Detecting library support: sonder_sampling_config_init() writes only the
+     * layout the library knows. After init, cfg.struct_size < sizeof(cfg) means
+     * the library predates stop/logprobs and would silently ignore them. */
     int32_t logprobs;      /* nonzero: report per-token log probabilities */
     int32_t top_logprobs;  /* [0, 20] alternatives per token; > 0 requires logprobs */
 } sonder_sampling_config;
@@ -337,6 +340,10 @@ typedef enum sonder_tool_choice_mode {
     SONDER_TOOL_CHOICE_FUNCTION = 4
 } sonder_tool_choice_mode;
 
+/* Tools reach only backends that advertise tool_calling (e.g. mock, remote
+ * llama-server). The direct "llamacpp" backend does not, so tools passed here
+ * are ignored for it: the HTTP server synthesizes tool prompts itself and the
+ * C API does not (yet). */
 typedef struct sonder_request_metadata {
     uint32_t struct_size;  /* sizeof(sonder_request_metadata) */
     const char* parent_request_id;
@@ -402,8 +409,11 @@ typedef struct sonder_chunk_event {
     size_t text_length;
     const char* tool_call_id;   /* NUL-terminated UTF-8 when kind == TOOL_CALL_DELTA, else NULL */
     const char* tool_call_name; /* NUL-terminated UTF-8 when kind == TOOL_CALL_DELTA, else NULL */
-    /* ---- Appended (still ABI version 1; the library fills events, so callers
-     * built against the earlier layout simply never read these). Set on
+    /* ---- Appended (still ABI version 1). The LIBRARY allocates events, so a
+     * consumer built against this header may be loaded with an older library
+     * whose events end before these fields. Read them ONLY when
+     * SONDER_CHUNK_EVENT_HAS_LOGPROBS(event) is nonzero (struct_size covers
+     * them); otherwise they are past the end of the object. Set on
      * SONDER_CHUNK_TEXT events when the request enabled sonder_sampling_config
      * .logprobs and the backend reported them; zero/NULL otherwise. The
      * top_logprobs array is valid during the callback only. ---- */
@@ -412,6 +422,9 @@ typedef struct sonder_chunk_event {
     const sonder_top_logprob* top_logprobs;
     size_t top_logprob_count;
 } sonder_chunk_event;
+
+/* Nonzero when `ev` (a const sonder_chunk_event*) carries the logprob fields. */
+#define SONDER_CHUNK_EVENT_HAS_LOGPROBS(ev)     ((ev)->struct_size >= offsetof(sonder_chunk_event, top_logprob_count) + sizeof((ev)->top_logprob_count))
 
 typedef int (*sonder_chunk_callback)(void* user_data, const sonder_chunk_event* event);
 

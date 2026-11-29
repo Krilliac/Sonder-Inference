@@ -78,7 +78,18 @@ the same `SamplerConfig` as before.
   `logprob`, `top_logprobs`, `top_logprob_count`) for `SONDER_CHUNK_TEXT`
   events delivered through `sonder_session_generate_ex` / `sonder_session_chat_ex`;
   the text-only token callback cannot carry them. The `top_logprobs` array and
-  its token strings are valid during the callback only.
+  its token strings are valid during the callback only. The library allocates
+  events, so a consumer built against the new header can be loaded with an
+  older library: read the appended fields only when
+  `SONDER_CHUNK_EVENT_HAS_LOGPROBS(event)` is nonzero (`event->struct_size`
+  covers `top_logprob_count`).
+- Detecting support for the sampling tail: after `sonder_sampling_config_init()`
+  an older library leaves `struct_size` below `sizeof(cfg)`; then `stop` and
+  `logprobs` would be silently ignored.
+- Tools passed through `sonder_request_metadata` reach only backends that
+  advertise `tool_calling`. The direct `llamacpp` backend does not, so tools
+  are ignored there (the HTTP server synthesizes tool prompts itself).
+- A C-registered llamacpp backend gets the engine's telemetry level and bus.
 - New backend and device entry points (append-only, `struct_size`-versioned):
   `sonder_engine_register_llamacpp_backend(engine, const sonder_llamacpp_options*)`
   (registers `"llamacpp"`; `SONDER_ERROR_UNSUPPORTED` when built without
