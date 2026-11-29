@@ -488,9 +488,9 @@ becomes a bounded `Status` (`FormatBoundedExceptionMessage`, `<= kMaxErrorMessag
 | # | Seam entry point | Upstream calls | Guard and error code | Request-reachable abort / assert (`common/`) |
 |---|---|---|---|---|
 | C1 | `ChatTemplateSet::Create` (`LlamaCppBackend::InitChatTemplates`) | `common_chat_templates_init`, `common_chat_templates_was_explicit`, `common_chat_templates_source`, `hash_sha256_hex`, `common_chat_template` probes, `common_chat_templates_support_enable_thinking`, `common_token_to_piece` | Null model handle (`kNotLoaded`), override `> kMaxChatTemplateSourceBytes` or containing NUL (`kInvalidArgument`) rejected before any upstream call; `RunGuarded(kLoadFailed)`; the thinking-support probe has its own `try`/`catch` and degrades to `false` | `chat.cpp:1700` `GGML_ASSERT(tmpls != nullptr)`: not reachable, init result checked before use; `GGML_ASSERT(model != nullptr)` in `common_chat_templates_init`: not reachable, handle checked first |
-| C2 | `ChatTemplateSet::Plan` (`LlamaCppBackend::PlanChat`) | `common_chat_session` constructor (template render, handler/autoparser selection, grammar build), `apply_sampling`, `common_tokenize`, `common_token_to_piece` | `ValidateRequest` first (roles, message/tool counts, empty names, `reasoning_effort` charset and length, `json_schema` size); no template set -> `kUnsupported`; `RunGuarded(kInvalidArgument)`, `std::bad_alloc` -> `kDecodeFailed` | `chat.cpp:1215,1224` `GGML_ASSERT(messages.is_array())`: not reachable, the seam always builds an array; `chat.cpp:1199` `messages.front()` is behind `!messages.empty()` |
-| C3 | `ChatFmtStream::Feed` | `common_chat_session::feed` | `noexcept`; `RunGuarded(kDecodeFailed)`; a partial-parse exception yields an empty delta and `Ok` (the text is kept for `Finish`); Feed after Finish returns `kInvalidArgument` before reaching upstream | `chat.cpp:1946` `GGML_ASSERT(!finished && "feed() after finish()")`: not reachable, the stream's own `finished` flag is checked first |
-| C4 | `ChatFmtStream::Finish` | `common_chat_session::finish` | `noexcept`; `RunGuarded(kDecodeFailed)`; a failed complete parse returns `kDecodeFailed` ("model output does not match the template's format") and keeps every byte in `raw_text()` | `chat.cpp:1956` `GGML_ASSERT(!finished && "finish() called twice")`: not reachable, same flag |
+| C2 | `ChatTemplateSet::Plan` (`LlamaCppBackend::PlanChat`) | `common_chat_session` constructor (template render, handler/autoparser selection, grammar build), `apply_sampling`, `common_tokenize`, `common_token_to_piece` | `ValidateChatFmtRequest` first (roles, message/tool counts, empty names, `reasoning_effort` charset and length, `json_schema` size, per-field / all-tools / whole-request byte limits, JSON nesting <= 128 in tool parameters, tool-call arguments and `json_schema`, scanned iteratively); no template set -> `kUnsupported`; `RunGuarded(kInvalidArgument)`, `std::bad_alloc` -> `kDecodeFailed`; inside the guard, regex patterns the converter cannot express are rejected before the session is built (`CheckSchemaPatterns`) | `chat.cpp:1215,1224` `GGML_ASSERT(messages.is_array())`: not reachable, the seam always builds an array; `chat.cpp:1199` `messages.front()` is behind `!messages.empty()` |
+| C3 | `ChatFmtStream::Feed` | `common_chat_session::feed` | `noexcept`; `RunGuarded(kDecodeFailed)`; parses only when the unparsed bytes reach 1/256 of the text fed (`kChatFmtStreamParseDivisor`), so parse cost per token is constant; a partial-parse exception yields an empty delta and `Ok` (the text is kept for `Finish`); Feed after Finish returns `kInvalidArgument` before reaching upstream | `chat.cpp:1946` `GGML_ASSERT(!finished && "feed() after finish()")`: not reachable, the stream's own `finished` flag is checked first |
+| C4 | `ChatFmtStream::Finish` | `common_chat_session::finish` | `noexcept`; `RunGuarded(kDecodeFailed)`; a failed complete parse returns `kDecodeFailed` ("model output does not match the template's format") and keeps every byte in `raw_text()`; a successful parse that diverged from the delivered deltas or held more than 128 calls returns `kDecodeFailed` with `loss()` set, never `Ok` | `chat.cpp:1956` `GGML_ASSERT(!finished && "finish() called twice")`: not reachable, same flag |
 
 Abort sites in the compiled subset checked for reachability (design U6):
 
@@ -509,9 +509,14 @@ Known output leaks (not aborts):
 
 - `json-schema-to-grammar.cpp:1049` writes `WARNING: JSON schema conversion was incomplete: ...`
   to stderr with `fprintf`, outside `common_log`, so the log threshold does not silence it. The
-  message can include parts of a request's tool schema (for example a `pattern`). Bounded by
-  `kMaxGrammarBytes` on `json_schema` and by the tool-count limit; not yet suppressed. Treat as a
-  follow-up before tool schemas from untrusted callers reach PlanChat in production (PR3).
+  message can include parts of a request's tool schema (for example a `pattern`). The only source
+  is `_visit_pattern` catching `unsupported_pattern`. Plan prevents it without patching upstream:
+  `CheckSchemaPatterns` reads each tool schema and `json_schema` with upstream's own
+  `common_chat_schema_from_json`, walks every string node, and rejects the request
+  (`kInvalidArgument`, no request text) when a pattern would take that path. The check mirrors
+  `_pattern_to_rule` (file-static upstream) and must be re-read on a pin bump;
+  `test_chat_format_hardening.cpp` captures descriptor 2 around PlanChat and asserts nothing is
+  written.
 - `common_log` itself is silenced: the seam sets the verbosity threshold to -1 once
   (`std::call_once`), so `LOG_*` macros return before formatting and no log worker thread starts
   (static reading of `common/log.h`; `SONDER_LLAMACPP_COMMON_LOG=0..5` re-enables it for
@@ -530,20 +535,28 @@ tokenized as real control tokens. This must be fixed (for example an SI patch ma
 input-mark its result when any serialised string was input) or contained before PlanChat output
 is tokenized for requests whose tool results or tool definitions are untrusted (blocking for PR3).
 
-PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests):
+PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests).
+Items 2 to 6 are resolved (branch `feat/chat-seam-hardening`, tests in
+`src/backends/llamacpp/tests/test_chat_format_hardening.cpp`); item 1 is open:
 
 1. `tojson` input-mark loss, described above: tool results and tool definitions reach template parts
    as trusted text in the listed templates.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits
-   before untrusted callers reach PlanChat.
+   before untrusted callers reach PlanChat. Resolved: `ValidateChatFmtRequest` (limits and their
+   rationale in `chat_format.h`).
 3. `common/json-schema-to-grammar.cpp:1049` writes to stderr outside `common_log`, so the seam's
-   log silencing does not cover it (No-Capture rule): suppress or patch it.
+   log silencing does not cover it (No-Capture rule): suppress or patch it. Resolved without a
+   patch: `CheckSchemaPatterns`, above.
 4. `ChatFmtStream::Finish` drops diverging data and calls beyond 128 while returning `Ok`, and its
    failure path parses with `final_pass=true`, which can emit truncated tool-call names. It must
-   report these cases and must not emit a partial name.
+   report these cases and must not emit a partial name. Resolved: `ChatFmtStreamLoss`, and a call's
+   name is announced only once a later call exists, the name is a declared tool name no other
+   declared name extends, or the complete parse succeeded.
 5. `ChatFmtStream::Feed` is O(N^2) over a response (it re-parses the accumulated text per token):
-   bound or make it incremental before it sits on the decode path.
+   bound or make it incremental before it sits on the decode path. Resolved: geometric parse gate
+   (`kChatFmtStreamParseDivisor`), about 880 parses for 64 KiB fed in 16-byte chunks.
 6. `Impl::vocab` is not protected against `Unload()` while `PlanChat` runs: hold the vocabulary
-   (or a lock) for the call's duration.
+   (or a lock) for the call's duration. Resolved: `model_life_mu` (shared for PlanChat and
+   InitChatTemplates, exclusive in `Release()`).

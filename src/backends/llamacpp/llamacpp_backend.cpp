@@ -22,6 +22,7 @@
 #include <optional>
 #include <random>
 #include <regex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <system_error>
@@ -906,7 +907,11 @@ struct LlamaCppBackend::Impl {
     llama_context* ctx = nullptr;
     const llama_vocab* vocab = nullptr;
     // Parsed chat templates (chat_format.h): swapped under chat_templates_mu, read by PlanChat
-    // through a shared_ptr copy. Holds `vocab`, so Release() drops it before the model is freed.
+    // through a shared_ptr copy. The set reads `vocab` (a raw pointer into `model`), so
+    // model_life_mu orders it against the model's lifetime: PlanChat and InitChatTemplates hold it
+    // shared for their whole call, Release() holds it exclusively, so the model is never freed
+    // while either runs. Lock order: model_life_mu before chat_templates_mu.
+    mutable std::shared_mutex model_life_mu;
     mutable std::mutex chat_templates_mu;
     std::shared_ptr<const ChatTemplateSet> chat_templates;
     ChatTemplateInfo chat_template_info;
@@ -1374,6 +1379,17 @@ struct LlamaCppBackend::Impl {
     }
 
     void Release() noexcept {
+        // Waits for PlanChat / InitChatTemplates calls in flight (see model_life_mu); a call that
+        // starts meanwhile blocks until Release is done and then finds no template set.
+        std::unique_lock<std::shared_mutex> life(model_life_mu, std::try_to_lock);
+        if (!life.owns_lock()) {
+            try {
+                NotifyChatSeamTestEvent(ChatSeamTestEvent::kUnloadWaitingForPlans);
+            } catch (...) {
+                // Test observers must not break unload.
+            }
+            life.lock();
+        }
         StopBatchWorker();
         {
             std::lock_guard<std::mutex> lock(chat_templates_mu);
@@ -1429,6 +1445,11 @@ struct LlamaCppBackend::Impl {
             ctx = nullptr;
         }
         if (model != nullptr) {
+            try {
+                NotifyChatSeamTestEvent(ChatSeamTestEvent::kModelFreeing);
+            } catch (...) {
+                // Test observers must not break unload.
+            }
             llama_model_free(model);
             model = nullptr;
         }
@@ -4113,6 +4134,8 @@ Status LlamaCppBackend::ApplyChatTemplate(const std::vector<ChatTurn>& messages,
 }
 
 Status LlamaCppBackend::InitChatTemplates(std::string_view template_override_source) {
+    // Create reads the model and keeps its vocabulary: Unload must not free it meanwhile.
+    std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
     if (!IsLoaded()) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
     std::shared_ptr<const ChatTemplateSet> set;
     ChatTemplateInfo info;
@@ -4130,6 +4153,9 @@ ChatTemplateInfo LlamaCppBackend::GetChatTemplateInfo() const {
 
 Status LlamaCppBackend::PlanChat(const ChatFmtRequest& request, ChatFmtPlan& plan,
                                  std::unique_ptr<ChatFmtStream>& stream) const {
+    // Held for the whole call: Plan reads the model's vocabulary through the set, and Release()
+    // takes this lock exclusively before it frees the model.
+    std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
     std::shared_ptr<const ChatTemplateSet> set;
     {
         std::lock_guard<std::mutex> lock(impl_->chat_templates_mu);
