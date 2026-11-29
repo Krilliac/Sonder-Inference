@@ -1211,7 +1211,7 @@ bool is_preempted(const GenerationResult& result) noexcept {
 
 ApiError preempted_error() {
     ApiError e = make_error(503, "preempted",
-                            "the request was preempted under memory pressure before it finished; it can be retried");
+                            "the request was preempted before it finished; it can be retried");
     e.retry_after = 1;
     return e;
 }

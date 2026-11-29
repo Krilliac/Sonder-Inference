@@ -1883,10 +1883,10 @@ TEST_CASE("preempted (suspended) results are a retryable 503, never a normal sto
         const Reply r = post(f.port, "/v1/chat/completions",
                              R"({"messages":[{"role":"user","content":"hi"}],"stream":true})");
         CHECK(r.status == 200);
+        CHECK(r.body.find("[DONE]") == std::string::npos);
         const auto events = sse_data(r.body);
         bool saw_error = false;
         for (const auto& e : events) {
-            if (e == "[DONE]") continue;
             auto p = json::parse(e);
             REQUIRE_MESSAGE(p.ok(), e);
             if (p.value().find("error") != nullptr) {

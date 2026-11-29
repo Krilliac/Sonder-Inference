@@ -1850,7 +1850,8 @@ struct Server::Impl {
                 BackendSetup setup = opts.backend;
                 setup.telemetry_level = opts.telemetry_level;
                 setup.telemetry_bus = &engine_ptr()->telemetry();
-                // Physical preemption must honour the engine's configured caps.
+                // Forward the engine's caps to physical preemption (carried through, not yet effective:
+                // requeue_count is always 0 and nothing acts on hit_requeue_limit).
                 const SchedulingOptions& engine_sched = engine_ptr()->scheduling_options();
                 setup.llamacpp_preempt_max_requeue_count = engine_sched.max_requeue_count;
                 setup.llamacpp_preempt_anti_starvation_cap = engine_sched.anti_starvation_preemption_cap;
