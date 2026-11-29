@@ -158,6 +158,21 @@ std::string SitePayload(const GSite& site, bool neutral) {
     return base + " " + (neutral ? Neutralize(kCorpus) : std::string(kCorpus));
 }
 
+// The request text of a plan (its input parts), and the number of times needle occurs in s.
+std::string InputParts(const ChatFmtPlan& plan) {
+    std::string s;
+    for (const ChatFmtPromptPart& p : plan.parts) {
+        if (p.is_input) s += p.text;
+    }
+    return s;
+}
+
+std::size_t CountOf(const std::string& s, const std::string& needle) {
+    std::size_t n = 0;
+    for (std::size_t pos = s.find(needle); pos != std::string::npos; pos = s.find(needle, pos + needle.size())) ++n;
+    return n;
+}
+
 GSites InjectedSites() {
     GSites s;
     for (const GSite& site : GSiteList()) s.*(site.field) = SitePayload(site, false);
@@ -445,6 +460,14 @@ void RunTemplate(const TemplateCase& tc) {
             CHECK_MESSAGE((leak == "0" || leak == "absent"), "request text from " << site_name
                                                                                   << " reached the template parts of "
                                                                                   << tc_name << " (" << leak << ")");
+            if (leak == "0") {
+                // Per site, not only in aggregate: this site's markers reached the input parts (the
+                // neutral payload has none, so the injected plan's request text holds more of them).
+                const std::size_t injected_markers = CountOf(InputParts(injected), "<|eot_id|>");
+                const std::size_t neutral_markers = CountOf(InputParts(neutral), "<|eot_id|>");
+                CHECK_MESSAGE(injected_markers > neutral_markers, "request text from " << site_name << " is rendered by "
+                                                                                       << tc_name << " but reached no input part");
+            }
             leaks.push_back(site_name + "=" + leak);
         }
         // Every template renders user content, so case (g) always checks at least that site.

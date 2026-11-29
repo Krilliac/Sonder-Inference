@@ -538,35 +538,57 @@ sonder-reasoning-standin template, Qwen3.8-27B, GLM-4.6, GLM-4.7-Flash, Llama 3.
 Mistral-Small-3.2, Ministral-3, Qwen2.5) and tool results in 3 (gpt-oss, Llama 3.1, Llama 3.3), so
 control-token text there would have been tokenized as real control tokens. Request numbers,
 booleans and null had no mark at all (`{{ request_string | int | string }}` rendered as template
-text). Resolved by SI patch `third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch`.
+text). Addressed by SI patch `third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch`.
 What it guarantees, by explicit data flow from request data to rendered output:
 
 - Every request byte stays input through `tojson` (escape bytes and `ensure_ascii` escapes
   included; object keys are serialised from their own strings), `join`, `format`, `split`/`rsplit`,
   `replace`, string slicing and indexing, `indent`, `strip`, `upper`/`lower`/`title`/`capitalize`,
   concatenation and array/object string forms (`|string`, implicit coercion); `from_json` marks
-  nested object keys (top-level context names stay template names).
-- These transforms are part-accurate: the template's own bytes, control markers included, stay
-  template text (JSON punctuation, delimiters, format literals, inserted replacements and
-  indentation, container punctuation and template-owned keys). Container string forms are built
-  in one traversal bounded by the engine's 128-level limit (a self-containing container throws the
-  same error as `tojson` instead of overflowing the stack).
+  nested object keys (top-level context names stay template names). At the end of rendering,
+  `gather_string_parts` moves a UTF-8 codepoint cut by a trust boundary (byte slicing can cut one)
+  wholly into the input part.
+- The template's own bytes, control markers included, stay template text through those transforms
+  (JSON punctuation, delimiters, format literals, replacements inserted into template text, the
+  inserted indentation, container punctuation and template-owned keys) as long as no request byte
+  is removed or interpreted. A transform that removes or interprets request bytes marks its whole
+  result input, so deleting request text can never fuse the template fragments around it into a
+  trusted marker (`('<|im_' ~ c ~ 'start|>')|replace('X', '')` with `c = "X"` renders an input
+  `<|im_start|>`): a `replace` match holding a request byte (the inserted replacements become input
+  too) or an empty `old` over a source holding request bytes, a removed `split`/`rsplit` delimiter
+  holding a request byte (every piece becomes input), a `format` placeholder holding a request byte,
+  a stripped request byte, a slice cut that is not anchored (a request byte lies between the cut and
+  the end its bound counts from: `x[6:]` of `'<|im_' ~ c ~ 'start|>'`; any step other than 1 over a
+  source holding request bytes), an indexed byte with a request byte before it, and a leading request
+  newline that `indent` drops.
+- Also marked input as a whole, because request input steers the result: an input `replace` old that
+  matched, input `strip` chars, an input `split` delimiter or maxsplit, input slice bounds or index,
+  an input `tojson` indent (its whitespace), an input string repeat count, `strftime_now` with an
+  input format, and the string form of a value other than a string, number, boolean, null, array or
+  object (a bound method embeds its receiver, an undefined names the key that missed). An input
+  `indent` width / first / blank marks only the inserted indentation; the source bytes keep their
+  flags.
 - Request numbers, booleans, null, arrays and objects carry `value_t::is_input`, which follows
-  `int`/`float`/`string`/`abs`, `length`/`count`, arithmetic, comparisons, tests, `range` and the
-  loop values computed from an input item count (`length`, `revindex`, `revindex0`, `last`), and a
-  scalar with it renders as an input part (direct output, `tojson`, `join`, `format`, `~`,
-  container string forms).
-- Conservative cases, where input only steers which template bytes a transform removes or selects,
-  mark the whole result input: an input `replace` old that matched, input `strip` chars, an input
-  `split` delimiter or maxsplit, input slice bounds or index, an input `indent` width / first /
-  blank, an input `tojson` indent (its whitespace), an input string repeat count, `strftime_now`
-  with an input format.
-- Not tracked (implicit flow): control flow on input (`{% if %}` on request data), selecting a whole
-  template value by an input key or index (`roles[message.role]`), and the position-only loop values
-  (`loop.index`, `index0`, `first`), which are template values like the loop body's own text. A
-  `replace` with a template `old` that deletes request bytes can leave two template fragments
-  adjacent; a template would have to split one of its own control markers around request text for
-  that to form a marker, and no bundled template does.
+  `int`/`float`/`string`/`abs`, `length`/`count`, arithmetic, comparisons, tests,
+  `startswith`/`endswith`, `range` and the loop values computed from the item count (`length`,
+  `revindex`, `revindex0`, `last`; also when an input loop filter decides the count), and a scalar
+  with it renders as an input part (direct output, `tojson`, `join`, `format`, `~`, container string
+  forms). Containers built from input keep it, also when they come out empty: `select`/`reject`/
+  `selectattr`/`rejectattr` (the test, attribute and test arguments count), `map`, `sort`,
+  `reverse`, `unique` (its attribute and keys count), `list`, slices, `items`/`keys`/`values`,
+  `dict()`/`namespace()` from an input mapping or item list, and the empty results of filters on a
+  request null. A string records an input origin (`jinja::string::input_origin`), so an empty string
+  decided by input (a zero repeat count, an empty join, split piece, format, slice, `indent`,
+  `replace` or `strip` result) still counts as input for `length` and every check above.
+- Not tracked (implicit flow; the template is trusted to choose its own text): control flow on input
+  (`{% if %}` on request data); selecting a whole template value by an input key or index
+  (`roles[message.role]`, `min`/`max`/`first`/`last` over input), where the seam validates the
+  selector domain that matters (`IsKnownRole` in `chat_format.cpp` admits only system, developer,
+  user, assistant and tool); the position-only loop values (`loop.index`, `index0`, `first`); and
+  markers the template splits itself: fragments separated only by an empty request string
+  (`'<|im_' ~ c ~ 'start|>'` with `c = ""`; the engine keeps the empty input part, the seam drops it
+  and merges the fragments) or selected by two anchored slices (`x[0:5] ~ x[-7:]`, the same template
+  bytes for every request).
 - Flattened output is byte-identical to upstream except `tojson(ensure_ascii=true)` with a custom
   separator holding `"` (upstream escaped by quote state over the whole text, the patch escapes each
   string). `common/chat-tts-norm.cpp` is not patched: its `tts_norm_*` builtins are registered only
@@ -580,24 +602,28 @@ value; the JSON-carried sites also carry the adversarial corpus: marker pieces, 
 escapes, the literal backslash form, Unicode lookalikes, zero-width variants, quotes, backslashes,
 newlines and non-ASCII text), that the adversarial text occurs in no template part, and that each
 template's own role and turn markers are still template parts (and still tokenize to the control id
-where the fixture vocabulary has it). A site a template does not render at all is recorded as
-`absent`, not as a pass (the R1-distill templates render no tools; user content is required to be
-present and clean in every template). `test_jinja_input_provenance.cpp` checks the exact part
-boundaries of each operation, including template-owned markers through every mixed transform and
-the scalar paths. Residual: `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds
+where the fixture vocabulary has it). Each rendered site is also checked on its own to reach an
+input part (its markers occur more often in the injected plan's input text than in the neutral
+one). A site a template does not render at all is recorded as `absent`, not as a pass (the
+R1-distill templates render no tools; user content is required to be present and clean in every
+template). `test_jinja_input_provenance.cpp` checks the exact part boundaries of each operation,
+including template-owned markers through every mixed transform, every fusion path above (no
+template part holds the fused marker), the empty-result and container paths and the scalar
+paths. Residual: `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds
 `reasoning_effort` / `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits
 `reasoning_effort` to a short charset and length, so it cannot carry control-token text.
 
 PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests).
-All six are resolved: items 2 to 6 on branch `feat/chat-seam-hardening` (tests in
-`src/backends/llamacpp/tests/test_chat_format_hardening.cpp`), item 1 on branch
-`feat/jinja-input-provenance`:
+Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
+`src/backends/llamacpp/tests/test_chat_format_hardening.cpp`); item 1 has a fix on branch
+`feat/jinja-input-provenance` that stays open until its reviews pass:
 
 1. `tojson` input-mark loss, described above: tool results and tool definitions reached template
-   parts as trusted text in the listed templates. Resolved: SI patch 0001 (above) keeps request
-   bytes and request scalars input on every explicit data path through the engine, part-accurately
-   (template text stays template text), with the conservative and untracked cases listed above;
-   case (g) asserts zero leaks at every site a template renders and records the others as absent.
+   parts as trusted text in the listed templates. Fix: SI patch 0001 (above) keeps request bytes and
+   request scalars input on the explicit data paths listed above, marks whole results input where a
+   transform removes or interprets request bytes, and leaves the implicit flows listed above
+   untracked; case (g) asserts zero leaks at every site a template renders, checks that each such
+   site reaches an input part, and records the others as absent.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits

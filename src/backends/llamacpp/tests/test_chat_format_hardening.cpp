@@ -410,6 +410,16 @@ TEST_CASE("chat_format stderr: the converter's incomplete-conversion warning goe
     CHECK_MESSAGE(written.empty(), "stderr: " << Escape(written));
     CHECK_FALSE(threw);
     CHECK_FALSE(grammar.empty());
+    // The warning path did run: the unsupported pattern fell back to the string primitive for the
+    // `code` property, so the pattern's literal text is not in the grammar. A supported pattern with
+    // the same literal converts strictly and keeps it, so the fallback is what removed it.
+    CAPTURE(grammar);
+    CHECK(grammar.find("code ::= string") != std::string::npos);
+    CHECK(grammar.find("SECRET") == std::string::npos);
+    const std::string strict = json_schema_to_grammar(common_json::parse(WithPattern("^SECRET[0-9]+$")));
+    CAPTURE(strict);
+    CHECK(strict.find("SECRET") != std::string::npos);
+    CHECK(strict.find("code ::= string") == std::string::npos);
 }
 
 // ---------------------------------------------------------------------------------------------
