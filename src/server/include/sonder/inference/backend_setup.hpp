@@ -65,6 +65,33 @@ struct BackendSetup {
     // llama.cpp: busy-time prefill budget, max prompt tokens per mixed batch step
     // while any slot decodes (LlamaCppBackendOptions::prefill_budget_busy; 0 = no cap).
     std::optional<std::uint32_t> llamacpp_prefill_budget_busy;
+    // llama.cpp: further LlamaCppBackendOptions knobs reachable from `serve`
+    // (docs/SERVER.md). Unset keeps the backend defaults.
+    std::optional<bool> llamacpp_use_mlock;
+    std::optional<bool> llamacpp_prefix_coalesce;
+    std::optional<std::uint32_t> llamacpp_checkpoint_spacing_tokens;
+    std::optional<std::uint32_t> llamacpp_checkpoint_dense_spacing_tokens;
+    std::optional<std::uint32_t> llamacpp_checkpoint_max_per_slot;
+    // "<selector>=<policy>" rules, checked by the backend (ParseSpecRule).
+    std::vector<std::string> llamacpp_spec_route_rules;
+    std::optional<bool> llamacpp_spec_batch_enabled;
+    std::optional<std::uint32_t> llamacpp_spec_batch_max_slots;
+    std::optional<std::int32_t> llamacpp_spec_batch_max_aggregate_draft_tokens;
+    std::optional<std::uint32_t> llamacpp_embed_batch_tokens;
+    std::optional<std::uint32_t> llamacpp_embed_max_sequences;
+    // Deep telemetry sampling (only read at TelemetryLevel::deep).
+    std::optional<std::uint32_t> llamacpp_graph_telemetry_sample_every;
+    std::optional<bool> llamacpp_graph_telemetry_timings;
+    // LoRA: root directories that bound adapter files (empty = model_dirs) and
+    // named aliases. Mirrors LlamaCppLoraAliasOption so this header does not
+    // need the optional backend header.
+    struct LlamaCppLoraAliasConfig {
+        std::string alias;
+        std::string base_model;
+        std::vector<std::pair<std::string, float>> adapters;  // path, scale
+    };
+    std::vector<std::string> llamacpp_lora_roots;
+    std::vector<LlamaCppLoraAliasConfig> llamacpp_lora_aliases;
     // MOCK backend: artificial per-token latency.
     std::chrono::microseconds mock_token_delay{0};
     // MOCK backend: >= 0 injects a backend error after that many tokens
