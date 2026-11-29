@@ -110,7 +110,7 @@ itself.
 | `--embed-batch-tokens N` | `2048` | `llamacpp` only; 0 to 4194304 (0 = auto). Embedding/rerank batch token budget. |
 | `--embed-max-sequences N` | `16` | `llamacpp` only; 0 to 64 (0 = auto). Sequences packed per embedding/rerank forward pass. |
 | `--lora-root DIR` (repeatable) | the `--model-dir` directories | `llamacpp` only. Directories a LoRA adapter file must live under; the backend checks the paths when an alias is first loaded. |
-| `--lora-alias A=BASE=PATH[@SCALE]` (repeatable) | none | `llamacpp` only. Serve model id `A` as base model `BASE` with the LoRA adapter at `PATH` applied at `SCALE` (default `1.0`; `@` counts as a scale only when a number follows it). Repeat the alias to stack adapters in order; the same alias with a different base is an error. Alias syntax, scales and duplicate aliases are validated by the backend at startup. |
+| `--lora-alias A=BASE=PATH[@SCALE]` (repeatable) | none | `llamacpp` only. Serve model id `A` as base model `BASE` with the LoRA adapter at `PATH` applied at `SCALE` (0 to 4, default `1.0`). Also pass `--model A`: the alias is served only when it is a registered model id. Text after the last `@` that looks like a scale (empty, digits, sign, `.`, `e`, `nan`, `inf`) must be a finite number in range or the flag is a usage error; any other `@` stays in the path (`D:/x@y/a.gguf`). Repeat the alias to stack adapters in order; the same alias with a different base is an error. Alias syntax, scales and duplicate aliases are validated by the backend at startup. |
 | `--graph-telemetry-sample-every N` | `1` | `llamacpp` only; 1 to 1000000. At `--telemetry-level deep`, sample every Nth graph eval for `backend.layer.timing` / `backend.operator.activity`. Ignored below `deep`. |
 | `--no-graph-telemetry-timings` | timings on | `llamacpp` only. At `deep`, count layers and operators without timing each node. |
 | `--llamaserver-config PATH` | none | `llamaserver`: JSON config (mode, URL or executable, `args`, timeouts, guards including `spill_guard.uma_mode` (`true`\|`false`\|`"auto"`), opt-in `adaptive_speculation`, and a `tls` object); keys are in [integration/llama-server.md](integration/llama-server.md) and [GPU_SUPPORT.md](GPU_SUPPORT.md). An unreadable or invalid file is a usage error. |
@@ -128,7 +128,7 @@ itself.
 | `--cors-origin ORIGIN` (repeatable) | none | Exact-match browser origin, allowed on every route. Must be a serialized origin as browsers send it: lowercase `scheme://host[:port]`, no path, trailing slash, query or wildcard (exit 2 otherwise). |
 | `--no-default-cors` | off | Drops the default origin list. |
 | `--telemetry-level off\|metrics\|standard\|deep` | `standard` | `deep` is the only level that installs the ggml graph callback of the direct `llamacpp` backend and emits `backend.layer.timing` / `backend.operator.activity` (no request text); below `deep` nothing is installed and the cost is unchanged. Tune it with `--graph-telemetry-sample-every` and `--no-graph-telemetry-timings`; events are listed in [TELEMETRY.md](TELEMETRY.md#layer-and-operator-telemetry-deep). |
-| `--stage-profiling` | off | Per-request stage timing events (`TelemetryOptions::enable_stage_profiling`); unprofiled runs read no extra clocks. |
+| `--stage-profiling` | off | Per-request stage timing events (`TelemetryOptions::enable_stage_profiling`); unprofiled runs read no extra clocks. Refused with `--backend remote-mock` (the worker protocol rejects per-request profiling). |
 | `--token-probability-top-k N` | `5` | 0 to 10. Alternatives recorded per sampled token in `inference.sampling.candidates`; 0 disables candidate events and the backend probability probe. See [TELEMETRY.md](TELEMETRY.md). |
 | `--native-token-probabilities` | off | Opt in to the native `llamacpp` post-sampling probability probe at `standard` level (reads full-vocabulary logits on the CPU, so it gives up GPU sampling). `deep` enables it regardless. |
 | `--token-candidates-stride N` | `1` | 0 to 1000000 (0 is read as 1). Emit candidates for every Nth probability-bearing token. |
@@ -141,7 +141,7 @@ itself.
 | `--max-body-bytes N` | `4194304` | |
 | `--shutdown-grace-ms N` | `5000` | |
 | `--stream-keepalive-ms N` | `15000` | 0 to 600000 (0 = off). SSE `: keep-alive` comment interval during long prefill or idle waits. |
-| `--no-keep-alive` | keep-alive on | Close every HTTP connection after one response. |
+| `--no-keep-alive` | keep-alive on | Close every HTTP connection after one response. Conflicts with `--keep-alive-timeout-ms` and `--max-keep-alive-requests`. |
 | `--keep-alive-timeout-ms N` | `15000` | 1 to 3600000. Idle time before a kept-alive connection closes. |
 | `--max-keep-alive-requests N` | `256` | 1 to 1000000. Requests served on one persistent connection. |
 | `--heartbeat-ms N` | `15000` | 1 to 600000. Heartbeat interval on idle telemetry streams. |
@@ -155,7 +155,7 @@ itself.
 | `--log-format text\|json` | `text` | Banner, access log and diagnostics on stderr. |
 | `--scheduler automatic\|gate\|account\|off` | `automatic` | Engine scheduling, see [Scheduling](#scheduling). `automatic` gates in-process backends per token and only admits and accounts remote-process backends (llamaserver, ollama); `off` disables the scheduler and the logical KV pool. |
 | `--kv-pool-tokens N` | `65536` | Logical KV pool size in tokens (16 to 16777216, rounded up to 16-token blocks). |
-| `--spill-preemption` | off | Enable cost-aware spill preemption (`SchedulingOptions::enable_spill_preemption`): a preempted request spills to a checkpoint instead of recomputing when spill plus restore is cheaper. Conflicts with `--scheduler off`. |
+| `--spill-preemption` | off | Enable cost-aware spill preemption (`SchedulingOptions::enable_spill_preemption`): a preempted request spills to a checkpoint instead of recomputing when spill plus restore is cheaper. `llamacpp` only (other backends cannot suspend and restore KV state). Conflicts with `--scheduler off`. |
 | `--spill-min-tokens N` | `1024` | 1 to 16777216. Smallest request considered for spilling. Needs `--spill-preemption`. |
 | `--kv-bytes-per-token N` | `4096` | 1 to 16777216. KV size per token used by the spill cost model. Needs `--spill-preemption`. |
 | `--prefill-tokens-per-sec F` | `2000` | Greater than 0, at most 1e9. Recompute speed used by the cost model. Needs `--spill-preemption`. |
