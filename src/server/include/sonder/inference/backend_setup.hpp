@@ -261,6 +261,12 @@ struct BackendSetup {
     // Non-owning; must outlive every backend built from this setup (serve's
     // Engine owns the bus and drops its backends before destroying it).
     TelemetryBus* telemetry_bus = nullptr;
+    // Physical-preemption limits for the llamacpp batch worker. Not read from
+    // JSON: `sonder-infer serve` fills them from its engine's SchedulingOptions
+    // (max_requeue_count, anti_starvation_preemption_cap). Unset keeps the
+    // backend defaults (8 and 3).
+    std::optional<std::uint32_t> llamacpp_preempt_max_requeue_count;
+    std::optional<std::uint32_t> llamacpp_preempt_anti_starvation_cap;
 };
 
 // Values taken from the environment when the matching option is absent:

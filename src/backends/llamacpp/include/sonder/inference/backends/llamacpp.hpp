@@ -137,6 +137,10 @@ struct LlamaCppBackendOptions {
     // slot is decoding (0 = no extra cap). `serve --prefill-budget-busy`,
     // launch-profile key `prefill_budget_busy`. 0..4194304.
     std::uint32_t prefill_budget_busy = 0;
+    // Physical preemption limits (mirror SchedulingOptions::max_requeue_count and
+    // anti_starvation_preemption_cap; `serve` forwards the engine's values).
+    std::uint32_t preempt_max_requeue_count = 8;
+    std::uint32_t preempt_anti_starvation_cap = 3;
     // Consecutive sustained single-request decode steps required after batch
     // suspension before reactivating per-request speculation (0..1024).
     std::uint32_t spec_reactivation_cooldown_steps = 4;

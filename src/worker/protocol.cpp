@@ -378,19 +378,35 @@ Result<json::Value> chat_to_json(const ChatRequest &r) {
     auto out = common_request(r);
     out.set("messages", std::move(messages));
     out.set("separate_reasoning", r.separate_reasoning);
+    // allow_preempt_spill and requeue_count are scheduling hints for the local
+    // physical-preemption path and are intentionally not carried over IPC.
+    out.set("priority_rank", r.priority_rank);
     json::Value encoded(std::move(out));
     if (auto decoded = chat_from_json(encoded); !decoded)
         return Status(ErrorCode::invalid_argument, decoded.status().message());
     return encoded;
 }
 Result<ChatRequest> chat_from_json(const json::Value &v) {
-    if (!fields(v, {"request_id", "session_key", "sampling", "priority_class", "target_ttft_ms", "target_itl_ms",
-                    "messages", "separate_reasoning"})
-             .ok())
+    // priority_rank is optional on the wire so payloads from older peers (which
+    // never sent it) still decode, with rank 0.
+    const bool has_rank = v.is_object() && v.find("priority_rank") != nullptr;
+    const bool fields_ok =
+        has_rank ? fields(v, {"request_id", "session_key", "sampling", "priority_class", "target_ttft_ms",
+                              "target_itl_ms", "messages", "separate_reasoning", "priority_rank"})
+                       .ok()
+                 : fields(v, {"request_id", "session_key", "sampling", "priority_class", "target_ttft_ms",
+                              "target_itl_ms", "messages", "separate_reasoning"})
+                       .ok();
+    if (!fields_ok)
         return bad("chat fields");
     ChatRequest r;
     if (auto st = read_common(v, r); !st.ok())
         return st;
+    if (has_rank) {
+        if (!signed32(v.find("priority_rank")))
+            return bad("chat priority_rank");
+        r.priority_rank = static_cast<int>(v.find("priority_rank")->as_int());
+    }
     const auto *separate_reasoning = v.find("separate_reasoning");
     if (!separate_reasoning->is_bool())
         return bad("chat separate_reasoning must be a boolean");

@@ -9009,6 +9009,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 victim_views.push_back(vv);
             }
             PhysicalPreemptionCostParams cost_params;
+            cost_params.max_requeue_count = options.preempt_max_requeue_count;
+            cost_params.anti_starvation_cap = options.preempt_anti_starvation_cap;
             if (radix_cache.enabled()) {
                 const std::size_t radix_avail = radix_cache.max_bytes() > radix_cache.used_bytes()
                                                     ? (radix_cache.max_bytes() - radix_cache.used_bytes())

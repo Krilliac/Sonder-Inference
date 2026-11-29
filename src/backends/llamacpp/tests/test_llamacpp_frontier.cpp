@@ -28,6 +28,82 @@
 
 using namespace sonder::backends::llamacpp;
 
+TEST_CASE("llamacpp frontier: chat request priority/spill reach the victim selector and caps are configurable") {
+    namespace si = sonder::inference;
+
+    // The slot view is built from the same fields the chat() path now forwards
+    // into the backend request (priority_rank, allow_preempt_spill, requeue_count).
+    const auto view_from_chat = [](const si::ChatRequest& chat, std::size_t slot, std::uint64_t admit) {
+        PreemptionVictimView v;
+        v.slot_index = slot;
+        v.seq_id = static_cast<std::int32_t>(slot);
+        v.priority_rank = chat.priority_rank;
+        v.kv_tokens = 512;
+        v.admit_order = admit;
+        v.requeue_count = chat.requeue_count;
+        v.allow_spill = chat.allow_preempt_spill;
+        return v;
+    };
+
+    si::ChatRequest interactive;  // defaults: rank 0, no spill
+    si::ChatRequest background;
+    background.priority_rank = 5;
+    background.allow_preempt_spill = true;
+    CHECK(si::ChatRequest{}.priority_rank == 0);
+    CHECK_FALSE(si::ChatRequest{}.allow_preempt_spill);
+    CHECK(si::ChatRequest{}.requeue_count == 0u);
+
+    PhysicalPreemptionCostParams params;
+    params.min_spill_tokens = 256;
+
+    {
+        std::vector<PreemptionVictimView> views{view_from_chat(interactive, 0, 1), view_from_chat(background, 1, 2)};
+        const auto choice = SelectSelectivePreemptionVictim(views, params, /*allow_last_slot=*/false);
+        REQUIRE(choice.has_value());
+        CHECK(choice->victim_slot_index == 1u);
+        CHECK(choice->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint);
+    }
+
+    // Anti-starvation cap is configurable: a victim requeued once is protected
+    // at cap 1 but still an eligible (preferred) victim at the default cap 3.
+    background.requeue_count = 1;
+    std::vector<PreemptionVictimView> views{view_from_chat(interactive, 0, 1), view_from_chat(background, 1, 2),
+                                            view_from_chat(si::ChatRequest{}, 2, 3)};
+    views[2].priority_rank = 3;
+    {
+        PhysicalPreemptionCostParams capped = params;
+        capped.anti_starvation_cap = 1;
+        const auto choice = SelectSelectivePreemptionVictim(views, capped, false);
+        REQUIRE(choice.has_value());
+        CHECK(choice->victim_slot_index == 2u);
+        CHECK(choice->bypassed_protected_peer);
+    }
+    {
+        PhysicalPreemptionCostParams defaulted = params;
+        CHECK(defaulted.anti_starvation_cap == 3u);
+        const auto choice = SelectSelectivePreemptionVictim(views, defaulted, false);
+        REQUIRE(choice.has_value());
+        CHECK(choice->victim_slot_index == 1u);
+        CHECK_FALSE(choice->bypassed_protected_peer);
+    }
+
+    // Requeue limit is configurable through the same params struct.
+    PhysicalPreemptionCostParams limited = params;
+    limited.max_requeue_count = 2;
+    CHECK_FALSE(EvaluatePhysicalPreemptionCost(1024, true, 1, limited).hit_requeue_limit);
+    CHECK(EvaluatePhysicalPreemptionCost(1024, true, 2, limited).hit_requeue_limit);
+
+    // Backend option defaults equal the cost-param defaults (no behaviour change
+    // unless the host overrides them).
+    const si::LlamaCppBackendOptions opts;
+    const PhysicalPreemptionCostParams defaults;
+    CHECK(opts.preempt_max_requeue_count == defaults.max_requeue_count);
+    CHECK(opts.preempt_anti_starvation_cap == defaults.anti_starvation_cap);
+    const LoadOptions load;
+    CHECK(load.preempt_max_requeue_count == defaults.max_requeue_count);
+    CHECK(load.preempt_anti_starvation_cap == defaults.anti_starvation_cap);
+}
+
 TEST_CASE("llamacpp frontier: SuffixMatcher exact, variable-length, and confidence-scored drafting") {
     SuffixMatcher matcher(/*session_ring_capacity=*/4096, /*active_capacity=*/4096);
 

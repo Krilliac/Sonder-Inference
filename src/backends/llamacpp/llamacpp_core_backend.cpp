@@ -899,6 +899,8 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.swa_kv_mode = o.swa_kv_mode;
     lo.default_foreground_itl_ms = o.default_foreground_itl_ms;
     lo.prefill_budget_busy = o.prefill_budget_busy;
+    lo.preempt_max_requeue_count = o.preempt_max_requeue_count;
+    lo.preempt_anti_starvation_cap = o.preempt_anti_starvation_cap;
     lo.spec_reactivation_cooldown_steps = o.spec_reactivation_cooldown_steps;
     lo.spec_batch_enabled = o.spec_batch_enabled;
     lo.spec_batch_max_slots = o.spec_batch_max_slots;
@@ -1245,7 +1247,8 @@ public:
                           /*start_in_thinking=*/false, /*llguidance_json_schema=*/{},
                           lc::ClassifyGenerateRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
-                          request.telemetry_capture_text);
+                          request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
+                          /*budget_start_in_thinking=*/false, request.requeue_count);
     }
 
     // Chat through the GGUF chat template (llama_chat_apply_template). Models
@@ -1318,11 +1321,13 @@ public:
                                       request.session_key, request.grammar, /*separate_reasoning=*/false,
                                       /*checkpoint=*/nullptr, {}, {}, {}, request.priority_class,
                                       request.target_ttft_ms, request.target_itl_ms,
-                                      request.enable_stage_profiling, {}, nullptr, nullptr, 0, false,
+                                      request.enable_stage_profiling, {}, nullptr, nullptr,
+                                      request.priority_rank, request.allow_preempt_spill,
                                       /*start_in_thinking=*/false, std::move(llg_schema),
                                       lc::ClassifyChatRequest(request), request.telemetry_top_k,
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
-                                      request.telemetry_capture_text);
+                                      request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
+                                      /*budget_start_in_thinking=*/false, request.requeue_count);
                 }
                 if (shared_guard.owns_lock()) shared_guard.unlock();
                 if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
@@ -1357,12 +1362,12 @@ public:
                           request.grammar, request.separate_reasoning, /*checkpoint=*/nullptr,
                           std::move(plan.media_blobs), {}, std::move(plan.media_prompt_parts),
                           request.priority_class, request.target_ttft_ms, request.target_itl_ms,
-                          request.enable_stage_profiling, {}, nullptr, nullptr, 0, false,
-                          request.separate_reasoning && prompt_in_thinking,
+                          request.enable_stage_profiling, {}, nullptr, nullptr, request.priority_rank,
+                          request.allow_preempt_spill, request.separate_reasoning && prompt_in_thinking,
                           std::move(llg_schema), lc::ClassifyChatRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
-                          prompt_in_thinking);
+                          prompt_in_thinking, request.requeue_count);
     }
 
     [[nodiscard]] bool has_native_chat() const override { return native_chat_; }
@@ -1450,7 +1455,8 @@ private:
                                      std::uint32_t telemetry_candidates_max_events = 0,
                                      bool telemetry_capture_text = false,
                                      const llamacpp_detail::ResolvedReasoningBudget* reasoning_budget = nullptr,
-                                     bool budget_start_in_thinking = false) {
+                                     bool budget_start_in_thinking = false,
+                                     std::uint32_t requeue_count = 0) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -1495,6 +1501,7 @@ private:
         req.enable_stage_profiling = enable_stage_profiling;
         req.priority_rank = priority_rank;
         req.allow_preempt_spill = allow_preempt_spill;
+        req.requeue_count = requeue_count;
         if (execution_resume != nullptr && !execution_resume->generated_token_ids.empty()) {
             req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
                               execution_resume->generated_token_ids.end());
@@ -1737,7 +1744,8 @@ private:
                                   target_itl_ms, enable_stage_profiling, {}, nullptr, nullptr, priority_rank,
                                   allow_preempt_spill, /*start_in_thinking=*/false,
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
-                                  telemetry_capture_text);
+                                  telemetry_capture_text, /*reasoning_budget=*/nullptr,
+                                  /*budget_start_in_thinking=*/false, requeue_count);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
