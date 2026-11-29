@@ -9,9 +9,7 @@
 #include <vector>
 
 #include "common/sha256.hpp"
-#if defined(SONDER_HAS_SERVER)
-#  include "server/src/tool_call_parser.hpp"
-#endif
+#include "chat/tool_format_hermes.hpp"
 
 namespace sonder::inference::llamacpp_detail {
 
@@ -88,7 +86,6 @@ public:
         if (tools.empty()) {
             return Status::success();
         }
-#if defined(SONDER_HAS_SERVER)
         std::vector<ToolDefinition> tool_vec(tools.begin(), tools.end());
         ToolChoice choice;
         choice.mode = ToolChoiceMode::required;
@@ -100,11 +97,6 @@ public:
         params.grammar = std::move(gbnf).value();
         std::vector<std::uint8_t> allowed;
         return MapLlamaCppStatus(runtime_.ProbeGrammarMask(params, {}, allowed));
-#else
-        (void)runtime_;
-        return Status(ErrorCode::unsupported,
-                      "tool-call GBNF builder is unavailable because SONDER_HAS_SERVER is not enabled");
-#endif
     }
 
 private:
