@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "batch_scheduler.hpp"
+#include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/coopmat_canary.hpp"
 #include "device_health.hpp"
 #include "grammar_retry.hpp"
@@ -904,6 +905,11 @@ struct LlamaCppBackend::Impl {
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     const llama_vocab* vocab = nullptr;
+    // Parsed chat templates (chat_format.h): swapped under chat_templates_mu, read by PlanChat
+    // through a shared_ptr copy. Holds `vocab`, so Release() drops it before the model is freed.
+    mutable std::mutex chat_templates_mu;
+    std::shared_ptr<const ChatTemplateSet> chat_templates;
+    ChatTemplateInfo chat_template_info;
     LoadOptions options{};
     TelemetrySink telemetry;
     // Physical KV telemetry queue shared with the owner (null = disabled).
@@ -1369,6 +1375,11 @@ struct LlamaCppBackend::Impl {
 
     void Release() noexcept {
         StopBatchWorker();
+        {
+            std::lock_guard<std::mutex> lock(chat_templates_mu);
+            chat_templates.reset();
+            chat_template_info = ChatTemplateInfo{};
+        }
         if (lora_manager) {
             lora_manager->UnloadAll();
             lora_manager.reset();
@@ -4031,20 +4042,20 @@ Status LlamaCppBackend::ProbeGrammarMask(const SamplingParams& params, std::span
     return Status::Ok();
 }
 
-Status LlamaCppBackend::TokenToPiece(Token token, std::string& out) const {
+Status LlamaCppBackend::TokenToPiece(Token token, std::string& out, bool special) const {
     out.clear();
     if (!IsLoaded()) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
     const Token one[1] = {token};
     if (Status s = ValidateTokenIds(one, llama_vocab_n_tokens(impl_->vocab)); !s.ok()) return s;
     return RunGuarded(ErrorCode::kTokenizeFailed, "llama_token_to_piece", [&]() -> Status {
         char stack_buf[64];
-        int32_t n = llama_token_to_piece(impl_->vocab, token, stack_buf, sizeof(stack_buf), 0, /*special=*/false);
+        int32_t n = llama_token_to_piece(impl_->vocab, token, stack_buf, sizeof(stack_buf), 0, special);
         if (n >= 0) {
             out.assign(stack_buf, static_cast<std::size_t>(n));
             return Status::Ok();
         }
         out.resize(static_cast<std::size_t>(-n));
-        n = llama_token_to_piece(impl_->vocab, token, out.data(), static_cast<int32_t>(out.size()), 0, false);
+        n = llama_token_to_piece(impl_->vocab, token, out.data(), static_cast<int32_t>(out.size()), 0, special);
         if (n < 0) {
             out.clear();
             return Status::Error(ErrorCode::kTokenizeFailed, "llama_token_to_piece failed");
@@ -4099,6 +4110,37 @@ Status LlamaCppBackend::ApplyChatTemplate(const std::vector<ChatTurn>& messages,
     const std::string tmpl = ChatTemplate();
     if (tmpl.empty()) return Status::Error(ErrorCode::kInvalidArgument, "model has no chat template");
     return FormatChat(tmpl, messages, add_assistant, out);
+}
+
+Status LlamaCppBackend::InitChatTemplates(std::string_view template_override_source) {
+    if (!IsLoaded()) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
+    std::shared_ptr<const ChatTemplateSet> set;
+    ChatTemplateInfo info;
+    Status s = ChatTemplateSet::Create(impl_->model, template_override_source, set, info);
+    std::lock_guard<std::mutex> lock(impl_->chat_templates_mu);
+    impl_->chat_templates = std::move(set);
+    impl_->chat_template_info = std::move(info);
+    return s;
+}
+
+ChatTemplateInfo LlamaCppBackend::GetChatTemplateInfo() const {
+    std::lock_guard<std::mutex> lock(impl_->chat_templates_mu);
+    return impl_->chat_template_info;
+}
+
+Status LlamaCppBackend::PlanChat(const ChatFmtRequest& request, ChatFmtPlan& plan,
+                                 std::unique_ptr<ChatFmtStream>& stream) const {
+    std::shared_ptr<const ChatTemplateSet> set;
+    {
+        std::lock_guard<std::mutex> lock(impl_->chat_templates_mu);
+        set = impl_->chat_templates;
+    }
+    if (!set) {
+        stream.reset();
+        plan = ChatFmtPlan{};
+        return Status::Error(ErrorCode::kUnsupported, "chat templates not initialised");
+    }
+    return set->Plan(request, plan, stream);
 }
 
 Status LlamaCppBackend::FormatChat(std::string_view chat_template, const std::vector<ChatTurn>& messages,
@@ -5024,6 +5066,12 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
     if (Status s = ValidateSamplingRequestGuards(request.sampling, n_vocab); !s.ok()) {
         return fail(s.code, s.message);
     }
+    if (!std::is_sorted(request.render_special_tokens.begin(), request.render_special_tokens.end())) {
+        return fail(ErrorCode::kInvalidArgument, "render_special_tokens must be sorted ascending");
+    }
+    if (Status s = ValidateTokenIds(request.render_special_tokens, n_vocab, "render_special_tokens"); !s.ok()) {
+        return fail(s.code, s.message);
+    }
 
     if (const DeviceHealthError dh = CheckBoundBackendDeviceHealth(this); !dh.ok()) {
         return fail(ErrorCode::kDecodeFailed, dh.FormatMessage());
@@ -5837,7 +5885,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
 
     auto emit_token = [&](Token tok, TokenLogprobInfo&& lp, bool& keep_going) -> Status {
         std::string piece;
-        if (Status s = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece); !s.ok()) return s;
+        const bool special = !request.render_special_tokens.empty() &&
+                             std::binary_search(request.render_special_tokens.begin(),
+                                                request.render_special_tokens.end(), tok);
+        if (Status s = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece, special); !s.ok()) return s;
         TokenEvent ev;
         ev.token = tok;
         PushTokenPiece(utf8, piece, ev);
@@ -6795,7 +6846,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
     auto emit_slot_token = [&](ActiveBatchSlot& s, Token tok, TokenLogprobInfo&& lp, bool& keep_going) -> Status {
         std::string piece;
-        if (Status st = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece); !st.ok()) return st;
+        const std::vector<Token>& special_ids = s.task->req->render_special_tokens;
+        const bool special =
+            !special_ids.empty() && std::binary_search(special_ids.begin(), special_ids.end(), tok);
+        if (Status st = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece, special); !st.ok()) return st;
         TokenEvent ev;
         ev.token = tok;
         PushTokenPiece(s.utf8, piece, ev);

@@ -118,6 +118,57 @@ No license conclusions from the initial broad web sweep are considered authorita
   reach parity and any `PQ2_0` kernel code is ported from the PrismML fork
   rather than written independently, its exact repository, revision, and
   license must be verified and recorded here before adoption.
+- chat subset of `common/` (`sonder_llama_chat`, option `SONDER_LLAMACPP_CHAT_TEMPLATES`, OFF by
+  default until approved): see the next record. With that option ON the
+  "only the `llama`, `ggml`, `ggml-base` and `ggml-cpu` archives" statement above no longer holds;
+  with it OFF it still does.
+
+### llama.cpp `common/` chat subset and the vendored code it pulls in
+- repository / revision: the same llama.cpp tag and commit as the record above (no separate fetch;
+  compiled from the already pinned and hash-checked tree)
+- evaluated: 2026-11-29, against the pinned tree
+- what is compiled (`cmake/SonderLlamaChat.cmake`): 50 translation units from `common/` (chat
+  stack, Jinja engine, PEG parser, the dedicated handlers listed in `common/parsers/sources.cmake`,
+  differential autoparser, JSON-schema-to-grammar, logging, sampling helpers and the four
+  speculative / ngram files the link closure of `common.cpp` needs) plus a generated
+  `build-info.cpp`. `arg.cpp`, `download.cpp` and cpp-httplib are not compiled; `LLAMA_BUILD_COMMON`
+  stays OFF. No upstream code is copied into this repository
+- license: `common/` is covered by the top-level MIT license of llama.cpp (no separate license
+  file under `common/`). Vendored code reached by this target, read at the pin:
+  - `vendor/nlohmann/json.hpp` 3.12.0: MIT (SPDX header, Copyright 2013-2025 Niels Lohmann), used
+    by `common/json.cpp` only (private to `sonder_llama_chat`)
+  - `vendor/hash` (upstream's `vendor-hash` static target, linked for `hash_sha256_hex`):
+    `sha256/sha256.c` public domain (Igor Pavlov, `sha256/LICENSE`); `sha1/sha1.c` public domain
+    (`sha1.h` header); `rotate-bits/rotate-bits.h` MIT (Copyright (c) 2021 William Casarin,
+    `rotate-bits/LICENSE.md`); `xxhash/xxhash.c` BSD-2-Clause (Copyright (c) 2012-2021 Yann
+    Collet, `xxhash/LICENSE`), compiled into the same archive although SI calls only SHA-256
+- linkage/process boundary: in-process static link into `sonder_backend_llamacpp`; the only SI file
+  that includes upstream `chat.h` is `src/backends/llamacpp/chat_format.cpp`
+- notices required: the llama.cpp MIT notice already required above, plus the nlohmann MIT
+  notice, the rotate-bits MIT notice and the xxHash BSD-2-Clause notice, for any binary built with
+  the option ON. All three are now in `NOTICE` (added 2026-11-29, with the copyright lines and
+  licence texts read from the pinned tree). `sha256.c` and `sha1.c` are public domain by their own
+  headers and need none
+- chat templates used as test fixtures (`src/backends/llamacpp/tests/golden/chat_format/templates/`,
+  test-only, not linked or shipped):
+  - `Qwen3.8-27B.jinja`: copied from GGUF metadata; the GGUF declares `general.license = apache-2.0`.
+    Attribution entry added to `NOTICE`
+  - `sonder-reasoning-standin.jinja`: SI's own minimal template (Apache-2.0, like the repository; layout and a few generic error strings follow the Qwen-style ChatML templates, the reasoning-effort and tool wording is original),
+    covering the reasoning-effort block, the think-tag split and XML tool calls
+  - `Ternary-Bonsai-2-27B.jinja` was REMOVED from the repository (review 2026-11-29): its GGUF
+    carries no `general.license` key, so no licence was verified. The real template is exercised
+    only by the opt-in test `chat_format golden: real Bonsai GGUF template shape (opt-in)`, which
+    reads it from a local GGUF named by `SONDER_TEST_BONSAI_GGUF`; nothing of it is vendored
+  - every other template the tests read comes from the pinned tree's `models/templates/` and is
+    read in place, not copied (the templates originate with the model publishers; their own terms
+    are not separately verified here)
+- security/maintenance notes: templates and tool schemas are request- or GGUF-controlled input to
+  the Jinja engine; every call runs behind the NAT-02 guard (docs/design/NAT-02-abort-barrier.md,
+  "Common chat seam"). A pin bump that renames or drops a listed file fails at configure time
+- approved: pending: same MIT terms as the approved llama.cpp record, but the extra vendored code
+  and the `NOTICE` entries need Nate's decision. Until then the option
+  `SONDER_LLAMACPP_CHAT_TEMPLATES` is OFF by default (the llguidance rule): build with
+  `-DSONDER_LLAMACPP_CHAT_TEMPLATES=ON` to opt in
 
 ### llguidance (optional, `SONDER_WITH_LLGUIDANCE=ON`)
 - repository: https://github.com/guidance-ai/llguidance

@@ -61,6 +61,58 @@ Linux). The default CI presets stay unchanged and never fetch llama.cpp.
 - `SONDER_HAS_LLAMACPP_BACKEND=1` public define on `sonder_inference`, so the
   CLI/engine can register it with `#ifdef` (not done here: CLI/engine are core).
 
+### 2a. Template-native chat formatting seam (`SONDER_LLAMACPP_CHAT_TEMPLATES`)
+
+Design: `wf/si-design-chat-templates-2026-11-29.md` (PR1 of that plan). Nothing calls the seam
+yet, so default request handling is unchanged.
+
+- Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default OFF until Nate approves the licence record in
+  docs/LICENSE_REVIEW.md, the same rule as `SONDER_WITH_LLGUIDANCE`; only read when
+  `SONDER_WITH_LLAMA_CPP=ON`). Opt in with `-DSONDER_LLAMACPP_CHAT_TEMPLATES=ON`. ON adds the public define `SONDER_LLAMACPP_HAS_COMMON_CHAT=1`; OFF builds the same API with
+  every entry point returning `kUnsupported` and `HasChatTemplateBuildSupport()` false.
+- Target `sonder_llama_chat` (`cmake/SonderLlamaChat.cmake`): STATIC, `EXCLUDE_FROM_ALL`, C++17,
+  50 TUs of the pinned `common/` (list and link-closure note in the file) plus a generated
+  `build-info.cpp`. `LLAMA_BUILD_COMMON` stays OFF; `arg.cpp`, `download.cpp` and cpp-httplib are
+  not compiled. Upstream warnings are off (`/w`, `-w`); MSVC adds `/utf-8 /bigobj /EHs /EHc-`
+  (keeps `s`, drops `c`, like `sonder_backend_llamacpp`) and `_CRT_SECURE_NO_WARNINGS`.
+  `LLAMA_USE_LLGUIDANCE` is not defined, so upstream's `llguidance.cpp` compiles empty. Links
+  `llama` and `Threads` publicly, upstream's `vendor::hash` and `vendor::nlohmann` privately (so
+  llama.cpp's `vendor/` include root does not reach other backend TUs). A pin bump that drops a
+  listed file fails at configure time.
+- Seam: `include/sonder/backends/llamacpp/chat_format.h` (SI types only, no upstream header) and
+  `chat_format.cpp`, the only SI file that includes upstream `chat.h`. `common/` is a private
+  include directory of `sonder_llama_chat`; `chat_format.cpp` alone sees it (and the `vendor/` root for
+  `hash/hash.h`), as external
+  includes (`/external:I` + `/external:W0` on MSVC, `-isystem` elsewhere), so SI's warning flags
+  stay on for the seam itself. Upstream's `common_log` is silenced (threshold -1, so no log thread
+  is started) unless `SONDER_LLAMACPP_COMMON_LOG=0..5` is set in the environment.
+- Backend API (`llamacpp_backend.h`): `InitChatTemplates(override = {})`,
+  `GetChatTemplateInfo()`, `PlanChat(request, plan, stream)`, `TokenToPiece(token, out,
+  special = false)`, and `GenerateRequest::render_special_tokens` (sorted ids whose text is
+  emitted in `TokenEvent::text` instead of being dropped). The template set is held by
+  `shared_ptr<const>` under a mutex and released on `Unload()`. Every upstream call in the seam
+  runs inside the NAT-02 guard (`RunGuarded`); see docs/design/NAT-02-abort-barrier.md, "Common
+  chat seam".
+- Tests (`src/backends/llamacpp/tests`, no weights, no network): `test_chat_format_golden.cpp`
+  renders 7 conversations through 16 templates (pinned `models/templates/*.jinja`, one
+  Apache-2.0 GGUF-extracted template and SI's own `sonder-reasoning-standin.jinja` in
+  `tests/golden/chat_format/templates/`) against the bundled vocab-only GGUFs (8 of the 16
+  templates use a stand-in vocabulary: 8 templates across 3 vocab files, qwen2, llama-bpe and
+  llama-spm, marked "(stand-in)" in their golden headers) and compares with `tests/golden/chat_format/*.golden`; regenerate only with
+  `SONDER_UPDATE_GOLDEN=1`. `test_chat_format_stream.cpp` round-trips assistant output through
+  `ChatFmtStream` under four chunkings (whole, per byte, per UTF-8 character, 200 seeded random
+  cuts). Built with the option OFF these tests assert `kUnsupported` /
+  `HasChatTemplateBuildSupport() == false` and the rest compile out. Opt-in real-template check:
+  `SONDER_TEST_BONSAI_GGUF=<Ternary-Bonsai GGUF>` runs the reasoning-template shape checks against
+  the GGUF's own template (skipped when unset); the Bonsai template is not vendored (licence
+  unverified).
+- PR3 prerequisites: see docs/design/NAT-02-abort-barrier.md section 5, "PR3 prerequisites"
+  (`tojson` input-mark loss, no size/depth bound in `ValidateRequest`, a stderr write outside
+  `common_log`, `ChatFmtStream::Finish` data loss, O(N^2) `Feed`, `Impl::vocab` vs `Unload`).
+- Cold cost (MSVC 14.44 Debug, Ninja `-j 4`, sccache forced to recompile, 2026-11-29): 50 TUs,
+  70.0 s summed compile time, 18.3 s wall, archive 0.6 s; system commit rose from 55.7 GB to a
+  57.4 GB peak during the build.
+
 Suggested CLI hook for the lead (core file, not edited here):
 
 ```cpp

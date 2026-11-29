@@ -476,3 +476,74 @@ Total rows: **420** (every call into `llama_*`, `ggml_*`, `mtmd_*` in `src/backe
 | 418 | `llamacpp_backend.cpp:7157` | `LlamaCppBackend::Impl::BatchWorkerLoop` | `llama_memory_seq_rm` (`src/llama-context.cpp:4884`) | No | N/A (no-throw) | Yes (if seq_id >= n_seq_max): GGML_ASSERT(seq_id == -1 \|\| (seq_id >= 0 && seq_id < seq_to_stream.size())) at src/llama-kv-cache.cpp:447 | Slot seq_ids guarded by `ValidateSeqId` (`0 <= slot_id < n_slots <= n_seq_max`) |
 | 419 | `llamacpp_backend.cpp:7269` | `LlamaCppBackend::Impl::BatchWorkerLoop` | `llama_vocab_is_eog` (`src/llama-vocab.cpp:4739`) | No | N/A (no-throw) | No: Hash-set lookup (`special_eog_ids.count(id)`) at src/llama-vocab.cpp:3575; safe for any int32_t | Safe for all Token values |
 | 420 | `llamacpp_backend.cpp:7313` | `LlamaCppBackend::Impl::BatchWorkerLoop` | `llama_vocab_is_eog` (`src/llama-vocab.cpp:4739`) | No | N/A (no-throw) | No: Hash-set lookup (`special_eog_ids.count(id)`) at src/llama-vocab.cpp:3575; safe for any int32_t | Safe for all Token values |
+
+## 5. Common chat seam (`src/backends/llamacpp/chat_format.cpp`, `SONDER_LLAMACPP_CHAT_TEMPLATES`)
+
+The seam is the only SI file that includes upstream `common/chat.h`. Templates, tool schemas and
+model output reach the Jinja engine, the JSON-schema converter and the PEG parsers, all of which
+throw on bad input. Every upstream call below runs inside `RunGuarded`, so an escaping exception
+becomes a bounded `Status` (`FormatBoundedExceptionMessage`, `<= kMaxErrorMessageBytes`, never
+`what()`, template or request text). Upstream line numbers are at `v1.0.0`.
+
+| # | Seam entry point | Upstream calls | Guard and error code | Request-reachable abort / assert (`common/`) |
+|---|---|---|---|---|
+| C1 | `ChatTemplateSet::Create` (`LlamaCppBackend::InitChatTemplates`) | `common_chat_templates_init`, `common_chat_templates_was_explicit`, `common_chat_templates_source`, `hash_sha256_hex`, `common_chat_template` probes, `common_chat_templates_support_enable_thinking`, `common_token_to_piece` | Null model handle (`kNotLoaded`), override `> kMaxChatTemplateSourceBytes` or containing NUL (`kInvalidArgument`) rejected before any upstream call; `RunGuarded(kLoadFailed)`; the thinking-support probe has its own `try`/`catch` and degrades to `false` | `chat.cpp:1700` `GGML_ASSERT(tmpls != nullptr)`: not reachable, init result checked before use; `GGML_ASSERT(model != nullptr)` in `common_chat_templates_init`: not reachable, handle checked first |
+| C2 | `ChatTemplateSet::Plan` (`LlamaCppBackend::PlanChat`) | `common_chat_session` constructor (template render, handler/autoparser selection, grammar build), `apply_sampling`, `common_tokenize`, `common_token_to_piece` | `ValidateRequest` first (roles, message/tool counts, empty names, `reasoning_effort` charset and length, `json_schema` size); no template set -> `kUnsupported`; `RunGuarded(kInvalidArgument)`, `std::bad_alloc` -> `kDecodeFailed` | `chat.cpp:1215,1224` `GGML_ASSERT(messages.is_array())`: not reachable, the seam always builds an array; `chat.cpp:1199` `messages.front()` is behind `!messages.empty()` |
+| C3 | `ChatFmtStream::Feed` | `common_chat_session::feed` | `noexcept`; `RunGuarded(kDecodeFailed)`; a partial-parse exception yields an empty delta and `Ok` (the text is kept for `Finish`); Feed after Finish returns `kInvalidArgument` before reaching upstream | `chat.cpp:1946` `GGML_ASSERT(!finished && "feed() after finish()")`: not reachable, the stream's own `finished` flag is checked first |
+| C4 | `ChatFmtStream::Finish` | `common_chat_session::finish` | `noexcept`; `RunGuarded(kDecodeFailed)`; a failed complete parse returns `kDecodeFailed` ("model output does not match the template's format") and keeps every byte in `raw_text()` | `chat.cpp:1956` `GGML_ASSERT(!finished && "finish() called twice")`: not reachable, same flag |
+
+Abort sites in the compiled subset checked for reachability (design U6):
+
+- `chat-peg-parser.cpp:225` `GGML_ABORT("Should not happen")` in `parse_anywhere_and_extract`:
+  not reachable. Empty input returns early and the loop returns at the latest when
+  `i == input.size() - 1`. It runs only during template analysis (`chat-diff-analyzer`), on
+  template renders, not on request data.
+- `JSON_ASSERT` is `GGML_ASSERT` (`common/json.cpp:5`), so a failing nlohmann assertion aborts the
+  process. The `common_json` wrapper maps const `operator[]` to `.at()` (throws, caught by
+  `RunGuarded`); the `front()` / `back()` uses in the subset are behind emptiness checks; the
+  remaining nlohmann assertions are internal invariants, not input checks.
+- Debug `fprintf` paths in the PEG parser run only with `common_chat_session_params::debug`,
+  which the seam never sets.
+
+Known output leaks (not aborts):
+
+- `json-schema-to-grammar.cpp:1049` writes `WARNING: JSON schema conversion was incomplete: ...`
+  to stderr with `fprintf`, outside `common_log`, so the log threshold does not silence it. The
+  message can include parts of a request's tool schema (for example a `pattern`). Bounded by
+  `kMaxGrammarBytes` on `json_schema` and by the tool-count limit; not yet suppressed. Treat as a
+  follow-up before tool schemas from untrusted callers reach PlanChat in production (PR3).
+- `common_log` itself is silenced: the seam sets the verbosity threshold to -1 once
+  (`std::call_once`), so `LOG_*` macros return before formatting and no log worker thread starts
+  (static reading of `common/log.h`; `SONDER_LLAMACPP_COMMON_LOG=0..5` re-enables it for
+  debugging).
+
+Input marking (G0028 boundary) at this pin, measured by
+`src/backends/llamacpp/tests/test_chat_format_golden.cpp` case (g) and pinned in the goldens:
+user message content always stays in input parts (tokenized with `parse_special=false`). Tool
+results and tool definitions do not when a template passes them through `tojson`: upstream
+`common/jinja/value.cpp` (`tojson` function at :269, its `return mk_val<value_string>(json_str)` at :295), which drops the
+input marking of every string it serialises. Of the 16 templates tested, tool descriptions reach
+template parts in 10 (Qwen3.5-4B, the sonder-reasoning-standin template (it replaced Ternary-Bonsai-2-27B on 2026-11-29; its regenerated golden shows tool descriptions reaching template parts, user content and tool results not), Qwen3.8-27B, GLM-4.6, GLM-4.7-Flash, Llama 3.1, Llama
+3.3, Mistral-Small-3.2, Ministral-3, Qwen2.5) and tool results in 3 (gpt-oss, Llama 3.1, Llama
+3.3). In those templates control-token text in a tool result or tool description would be
+tokenized as real control tokens. This must be fixed (for example an SI patch making `tojson`
+input-mark its result when any serialised string was input) or contained before PlanChat output
+is tokenized for requests whose tool results or tool definitions are untrusted (blocking for PR3).
+
+PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests):
+
+1. `tojson` input-mark loss, described above: tool results and tool definitions reach template parts
+   as trusted text in the listed templates.
+2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
+   descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
+   paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits
+   before untrusted callers reach PlanChat.
+3. `common/json-schema-to-grammar.cpp:1049` writes to stderr outside `common_log`, so the seam's
+   log silencing does not cover it (No-Capture rule): suppress or patch it.
+4. `ChatFmtStream::Finish` drops diverging data and calls beyond 128 while returning `Ok`, and its
+   failure path parses with `final_pass=true`, which can emit truncated tool-call names. It must
+   report these cases and must not emit a partial name.
+5. `ChatFmtStream::Feed` is O(N^2) over a response (it re-parses the accumulated text per token):
+   bound or make it incremental before it sits on the decode path.
+6. `Impl::vocab` is not protected against `Unload()` while `PlanChat` runs: hold the vocabulary
+   (or a lock) for the call's duration.

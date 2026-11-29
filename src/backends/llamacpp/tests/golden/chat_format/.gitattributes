@@ -1,0 +1,2 @@
+# Golden outputs and GGUF-extracted chat templates: byte-exact LF (the tests hash the templates).
+* text eol=lf

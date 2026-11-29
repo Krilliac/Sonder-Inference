@@ -571,6 +571,12 @@ struct GenerateRequest {
     // used for EffectiveExecutionReport configured_spec_method / configured_draft_limit.
     std::string spec_configured_method{};
     std::optional<std::int32_t> spec_configured_draft_limit = std::nullopt;
+    // Token ids whose text TokenEvent::text renders with special=true (sorted ascending, each in
+    // [0, n_vocab), else the request fails with kInvalidArgument); every other id renders as
+    // before. Meant for ChatFmtPlan::preserved_token_ids, so tool-call and channel markers that
+    // are control tokens (harmony <|channel|>, ...) reach the output parser, as llama-server does
+    // for its preserved tokens. Empty (the default) changes nothing.
+    std::vector<Token> render_special_tokens{};
 };
 
 // One event per generated token. After the last token a final event with
@@ -874,6 +880,13 @@ void RouteLog(LogLevel level, const char* text);
 
 class KvTelemetry;  // kv_telemetry.hpp
 
+// Template-aware chat formatting types (chat_format.h; include it to call the chat-template
+// members below).
+struct ChatFmtRequest;
+struct ChatFmtPlan;
+class ChatFmtStream;
+struct ChatTemplateInfo;
+
 class LlamaCppBackend {
 public:
     LlamaCppBackend();
@@ -943,7 +956,8 @@ public:
     // special token rather than plain text; needed for chat-templated prompts.
     Status Tokenize(std::string_view text, bool add_special, std::vector<Token>& out,
                     bool parse_special = false) const;
-    Status TokenToPiece(Token token, std::string& out) const;
+    // special=true renders control tokens as their text (e.g. "<|im_end|>") instead of "".
+    Status TokenToPiece(Token token, std::string& out, bool special = false) const;
     // Diagnostic/test hook: builds the sampler for `params` against the loaded vocab, feeds
     // `accepted` to its grammar sampler, then reports per vocab id whether the grammar leaves the
     // token unmasked (1) or masked (0). Without a grammar every token is unmasked. Works on
@@ -966,6 +980,19 @@ public:
     // name such as "chatml", "llama3", "mistral-v7". Needs no loaded model.
     static Status FormatChat(std::string_view chat_template, const std::vector<ChatTurn>& messages,
                              bool add_assistant, std::string& out);
+
+    // Template-aware chat formatting through llama.cpp's Jinja chat stack (chat_format.h).
+    // InitChatTemplates parses the loaded model's template, or `template_override_source` when
+    // non-empty, and replaces any earlier result; failure is not fatal (GetChatTemplateInfo then
+    // reports available=false and a bounded error) and the legacy ApplyChatTemplate path is
+    // unaffected. kUnsupported when built without SONDER_LLAMACPP_CHAT_TEMPLATES. Call after
+    // Load(); Unload() drops the templates. Not concurrent with Load/Unload.
+    Status InitChatTemplates(std::string_view template_override_source = {});
+    [[nodiscard]] ChatTemplateInfo GetChatTemplateInfo() const;
+    // Renders `request` through the initialised templates (kUnsupported before InitChatTemplates
+    // succeeded). Safe to call concurrently with itself and with InitChatTemplates; not with
+    // Unload. `stream` may outlive the backend.
+    Status PlanChat(const ChatFmtRequest& request, ChatFmtPlan& plan, std::unique_ptr<ChatFmtStream>& stream) const;
 
     GenerateResult Generate(const GenerateRequest& request, const TokenCallback& on_token,
                             const CancelPredicate& should_cancel = {});

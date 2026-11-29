@@ -3,6 +3,11 @@
 #                             llama.cpp error paths, tokenization against the
 #                             vocab-only GGUF fixtures bundled with llama.cpp,
 #                             and the core Backend adapter.
+#  sonder.llamacpp.chat_format_* chat_format seam: golden renders of the pinned
+#                             tree's templates (models/templates) and of
+#                             golden/chat_format/templates, plus streaming parse
+#                             round trips. Regenerate goldens only with
+#                             SONDER_UPDATE_GOLDEN=1.
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
 
@@ -31,6 +36,8 @@ sonder_add_module_tests(llamacpp
     test_spec_controller.cpp
     test_request_guards.cpp
     test_embed_ctx_clamp.cpp
+    test_chat_format_golden.cpp
+    test_chat_format_stream.cpp
 )
 if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)
@@ -38,6 +45,8 @@ if(TARGET sonder_llamacpp_tests)
     target_include_directories(sonder_llamacpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"
+        SONDER_LLAMACPP_TEMPLATES_DIR="${llamacpp_SOURCE_DIR}/models/templates"
+        SONDER_CHAT_FORMAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/chat_format"
         SONDER_EXPECTED_LLAMACPP_TAG="${SONDER_LLAMACPP_RESOLVED_TAG}")
 endif()
 

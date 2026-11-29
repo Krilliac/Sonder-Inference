@@ -1,0 +1,124 @@
+{#- sonder-reasoning-standin: a minimal ChatML template written for Sonder Inference's chat_format tests (Apache-2.0, same as the repository). It stands in for a reasoning model whose template (1) adds a reasoning-effort note to the system turn and rejects unknown efforts, (2) opens a think block in the generation prompt, closed or emptied when thinking is off, and (3) teaches and renders tool calls in the XML layout the Qwen3-Coder handler parses. -#}
+{%- macro render_content(content) %}
+    {%- if content is string %}
+        {{- content }}
+    {%- elif content is iterable and content is not mapping %}
+        {%- for item in content %}
+            {%- if 'text' in item %}
+                {{- item.text }}
+            {%- endif %}
+        {%- endfor %}
+    {%- elif content is none or content is undefined %}
+        {{- '' }}
+    {%- else %}
+        {{- raise_exception('Unexpected content type.') }}
+    {%- endif %}
+{%- endmacro %}
+{%- if not messages %}
+    {{- raise_exception('No messages provided.') }}
+{%- endif %}
+{%- set effort_note = '' %}
+{%- if enable_thinking is undefined or enable_thinking is true %}
+    {%- set effort = reasoning_effort|default('xhigh') %}
+    {%- if effort not in ('xhigh', 'medium', 'low') %}
+        {{- raise_exception('Unsupported reasoning effort ' ~ effort ~ '.') }}
+    {%- endif %}
+    {%- if effort == 'xhigh' %}
+        {%- set effort_note = '[effort: xhigh] Reason step by step and re-check the result before answering.' %}
+    {%- elif effort == 'low' %}
+        {%- set effort_note = '[effort: low] Keep the reasoning short.' %}
+    {%- endif %}
+{%- endif %}
+{%- set system_text = '' %}
+{%- if messages[0].role == 'system' %}
+    {%- set system_text = render_content(messages[0].content)|trim %}
+{%- endif %}
+{%- if tools and tools is iterable and tools is not mapping %}
+    {{- '<|im_start|>system\n' }}
+    {%- if effort_note %}
+        {{- effort_note + '\n\n' }}
+    {%- endif %}
+    {{- '# Tools\n\nFunctions you may call:\n\n<tools>' }}
+    {%- for tool in tools %}
+        {{- '\n' }}
+        {{- tool | tojson }}
+    {%- endfor %}
+    {{- '\n</tools>\n\nTo call a function, reply with exactly this layout and nothing after it:\n\n<tool_call>\n<function=FUNCTION_NAME>\n<parameter=PARAMETER_NAME>\nVALUE\n</parameter>\n</function>\n</tool_call>' }}
+    {%- if system_text %}
+        {{- '\n\n' + system_text }}
+    {%- endif %}
+    {{- '<|im_end|>\n' }}
+{%- elif system_text or effort_note %}
+    {{- '<|im_start|>system\n' + (effort_note + '\n\n' if effort_note and system_text else effort_note) + system_text + '<|im_end|>\n' }}
+{%- endif %}
+{%- set ns = namespace(last_user=-1) %}
+{%- for message in messages %}
+    {%- if message.role == 'user' %}
+        {%- set ns.last_user = loop.index0 %}
+    {%- endif %}
+{%- endfor %}
+{%- if ns.last_user < 0 %}
+    {{- raise_exception('No user message found.') }}
+{%- endif %}
+{%- for message in messages %}
+    {%- set content = render_content(message.content)|trim %}
+    {%- if message.role == 'system' %}
+        {%- if not loop.first %}
+            {{- raise_exception('System message must be at the beginning.') }}
+        {%- endif %}
+    {%- elif message.role == 'user' %}
+        {{- '<|im_start|>user\n' + content + '<|im_end|>\n' }}
+    {%- elif message.role == 'assistant' %}
+        {%- set reasoning = '' %}
+        {%- if message.reasoning_content is string %}
+            {%- set reasoning = message.reasoning_content|trim %}
+        {%- endif %}
+        {%- if loop.index0 > ns.last_user %}
+            {{- '<|im_start|>assistant\n<think>\n' + reasoning + '\n</think>\n\n' + content }}
+        {%- else %}
+            {{- '<|im_start|>assistant\n' + content }}
+        {%- endif %}
+        {%- if message.tool_calls and message.tool_calls is iterable and message.tool_calls is not mapping %}
+            {%- for call in message.tool_calls %}
+                {%- set fn = call.function if call.function is defined else call %}
+                {%- if loop.first and content %}
+                    {{- '\n\n' }}
+                {%- elif not loop.first %}
+                    {{- '\n' }}
+                {%- endif %}
+                {{- '<tool_call>\n<function=' + fn.name + '>\n' }}
+                {%- if fn.arguments is defined and fn.arguments %}
+                    {%- for key, value in fn.arguments|items %}
+                        {{- '<parameter=' + key + '>\n' }}
+                        {%- if value is string %}
+                            {{- value }}
+                        {%- else %}
+                            {{- value | tojson }}
+                        {%- endif %}
+                        {{- '\n</parameter>\n' }}
+                    {%- endfor %}
+                {%- endif %}
+                {{- '</function>\n</tool_call>' }}
+            {%- endfor %}
+        {%- endif %}
+        {{- '<|im_end|>\n' }}
+    {%- elif message.role == 'tool' %}
+        {%- if loop.first or loop.previtem.role != 'tool' %}
+            {{- '<|im_start|>user' }}
+        {%- endif %}
+        {{- '\n<tool_response>\n' + content + '\n</tool_response>' }}
+        {%- if loop.last or loop.nextitem.role != 'tool' %}
+            {{- '<|im_end|>\n' }}
+        {%- endif %}
+    {%- else %}
+        {{- raise_exception('Unexpected message role.') }}
+    {%- endif %}
+{%- endfor %}
+{%- if add_generation_prompt %}
+    {{- '<|im_start|>assistant\n' }}
+    {%- if enable_thinking is defined and enable_thinking is false %}
+        {{- '<think>\n\n</think>\n\n' }}
+    {%- else %}
+        {{- '<think>\n' }}
+    {%- endif %}
+{%- endif %}
