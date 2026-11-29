@@ -5826,10 +5826,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             }
         }
 #endif
-        std::string tail = utf8.Flush();
-        if (!tail.empty() && on_token && reason != StopReason::kError) {
-            on_token(TokenEvent{-1, std::move(tail), result.generated_tokens, false, 0.0F, {}});
-        }
+        if (reason != StopReason::kError) FlushUtf8Tail(utf8, &on_token, result.generated_tokens);
         Emit(TelemetryKind::kGenerationDone, result.generated_tokens, result.decode_ms,
              std::string(ToString(reason)));
         return result;
@@ -5843,7 +5840,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (Status s = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece); !s.ok()) return s;
         TokenEvent ev;
         ev.token = tok;
-        ev.text = utf8.Push(piece);
+        PushTokenPiece(utf8, piece, ev);
         ev.index = result.generated_tokens;
         if (lp.valid) {
             ev.has_logprob = true;
@@ -6801,7 +6798,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (Status st = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece); !st.ok()) return st;
         TokenEvent ev;
         ev.token = tok;
-        ev.text = s.utf8.Push(piece);
+        PushTokenPiece(s.utf8, piece, ev);
         ev.index = s.result.generated_tokens;
         if (lp.valid) {
             ev.has_logprob = true;
@@ -6870,10 +6867,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
 #endif
-        std::string tail = s.utf8.Flush();
-        if (!tail.empty() && s.task->on_token != nullptr && *s.task->on_token && reason != StopReason::kError) {
-            (*s.task->on_token)(TokenEvent{-1, std::move(tail), s.result.generated_tokens, false, 0.0F, {}});
-        }
+        if (reason != StopReason::kError) FlushUtf8Tail(s.utf8, s.task->on_token, s.result.generated_tokens);
         Emit(TelemetryKind::kGenerationDone, s.result.generated_tokens, s.result.decode_ms,
              std::string(ToString(reason)));
         if (s.slot_idx < slot_busy.size()) {

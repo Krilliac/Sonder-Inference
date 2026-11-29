@@ -121,7 +121,9 @@ void apply(const ChatJob& job, const Correlation& correlation, const ServerOptio
         request.reasoning_budget_message = clamp_utf8_bytes(*request.reasoning_budget_message, kMaxBudgetMessageBytes);
     }
 
-    if (backend != "llamaserver") {
+    // llamaserver forwards the budget to its upstream; llamacpp enforces it in
+    // process (reasoning_budget_controller.hpp). Other backends have no budget.
+    if (backend != "llamaserver" && backend != "llamacpp") {
         if (request.reasoning_budget_tokens) warnings.emplace_back("reasoning_budget_tokens is ignored by backend " + std::string(backend));
         if (request.reasoning_budget_message) warnings.emplace_back("reasoning_budget_message is ignored by backend " + std::string(backend));
         request.reasoning_budget_tokens.reset();
