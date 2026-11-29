@@ -190,7 +190,8 @@ private:
 // to be in the scheduler together, instead of depending on thread start timing
 // (a loaded host can otherwise run them one after another). Each request carries
 // a GatedAdmission ticket; the gate opens once the runtime tracks all n requests,
-// or after `timeout`. The gate is opened and every thread joined on both paths,
+// or after `timeout`. A scope guard opens the gate and joins every started thread
+// on every exit, including a std::thread constructor throwing partway through,
 // so a failure can neither hang nor leave a joinable thread. Returns whether all
 // n requests were queued together before the gate opened.
 template <class Fn>
@@ -200,25 +201,34 @@ template <class Fn>
     const std::size_t baseline = runtime->tracked_requests();
     auto open = std::make_shared<std::atomic<bool>>(false);
     std::vector<std::thread> threads;
+    struct OpenAndJoin {
+        std::atomic<bool>& open;
+        std::vector<std::thread>& threads;
+        ~OpenAndJoin() {
+            open.store(true, std::memory_order_release);
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } guard{*open, threads};
     threads.reserve(static_cast<std::size_t>(n));
     for (int i = 0; i < n; ++i) {
         RequestOptions ro;
         ro.admission = std::make_shared<GatedAdmission>(open, static_cast<std::uint64_t>(i));
         threads.emplace_back([&fn, i, ro = std::move(ro)] { fn(i, ro); });
     }
-    const bool all_queued = wait_for(
+    // The guard opens the gate and joins after this value is computed.
+    return wait_for(
         [&] { return runtime->tracked_requests() >= baseline + static_cast<std::size_t>(n); }, timeout);
-    open->store(true, std::memory_order_release);
-    for (auto& t : threads) t.join();
-    return all_queued;
 }
 
 // One-shot release flag for ordering tests. The stalled party (a thinking
-// backend, a slow client, a request that must keep its KV blocks) waits on it;
-// the test releases it only after the other request has completed. A
-// regression that makes the other request wait for the stalled one cannot
-// complete it first, so the wait expires instead of hanging and records
-// timed_out, which the test asserts on. Polls an atomic (1 ms), so it is safe from any thread.
+// backend, a slow client, a request that must keep its KV blocks) waits on it,
+// and the test releases it only after the other request has completed. If the
+// other request cannot complete within `bound`, the wait expires (it never
+// hangs) and records timed_out, which the test asserts on. What a timeout
+// proves depends on the test; see the comments at each use. Polls an atomic
+// every 1 ms, so it is safe from any thread.
 struct ReleaseFlag {
     std::atomic<bool> released{false};
     std::atomic<bool> timed_out{false};
@@ -238,6 +248,16 @@ struct ReleaseFlag {
     }
     void release() noexcept { released.store(true, std::memory_order_release); }
 };
+
+// Step stall timeout for the "does not freeze other requests" tests. The fixed
+// runtime waits for a stalled request once (one step, then the request is
+// lagging and leaves the step barrier), so the fast request pays about one
+// stall. A runtime that kept waiting for the stalled request on every step
+// would make each of the fast request's ~13 steps (prefill + 12 tokens) pay a
+// full stall: ~65 s, more than twice ReleaseFlag's 30 s bound, so timed_out
+// trips. A full freeze trips it as well. The fixed path (~5 s) stays far below
+// the bound even on a loaded host. No wall-clock assertion is involved.
+[[maybe_unused]] constexpr std::uint32_t kNoFreezeStepStallMs = 5000;
 
 }  // namespace
 
@@ -901,7 +921,9 @@ TEST_CASE("a backend thinking before its first chunk does not freeze other reque
     MockBackendOptions mock;
     mock.token_delay = 1ms;
     mock.default_completion_tokens = 12;
-    Rig rig(mock, {});
+    SchedulingOptions sched;
+    sched.step_stall_timeout_ms = kNoFreezeStepStallMs;
+    Rig rig(mock, sched);
     REQUIRE(rig.model);
     auto thinking = std::make_shared<ReleaseFlag>();
     REQUIRE(rig.engine->register_backend(std::make_shared<ThinkingBackend>(thinking)).ok());
@@ -923,15 +945,15 @@ TEST_CASE("a backend thinking before its first chunk does not freeze other reque
         FAIL("the thinker never completed its scheduler prefill");
     }
 
-    // The thinker keeps thinking until the fast request has completed. Before
-    // the fix the fast request waited for the whole thinking phase, so it could
-    // only finish after the thinker's bounded wait expired.
+    // The thinker keeps thinking until the fast request has completed. A runtime
+    // that froze behind the thinker, or waited for it on every step, cannot
+    // complete the fast request within the 30 s bound (kNoFreezeStepStallMs).
     auto fast = rig.session()->generate("quick question");
     const bool fast_finished_while_thinking = !thinking->timed_out.load(std::memory_order_acquire);
     thinking->release();
     tb.join();
     CHECK_MESSAGE(fast_finished_while_thinking,
-                  "the fast request only completed after the thinker stopped thinking (30 s bound)");
+                  "the fast request did not complete while the thinker was still thinking (30 s bound)");
     REQUIRE(fast.ok());
     CHECK(fast.value().outcome == RequestOutcome::completed);
     CHECK(fast.value().stats.completion_tokens == 12);
@@ -948,7 +970,9 @@ TEST_CASE("a session blocked in its chunk callback (slow client) does not freeze
     MockBackendOptions mock;
     mock.token_delay = 1ms;
     mock.default_completion_tokens = 12;
-    Rig rig(mock, {});
+    SchedulingOptions sched;
+    sched.step_stall_timeout_ms = kNoFreezeStepStallMs;
+    Rig rig(mock, sched);
     REQUIRE(rig.model);
 
     std::atomic<bool> blocked{false};
@@ -970,15 +994,15 @@ TEST_CASE("a session blocked in its chunk callback (slow client) does not freeze
         FAIL("the slow reader never reached its second chunk");
     }
 
-    // The slow client stays blocked until the fast request has completed; a
-    // runtime that waited for it could only finish the fast request after the
-    // client's bounded wait expired.
+    // The slow client stays blocked until the fast request has completed. A
+    // runtime that froze behind it, or waited for it on every step, cannot
+    // complete the fast request within the 30 s bound (kNoFreezeStepStallMs).
     auto fast = rig.session()->generate("fast reader");
     const bool fast_finished_while_blocked = !reading.timed_out.load(std::memory_order_acquire);
     reading.release();
     tb.join();
     CHECK_MESSAGE(fast_finished_while_blocked,
-                  "the fast request only completed after the slow client resumed reading (30 s bound)");
+                  "the fast request did not complete while the slow client was blocked (30 s bound)");
     REQUIRE(fast.ok());
     CHECK(fast.value().outcome == RequestOutcome::completed);
     CHECK(fast.value().stats.completion_tokens == 12);
