@@ -66,9 +66,9 @@ Linux). The default CI presets stay unchanged and never fetch llama.cpp.
 Design: `wf/si-design-chat-templates-2026-11-29.md` (PR1 of that plan). Nothing calls the seam
 yet, so default request handling is unchanged.
 
-- Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default OFF until Nate approves the licence record in
-  docs/LICENSE_REVIEW.md, the same rule as `SONDER_WITH_LLGUIDANCE`; only read when
-  `SONDER_WITH_LLAMA_CPP=ON`). Opt in with `-DSONDER_LLAMACPP_CHAT_TEMPLATES=ON`. ON adds the public define `SONDER_LLAMACPP_HAS_COMMON_CHAT=1`; OFF builds the same API with
+- Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default ON since the licence record in
+  docs/LICENSE_REVIEW.md was approved on 2026-11-29; only read when
+  `SONDER_WITH_LLAMA_CPP=ON`). Opt out with `-DSONDER_LLAMACPP_CHAT_TEMPLATES=OFF`. ON adds the public define `SONDER_LLAMACPP_HAS_COMMON_CHAT=1`; OFF builds the same API with
   every entry point returning `kUnsupported` and `HasChatTemplateBuildSupport()` false.
 - Target `sonder_llama_chat` (`cmake/SonderLlamaChat.cmake`): STATIC, `EXCLUDE_FROM_ALL`, C++17,
   50 TUs of the pinned `common/` (list and link-closure note in the file) plus a generated

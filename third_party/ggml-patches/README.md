@@ -31,10 +31,10 @@ hash-verified patch series from this directory at configure time via
    - Every patched kernel or model loader behavior must be accompanied by a
      deterministic C++ unit or numeric parity test under `src/backends/llamacpp/tests/`.
 4. **Licensing (`docs/LICENSE_REVIEW.md`):** upstream `llama.cpp`/`ggml` files
-   remain MIT (`NOTICE`). Choosing the license of SI's patch series (before
-   populating non-empty `.patch` files here) and any git subtree vendoring
-   require a review and explicit owner approval recorded in
-   `docs/LICENSE_REVIEW.md`. Do not copy third-party fork code without
+   remain MIT (`NOTICE`). SI's patch series is Apache-2.0 (owner approval
+   recorded in `docs/LICENSE_REVIEW.md` on 2026-11-29); a patch carries only
+   SI-authored changes. Any git subtree vendoring still requires a review and
+   explicit owner approval recorded in `docs/LICENSE_REVIEW.md`. Do not copy third-party fork code without
    verifying its exact revision and license and recording owner approval there.
 
 ## Current series

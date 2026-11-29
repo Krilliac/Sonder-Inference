@@ -106,11 +106,15 @@ No license conclusions from the initial broad web sweep are considered authorita
   closed (update hash after verifying the tag commit)
 - approved: yes, approved by Nate on 2026-09-26 (MIT, compatible with the project's Apache-2.0
   license; notice kept in `NOTICE`)
-- vendored tree and SI patches (in progress, RET-09 in [ROADMAP_SI_ONLY.md](ROADMAP_SI_ONLY.md)):
-  vendoring the `ggml`/`llama.cpp` tree and choosing the license of SI's patch
-  series need a new review and an owner approval recorded here before RET-09
-  lands (`third_party/ggml-patches/` stays empty until that review and owner
-  approval are recorded here; `PQ2_0 -> Q2_0` re-blocking in
+- SI patch series (`third_party/ggml-patches/`): approved by Nate on 2026-11-29. SI's own patches
+  are Apache-2.0, like the rest of this repository; the upstream `llama.cpp`/`ggml` files they
+  modify stay MIT, with the upstream notice kept in `NOTICE`. A patch may carry only SI-authored
+  changes; porting code from any other fork still needs its own verified record here first. The
+  first planned patch preserves Jinja input marks (G2 PR3 prerequisite 1,
+  docs/design/NAT-02-abort-barrier.md section 5)
+- vendored tree (in progress, RET-09 in [ROADMAP_SI_ONLY.md](ROADMAP_SI_ONLY.md)):
+  vendoring the `ggml`/`llama.cpp` tree still needs a new review and an owner approval recorded
+  here before RET-09 lands (`PQ2_0 -> Q2_0` re-blocking in
   `sonder-infer reblock-pq2` is SI's own Apache-2.0 code and copies no fork
   source). Upstream code stays MIT, with its copyright and permission notice
   kept in `NOTICE` and binary distributions. This file does not currently carry
@@ -118,8 +122,8 @@ No license conclusions from the initial broad web sweep are considered authorita
   reach parity and any `PQ2_0` kernel code is ported from the PrismML fork
   rather than written independently, its exact repository, revision, and
   license must be verified and recorded here before adoption.
-- chat subset of `common/` (`sonder_llama_chat`, option `SONDER_LLAMACPP_CHAT_TEMPLATES`, OFF by
-  default until approved): see the next record. With that option ON the
+- chat subset of `common/` (`sonder_llama_chat`, option `SONDER_LLAMACPP_CHAT_TEMPLATES`, ON by
+  default since its approval on 2026-11-29): see the next record. With that option ON the
   "only the `llama`, `ggml`, `ggml-base` and `ggml-cpu` archives" statement above no longer holds;
   with it OFF it still does.
 
@@ -165,10 +169,11 @@ No license conclusions from the initial broad web sweep are considered authorita
 - security/maintenance notes: templates and tool schemas are request- or GGUF-controlled input to
   the Jinja engine; every call runs behind the NAT-02 guard (docs/design/NAT-02-abort-barrier.md,
   "Common chat seam"). A pin bump that renames or drops a listed file fails at configure time
-- approved: pending: same MIT terms as the approved llama.cpp record, but the extra vendored code
-  and the `NOTICE` entries need Nate's decision. Until then the option
-  `SONDER_LLAMACPP_CHAT_TEMPLATES` is OFF by default (the llguidance rule): build with
-  `-DSONDER_LLAMACPP_CHAT_TEMPLATES=ON` to opt in
+- approved: yes, approved by Nate on 2026-11-29 (nlohmann/json MIT, rotate-bits MIT, xxHash
+  BSD-2-Clause, sha1/sha256 public domain; notices in `NOTICE`). The option
+  `SONDER_LLAMACPP_CHAT_TEMPLATES` is ON by default from that date (only read when
+  `SONDER_WITH_LLAMA_CPP=ON`); `-DSONDER_LLAMACPP_CHAT_TEMPLATES=OFF` opts out. The
+  llama.cpp-tree templates read in place by the tests stay unverified, as noted above
 
 ### llguidance (optional, `SONDER_WITH_LLGUIDANCE=ON`)
 - repository: https://github.com/guidance-ai/llguidance
