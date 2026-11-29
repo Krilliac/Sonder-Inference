@@ -37,6 +37,7 @@
 // Upstream common/ headers, external directories set by tests/CMakeLists.txt: the converter and the
 // log threshold, for the SI patch 0002 check.
 #include "json-schema-to-grammar.h"
+#include "llama.h"
 #include "json.h"
 #include "log.h"
 #endif
@@ -330,6 +331,60 @@ TEST_CASE("chat_format plan: the marker filter fails closed on long runs, ties a
         CHECK(dump(filter.Apply(Parts{{"tuvwxyz", false}}, {true, false, false}, blocked)) == "[T]t[U]uvwxyz");
         CHECK(blocked == 2);
     }
+
+    // The cases below reach the certainty check: no longer class holds a blocked text, so whether a
+    // blocked text is hidden depends on which longer matches every upstream order makes.
+    SUBCASE("an ambiguous equal-length pair does not hide a shorter blocked text") {
+        // <|q and q|> allowed, |> blocked, on <|q|>. If <|q goes first, q|> cannot match and |> is
+        // emitted from the rest; if q|> goes first it covers |>. Some order emits it, so it moves.
+        for (const bool lower_first : {true, false}) {
+            CAPTURE(lower_first);
+            const ChatFmtMarkerFilter filter(lower_first
+                                                 ? std::vector<ChatFmtSpecialToken>{ctl("<|q", 1), ctl("q|>", 2), ctl("|>", 3)}
+                                                 : std::vector<ChatFmtSpecialToken>{ctl("q|>", 1), ctl("<|q", 2), ctl("|>", 3)});
+            CHECK(dump(filter.Apply(Parts{{"<|q|>", false}}, {true, true, false}, blocked)) == "[T]<|q[U]|>");
+            CHECK(blocked == 1);
+        }
+    }
+
+    SUBCASE("a match a longer ambiguous pair may pre-empt does not hide a blocked text") {
+        // abcd and cdef overlap; efg sits on cdef's tail; gh is blocked. If cdef goes first, efg
+        // cannot match and gh is emitted; if abcd goes first, efg covers g. gh moves.
+        const ChatFmtMarkerFilter filter({ctl("abcd", 1), ctl("cdef", 2), ctl("efg", 3), ctl("gh", 4)});
+        CHECK(dump(filter.Apply(Parts{{"abcdefgh", false}}, {true, true, true, false}, blocked)) == "[T]abcdef[U]gh");
+        CHECK(blocked == 1);
+    }
+
+    SUBCASE("a strip that reaches an equal-length match does not let it hide a blocked text") {
+        // RSTRIP: <a strips the space " b" starts with. If <a goes first, " b" cannot match and the
+        // blocked b is emitted from the rest; if " b" goes first it covers b. b moves.
+        const ChatFmtMarkerFilter rstrip({ChatFmtSpecialToken{"<a", 1, true, false, true}, ctl(" b", 2), ctl("b", 3)});
+        CHECK(dump(rstrip.Apply(Parts{{"<a b", false}}, {true, true, false}, blocked)) == "[T]<a [U]b");
+        CHECK(blocked == 1);
+        // LSTRIP, mirrored: <a strips the space "b " ends with.
+        const ChatFmtMarkerFilter lstrip({ChatFmtSpecialToken{"<a", 1, true, true, false}, ctl("b ", 2), ctl("b", 3)});
+        CHECK(dump(lstrip.Apply(Parts{{"b <a", false}}, {true, true, false}, blocked)) == "[U]b[T] <a");
+        CHECK(blocked == 1);
+        // Without the strip attribute nothing reaches " b": it is certain and hides b.
+        const ChatFmtMarkerFilter plain({ctl("<a", 1), ctl(" b", 2), ctl("b", 3)});
+        CHECK(dump(plain.Apply(Parts{{"<a b", false}}, {true, true, false}, blocked)) == "[T]<a b");
+        CHECK(blocked == 0);
+    }
+
+    SUBCASE("an equal-length blocked text that a strip may remove still moves") {
+        // A (CONTROL|RSTRIP) allowed, a single-space CONTROL token blocked, on "xA b". If A goes
+        // first its strip removes the space; if the space goes first it is emitted. It moves.
+        for (const bool a_first : {true, false}) {
+            CAPTURE(a_first);
+            const ChatFmtSpecialToken a{"A", 1, true, false, true};
+            const ChatFmtSpecialToken space{" ", 2, true, false, false};
+            const ChatFmtMarkerFilter filter(a_first ? std::vector<ChatFmtSpecialToken>{a, space}
+                                                     : std::vector<ChatFmtSpecialToken>{space, a});
+            const std::vector<bool> allowed = a_first ? std::vector<bool>{true, false} : std::vector<bool>{false, true};
+            CHECK(dump(filter.Apply(Parts{{"xA b", false}}, allowed, blocked)) == "[T]xA[U] [T]b");
+            CHECK(blocked == 1);
+        }
+    }
 }
 
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
@@ -613,6 +668,78 @@ TEST_CASE("chat_format plan: handler prompt literals are allowlisted where upstr
         REQUIRE_FALSE(template_ids.empty());
         CHECK(template_ids.back() == SingleControlId(be, "<|end|>"));
     }
+
+    SUBCASE("llm-jp-harmony replaces the last <|return|> with <|end|> when add_generation_prompt is false") {
+        // The LLM-jp 4.1 template selects the llm-jp-harmony handler by its chat_format comment;
+        // phi-3's vocabulary has <|end|> as a CONTROL token.
+        LlamaCppBackend be;
+        std::string src;
+        REQUIRE(ReadFileLf(std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/llm-jp-llm-jp-4.1-8b-thinking.jinja", src));
+        const std::string err = LoadTemplate("phi-3", src, be);
+        REQUIRE_MESSAGE(err.empty(), err);
+        REQUIRE(be.GetChatTemplateInfo().handler == "llm-jp-harmony");
+        ChatFmtRequest r = OneUserTurn();
+        r.messages.push_back({"assistant", "Paris is the capital of France.", "", {}, "", ""});
+        r.add_generation_prompt = false;
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(r, plan, stream).ok());
+        const std::string prompt = JoinParts(plan);
+        const std::string tail = "<|message|>Paris is the capital of France.<|end|>";
+        REQUIRE(prompt.size() >= tail.size());
+        CHECK(prompt.compare(prompt.size() - tail.size(), tail.size(), tail) == 0);
+        CHECK(prompt.find("<|return|>") == std::string::npos);
+        CHECK(plan.blocked_special_tokens == 0);
+        REQUIRE_FALSE(plan.parts.empty());
+        CHECK_FALSE(plan.parts.back().is_input);
+        std::vector<Token> template_ids;
+        std::vector<Token> input_ids;
+        TokenizePlan(be, plan, template_ids, input_ids);
+        REQUIRE_FALSE(template_ids.empty());
+        CHECK(template_ids.back() == SingleControlId(be, "<|end|>"));
+    }
+}
+
+// Both G0028 layers assume that parse_special=false never yields a CONTROL or UNKNOWN id: request
+// parts and moved texts rely on it. SPM's bigram merge (llama-vocab.cpp try_add_bigram) looks up
+// any vocabulary text without checking its attributes, so check every CONTROL / UNKNOWN text of
+// every SPM fixture vocabulary (and Gemma 4's) as plain text.
+TEST_CASE("chat_format plan: parse_special=false yields no control id on the SPM fixture vocabularies") {
+    std::size_t spm_vocabs = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(SONDER_LLAMACPP_VOCAB_DIR)) {
+        const std::string name = entry.path().filename().string();
+        if (name.rfind("ggml-vocab-", 0) != 0 || entry.path().extension() != ".gguf") continue;
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        llama_model* model = llama_model_load_from_file(entry.path().string().c_str(), mp);
+        REQUIRE_MESSAGE(model != nullptr, name);
+        const llama_vocab* vocab = llama_model_get_vocab(model);
+        const bool spm = llama_vocab_type(vocab) == LLAMA_VOCAB_TYPE_SPM;
+        if (spm || name == "ggml-vocab-gemma-4.gguf") {
+            spm_vocabs += spm ? 1 : 0;
+            std::size_t checked = 0;
+            const llama_token n = llama_vocab_n_tokens(vocab);
+            for (llama_token id = 0; id < n; ++id) {
+                if ((llama_vocab_get_attr(vocab, id) & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) == 0) continue;
+                const std::string text = llama_vocab_get_text(vocab, id);
+                if (text.empty()) continue;
+                ++checked;
+                std::vector<llama_token> toks(text.size() + 8);
+                const int got = llama_tokenize(vocab, text.data(), static_cast<int32_t>(text.size()), toks.data(),
+                                               static_cast<int32_t>(toks.size()), false, false);
+                REQUIRE(got >= 0);
+                for (int i = 0; i < got; ++i) {
+                    const bool control = (llama_vocab_get_attr(vocab, toks[static_cast<std::size_t>(i)]) &
+                                          (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+                    CHECK_MESSAGE(!control, name << ": text of id " << id << " gave control id " << toks[static_cast<std::size_t>(i)]);
+                }
+            }
+            MESSAGE(name << ": " << checked << " control/unknown texts checked" << (spm ? " (SPM)" : " (BPE)"));
+            CHECK(checked > 0);
+        }
+        llama_model_free(model);
+    }
+    CHECK(spm_vocabs >= 3);  // llama-spm, phi-3, baichuan
 }
 
 TEST_CASE("chat_format limits: PlanChat rejects 100k-deep JSON before upstream and survives the limit") {

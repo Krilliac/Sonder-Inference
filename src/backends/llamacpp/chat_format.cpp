@@ -391,7 +391,7 @@ std::size_t ChatFmtMarkerFilter::Cuts(std::string_view text, const std::vector<b
             const Occurrence& o = cls[k];
             bool sure = !any_removed(o.begin, o.begin + len, kMaybe);
             for (std::size_t j = o.begin; sure && j < o.begin + len; ++j) sure = claims[j] == 1;
-            certain[k] = sure ? 1 : 0;
+            certain[k] = static_cast<char>(sure ? 1 : 0);
         }
         for (std::size_t k = 0; k < cls.size(); ++k) {
             const auto [l, r] = reach(cls[k]);

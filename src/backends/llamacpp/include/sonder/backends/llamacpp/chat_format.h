@@ -322,24 +322,29 @@ struct ChatFmtSpecialToken {
 // CONTROL or UNKNOWN token not on the allowlist is moved into a parse_special=false part. Several
 // tokens may share one text: the text is blocked when any of them is a CONTROL or UNKNOWN token not
 // on the allowlist. Upstream orders equal-length special tokens with an unstable sort, so which of
-// two overlapping equal-length texts wins depends on the standard library; a blocked occurrence is
-// moved whenever some order lets it win.
+// two overlapping equal-length texts wins is unspecified and may differ between builds; a blocked
+// occurrence is moved whenever some order lets it win.
+//
+// Assumed, not enforced here: tokenizing with parse_special=false never yields a CONTROL or UNKNOWN
+// id. Request parts and moved texts rely on it. SPM's bigram merge looks texts up without checking
+// attributes, so a test checks every CONTROL / UNKNOWN text of the SPM fixture vocabularies.
 //
 // USER_DEFINED tokens match with parse_special=false too (upstream tokenizer behaviour), so neither
 // layer stops request text from producing them. In the Gemma 4 fixture vocabulary these include
 // <|tool_call>, <tool_call|>, <tool_response|>, <|channel>, <channel|> and <|"|> (<|tool_response>
 // is USER_DEFINED in the GGUF too, but the loader adds CONTROL to it as an EOG text).
 //
-// Immutable after construction; Allowlist and Apply are const and safe to call concurrently. Cost:
-// the constructor builds an Aho-Corasick automaton over the distinct special-token texts once
-// (nodes <= their total bytes). Apply scans each template part with it (linear in the part plus
-// the number of occurrences); a part with no blocked occurrence is done after that one scan. A
-// part holding one is checked against the tokenizer's partition (occurrences sorted, longest text
-// first, per length class), the blocked texts are moved, and the pieces around them are scanned
-// and checked again from an explicit worklist, with no depth limit, until no piece holds one.
-// Every pass moves at least one byte, so the worst case is quadratic in the part's length; beyond
-// one rescan of the pieces, a pass happens only when a moved text exposed a match that a longer
-// one had hidden.
+// Immutable after construction; Allowlist and Apply are const and safe to call concurrently.
+// Cost: the constructor builds an Aho-Corasick automaton over the distinct special-token texts once
+// (nodes <= their total bytes). For a template part of n bytes holding m special-token occurrences
+// (m can exceed n where texts nest), a part with no blocked occurrence costs one scan, O(n + m).
+// Otherwise the part is checked in passes. One pass scans, sorts the occurrences (O(m log m)) and
+// walks the length classes (span checks O(m * L) for the longest text length L, strip walks and
+// per-byte state up to O(n) per class), and stops at the first class holding a blocked candidate;
+// the pieces around the moved texts then get their own passes from an explicit worklist, with no
+// depth limit. So blocked texts of k different lengths take at least k passes even when nothing
+// was hidden, and a moved text that exposes another adds one. Every pass moves at least one byte,
+// so there are at most n passes: the worst case is n times the cost of a pass.
 class ChatFmtMarkerFilter {
 public:
     ChatFmtMarkerFilter() = default;

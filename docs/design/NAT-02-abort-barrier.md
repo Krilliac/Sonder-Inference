@@ -575,7 +575,7 @@ How the filter decides what a template part could produce. Upstream's `tokenizer
 takes the special tokens longest text first, each token's matches left to right in the bytes
 earlier matches left, and LSTRIP / RSTRIP drop the whitespace next to a match; the order among
 tokens of equal length comes from an unstable `std::sort` (`src/llama-vocab.cpp` at the pin), so it
-differs between standard libraries. The filter handles that conservatively:
+is unspecified and may differ between builds. The filter handles that conservatively:
 
 - A text is blocked when any token sharing it is a CONTROL or UNKNOWN token not on the allowlist;
   every id with the text is kept, and the allowlist admits every id of a text the source writes.
@@ -586,13 +586,26 @@ differs between standard libraries. The filter handles that conservatively:
   removed. In the first class with a blocked occurrence that no longer class certainly removed,
   every such occurrence is moved: an equal-length overlap never hides a blocked occurrence.
 - The pieces around the moved texts are tokenized on their own, so they are checked again from an
-  explicit worklist with no depth limit, until no piece holds a blocked candidate. Every pass moves
-  at least one byte, so the worst case is quadratic in the part's length; beyond one rescan of the
-  pieces, a pass happens only when a moved text exposed a match that a longer one had hidden. An
-  allowlist
-  whose size does not match the vocabulary fails closed (`Plan` returns `kLoadFailed`; the filter
-  on its own moves every template part to `parse_special=false`). A vocabulary with no special
-  tokens is a genuine no-op.
+  explicit worklist with no depth limit, until no piece holds a blocked candidate.
+- Cost, for a part of n bytes with m occurrences (m can exceed n where texts nest): a part with no
+  blocked occurrence costs one scan, O(n + m). Otherwise one pass scans, sorts (O(m log m)) and
+  walks the length classes (span checks O(m * L) for the longest text length L; strip walks and
+  per-byte state up to O(n) per class) and stops at the first class holding a blocked candidate,
+  so blocked texts of k different lengths take at least k passes even when nothing was hidden, and
+  a moved text that exposes another adds one. Every pass moves at least one byte, so there are at
+  most n passes: the worst case is n times the cost of a pass.
+- An allowlist whose size does not match the vocabulary fails closed (`Plan` returns
+  `kLoadFailed`; the filter on its own moves every template part to `parse_special=false`). A
+  vocabulary with no special tokens is a genuine no-op.
+- The LSTRIP / RSTRIP whitespace test (`IsTokenizerSpace`) assumes the C locale, as upstream's
+  `isspace` on a plain `char` does; SI casts to `unsigned char`, which agrees there.
+
+Assumed by both layers, not enforced by them: tokenizing with `parse_special=false` never yields a
+CONTROL or UNKNOWN id (request parts and moved texts rely on it). For SPM vocabularies
+`try_add_bigram` (`src/llama-vocab.cpp` at the pin) merges any vocabulary text without checking its
+attributes, so a test tokenizes every CONTROL / UNKNOWN text of each SPM fixture vocabulary
+(llama-spm, phi-3, baichuan) and of Gemma 4 (BPE) with `parse_special=false` and asserts that no
+CONTROL / UNKNOWN id comes back. It holds for those fixtures; other vocabularies are not checked.
 
 In the 16 golden templates the filter moves nothing (asserted per conversation) and the
 allowlists hold, for the fixture vocabularies: Qwen3.5-4B, Qwen3-Coder, the reasoning stand-in,
@@ -781,14 +794,20 @@ paths; `test_chat_format_hardening.cpp` checks `MergeChatFmtPromptParts` and `Ch
 (synthetic tokens: longest-first overlap, USER_DEFINED, LSTRIP / RSTRIP, an allowlist of the wrong
 size, 100 trusted newlines of a non-allowlisted CONTROL|RSTRIP newline token, an equal-length
 overlap in both id orders, several ids sharing one text, a text shared by a USER_DEFINED and a
-CONTROL token, a second pass after a moved text) and, with the Qwen and Llama-BPE vocabularies,
+CONTROL token, a second pass after a moved text, and four cases that reach the certainty check, each
+with an upstream order that emits the blocked text: an ambiguous equal-length pair over a shorter
+blocked text, a match a longer ambiguous pair may pre-empt, an RSTRIP and an LSTRIP strip reaching
+an equal-length match, and an equal-length blocked space a strip may remove; removing the certainty
+check, the may-have-removed test or the strips from it each fails one of them) and, with the Qwen
+and Llama-BPE vocabularies,
 that a template writing `<|im_start|>` only as fragments gets no `<|im_start|>` control id while
 one writing it whole does, and that BOS / EOS bound by upstream stay control tokens (one BOS);
 with the Gemma 4 vocabulary and template, that gemma4's `<|turn>model\n` append after a tool
 response tokenizes to the `<|turn>` control id with nothing moved, and that the six USER_DEFINED
 markers above are one token without `parse_special`; with the Phi-3 vocabulary and the gpt-oss
 template and `add_generation_prompt=false`, that the prompt ends in the `<|end|>` control id that
-replaced `<|return|>`, with nothing moved. Residual:
+replaced `<|return|>`, with nothing moved, and the same for the LLM-jp 4.1 template (llm-jp-harmony
+handler). Residual:
 `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds `reasoning_effort` /
 `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits `reasoning_effort` to a
 short charset and length, so it cannot carry control-token text.
