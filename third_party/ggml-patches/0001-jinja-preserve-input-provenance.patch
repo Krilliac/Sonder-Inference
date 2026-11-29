@@ -1,8 +1,29 @@
 diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
-index d60a99d25..7d8ca12a9 100644
+index d60a99d25..d5f178b92 100644
 --- a/common/jinja/runtime.cpp
 +++ b/common/jinja/runtime.cpp
-@@ -117,7 +117,20 @@ value object_literal::execute_impl(context & ctx) const {
+@@ -102,7 +102,9 @@ value identifier::execute_impl(context & ctx) const {
+         return mk_val<value_func>(val, builtins.at(val));
+     } else {
+         JJ_DEBUG("Identifier '%s' not found, returning undefined", val.c_str());
+-        return mk_val<value_undefined>(val);
++        // the request decides which top-level names exist: a missing one is request data (it renders
++        // as nothing, as a boundary)
++        return mk_val_input<value_undefined>(true, val);
+     }
+ }
+ 
+@@ -112,12 +114,30 @@ value object_literal::execute_impl(context & ctx) const {
+         value key = pair.first->execute(ctx);
+         value val = pair.second->execute(ctx);
+         JJ_DEBUG("Object literal: setting key '%s' with value type %s", key->as_string().str().c_str(), val->type().c_str());
++        if (value_is_input(key)) {
++            // a computed input key may replace a template entry: which entries survive is input-decided
++            obj->structural_input = true;
++            obj->is_input = true;
++        }
+         obj->insert(key, val);
+     }
      return obj;
  }
  
@@ -23,7 +44,30 @@ index d60a99d25..7d8ca12a9 100644
      // Equality operators
      JJ_DEBUG("Executing binary expression %s '%s' %s", left_val->type().c_str(), op.value.c_str(), right_val->type().c_str());
      if (op.value == "==") {
-@@ -260,13 +273,22 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
+@@ -133,8 +153,9 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
+         bool is_right_str  = is_val<value_string>(right_val);
+         if ((is_left_null && is_right_str) || (is_right_null && is_left_str)) {
+             JJ_DEBUG("%s", "Workaround: treating null/undefined as empty string for string concatenation");
+-            string left_str  = is_left_null  ? string() : left_val->as_string();
+-            string right_str = is_right_null ? string() : right_val->as_string();
++            // a request null or undefined becomes an empty input string, which stays a boundary
++            string left_str  = is_left_null  ? string(std::string(), value_is_input(left_val))  : left_val->as_string();
++            string right_str = is_right_null ? string(std::string(), value_is_input(right_val)) : right_val->as_string();
+             auto output = left_str.append(right_str);
+             res = mk_val<value_string>(std::move(output));
+             return true;
+@@ -231,6 +252,10 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
+             for (const auto & item : right_arr) {
+                 result->push_back(item);
+             }
++            if (left_val->structural_input || right_val->structural_input) {
++                result->structural_input = true;
++                result->is_input = true;
++            }
+             return result;
+         }
+     } else if (is_val<value_array>(right_val)) {
+@@ -260,13 +285,22 @@ static value exec_binary_op(context & ctx, const token & op, value left_val, val
               (is_val<value_int>(left_val) && is_val<value_string>(right_val)))) {
          const auto & str = is_val<value_string>(left_val) ? left_val->as_string() : right_val->as_string();
          const int64_t repeat = is_val<value_int>(right_val) ? right_val->as_int() : left_val->as_int();
@@ -46,7 +90,7 @@ index d60a99d25..7d8ca12a9 100644
          return res;
      }
  
-@@ -436,11 +458,13 @@ value test_expression::execute_impl(context & ctx) const {
+@@ -436,11 +470,13 @@ value test_expression::execute_impl(context & ctx) const {
  
      auto res = it->second(args);
  
@@ -64,7 +108,7 @@ index d60a99d25..7d8ca12a9 100644
  }
  
  value unary_expression::execute_impl(context & ctx) const {
-@@ -448,12 +472,12 @@ value unary_expression::execute_impl(context & ctx) const {
+@@ -448,12 +484,12 @@ value unary_expression::execute_impl(context & ctx) const {
      JJ_DEBUG("Executing unary expression with operator '%s'", op.value.c_str());
  
      if (op.value == "not") {
@@ -80,7 +124,56 @@ index d60a99d25..7d8ca12a9 100644
          } else {
              throw std::runtime_error("Unary - operator requires numeric operand");
          }
-@@ -543,6 +567,7 @@ value for_statement::execute_impl(context & ctx) const {
+@@ -516,12 +552,38 @@ value for_statement::execute_impl(context & ctx) const {
+         throw std::runtime_error("Expected iterable or object type in for loop: got " + iterable_val->type());
+     }
+ 
++    // over a container whose items input chose or ordered, the loop binds strings (also inside a
++    // tuple or a (key, value) pair) as input copies; other values keep their own provenance
++    const bool structural = iterable_val->structural_input;
++    auto taint = [](const value & v) -> value {
++        if (!is_val<value_string>(v)) {
++            return v;
++        }
++        string s = v->as_string();
++        s.mark_input();
++        return mk_val<value_string>(s);
++    };
++    auto taint_item = [&](const value & v) -> value {
++        if (!structural) {
++            return v;
++        }
++        if (is_val<value_tuple>(v)) {
++            std::vector<value> elems;
++            for (const auto & e : v->as_array()) {
++                elems.push_back(taint(e));
++            }
++            return mk_val<value_tuple>(std::move(elems));
++        }
++        return taint(v);
++    };
++
+     std::vector<value> items;
+     if (is_val<value_object>(iterable_val)) {
+         JJ_DEBUG("%s", "For loop over object keys");
+         auto & obj = iterable_val->as_ordered_object();
+         for (auto & p : obj) {
+-            auto tuple = mk_val<value_tuple>(p);
++            value tuple = structural ? value(mk_val<value_tuple>(std::make_pair(taint(p.first), taint(p.second))))
++                                     : value(mk_val<value_tuple>(p));
+             items.push_back(std::move(tuple));
+         }
+         if (ctx.is_get_stats) {
+@@ -532,7 +594,7 @@ value for_statement::execute_impl(context & ctx) const {
+         JJ_DEBUG("%s", "For loop over array items");
+         auto & arr = iterable_val->as_array();
+         for (const auto & item : arr) {
+-            items.push_back(item);
++            items.push_back(taint_item(item));
+         }
+         if (ctx.is_get_stats) {
+             value_t::stats_t::mark_used(iterable_val);
+@@ -543,6 +605,7 @@ value for_statement::execute_impl(context & ctx) const {
      std::vector<std::function<void(context &)>> scope_update_fns;
  
      std::vector<value> filtered_items;
@@ -88,7 +181,7 @@ index d60a99d25..7d8ca12a9 100644
      for (size_t i = 0; i < items.size(); ++i) {
          value current = items[i];
  
-@@ -592,6 +617,7 @@ value for_statement::execute_impl(context & ctx) const {
+@@ -592,6 +655,7 @@ value for_statement::execute_impl(context & ctx) const {
              context loop_scope(scope);
              scope_update_fn(loop_scope);
              value test_val = test_expr->execute(loop_scope);
@@ -96,7 +189,7 @@ index d60a99d25..7d8ca12a9 100644
              if (!test_val->as_bool()) {
                  continue;
              }
-@@ -604,6 +630,12 @@ value for_statement::execute_impl(context & ctx) const {
+@@ -604,6 +668,12 @@ value for_statement::execute_impl(context & ctx) const {
  
      auto result = mk_val<value_array>();
  
@@ -109,7 +202,7 @@ index d60a99d25..7d8ca12a9 100644
      bool noIteration = true;
      for (size_t i = 0; i < filtered_items.size(); i++) {
          JJ_DEBUG("For loop iteration %zu/%zu", i + 1, filtered_items.size());
-@@ -612,11 +644,11 @@ value for_statement::execute_impl(context & ctx) const {
+@@ -612,11 +682,11 @@ value for_statement::execute_impl(context & ctx) const {
          loop_obj->has_builtins = false; // loop object has no builtins
          loop_obj->insert("index", mk_val<value_int>(i + 1));
          loop_obj->insert("index0", mk_val<value_int>(i));
@@ -125,7 +218,7 @@ index d60a99d25..7d8ca12a9 100644
          loop_obj->insert("previtem", i > 0 ? filtered_items[i - 1] : mk_val<value_undefined>("previtem"));
          loop_obj->insert("nextitem", i < filtered_items.size() - 1 ? filtered_items[i + 1] : mk_val<value_undefined>("nextitem"));
          loop_scope.set_val("loop", loop_obj);
-@@ -910,9 +942,29 @@ value member_expression::execute_impl(context & ctx) const {
+@@ -910,9 +980,29 @@ value member_expression::execute_impl(context & ctx) const {
                      val = arr[index];
                  }
              } else { // value_string
@@ -138,13 +231,13 @@ index d60a99d25..7d8ca12a9 100644
 +                const string src = object->as_string();
 +                if (index >= 0 && index < static_cast<int64_t>(src.length())) {
 +                    string ch = src.substr(static_cast<size_t>(index), 1);
-+                    bool input_before = false;
++                    bool input_before = false; // an input byte, or an empty input part, before the byte
 +                    size_t offset = 0;
 +                    for (const auto & part : src.parts) {
-+                        if (offset >= static_cast<size_t>(index)) {
++                        if (offset > static_cast<size_t>(index)) {
 +                            break;
 +                        }
-+                        if (part.is_input && !part.val.empty()) {
++                        if (part.is_input && (part.val.empty() || offset < static_cast<size_t>(index))) {
 +                            input_before = true;
 +                            break;
 +                        }
@@ -158,8 +251,20 @@ index d60a99d25..7d8ca12a9 100644
                  }
              }
  
+@@ -941,6 +1031,11 @@ value member_expression::execute_impl(context & ctx) const {
+         }
+     }
+ 
++    // a lookup that misses on request data (an input object, array or string, or an input key or
++    // index) is request data too: a fresh undefined that renders as a boundary
++    if (is_val<value_undefined>(val) && !val->is_input && (value_is_input(object) || value_is_input(property))) {
++        val = mk_val_input<value_undefined>(true, cast_val<value_undefined>(val)->hint);
++    }
+     return val;
+ }
+ 
 diff --git a/common/jinja/runtime.h b/common/jinja/runtime.h
-index 43e108551..854f67e26 100644
+index 43e108551..85f9cc4fd 100644
 --- a/common/jinja/runtime.h
 +++ b/common/jinja/runtime.h
 @@ -743,8 +743,8 @@ static void gather_string_parts_recursive(const value & val, value_string & part
@@ -173,7 +278,18 @@ index 43e108551..854f67e26 100644
      } else if (is_val<value_array>(val) && depth >= JINJA_RECURSIVE_LIMIT) {
          throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
      } else if (is_val<value_array>(val)) {
-@@ -776,13 +776,10 @@ struct runtime {
+@@ -752,6 +752,10 @@ static void gather_string_parts_recursive(const value & val, value_string & part
+         for (const auto & item : items) {
+             gather_string_parts_recursive(item, parts, depth + 1);
+         }
++    } else if (val->is_input) {
++        // a request null, undefined or other value that renders as nothing: a zero-length input part
++        // keeps the template text on either side apart
++        parts->val_str.parts.push_back({true, std::string()});
+     }
+ }
+ 
+@@ -776,13 +780,10 @@ struct runtime {
          return results;
      }
  
@@ -190,7 +306,7 @@ index 43e108551..854f67e26 100644
          }
          size_t w = 0;
          for (size_t r = 1; r < p.size(); r++) {
-@@ -797,6 +794,65 @@ struct runtime {
+@@ -797,6 +798,73 @@ struct runtime {
              }
          }
          p.resize(w + 1);
@@ -253,11 +369,19 @@ index 43e108551..854f67e26 100644
 +        merge_string_parts(p);
 +        align_utf8_trust_boundaries(p);
 +        merge_string_parts(p);
++        // an empty part at either end separates nothing (and would hide a leading BOS or trailing
++        // EOS template part from upstream's add_bos / add_eos stripping)
++        while (p.size() > 1 && p.front().val.empty()) {
++            p.erase(p.begin());
++        }
++        while (p.size() > 1 && p.back().val.empty()) {
++            p.pop_back();
++        }
          return parts;
      }
  
 diff --git a/common/jinja/string.cpp b/common/jinja/string.cpp
-index bde679e4e..4d64c51af 100644
+index bde679e4e..ca7ef83fc 100644
 --- a/common/jinja/string.cpp
 +++ b/common/jinja/string.cpp
 @@ -40,6 +40,7 @@ void string::mark_input() {
@@ -309,10 +433,14 @@ index bde679e4e..4d64c51af 100644
  bool string::is_uppercase() const {
      for (const auto & part : parts) {
          if (!part.is_uppercase()) {
-@@ -107,6 +142,7 @@ string & string::append(const string & other) {
+@@ -107,6 +142,11 @@ string & string::append(const string & other) {
      for (const auto & part : other.parts) {
          parts.push_back(part);
      }
++    // an empty string decided by input still separates the text around it: a zero-length input part
++    if (other.input_origin && other.length() == 0 && (parts.empty() || !parts.back().is_input)) {
++        parts.push_back({true, std::string()});
++    }
 +    input_origin = input_origin || other.input_origin;
      return *this;
  }
@@ -371,7 +499,7 @@ index 669afb8f1..de3750a49 100644
      bool is_lowercase() const;
  
 diff --git a/common/jinja/value.cpp b/common/jinja/value.cpp
-index 333241d7a..5967b9029 100644
+index 333241d7a..bbb0ec3fd 100644
 --- a/common/jinja/value.cpp
 +++ b/common/jinja/value.cpp
 @@ -83,12 +83,13 @@ void func_args::ensure_kwargs(std::initializer_list<const char *> names) const {
@@ -448,7 +576,7 @@ index 333241d7a..5967b9029 100644
      }
  }
  
-@@ -204,67 +226,125 @@ static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t co
+@@ -204,67 +226,206 @@ static void append_codepoint_as_ascii_json_escape(std::string & out, uint32_t co
      append_u16(0xDC00 + (codepoint & 0x3FF));
  }
  
@@ -472,6 +600,15 @@ index 333241d7a..5967b9029 100644
 +        out.parts.push_back({is_input, std::string(text)});
 +    }
 +}
++
++// appends a zero-length input part: request data that renders as nothing still separates the
++// template text around it (the chat seam tokenizes the template runs on either side separately)
++static void parts_append_boundary(string & out) {
++    if (out.parts.empty() || !out.parts.back().is_input) {
++        out.parts.push_back({true, std::string()});
++    }
++    out.input_origin = true;
++}
  
 -    for (size_t pos = 0; pos < json_str.size();) {
 -        const char ch = json_str[pos];
@@ -480,61 +617,68 @@ index 333241d7a..5967b9029 100644
 -            if (ch == '"') {
 -                in_string = true;
 +// appends every part of text, each with its own flag (or all as input when force_input); the input
-+// origin of text carries over
++// origin of text carries over, and an empty input part or an empty string decided by input leaves a
++// boundary
 +static void parts_append_string(string & out, const string & text, bool force_input = false) {
 +    for (const auto & part : text.parts) {
++        if (part.val.empty()) {
++            if (part.is_input) {
++                parts_append_boundary(out);
+             }
+-            ++pos;
+             continue;
+         }
 +        parts_append(out, part.val, force_input || part.is_input);
++    }
++    if (text.input_origin && text.length() == 0) {
++        parts_append_boundary(out);
 +    }
 +    out.input_origin = out.input_origin || text.input_origin || (force_input && !text.parts.empty());
 +}
-+
+ 
+-        if (escaped) {
+-            output.push_back(ch);
+-            escaped = false;
+-            ++pos;
+-            continue;
+-        }
 +// the flag of every byte of a flattened string; no per-byte table (no allocation) when every part
 +// has the same flag, which covers single-part strings
 +struct byte_provenance {
-+    std::vector<char> flags; // one entry per byte, empty when the flag is uniform
-+    bool uniform = false;    // the flag of every byte when flags is empty
-+
++    std::vector<char> flags;         // one entry per byte, empty when the flag is uniform
++    bool uniform = false;            // the flag of every byte when flags is empty
++    std::vector<size_t> boundaries;  // offsets of the empty input parts (ascending)
+ 
+-        if (ch == '\\') {
+-            output.push_back(ch);
+-            escaped = true;
+-            ++pos;
+-            continue;
 +    explicit byte_provenance(const string & s) {
 +        bool mixed = false;
 +        for (const auto & part : s.parts) {
 +            if (part.is_input != s.parts.front().is_input) {
 +                mixed = true;
 +                break;
-             }
--            ++pos;
--            continue;
++            }
          }
 -
--        if (escaped) {
+-        if (ch == '"') {
 -            output.push_back(ch);
--            escaped = false;
+-            in_string = false;
 -            ++pos;
 -            continue;
 +        if (!mixed) {
 +            uniform = !s.parts.empty() && s.parts.front().is_input;
 +            return;
          }
--
--        if (ch == '\\') {
--            output.push_back(ch);
--            escaped = true;
--            ++pos;
--            continue;
 +        flags.reserve(s.length());
 +        for (const auto & part : s.parts) {
++            if (part.is_input && part.val.empty()) {
++                boundaries.push_back(flags.size());
++            }
 +            flags.insert(flags.end(), part.val.size(), part.is_input ? 1 : 0);
-         }
-+    }
- 
--        if (ch == '"') {
--            output.push_back(ch);
--            in_string = false;
--            ++pos;
--            continue;
--        }
-+    // the flag of byte i (i < length of the string)
-+    bool at(size_t i) const {
-+        return flags.empty() ? uniform : flags[i] != 0;
++        }
 +    }
  
 -        const unsigned char uch = static_cast<unsigned char>(ch);
@@ -542,29 +686,36 @@ index 333241d7a..5967b9029 100644
 -            output.push_back(ch);
 -            ++pos;
 -            continue;
-+    // true if a byte in [begin, end) is input (begin <= end <= length of the string)
++    // true if the string holds an input byte or an empty input part
++    bool any_input() const {
++        return uniform || !boundaries.empty() || std::find(flags.begin(), flags.end(), 1) != flags.end();
++    }
++
++    // true if an empty input part lies strictly inside (begin, end)
++    bool boundary_inside(size_t begin, size_t end) const {
++        return std::any_of(boundaries.begin(), boundaries.end(), [&](size_t b) { return b > begin && b < end; });
++    }
++
++    // the flag of byte i (i < length of the string)
++    bool at(size_t i) const {
++        return flags.empty() ? uniform : flags[i] != 0;
++    }
++
++    // true if a byte in [begin, end) is input, or an empty input part lies strictly inside the span
++    // (begin <= end <= length of the string): removing or interpreting the span removes request data
 +    bool any(size_t begin, size_t end) const {
 +        if (begin >= end) {
 +            return false;
-         }
--
--        auto parsed = common_parse_utf8_codepoint(json_str, pos);
--        if (parsed.status != utf8_parse_result::SUCCESS) {
--            output += "\\ufffd";
--            ++pos;
--            continue;
++        }
 +        if (flags.empty()) {
 +            return uniform;
-         }
--
--        append_codepoint_as_ascii_json_escape(output, parsed.codepoint);
--        pos += parsed.bytes_consumed;
-+        return std::find(flags.begin() + begin, flags.begin() + end, 1) != flags.begin() + end;
-     }
++        }
++        return std::find(flags.begin() + begin, flags.begin() + end, 1) != flags.begin() + end || boundary_inside(begin, end);
++    }
 +};
 +
-+// appends bytes [begin, end) of str, each with its flag from prov (or all as input when force_input)
-+static void parts_append_range(string & out, const std::string & str, const byte_provenance & prov, size_t begin, size_t end, bool force_input = false) {
++// appends bytes [begin, end) of str with their flags, all as input when force_input
++static void parts_append_bytes(string & out, const std::string & str, const byte_provenance & prov, size_t begin, size_t end, bool force_input) {
 +    while (begin < end) {
 +        const bool is_input = force_input || prov.at(begin);
 +        size_t run = end;
@@ -573,24 +724,65 @@ index 333241d7a..5967b9029 100644
 +            while (run < end && prov.at(run) == is_input) {
 +                ++run;
 +            }
-+        }
+         }
 +        parts_append(out, std::string_view(str).substr(begin, run - begin), is_input);
 +        begin = run;
 +    }
 +}
  
+-        auto parsed = common_parse_utf8_codepoint(json_str, pos);
+-        if (parsed.status != utf8_parse_result::SUCCESS) {
+-            output += "\\ufffd";
+-            ++pos;
++// appends bytes [begin, end) of str, each with its flag from prov (or all as input when force_input),
++// and a boundary for every empty input part at an offset in [begin, end] (both ends included, also
++// for an empty span): adjacent spans may both re-emit one, which only repeats an empty input part
++static void parts_append_range(string & out, const std::string & str, const byte_provenance & prov, size_t begin, size_t end, bool force_input = false) {
++    for (const size_t b : prov.boundaries) {
++        if (b < begin || b > end) {
+             continue;
+         }
++        parts_append_bytes(out, str, prov, begin, b, force_input);
++        parts_append_boundary(out);
++        begin = b;
++    }
++    parts_append_bytes(out, str, prov, begin, end, force_input);
++}
+ 
+-        append_codepoint_as_ascii_json_escape(output, parsed.codepoint);
+-        pos += parsed.bytes_consumed;
++// marks a container as structurally decided by input (see value_t::structural_input)
++static void mark_structural_if(const value & v, bool is_structural) {
++    if (is_structural) {
++        v->structural_input = true;
++        v->is_input = true;
+     }
++}
+ 
 -    return output;
++// the request provenance of a function argument, a keyword argument's value included
++static bool arg_is_input(const value & arg) {
++    if (is_val<value_kwarg>(arg)) {
++        return value_is_input(cast_val<value_kwarg>(arg)->val);
++    }
++    return value_is_input(arg);
+ }
+ 
+-static std::string float_repr(double val);
 +// a copy of s, all marked as input when is_input
 +static string mark_input_if(string s, bool is_input) {
 +    if (is_input) {
 +        s.mark_input();
 +    }
 +    return s;
- }
- 
--static std::string float_repr(double val);
-+// strip / lstrip / rstrip on the flattened string (the same bytes as the per-part upstream strip):
-+// kept bytes keep their flags; when a stripped byte is input, or the chars are, the whole result is input
++}
++
++// strip / lstrip / rstrip on the flattened string, which keeps the same bytes as upstream's per-part
++// strip (it strips part after part from each end and stops at the first part that keeps a byte). Kept
++// bytes keep their flags. Where a stripped span held request data (an input byte or an empty input
++// part), or input chars decided the stripping on that side, a boundary takes its place at that edge,
++// so the template text left at the edge cannot fuse with what follows; the template text itself, a
++// marker at the edge included, stays template text.
 +static string strip_provenance(const string & src, bool left, bool right, const value & val_chars) {
 +    const std::string str = src.str();
 +    const bool has_chars = !val_chars->is_undefined();
@@ -612,16 +804,28 @@ index 333241d7a..5967b9029 100644
 +    }
 +    const byte_provenance prov(src);
 +    const bool chars_input = has_chars && value_is_input(val_chars);
-+    const bool whole = chars_input || prov.any(0, begin) || prov.any(end, str.size());
++    auto stripped_input = [&](size_t lo, size_t hi) {
++        // input bytes in [lo, hi), or an empty input part in [lo, hi] that the kept span does not re-emit
++        const bool boundary = std::any_of(prov.boundaries.begin(), prov.boundaries.end(), [&](size_t b) {
++            return b >= lo && b <= hi && (b < begin || b > end);
++        });
++        return prov.any(lo, hi) || boundary;
++    };
 +    string out;
-+    parts_append_range(out, str, prov, begin, end, whole);
-+    out.input_origin = src.has_input_parts() || chars_input;
++    if (left && (chars_input || stripped_input(0, begin))) {
++        parts_append_boundary(out);
++    }
++    parts_append_range(out, str, prov, begin, end);
++    if (right && (chars_input || stripped_input(end, str.size()))) {
++        parts_append_boundary(out);
++    }
++    out.input_origin = out.input_origin || src.has_input_parts() || chars_input;
 +    return out;
 +}
  
  static value tojson(const func_args & args) {
      args.ensure_count(1, 5);
-@@ -286,13 +366,13 @@ static value tojson(const func_args & args) {
+@@ -286,13 +447,14 @@ static value tojson(const func_args & args) {
      }
      const bool ensure_ascii = val_ascii->as_bool(); // undefined == false
      auto separators = (is_val<value_array>(val_separators) ? val_separators : mk_val<value_array>())->as_array();
@@ -638,20 +842,24 @@ index 333241d7a..5967b9029 100644
 +    // other punctuation is template text; an input indent makes the newlines and indentation input
 +    string out = value_to_json_parts(args.get_pos(0), indent, item_sep, key_sep, ensure_ascii, value_is_input(val_indent));
 +    out.input_origin = out.input_origin || value_is_input(args.get_pos(0)) || value_is_input(val_indent);
-+    return mk_val<value_string>(out);
++    // an input ensure_ascii decides whether non-ASCII template text (a full-width marker) stays as it is
++    return mk_val<value_string>(mark_input_if(out, value_is_input(val_ascii)));
  }
  
  static value & get_attribute(const value & val, const value & attr, value & default_val) {
-@@ -347,11 +427,19 @@ static value select_or_reject(const func_args & args) {
+@@ -347,11 +509,22 @@ static value select_or_reject(const func_args & args) {
      auto out = mk_val<value_array>();
      value val_default = mk_val<value_undefined>();
  
 +    // membership is decided by the items, the attribute, the test name and its arguments: when any of
 +    // them is input, so is the result (its size), also when it comes out empty
 +    bool is_input = value_size_is_input(args.get_pos(0));
++    // input arguments (attribute, test name, test arguments) choose the template items: structural
++    bool is_structural = args.get_pos(0)->structural_input;
 +    for (size_t i = 1; i < args.count(); i++) {
-+        is_input = is_input || value_is_input(args.get_pos(i));
++        is_structural = is_structural || arg_is_input(args.get_args()[i]);
 +    }
++    is_input = is_input || is_structural;
 +
      for (const auto & item : arr) {
          value val = item;
@@ -662,24 +870,43 @@ index 333241d7a..5967b9029 100644
          bool is_selected;
          if (test_it == builtins.end()) {
              is_selected = val->as_bool();
-@@ -366,6 +454,7 @@ static value select_or_reject(const func_args & args) {
+@@ -366,6 +539,8 @@ static value select_or_reject(const func_args & args) {
          if constexpr (is_reject) is_selected = !is_selected;
          if (is_selected) out->push_back(item);
      }
 +    out->is_input = is_input;
++    mark_structural_if(out, is_structural);
      return out;
  }
  
-@@ -413,6 +502,8 @@ static value toobject(const func_args & args) {
+@@ -391,6 +566,8 @@ static value toobject(const func_args & args) {
+                 auto key = tuple[0];
+                 auto val = tuple[1];
+                 JJ_DEBUG("namespace/dict: adding key '%s'", key->as_string().str().c_str());
++                // an input key can replace an earlier entry: which entries survive is input-decided
++                mark_structural_if(out, value_is_input(key));
+                 out->insert(key, val);
+             } else {
+                 throw raised_exception("namespace/dict() iterable argument must consist of tuples, not " + it->type());
+@@ -400,6 +577,7 @@ static value toobject(const func_args & args) {
+         iter_first = true;
+         for (const auto & pair : iter->as_ordered_object()) {
+             JJ_DEBUG("namespace/dict: adding key '%s'", pair.first->as_string().str().c_str());
++            mark_structural_if(out, value_is_input(pair.first));
+             out->insert(pair.first, pair.second);
+         }
+     }
+@@ -413,6 +591,9 @@ static value toobject(const func_args & args) {
          }
          iter_first = false;
      }
 +    // keys taken from an input iterable make the size input (keyword keys are template text)
-+    out->is_input = value_size_is_input(iter);
++    out->is_input = out->is_input || value_size_is_input(iter);
++    mark_structural_if(out, (is_val<value_array>(iter) || is_val<value_object>(iter)) && iter->structural_input);
      return out;
  }
  
-@@ -432,12 +523,13 @@ const func_builtins & global_builtins() {
+@@ -432,12 +613,13 @@ const func_builtins & global_builtins() {
          }},
          {"strftime_now", [](const func_args & args) -> value {
              args.ensure_vals<value_string>();
@@ -695,7 +922,7 @@ index 333241d7a..5967b9029 100644
              } else {
                  throw raised_exception("strftime_now: failed to format time");
              }
-@@ -465,17 +557,19 @@ const func_builtins & global_builtins() {
+@@ -465,17 +647,19 @@ const func_builtins & global_builtins() {
                  step = arg2->as_int();
              }
  
@@ -718,7 +945,7 @@ index 333241d7a..5967b9029 100644
                  }
              }
              return out;
-@@ -666,16 +760,16 @@ const func_builtins & value_int_t::get_builtins() const {
+@@ -666,16 +850,16 @@ const func_builtins & value_int_t::get_builtins() const {
          {"abs", [](const func_args & args) -> value {
              args.ensure_vals<value_int>();
              int64_t val = args.get_pos(0)->as_int();
@@ -738,7 +965,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"safe", tojson},
          {"string", tojson},
-@@ -689,23 +783,23 @@ const func_builtins & value_float_t::get_builtins() const {
+@@ -689,23 +873,23 @@ const func_builtins & value_float_t::get_builtins() const {
      // Python's str() of a float, nan and inf stay as they are (tojson writes NaN and Infinity)
      static const func_handler tostring = [](const func_args & args) -> value {
          args.ensure_vals<value_float>();
@@ -766,7 +993,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"safe", tostring},
          {"string", tostring},
-@@ -753,29 +847,17 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -753,29 +937,17 @@ const func_builtins & value_string_t::get_builtins() const {
                  throw raised_exception("strip() first argument must be a string");
              }
              value val_chars = args.get_kwarg_or_pos("chars", 1);
@@ -799,7 +1026,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"title", [](const func_args & args) -> value {
              args.ensure_kwargs();
-@@ -794,19 +876,20 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -794,19 +966,20 @@ const func_builtins & value_string_t::get_builtins() const {
          {"length", [](const func_args & args) -> value {
              args.ensure_vals<value_string>();
              jinja::string str = args.get_pos(0)->as_string();
@@ -823,7 +1050,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"split", [](const func_args & args) -> value {
              args.ensure_count(1, 3);
-@@ -814,25 +897,42 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -814,25 +987,42 @@ const func_builtins & value_string_t::get_builtins() const {
              if (!is_val<value_string>(val_input)) {
                  throw raised_exception("split() first argument must be a string");
              }
@@ -876,7 +1103,7 @@ index 333241d7a..5967b9029 100644
              return result;
          }},
          {"rsplit", [](const func_args & args) -> value {
-@@ -841,93 +941,121 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -841,93 +1031,121 @@ const func_builtins & value_string_t::get_builtins() const {
              if (!is_val<value_string>(val_input)) {
                  throw raised_exception("rsplit() first argument must be a string");
              }
@@ -1045,7 +1272,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"int", [](const func_args & args) -> value {
              value val_input   = args.get_pos(0);
-@@ -942,20 +1070,23 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -942,20 +1160,23 @@ const func_builtins & value_string_t::get_builtins() const {
                  throw raised_exception("int() first argument must be a string");
              }
              std::string str = val_input->as_string().str();
@@ -1073,7 +1300,7 @@ index 333241d7a..5967b9029 100644
              }
          }},
          {"string", [](const func_args & args) -> value {
-@@ -1005,10 +1136,57 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -1005,10 +1226,57 @@ const func_builtins & value_string_t::get_builtins() const {
                  throw raised_exception("slice step cannot be zero");
              }
              auto input = args.get_pos(0);
@@ -1093,7 +1320,7 @@ index 333241d7a..5967b9029 100644
 +            // over a source with input is never anchored. Two anchored cuts select the same template
 +            // bytes whatever the input is, so such a slice keeps its template bytes trusted.
 +            bool whole = value_is_input(arg0) || value_is_input(arg1) || value_is_input(arg2);
-+            if (!whole && prov.any(0, str.size())) {
++            if (!whole && prov.any_input()) {
 +                if (step != 1) {
 +                    whole = true;
 +                } else {
@@ -1135,7 +1362,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"safe", [](const func_args & args) -> value {
              // no-op for now
-@@ -1025,37 +1203,57 @@ const func_builtins & value_string_t::get_builtins() const {
+@@ -1025,37 +1293,58 @@ const func_builtins & value_string_t::get_builtins() const {
              if (!is_val<value_string>(val_input)) {
                  throw raised_exception("indent() first argument must be a string");
              }
@@ -1188,7 +1415,8 @@ index 333241d7a..5967b9029 100644
 -                if ((indented.empty() ? first : (!line.empty() || blank))) {
 -                    indented += indent;
 +                if ((indented_len == 0 ? first : (line_end > pos || blank))) {
-+                    parts_append_string(indented, indent);
++                    // an input newline decides where this indentation goes: it is input then
++                    parts_append_string(indented, indent, prev_newline != std::string::npos && prov.at(prev_newline));
 +                    indented_len += indent.length();
                  }
 -                indented += line;
@@ -1202,7 +1430,7 @@ index 333241d7a..5967b9029 100644
 +                parts_append_range(indented, input, prov, input.size() - 1, input.size());
                  if (blank) {
 -                    indented += indent;
-+                    parts_append_string(indented, indent);
++                    parts_append_string(indented, indent, prov.at(input.size() - 1));
                  }
              }
 -
@@ -1214,7 +1442,7 @@ index 333241d7a..5967b9029 100644
          }},
          {"join", string_join_not_implemented},
      };
-@@ -1067,19 +1265,19 @@ const func_builtins & value_bool_t::get_builtins() const {
+@@ -1067,19 +1356,19 @@ const func_builtins & value_bool_t::get_builtins() const {
      static const func_handler tostring = [](const func_args & args) -> value {
          args.ensure_vals<value_bool>();
          bool val = args.get_pos(0)->as_bool();
@@ -1237,16 +1465,17 @@ index 333241d7a..5967b9029 100644
          }},
          {"safe", tostring},
          {"string", tostring},
-@@ -1098,7 +1296,7 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1098,7 +1387,8 @@ const func_builtins & value_array_t::get_builtins() const {
          {"list", [](const func_args & args) -> value {
              args.ensure_vals<value_array>();
              const auto & arr = args.get_pos(0)->as_array();
 -            auto result = mk_val<value_array>();
 +            auto result = mk_val_input<value_array>(args.get_pos(0)->is_input);
++            mark_structural_if(result, args.get_pos(0)->structural_input);
              for (const auto& v : arr) {
                  result->push_back(v);
              }
-@@ -1123,7 +1321,7 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1123,7 +1413,7 @@ const func_builtins & value_array_t::get_builtins() const {
          {"length", [](const func_args & args) -> value {
              args.ensure_vals<value_array>();
              const auto & arr = args.get_pos(0)->as_array();
@@ -1255,19 +1484,21 @@ index 333241d7a..5967b9029 100644
          }},
          {"slice", [](const func_args & args) -> value {
              args.ensure_count(1, 4);
-@@ -1152,7 +1350,10 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1152,7 +1442,12 @@ const func_builtins & value_array_t::get_builtins() const {
                  throw raised_exception("slice step cannot be zero");
              }
              auto arr = slice(val->as_array(), start, stop, step);
 -            return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
 +            // the items are returned as they are; input bounds make the size input
 +            value out = is_val<value_tuple>(val) ? value(mk_val<value_tuple>(std::move(arr))) : value(mk_val<value_array>(std::move(arr)));
-+            out->is_input = val->is_input || value_is_input(arg0) || value_is_input(arg1) || value_is_input(arg2);
++            out->is_input = val->is_input;
++            // input bounds or step choose which template items remain
++            mark_structural_if(out, val->structural_input || value_is_input(arg0) || value_is_input(arg1) || value_is_input(arg2));
 +            return out;
          }},
          {"selectattr", select_or_reject<false, true>},
          {"select", select_or_reject<false, false>},
-@@ -1169,8 +1370,8 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1169,8 +1464,8 @@ const func_builtins & value_array_t::get_builtins() const {
              value attribute = args.get_kwarg_or_pos("attribute", 2);
              value undef = mk_val<value_undefined>();
              const auto & arr = args.get_pos(0)->as_array();
@@ -1278,7 +1509,7 @@ index 333241d7a..5967b9029 100644
              for (size_t i = 0; i < arr.size(); ++i) {
                  value val_arr = arr[i];
                  if (!attribute->is_undefined()) {
-@@ -1179,11 +1380,13 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1179,12 +1474,15 @@ const func_builtins & value_array_t::get_builtins() const {
                  if (!is_val<value_string>(val_arr) && !is_val<value_int>(val_arr) && !is_val<value_float>(val_arr)) {
                      throw raised_exception("join() can only join arrays of strings or numerics");
                  }
@@ -1289,42 +1520,61 @@ index 333241d7a..5967b9029 100644
 +                    result.append(delim);
                  }
              }
+-            return mk_val<value_string>(result);
 +            // an input array (also an empty one) or attribute decides the joined text
 +            result.input_origin = result.input_origin || value_size_is_input(args.get_pos(0)) || value_is_input(attribute);
-             return mk_val<value_string>(result);
++            // input chose or ordered the template items: the joined text is input as a whole
++            return mk_val<value_string>(mark_input_if(result, args.get_pos(0)->structural_input));
          }},
          {"string", [](const func_args & args) -> value {
-@@ -1218,7 +1421,10 @@ const func_builtins & value_array_t::get_builtins() const {
+             args.ensure_vals<value_array>();
+@@ -1218,7 +1516,15 @@ const func_builtins & value_array_t::get_builtins() const {
                  for (const auto & item : arr) {
                      out->push_back(apply_filter_by_name(args.ctx, filter_id, item, filter_args));
                  }
 -                return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
 +                // one result per item: the size provenance of the source carries over
 +                value res = is_val<value_tuple>(val) ? value(mk_val<value_tuple>(out->as_array())) : value(out);
-+                res->is_input = value_size_is_input(val) || value_is_input(filter);
++                res->is_input = value_size_is_input(val);
++                bool is_structural = val->structural_input || value_is_input(filter);
++                for (size_t i = 2; i < all_args.size(); ++i) {
++                    is_structural = is_structural || arg_is_input(all_args[i]);
++                }
++                mark_structural_if(res, is_structural);
 +                return res;
              }
              value attribute = args.get_kwarg_or_pos("attribute", 1);
              value default_val = args.get_kwarg("default", mk_val<value_undefined>());
-@@ -1228,7 +1434,9 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1228,7 +1534,10 @@ const func_builtins & value_array_t::get_builtins() const {
                  value attr_val = get_attribute(item, attribute, default_val);
                  out->push_back(attr_val);
              }
 -            return is_val<value_tuple>(val) ? mk_val<value_tuple>(out->as_array()) : out;
 +            value res = is_val<value_tuple>(val) ? value(mk_val<value_tuple>(out->as_array())) : value(out);
-+            res->is_input = value_size_is_input(val) || value_is_input(attribute);
++            res->is_input = value_size_is_input(val);
++            mark_structural_if(res, val->structural_input || value_is_input(attribute) || value_is_input(default_val));
 +            return res;
          }},
          {"append", [](const func_args & args) -> value {
              args.ensure_count(2);
-@@ -1273,14 +1481,19 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1245,6 +1554,8 @@ const func_builtins & value_array_t::get_builtins() const {
+             args.ensure_count(1, 2);
+             args.ensure_vals<value_array, value_int>(true, false);
+             int64_t index = args.count() == 2 ? args.get_pos(1)->as_int() : -1;
++            // an input index chooses which template item leaves the array
++            mark_structural_if(args.get_pos(0), args.count() == 2 && value_is_input(args.get_pos(1)));
+             const value_array_t * arr = cast_val<value_array>(args.get_pos(0));
+             // need to use const_cast here to modify the array
+             value_array_t * arr_editable = const_cast<value_array_t *>(arr);
+@@ -1273,14 +1584,21 @@ const func_builtins & value_array_t::get_builtins() const {
                  }
                  return value_compare(val_a, val_b, reverse ? value_compare_op::gt : value_compare_op::lt);
              });
 -            return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
 +            // the same items in an order the items (and the reverse / attribute arguments) decide
 +            value res = is_val<value_tuple>(val) ? value(mk_val<value_tuple>(std::move(arr))) : value(mk_val<value_array>(std::move(arr)));
-+            res->is_input = value_size_is_input(val) || value_is_input(val_reverse) || value_is_input(attribute);
++            res->is_input = value_size_is_input(val);
++            mark_structural_if(res, val->structural_input || value_is_input(val_reverse) || value_is_input(attribute) || value_is_input(val_case));
 +            return res;
          }},
          {"reverse", [](const func_args & args) -> value {
@@ -1335,11 +1585,12 @@ index 333241d7a..5967b9029 100644
 -            return is_val<value_tuple>(val) ? mk_val<value_tuple>(std::move(arr)) : mk_val<value_array>(std::move(arr));
 +            value res = is_val<value_tuple>(val) ? value(mk_val<value_tuple>(std::move(arr))) : value(mk_val<value_array>(std::move(arr)));
 +            res->is_input = value_size_is_input(val);
++            mark_structural_if(res, val->structural_input);
 +            return res;
          }},
          {"min", [](const func_args & args) -> value {
              args.ensure_count(1, 4);
-@@ -1345,11 +1558,14 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1345,11 +1663,14 @@ const func_builtins & value_array_t::get_builtins() const {
              value undef = mk_val<value_undefined>();
              std::vector<value> result;
              std::vector<value> seen;
@@ -1354,44 +1605,49 @@ index 333241d7a..5967b9029 100644
                  bool dup = false;
                  for (const auto & s : seen) {
                      if (value_compare(s, key, value_compare_op::eq)) {
-@@ -1362,7 +1578,7 @@ const func_builtins & value_array_t::get_builtins() const {
+@@ -1362,7 +1683,9 @@ const func_builtins & value_array_t::get_builtins() const {
                      result.push_back(item);
                  }
              }
 -            return mk_val<value_array>(std::move(result));
-+            return mk_val_input<value_array>(is_input, std::move(result));
++            value res = mk_val_input<value_array>(is_input, std::move(result));
++            mark_structural_if(res, val->structural_input || value_is_input(attribute));
++            return res;
          }},
      };
      return builtins;
-@@ -1399,7 +1615,8 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1399,7 +1722,9 @@ const func_builtins & value_object_t::get_builtins() const {
          {"keys", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
              const auto & obj = args.get_pos(0)->as_ordered_object();
 -            auto result = mk_val<value_array>();
 +            // one item per entry: the object's size provenance carries over (also when it is empty)
 +            auto result = mk_val_input<value_array>(value_size_is_input(args.get_pos(0)));
++            mark_structural_if(result, args.get_pos(0)->structural_input);
              for (const auto & pair : obj) {
                  result->push_back(pair.first);
              }
-@@ -1408,7 +1625,7 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1408,7 +1733,8 @@ const func_builtins & value_object_t::get_builtins() const {
          {"list", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
              const auto & obj = args.get_pos(0)->as_ordered_object();
 -            auto result = mk_val<value_array>();
 +            auto result = mk_val_input<value_array>(value_size_is_input(args.get_pos(0)));
++            mark_structural_if(result, args.get_pos(0)->structural_input);
              for (const auto & pair : obj) {
                  result->push_back(pair.first);
              }
-@@ -1417,7 +1634,7 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1417,7 +1743,8 @@ const func_builtins & value_object_t::get_builtins() const {
          {"values", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
              const auto & obj = args.get_pos(0)->as_ordered_object();
 -            auto result = mk_val<value_array>();
 +            auto result = mk_val_input<value_array>(value_size_is_input(args.get_pos(0)));
++            mark_structural_if(result, args.get_pos(0)->structural_input);
              for (const auto & pair : obj) {
                  result->push_back(pair.second);
              }
-@@ -1426,9 +1643,11 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1426,9 +1753,12 @@ const func_builtins & value_object_t::get_builtins() const {
          {"items", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
              const auto & obj = args.get_pos(0)->as_ordered_object();
@@ -1399,13 +1655,14 @@ index 333241d7a..5967b9029 100644
 +            // the (key, value) tuples are new: they and the list carry the object's size provenance
 +            const bool is_input = value_size_is_input(args.get_pos(0));
 +            auto result = mk_val_input<value_array>(is_input);
++            mark_structural_if(result, args.get_pos(0)->structural_input);
              for (const auto & pair : obj) {
 -                auto item = mk_val<value_tuple>(pair);
 +                auto item = mk_val_input<value_tuple>(is_input, pair);
                  result->push_back(std::move(item));
              }
              return result;
-@@ -1446,7 +1665,7 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1446,7 +1776,7 @@ const func_builtins & value_object_t::get_builtins() const {
          {"length", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
              const auto & obj = args.get_pos(0)->as_ordered_object();
@@ -1414,15 +1671,17 @@ index 333241d7a..5967b9029 100644
          }},
          {"tojson", [](const func_args & args) -> value {
              args.ensure_vals<value_object>();
-@@ -1463,6 +1682,7 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1463,6 +1793,9 @@ const func_builtins & value_object_t::get_builtins() const {
              const bool reverse = val_reverse->as_bool(); // undefined == false
              const bool by_value = is_val<value_string>(val_by) && val_by->as_string().str() == "value" ? true : false;
              auto result = mk_val<value_object>(val_input); // copy
 +            result->is_input = val_input->is_input;
++            // input by / reverse choose the order of the template entries
++            mark_structural_if(result, val_input->structural_input || value_is_input(val_by) || value_is_input(val_reverse));
              std::sort(result->val_obj.begin(), result->val_obj.end(), [&](const auto & a, const auto & b) {
                  if (by_value) {
                      return value_compare(a.second, b.second, reverse ? value_compare_op::gt : value_compare_op::lt);
-@@ -1478,8 +1698,8 @@ const func_builtins & value_object_t::get_builtins() const {
+@@ -1478,8 +1811,8 @@ const func_builtins & value_object_t::get_builtins() const {
  }
  
  const func_builtins & value_none_t::get_builtins() const {
@@ -1433,7 +1692,7 @@ index 333241d7a..5967b9029 100644
      };
      static const func_builtins builtins = {
          {"default", default_value},
-@@ -1545,15 +1765,17 @@ const func_builtins & value_undefined_t::get_builtins() const {
+@@ -1545,15 +1878,17 @@ const func_builtins & value_undefined_t::get_builtins() const {
  
  
  // the runtime walks values with recursion, a deeper input overflows the stack
@@ -1455,7 +1714,7 @@ index 333241d7a..5967b9029 100644
      } else if (j.is_string()) {
          auto str = mk_val<value_string>(j.get<std::string>());
          if (mark_input) {
-@@ -1563,15 +1785,19 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
+@@ -1563,15 +1898,19 @@ static value from_json(const common_json & j, bool mark_input, int depth = 0) {
      } else if ((j.is_array() || j.is_object()) && depth >= JINJA_RECURSIVE_LIMIT) {
          throw std::invalid_argument("JSON is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
      } else if (j.is_array()) {
@@ -1478,7 +1737,7 @@ index 333241d7a..5967b9029 100644
          }
          return obj;
      } else {
-@@ -1726,9 +1952,53 @@ static std::string float_json(double val) {
+@@ -1726,9 +2065,61 @@ static std::string float_json(double val) {
      return float_repr(val);
  }
  
@@ -1492,7 +1751,12 @@ index 333241d7a..5967b9029 100644
 +    // flag of each source byte: a codepoint can span two parts, so escaping works on the whole string
 +    const byte_provenance prov(src);
 +    std::string esc;
++    size_t next_boundary = 0; // index into prov.boundaries: empty input parts stay boundaries
 +    for (size_t pos = 0; pos < str.size();) {
++        while (next_boundary < prov.boundaries.size() && prov.boundaries[next_boundary] <= pos) {
++            parts_append_boundary(out);
++            ++next_boundary;
++        }
 +        const char c = str[pos];
 +        size_t n = 1;
 +        esc.clear();
@@ -1524,6 +1788,9 @@ index 333241d7a..5967b9029 100644
 +        parts_append(out, esc, prov.any(pos, pos + n));
 +        pos += n;
 +    }
++    if (next_boundary < prov.boundaries.size()) {
++        parts_append_boundary(out);
++    }
 +    parts_append(out, "\"");
 +}
 +
@@ -1534,7 +1801,7 @@ index 333241d7a..5967b9029 100644
      auto indent_str = [indent, curr_lvl]() -> std::string {
          return (indent > 0) ? std::string(curr_lvl * indent, ' ') : "";
      };
-@@ -1736,102 +2006,156 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val,
+@@ -1736,102 +2127,171 @@ static void value_to_json_internal(std::ostringstream & oss, const value & val,
          return (indent >= 0) ? "\n" : "";
      };
  
@@ -1680,10 +1947,25 @@ index 333241d7a..5967b9029 100644
 +    }
 +    return false;
 +}
++
++static void value_repr_append_impl(string & out, const value_t & val, int depth, bool in_structural);
++
++void value_repr_append(string & out, const value_t & val, int depth) {
++    value_repr_append_impl(out, val, depth, false);
++}
  
 -        if (val_str.find('\'') != std::string::npos) {
 -            return value_to_json(val);
-+void value_repr_append(string & out, const value_t & val, int depth) {
++// in_structural: inside a container whose string form is already being marked input as a whole
++static void value_repr_append_impl(string & out, const value_t & val, int depth, bool in_structural) {
++    if (!in_structural && (is_val<value_array>(&val) || is_val<value_object>(&val)) && val.structural_input) {
++        // input chose or ordered the template items: the whole string form is input
++        string inner;
++        value_repr_append_impl(inner, val, depth, true);
++        inner.mark_input();
++        parts_append_string(out, inner);
++        return;
++    }
 +    if (is_val<value_string>(&val)) {
 +        // as Python: single quotes, or JSON-style double quotes when the text holds a single quote
 +        const string & str = val.val_str;
@@ -1694,7 +1976,7 @@ index 333241d7a..5967b9029 100644
 +            parts_append(out, "'");
 +            parts_append_string(out, str);
 +            parts_append(out, "'");
-         }
++        }
 +    } else if ((is_val<value_array>(&val) || is_val<value_object>(&val)) && depth >= JINJA_RECURSIVE_LIMIT) {
 +        // also stops a container that holds itself
 +        throw std::runtime_error("value is nested more than " + std::to_string(JINJA_RECURSIVE_LIMIT) + " levels deep");
@@ -1707,11 +1989,11 @@ index 333241d7a..5967b9029 100644
 +            if (i > 0) {
 +                parts_append(out, ", ");
 +            }
-+            value_repr_append(out, *arr[i], depth + 1);
++            value_repr_append_impl(out, *arr[i], depth + 1, in_structural);
 +        }
 +        if (immutable && arr.size() == 1) {
 +            parts_append(out, ",");
-+        }
+         }
 +        parts_append(out, immutable ? ")" : "]");
 +    } else if (is_val<value_object>(&val)) {
 +        const auto & obj = val.as_ordered_object();
@@ -1721,9 +2003,9 @@ index 333241d7a..5967b9029 100644
 +            if (i > 0) {
 +                parts_append(out, ", ");
 +            }
-+            value_repr_append(out, *obj[i].first, depth + 1);
++            value_repr_append_impl(out, *obj[i].first, depth + 1, in_structural);
 +            parts_append(out, ": ");
-+            value_repr_append(out, *obj[i].second, depth + 1);
++            value_repr_append_impl(out, *obj[i].second, depth + 1, in_structural);
 +        }
 +        parts_append(out, "}");
 +    } else if (is_val<value_int>(&val) || is_val<value_float>(&val) || is_val<value_bool>(&val) || is_val<value_none>(&val)) {
@@ -1749,22 +2031,29 @@ index 333241d7a..5967b9029 100644
  void value_t::stats_t::mark_used(value & val, bool deep, int depth) {
      val->stats.used = true;
 diff --git a/common/jinja/value.h b/common/jinja/value.h
-index 8fdff884e..9030ed6ab 100644
+index 8fdff884e..381e13dbe 100644
 --- a/common/jinja/value.h
 +++ b/common/jinja/value.h
-@@ -114,6 +114,11 @@ struct value_t {
+@@ -114,6 +114,18 @@ struct value_t {
  
      func_handler val_func;
  
 +    // request provenance of a non-string value: set on every value global_from_json creates with
 +    // mark_input (scalars, null, arrays, objects) and on scalars and containers derived from input;
-+    // a scalar renders as an input part when it is set. Strings keep provenance per part in val_str.
++    // a scalar renders as an input part when it is set, and a null or undefined one leaves a
++    // zero-length input part (a tokenization boundary). Strings keep provenance per part in val_str.
 +    bool is_input = false;
++
++    // a container whose items request input chose or ordered (input slice bounds or step, an input
++    // pop index, input sort / dictsort / select / reject / map / unique arguments, an input key in an
++    // object literal or dict()), or one derived from such a container: join and the string form
++    // render it as input as a whole, and a loop over it binds its strings as input. Implies is_input.
++    bool structural_input = false;
 +
      // only used if ctx.is_get_stats = true
      struct stats_t {
          bool used = false;
-@@ -182,6 +187,26 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
+@@ -182,6 +194,26 @@ value apply_filter_by_name(context & ctx, std::string filter_id, value input, co
  
  std::string value_to_json(const value & val, int indent = -1, const std::string_view item_sep = ", ", const std::string_view key_sep = ": ");
  
@@ -1791,7 +2080,7 @@ index 8fdff884e..9030ed6ab 100644
  // Note: only used for debugging purposes
  std::string value_to_string_repr(const value & val);
  
-@@ -225,7 +250,7 @@ struct value_int_t : public value_t {
+@@ -225,7 +257,7 @@ struct value_int_t : public value_t {
      virtual std::string type() const override { return "Integer"; }
      virtual int64_t as_int() const override { return val_int; }
      virtual double as_float() const override { return val_flt; }
@@ -1800,7 +2089,7 @@ index 8fdff884e..9030ed6ab 100644
      virtual bool as_bool() const override {
          return val_int != 0;
      }
-@@ -262,7 +287,7 @@ struct value_float_t : public value_t {
+@@ -262,7 +294,7 @@ struct value_float_t : public value_t {
          std::string out = std::to_string(val_flt);
          out.erase(out.find_last_not_of('0') + 1, std::string::npos); // remove trailing zeros
          if (out.back() == '.') out.push_back('0'); // leave one zero if no decimals
@@ -1809,7 +2098,7 @@ index 8fdff884e..9030ed6ab 100644
      }
      virtual bool as_bool() const override {
          return val_flt != 0.0;
-@@ -336,7 +361,7 @@ struct value_bool_t : public value_t {
+@@ -336,7 +368,7 @@ struct value_bool_t : public value_t {
      virtual std::string type() const override { return "Boolean"; }
      virtual int64_t as_int() const override { return val_int; }
      virtual bool as_bool() const override { return val_int; }
@@ -1818,7 +2107,7 @@ index 8fdff884e..9030ed6ab 100644
      virtual const func_builtins & get_builtins() const override;
      virtual bool is_numeric() const override { return true; }
      virtual bool is_hashable() const override { return true; }
-@@ -401,19 +426,9 @@ struct value_array_t : public value_t {
+@@ -401,19 +433,9 @@ struct value_array_t : public value_t {
      virtual bool is_immutable() const override { return false; }
      virtual const std::vector<value> & as_array() const override { return val_arr; }
      virtual string as_string() const override {
@@ -1841,7 +2130,7 @@ index 8fdff884e..9030ed6ab 100644
      }
      virtual bool as_bool() const override {
          return !val_arr.empty();
-@@ -516,15 +531,9 @@ struct value_object_t : public value_t {
+@@ -516,15 +538,9 @@ struct value_object_t : public value_t {
      virtual bool is_immutable() const override { return false; }
      virtual const std::vector<std::pair<value, value>> & as_ordered_object() const override { return val_obj; }
      virtual string as_string() const override {
@@ -1860,7 +2149,18 @@ index 8fdff884e..9030ed6ab 100644
      }
      virtual bool as_bool() const override {
          return !unordered.empty();
-@@ -612,7 +621,7 @@ struct value_none_t : public value_t {
+@@ -540,6 +556,10 @@ struct value_object_t : public value_t {
+         if (is_immutable()) {
+             throw std::runtime_error("Attempting to modify immutable type");
+         }
++        // an input key decides the size (it may replace an earlier entry): recorded before the lookup
++        if (value_is_input(key)) {
++            is_input = true;
++        }
+         if (has_key(key)) {
+             // if key exists, replace value in ordered list instead of appending
+             for (auto & pair : val_obj) {
+@@ -612,7 +632,7 @@ struct value_none_t : public value_t {
      virtual std::string type() const override { return "None"; }
      virtual bool is_none() const override { return true; }
      virtual bool as_bool() const override { return false; }

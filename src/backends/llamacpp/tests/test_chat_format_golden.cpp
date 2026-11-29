@@ -401,10 +401,12 @@ void RunTemplate(const TemplateCase& tc) {
         CHECK(stream != nullptr);
         plans[nc.id] = plan;
 
-        // Parts are non-empty and alternate between template text and input.
+        // Parts are non-empty and input parts never touch (they merge). Two template parts may touch:
+        // request data that rendered as nothing between them is a tokenization boundary (the seam
+        // barrier, MergeChatFmtPromptParts).
         for (std::size_t i = 0; i < plan.parts.size(); ++i) {
             CHECK_FALSE(plan.parts[i].text.empty());
-            if (i > 0) CHECK(plan.parts[i].is_input != plan.parts[i - 1].is_input);
+            if (i > 0) CHECK_FALSE((plan.parts[i].is_input && plan.parts[i - 1].is_input));
         }
         CHECK(std::is_sorted(plan.preserved_token_ids.begin(), plan.preserved_token_ids.end()));
         CHECK(plan.preserved_token_ids.size() == plan.preserved_tokens.size());

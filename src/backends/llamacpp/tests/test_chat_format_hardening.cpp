@@ -180,6 +180,28 @@ TEST_CASE("chat_format limits: whole request text at 64 MiB and one byte past it
     CHECK(s.message.find("64 MiB") != std::string::npos);
 }
 
+// The seam barrier (G0028): request data that rendered as nothing still separates template text.
+TEST_CASE("chat_format plan: template text is never merged across an input part, even an empty one") {
+    using Parts = std::vector<ChatFmtPromptPart>;
+    auto dump = [](const Parts& parts) {
+        std::string out;
+        for (const ChatFmtPromptPart& p : parts) out += (p.is_input ? "[U]" : "[T]") + p.text;
+        return out;
+    };
+    // An empty input part between two template parts: two template runs, tokenized separately.
+    CHECK(dump(MergeChatFmtPromptParts(Parts{{"<|im_", false}, {"", true}, {"start|>", false}})) == "[T]<|im_[T]start|>");
+    // Several empty parts, the template ones included, still one boundary.
+    CHECK(dump(MergeChatFmtPromptParts(Parts{{"<|im_", false}, {"", false}, {"", true}, {"", false}, {"start|>", false}})) ==
+          "[T]<|im_[T]start|>");
+    // An empty template part is no boundary; equal-flag neighbours merge as before.
+    CHECK(dump(MergeChatFmtPromptParts(Parts{{"<|im_", false}, {"", false}, {"start|>", false}})) == "[T]<|im_start|>");
+    CHECK(dump(MergeChatFmtPromptParts(Parts{{"a", true}, {"", true}, {"b", true}, {"c", false}, {"d", false}})) == "[U]ab[T]cd");
+    // A non-empty input part separates as before; a leading or trailing empty input part adds nothing.
+    CHECK(dump(MergeChatFmtPromptParts(Parts{{"", true}, {"x", false}, {"y", true}, {"z", false}, {"", true}})) ==
+          "[T]x[U]y[T]z");
+    CHECK(MergeChatFmtPromptParts(Parts{{"", true}, {"", false}}).empty());
+}
+
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
 
 namespace {

@@ -8,17 +8,29 @@
 // data must never turn request bytes (or a rendered request scalar) into template text, and the
 // template's own bytes, control markers included, must stay template text through the same
 // transforms. Where request input only steers which template bytes a transform removes or selects
-// (an input `old` in replace, input strip chars, an input split delimiter, input slice bounds), or a
-// transform removes or interprets input bytes (a replace or split match, a stripped byte, a format
-// placeholder, an unanchored slice cut), the result is marked input as a whole, so deleting request
-// bytes can never fuse the template text around them into a trusted control marker. These are the
+// (an input `old` in replace that matched, an input split delimiter, input slice bounds), or a
+// transform removes or interprets input bytes (a replace or split match, a format placeholder, an
+// unanchored slice cut), the result is marked input as a whole; strip instead leaves a boundary at
+// each edge where it removed request bytes, and request data that renders as nothing leaves one
+// too. Either way deleting request bytes can never fuse the template text around them into a
+// trusted control marker. Containers whose items request input chose (structural_input) render as
+// input when joined or stringified. These are the
 // upstream-style string-part tests SI cannot run from llama.cpp's own tests/test-jinja.cpp: each
 // renders a template with the engine compiled into sonder_llama_chat and checks the exact part
 // boundaries.
 //
-// Parts are compared as the chat seam sees them (chat_format.cpp PlanChat): empty parts dropped and
-// neighbours with the same flag merged. "[T]" starts template text, "[U]" request input. Non-ASCII
-// bytes are written as \x escapes, JSON escapes as \\u (a backslash in the JSON text).
+// Parts are compared as the chat seam builds them (MergeChatFmtPromptParts, used by PlanChat): empty
+// parts dropped and neighbours with the same flag merged, except that template text is never merged
+// across an input part, even an empty one, so "[T]a[T]b" is two template runs tokenized separately
+// (request data that rendered as nothing lies between them). "[T]" starts a template run, "[U]"
+// request input. Non-ASCII bytes are written as \x escapes, JSON escapes as \\u (a backslash in the
+// JSON text).
+//
+// Threat model: the template is trusted and not adversarially constructed; the request is adversarial.
+// Guaranteed: no request byte is tokenized with parse_special=true, and request data cannot make
+// template bytes fuse across a removed, interpreted or empty request value. Excluded (implicit flow):
+// control flow on input; choosing, ordering or filtering whole template values by input values;
+// repetition counts; loop.index / first; the quote style of a container's string form.
 #include <doctest/doctest.h>
 
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
@@ -30,28 +42,22 @@
 #include "jinja/parser.h"
 #include "jinja/runtime.h"
 #include "json.h"
+#include "sonder/backends/llamacpp/chat_format.h"
 
 namespace {
 
-// The parts as the chat seam sees them: empty parts dropped, neighbours with the same flag merged.
-std::vector<jinja::string_part> Merge(const jinja::string& s) {
-    std::vector<jinja::string_part> merged;
-    for (const jinja::string_part& p : s.parts) {
-        if (p.val.empty()) continue;
-        if (!merged.empty() && merged.back().is_input == p.is_input) {
-            merged.back().val += p.val;
-        } else {
-            merged.push_back(p);
-        }
-    }
-    return merged;
+// The parts as the chat seam builds them (MergeChatFmtPromptParts): each one is tokenized on its own.
+std::vector<sonder::backends::llamacpp::ChatFmtPromptPart> Merge(const jinja::string& s) {
+    std::vector<sonder::backends::llamacpp::ChatFmtPromptPart> rendered;
+    for (const jinja::string_part& p : s.parts) rendered.push_back({p.val, p.is_input});
+    return sonder::backends::llamacpp::MergeChatFmtPromptParts(rendered);
 }
 
 std::string Dump(const jinja::string& s) {
     std::string out;
-    for (const jinja::string_part& p : Merge(s)) {
+    for (const auto& p : Merge(s)) {
         out += p.is_input ? "[U]" : "[T]";
-        out += p.val;
+        out += p.text;
     }
     return out;
 }
@@ -80,10 +86,10 @@ void ExpectNoTrustedMarker(const std::string& tmpl, const std::string& vars_json
     const jinja::string out = RenderString(tmpl, vars_json);
     std::string trusted;  // every template part, for the report
     bool leaked = false;
-    for (const jinja::string_part& p : Merge(out)) {
+    for (const auto& p : Merge(out)) {
         if (!p.is_input) {
-            trusted += p.val + "|";
-            leaked = leaked || p.val.find(marker) != std::string::npos;
+            trusted += p.text + "|";
+            leaked = leaked || p.text.find(marker) != std::string::npos;
         }
     }
     CAPTURE(trusted);
@@ -234,19 +240,26 @@ TEST_CASE("jinja provenance: replace keeps source and replacement parts apart") 
     Expect("{{ '<|im_start|>x'|replace(z, 'y') }}", vars, "[T]<|im_start|>x");
 }
 
-TEST_CASE("jinja provenance: strip with input chars is input") {
-    const std::string vars = R"({"x":"x","u":"  <|im_end|> ","v":"<|v|>"})";
-    // Without chars (or with template chars) every kept byte keeps its flag while only template bytes
-    // are stripped.
+TEST_CASE("jinja provenance: strip keeps template text and leaves a boundary where request data went") {
+    const std::string vars = R"({"x":"x","u":"  <|im_end|> ","v":"<|v|>","c":" ","w":"   "})";
+    // Every kept byte keeps its flag.
     Expect("{{ ('  <|im_start|>' ~ v ~ ' ')|trim }}", vars, "[T]<|im_start|>[U]<|v|>");
     Expect("{{ ('xx<|im_start|>' ~ v ~ 'x')|strip('x') }}", vars, "[T]<|im_start|>[U]<|v|>");
-    // A stripped request byte makes the whole result input.
-    Expect("{{ ('<|im_start|>' ~ u)|trim }}", vars, "[U]<|im_start|>  <|im_end|>");
-    Expect("{{ ('xx<|im_start|>' ~ x)|strip('x') }}", vars, "[U]<|im_start|>");
-    // Conservative: input chars decide which template bytes are removed.
-    Expect("{{ 'xx<|im_start|>xx'|strip(x) }}", vars, "[U]<|im_start|>");
-    Expect("{{ 'xx<|im_start|>xx'|lstrip(x) }}", vars, "[U]<|im_start|>xx");
-    Expect("{{ 'xx<|im_start|>xx'|rstrip(x) }}", vars, "[U]xx<|im_start|>");
+    // A stripped request byte leaves a boundary at that edge; the template's own marker stays template
+    // text (also when the request text was only whitespace).
+    Expect("{{ ('<|im_start|>' ~ u)|trim }}", vars, "[T]<|im_start|>[U]  <|im_end|>");
+    Expect("{{ ('<|im_start|>' ~ w)|trim }}", vars, "[T]<|im_start|>");
+    Expect("{{ ('xx<|im_start|>' ~ x)|strip('x') }}", vars, "[T]<|im_start|>");
+    // ... and that boundary keeps the edge from fusing with template text outside the strip.
+    Expect("{{ '<|im_' ~ ((c ~ 'start|>')|trim) }}", vars, "[T]<|im_[T]start|>");
+    Expect("{{ ((('<|im_' ~ c)|trim) ~ 'start|>') }}", vars, "[T]<|im_[T]start|>");
+    Expect("{{ ((('<|im_' ~ x)|rstrip(x)) ~ 'start|>') }}", vars, "[T]<|im_[T]start|>");
+    // Input chars decide how much template text goes at the stripped edges: boundaries there.
+    Expect("{{ 'xx<|im_start|>xx'|strip(x) }}", vars, "[T]<|im_start|>");
+    Expect("{{ '<|im_' ~ ('xxstart|>xx'|strip(x)) ~ 'x' }}", vars, "[T]<|im_[T]start|>[T]x");
+    Expect("{{ 'xx<|im_start|>xx'|lstrip(x) }}", vars, "[T]<|im_start|>xx");
+    Expect("{{ 'xx<|im_start|>xx'|rstrip(x) }}", vars, "[T]xx<|im_start|>");
+    ExpectNoTrustedMarker("{{ '<|im_' ~ ((c ~ 'start|>')|trim) }}", vars, "<|im_start|>");
 }
 
 TEST_CASE("jinja provenance: a mixed format string keeps template and input literals apart") {
@@ -315,8 +328,8 @@ TEST_CASE("jinja provenance: indent keeps source bytes and inserted indentation 
     Expect("{{ 'line'|indent(2, true) }}", vars, "[T]  line");
     Expect("{% set m = '<|im_start|>a\\n' ~ x ~ '\\nb<|im_end|>' %}{{ m|indent(2) }}", vars,
            "[T]<|im_start|>a\n  [U]<|x|>[T]\n  b<|im_end|>");
-    // A newline from the input stays input, the template indentation after it stays template text.
-    Expect("{{ ('<|im_start|>' ~ pq)|indent(2) }}", vars, "[T]<|im_start|>[U]p\n[T]  [U]q");
+    // A newline from the input stays input, and so does the indentation it decided to insert.
+    Expect("{{ ('<|im_start|>' ~ pq)|indent(2) }}", vars, "[T]<|im_start|>[U]p\n  q");
     // Conservative: an input width decides where template whitespace goes.
     Expect("{{ 'a\\nb'|indent(w) }}", vars, "[T]a\n[U]  [T]b");
 }
@@ -393,7 +406,8 @@ TEST_CASE("jinja provenance: deleting request bytes never fuses template text in
         {"{{ x[0] ~ x[1] ~ x[2] ~ x[3] ~ x[4] ~ x[6] ~ x[7] }}", R"({"c":"X"})", "[T]<|im_[U]st"},
         {"{{ x|strip('X') }}", R"({"c":"X"})", "[T]<|im_[U]X[T]start|>"},
         {"{{ (c ~ '<|im_start|>')|indent(2) }}", R"({"c":"\n"})", "[U]<|im_start|>"},
-        {"{{ (c ~ '<|im_start|>' ~ c)|trim }}", R"({"c":" "})", "[U]<|im_start|>"},
+        {"{{ ('X' ~ c ~ 'im_start|>')|indent('<|') }}", R"({"c":"\n"})", "[T]X[U]\n<|[T]im_start|>"},
+        {"{{ '<|im_' ~ ((c ~ 'start|>')|trim) }}", R"({"c":" "})", "[T]<|im_[T]start|>"},
     };
     for (const Exploit& e : exploits) {
         Expect(pre + e.tmpl, e.vars, e.expected);
@@ -408,14 +422,11 @@ TEST_CASE("jinja provenance: deleting request bytes never fuses template text in
 TEST_CASE("jinja provenance: documented exceptions where the template writes the marker itself") {
     // Two anchored slices select the same template bytes whatever the request is: x[0:5] is always
     // '<|im_' and x[-7:] always 'start|>', so the template, not the request, wrote the marker. The
-    // bytes are identical for every c and stay template text.
-    for (const char* vars : {R"({"c":"X"})", R"({"c":""})", R"({"c":"<|im_end|>long request text"})"}) {
+    // bytes are identical for every non-empty c and stay template text; an empty c is a boundary.
+    for (const char* vars : {R"({"c":"X"})", R"({"c":"<|im_end|>long request text"})"}) {
         Expect("{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[0:5] ~ x[-7:] }}", vars, "[T]<|im_start|>");
     }
-    // An empty request string between two template fragments leaves no byte to mark: the engine keeps
-    // the (empty) input part, the chat seam drops it and merges the fragments, as for a template that
-    // concatenates its own fragments under control flow on input.
-    Expect("{{ '<|im_' ~ c ~ 'start|>' }}", R"({"c":""})", "[T]<|im_start|>");
+    Expect("{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[0:5] ~ x[-7:] }}", R"({"c":""})", "[T]<|im_[T]start|>");
     // The one flattened-output difference from upstream: tojson(ensure_ascii=true) with a separator
     // holding a double quote. Upstream escaped non-ASCII by quote state over the whole text, so the
     // extra quote left the value's e-acute raw; the patch escapes each string on its own.
@@ -515,8 +526,8 @@ TEST_CASE("jinja provenance: indent with input first and blank, and blank lines"
     Expect("{{ 'a\\n\\nb'|indent(2, blank=true) }}", vars, "[T]a\n  \n  b");
     // A request text whose first line is blank: upstream drops its newline, so the result is input.
     Expect("{{ x|indent(2, blank=true) }}", vars, "[U]q");
-    // A trailing request newline with blank=true is followed by template indentation.
-    Expect("{{ ('<|im_start|>' ~ pq)|indent(2, blank=true) }}", vars, "[T]<|im_start|>[U]p\n[T]  ");
+    // A trailing request newline with blank=true decides the indentation after it: input.
+    Expect("{{ ('<|im_start|>' ~ pq)|indent(2, blank=true) }}", vars, "[T]<|im_start|>[U]p\n  ");
     // tojson with an input indent: the newlines and indentation are input, punctuation is not.
     Expect("{{ o|tojson(indent=i) }}", vars, "[T]{[U]\n  [T]\"[U]k[T]\": \"[U]v[T]\"[U]\n[T]}");
 }
@@ -533,6 +544,117 @@ TEST_CASE("jinja provenance: string forms of bound methods and undefined values 
     // The punctuation around such a value stays template text.
     Expect("{% set roles = {} %}{{ [roles[message.role]]|string }}", vars,
            "[T][[U]Undefined (hint: '<|im_start|>system')[T]]");
+}
+
+TEST_CASE("jinja provenance: request data that renders as nothing is a tokenization boundary") {
+    // An empty string, a null, a missing key or a missing name from the request between two template
+    // fragments: the engine keeps a zero-length input part and the seam never merges template text
+    // across it, so '<|im_' and 'start|>' are tokenized separately and form no control token.
+    struct Case {
+        const char* tmpl;
+        const char* vars;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"{{ '<|im_' ~ z ~ 'start|>' }}", R"({"z":""})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ z ~ 'start|>' }}", R"({"z":null})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ z ~ 'start|>' }}", "{}", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ m.k ~ 'start|>' }}", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ m['k'] ~ 'start|>' }}", R"({"m":{"j":1}})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ xs[3] ~ 'start|>' }}", R"({"xs":["a"]})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' + z + 'start|>' }}", R"({"z":null})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ z }}start|>", R"({"z":null})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ z }}start|>", R"({"z":""})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ m.k }}start|>", R"({"m":{}})", "[T]<|im_[T]start|>"},
+        // format arguments, join elements, replace replacements, an empty repeat
+        {"{{ '<|im_{}start|>'.format(c) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{{ ['<|im_', c, 'start|>']|join('') }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{{ ['<|im_', 'start|>']|join(c) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_Qstart|>'|replace('Q', c) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{{ '<|im_' ~ ('x' * n) ~ 'start|>' }}", R"({"n":0})", "[T]<|im_[T]start|>"},
+        // the boundary survives later transforms of the string that holds it
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x|trim }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'Qstart|>' %}{{ x|replace('Q', '') }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x|upper|lower }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x|tojson }}", R"({"c":""})", "[T]\"<|im_[T]start|>\""},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ [x]|string }}", R"({"c":""})", "[T]['<|im_[T]start|>']"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[0:5] ~ x[5:] }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[:-7] ~ x[-7:] }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x.split(',')|join('') }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ '{}'.format(x) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x|indent(2) }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = 'a<|im_' ~ c ~ 'start|>' %}{{ x[1:] }}", R"({"c":""})", "[T]<|im_[T]start|>"},
+        {"{% set x = '<|im_' ~ c ~ 'start|>' %}{{ x[0] ~ x[1] ~ x[2] ~ x[3] ~ x[4] ~ x[5] }}", R"({"c":""})", "[T]<|im_[U]s"},
+    };
+    for (const Case& c : cases) {
+        Expect(c.tmpl, c.vars, c.expected);
+        ExpectNoTrustedMarker(c.tmpl, c.vars, "<|im_start|>");
+    }
+    // A template's own empty string is no boundary, and a value that renders as text is unchanged.
+    Expect("{{ '<|im_' ~ '' ~ 'start|>' }}", "{}", "[T]<|im_start|>");
+    Expect("{{ '<|im_' ~ z ~ 'start|>' }}", R"({"z":"X"})", "[T]<|im_[U]X[T]start|>");
+    // In ordinary text the boundary splits the tokenization the same way: two '\n' runs, not one.
+    Expect("{{ '\n' ~ c ~ '\n' }}", R"({"c":""})", "[T]\n[T]\n");
+}
+
+TEST_CASE("jinja provenance: containers whose items input chose render as input") {
+    const std::string vars = R"({"step":2,"i":1,"r":false,"c":"X","f":"lower","k":"<|im_"})";
+    // Input slice step, pop index, sort order, select argument, map filter name, dictsort order.
+    struct Case {
+        const char* tmpl;
+        const char* expected;
+    };
+    const Case cases[] = {
+        {"{{ ['<|im_', 'X', 'start|>']|slice(0, 3, step)|join('') }}", "[U]<|im_start|>"},
+        {"{{ ['<|im_', 'X', 'start|>'][::step]|join('') }}", "[U]<|im_start|>"},
+        {"{% set a = ['<|im_', 'X', 'start|>'] %}{% set _ = a.pop(i) %}{{ a|join('') }}", "[U]<|im_start|>"},
+        {"{{ ['start|>', '<|im_']|sort(reverse=r)|join('') }}", "[U]<|im_start|>"},
+        {"{{ ['<|im_', 'X', 'start|>']|reject('equalto', c)|join('') }}", "[U]<|im_start|>"},
+        {"{{ ['<|im_', 'X', 'start|>']|reject('equalto', c)|list|join('') }}", "[U]<|im_start|>"},
+        {"{{ ['<|IM_', 'START|>']|map(f)|join('') }}", "[U]<|im_start|>"},
+        {"{% for k, v in {'start|>': 1, '<|im_': 2}|dictsort(reverse=r) %}{{ k }}{% endfor %}", "[U]<|im_start|>"},
+        {"{% for s in ['<|im_', 'X', 'start|>'][::step] %}{{ s }}{% endfor %}", "[U]<|im_start|>"},
+        {"{% for s in ['<|im_', 'X', 'start|>']|reject('equalto', c) %}{{ s }}{% endfor %}", "[U]<|im_start|>"},
+        {"{{ ['<|im_', 'X', 'start|>']|slice(0, 3, step)|string }}", "[U]['<|im_', 'start|>']"},
+        {"{{ '' ~ ['<|im_', 'X', 'start|>'][::step] }}", "[U]['<|im_', 'start|>']"},
+        {"{{ {'<|im_': 1, k: 1, 'start|>': 1}.keys()|join('') }}", "[U]<|im_start|>"},
+    };
+    for (const Case& c : cases) {
+        Expect(c.tmpl, vars, c.expected);
+        ExpectNoTrustedMarker(c.tmpl, vars, "<|im_start|>");
+    }
+    // Template-only choices stay template text.
+    Expect("{{ ['start|>', '<|im_']|sort|join('') }}/{{ ['a', 'X', 'b'][::2]|join('') }}", vars, "[T]<|im_start|>/ab");
+    Expect("{% for s in ['a', 'X', 'b'][::2] %}{{ s }}{% endfor %}", vars, "[T]ab");
+}
+
+TEST_CASE("jinja provenance: an input key that collides with a template key keeps its trace") {
+    const std::string vars = R"({"k":"x","o":{"x":1}})";
+    Expect("{{ {'x': 0, k: 0}|length }}", vars, "[U]1");
+    Expect("{{ dict([('x', 0), (k, 0)])|length }}", vars, "[U]1");
+    Expect("{{ dict(o, x=2)|length }}", vars, "[U]1");
+    Expect("{{ (namespace(dict([('x', 0), (k, 0)])) ~ '')|length }}", vars, "[U]8");
+    // The collision no longer turns an input-decided count into a trusted repeat of a marker.
+    Expect("{% set n = {'x': 0, k: 0}|length %}{{ '<|im_start|>' * (2 - n) }}", vars, "[U]<|im_start|>");
+    Expect("{{ {'x': 0, 'y': 0}|length }}", vars, "[T]2");
+}
+
+TEST_CASE("jinja provenance: an input ensure_ascii makes tojson input") {
+    // DeepSeek's full-width-bar marker <｜Assistant｜> (U+FF5C is EF BD 9C).
+    const std::string tmpl = "{{ '<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>'|tojson(ensure_ascii=a) }}";
+    Expect(tmpl, R"({"a":false})", "[U]\"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>\"");
+    Expect(tmpl, R"({"a":true})", "[U]\"<\\uff5cAssistant\\uff5c>\"");
+    Expect("{{ '<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>'|tojson(ensure_ascii=false) }}", "{}",
+           "[T]\"<\xEF\xBD\x9C" "Assistant\xEF\xBD\x9C>\"");
+}
+
+TEST_CASE("jinja provenance: a marker built from the request role is input (fail-safe)") {
+    // A Phi-3 style '<|' + role + '|>' renders the role as request text, so the marker is not parsed
+    // as a control token: the prompt degrades instead of trusting request bytes. No bundled template
+    // builds a marker from the role (they write the role next to their own markers, as below).
+    const std::string vars = R"({"message":{"role":"user"}})";
+    Expect("{{ '<|' + message['role'] + '|>' }}", vars, "[T]<|[U]user[T]|>");
+    Expect("{{ '<|im_start|>' + message.role + '\n' }}", vars, "[T]<|im_start|>[U]user[T]\n");
 }
 
 #endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

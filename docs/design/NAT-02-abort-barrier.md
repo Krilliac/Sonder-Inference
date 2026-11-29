@@ -539,7 +539,15 @@ Mistral-Small-3.2, Ministral-3, Qwen2.5) and tool results in 3 (gpt-oss, Llama 3
 control-token text there would have been tokenized as real control tokens. Request numbers,
 booleans and null had no mark at all (`{{ request_string | int | string }}` rendered as template
 text). Addressed by SI patch `third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch`.
-What it guarantees, by explicit data flow from request data to rendered output:
+Threat model: the template is trusted and not adversarially constructed; the request is
+adversarial. Guaranteed: no request byte is ever tokenized with `parse_special=true`, and request
+data cannot make trusted bytes fuse across a removed, interpreted or empty request value. Excluded
+(implicit flow): control flow on input; choosing, ordering or filtering whole template values by
+input (`sort`/`dictsort`/`selectattr`/`map` by input included); repetition counts; `loop.index` /
+`first`; the quote-style choice in a container repr. A template that writes a marker as fragments
+and recombines them by data-dependent operations is outside this guarantee unless one of the
+barriers below catches it. What the patch and the seam do, by explicit data flow from request data
+to rendered output:
 
 - Every request byte stays input through `tojson` (escape bytes and `ensure_ascii` escapes
   included; object keys are serialised from their own strings), `join`, `format`, `split`/`rsplit`,
@@ -548,52 +556,89 @@ What it guarantees, by explicit data flow from request data to rendered output:
   nested object keys (top-level context names stay template names). At the end of rendering,
   `gather_string_parts` moves a UTF-8 codepoint cut by a trust boundary (byte slicing can cut one)
   wholly into the input part.
+- Seam barrier. Request data that renders as nothing leaves a zero-length input part, a boundary:
+  an empty request string, a request null or undefined (also when concatenation coerces it to an
+  empty string), a missing key of request data or a missing top-level identifier (the request
+  decides which names exist), and an empty format argument, join element, replace replacement or
+  index result. The byte-walking transforms (`replace`, `split`, `format`, slicing, `indent`,
+  `strip`, `tojson`, container reprs) carry boundaries to the matching output offset, and
+  `MergeChatFmtPromptParts` (`chat_format.cpp`) never merges template text across an input part,
+  even an empty one, so `'<|im_' ~ c ~ 'start|>'` with `c = ""`, a null or a missing key tokenizes
+  as two template runs and cannot form the marker. A boundary only splits tokenization: template
+  text on both sides stays template text. In normal templates it changes token boundaries where
+  request data is empty: `'\n' ~ '' ~ '\n'` renders two `\n` runs instead of one `\n\n`, and in
+  the goldens the empty assistant content of tool-call turns splits `[/INST]` / `[TOOL_CALLS]`,
+  `\n\n` / `<tool_call>` and `<｜Assistant｜>` / `<｜end▁of▁sentence｜>`, and Hermes-3 splits
+  `(str): ` from the following text where a parameter has no description.
 - The template's own bytes, control markers included, stay template text through those transforms
   (JSON punctuation, delimiters, format literals, replacements inserted into template text, the
   inserted indentation, container punctuation and template-owned keys) as long as no request byte
-  is removed or interpreted. A transform that removes or interprets request bytes marks its whole
-  result input, so deleting request text can never fuse the template fragments around it into a
-  trusted marker (`('<|im_' ~ c ~ 'start|>')|replace('X', '')` with `c = "X"` renders an input
-  `<|im_start|>`): a `replace` match holding a request byte (the inserted replacements become input
-  too) or an empty `old` over a source holding request bytes, a removed `split`/`rsplit` delimiter
-  holding a request byte (every piece becomes input), a `format` placeholder holding a request byte,
-  a stripped request byte, a slice cut that is not anchored (a request byte lies between the cut and
-  the end its bound counts from: `x[6:]` of `'<|im_' ~ c ~ 'start|>'`; any step other than 1 over a
-  source holding request bytes), an indexed byte with a request byte before it, and a leading request
-  newline that `indent` drops.
+  is removed or interpreted. A transform that interprets request bytes marks its whole result
+  input, so deleting request text can never fuse the template fragments around it into a trusted
+  marker (`('<|im_' ~ c ~ 'start|>')|replace('X', '')` with `c = "X"` renders an input
+  `<|im_start|>`): a `replace` match holding a request byte or boundary (the inserted replacements
+  become input too) or an empty `old` over a source holding request bytes, a removed
+  `split`/`rsplit` delimiter holding a request byte (every piece becomes input), a `format`
+  placeholder holding a request byte, a slice cut that is not anchored (a request byte lies between
+  the cut and the end its bound counts from: `x[6:]` of `'<|im_' ~ c ~ 'start|>'`; any step other
+  than 1 over a source holding request bytes), an indexed byte with a request byte before it, and a
+  leading request newline that `indent` drops.
+- `strip` is part-accurate: the kept bytes keep their flags, and each stripped edge that held a
+  request byte or a boundary, or whose strip chars are input, leaves a boundary there instead of
+  marking the result input. `'<|im_' ~ ((c ~ 'start|>')|trim)` with `c = " "` renders two template
+  runs, while `('<|im_start|>' ~ content)|trim` keeps the marker template text for any content.
+- `indent`: the indentation inserted after a request newline is input (`('X' ~ c ~
+  'im_start|>')|indent('<|')` with `c = "\n"` renders an input `<|`), and an input width / first /
+  blank marks the inserted indentation input; the source bytes keep their flags and indentation
+  after a template newline stays template text.
 - Also marked input as a whole, because request input steers the result: an input `replace` old that
-  matched, input `strip` chars, an input `split` delimiter or maxsplit, input slice bounds or index,
-  an input `tojson` indent (its whitespace), an input string repeat count, `strftime_now` with an
-  input format, and the string form of a value other than a string, number, boolean, null, array or
-  object (a bound method embeds its receiver, an undefined names the key that missed). An input
-  `indent` width / first / blank marks only the inserted indentation; the source bytes keep their
-  flags.
+  matched, an input `split` delimiter or maxsplit, input slice bounds or index, an input string
+  repeat count, an input `tojson` `ensure_ascii` (it decides whether non-ASCII template text such as
+  `<｜Assistant｜>` stays as it is), `strftime_now` with an input format, and the string form of a
+  value other than a string, number, boolean, null, array or object (a bound method embeds its
+  receiver, an undefined names the key that missed). An input `tojson` indent marks only the
+  whitespace it inserts.
 - Request numbers, booleans, null, arrays and objects carry `value_t::is_input`, which follows
   `int`/`float`/`string`/`abs`, `length`/`count`, arithmetic, comparisons, tests,
   `startswith`/`endswith`, `range` and the loop values computed from the item count (`length`,
   `revindex`, `revindex0`, `last`; also when an input loop filter decides the count), and a scalar
   with it renders as an input part (direct output, `tojson`, `join`, `format`, `~`, container string
-  forms). Containers built from input keep it, also when they come out empty: `select`/`reject`/
-  `selectattr`/`rejectattr` (the test, attribute and test arguments count), `map`, `sort`,
-  `reverse`, `unique` (its attribute and keys count), `list`, slices, `items`/`keys`/`values`,
-  `dict()`/`namespace()` from an input mapping or item list, and the empty results of filters on a
-  request null. A string records an input origin (`jinja::string::input_origin`), so an empty string
-  decided by input (a zero repeat count, an empty join, split piece, format, slice, `indent`,
-  `replace` or `strip` result) still counts as input for `length` and every check above.
-- Not tracked (implicit flow; the template is trusted to choose its own text): control flow on input
-  (`{% if %}` on request data); selecting a whole template value by an input key or index
-  (`roles[message.role]`, `min`/`max`/`first`/`last` over input), where the seam validates the
-  selector domain that matters (`IsKnownRole` in `chat_format.cpp` admits only system, developer,
-  user, assistant and tool); the position-only loop values (`loop.index`, `index0`, `first`); and
-  markers the template splits itself: fragments separated only by an empty request string
-  (`'<|im_' ~ c ~ 'start|>'` with `c = ""`; the engine keeps the empty input part, the seam drops it
-  and merges the fragments) or selected by two anchored slices (`x[0:5] ~ x[-7:]`, the same template
-  bytes for every request).
+  forms). Containers built from input keep it, also when they come out empty, and a string records
+  an input origin (`jinja::string::input_origin`), so an empty string decided by input still counts
+  as input for `length` and every check above.
+- Structural containers. `value_t::structural_input` marks a container whose items request input
+  chose or ordered: input slice bounds or step, an input `pop` index, input `sort` attribute /
+  reverse / case, input `dictsort` by / reverse, input `select`/`reject`/`selectattr`/`rejectattr`
+  test, attribute or arguments (keyword arguments included), input `map` filter name, attribute,
+  arguments or default, input `unique` attribute, and an input key in an object literal, `dict()`
+  or `namespace()`; containers derived from one (`list`, `reverse`, `+`, `keys`/`values`/`items`,
+  further filters) inherit it. `join`, `|string`, `~` and the container repr render such a container
+  as input as a whole, and a loop over it binds its strings (inside tuples and key/value pairs too)
+  as input copies; other item types keep their own provenance. So
+  `['<|im_','X','start|>']|slice(0,3,step)|join('')` with `step = 2` and `a.pop(i)` with `i = 1`
+  render input. An input key that may replace an existing entry marks the object input (its
+  `length` included: `{'x':0, k:0}|length` with `k = "x"`).
+- Role markers built from the request role (`'<|' + message['role'] + '|>'`, a Phi-3 style) render
+  input, a fail-safe degradation (the marker tokenizes as text). Validated roles are not trusted:
+  that would need a role exception in `common/chat.cpp`, outside the engine patch. None of the
+  pinned templates builds a marker from the role: Qwen2.5 / Qwen3.x / Hermes write
+  `'<|im_start|>' + message.role`, Llama 3.1 / 3.3 `'<|start_header_id|>' + message['role'] +
+  '<|end_header_id|>'`, Gemma 4 `'<|turn>' + role`, so the role text is input next to a trusted
+  marker; Phi-3.5 selects literal markers by control flow.
+- Excluded, as in the threat model above; for the selector that matters most the seam validates the
+  domain (`IsKnownRole` in `chat_format.cpp` admits only system, developer, user, assistant and
+  tool). Anchored slices are not caught: `x[0:5] ~ x[-7:]` selects the same template bytes for
+  every non-empty request value (for an empty one the boundary keeps the two runs apart).
 - Flattened output is byte-identical to upstream except `tojson(ensure_ascii=true)` with a custom
   separator holding `"` (upstream escaped by quote state over the whole text, the patch escapes each
-  string). `common/chat-tts-norm.cpp` is not patched: its `tts_norm_*` builtins are registered only
-  for task templates (`common_chat_template_render`, rendered with `mark_input=false`), never on the
-  chat path SI uses.
+  string). Boundaries are zero-length and change only part structure. `strip` strips the flattened
+  text where upstream (`string::strip`, `common/jinja/string.cpp` at the pin) strips part by part
+  from each end, erasing emptied parts and stopping at the first part that keeps a byte, with the
+  same character test; both remove the same bytes (static reading, not a differential test). The
+  part structure differs: upstream drops emptied parts, the patch leaves a boundary where request
+  bytes were stripped. `common/chat-tts-norm.cpp` is not patched: its `tts_norm_*` builtins are
+  registered only for task templates (`common_chat_template_render`, rendered with
+  `mark_input=false`), never on the chat path SI uses.
 
 Case (g) asserts, for all 16 templates, that no request text reaches template parts from any of
 eight independently neutralised sites (user content, tool result, tool description, tool-call
@@ -608,10 +653,12 @@ one). A site a template does not render at all is recorded as `absent`, not as a
 R1-distill templates render no tools; user content is required to be present and clean in every
 template). `test_jinja_input_provenance.cpp` checks the exact part boundaries of each operation,
 including template-owned markers through every mixed transform, every fusion path above (no
-template part holds the fused marker), the empty-result and container paths and the scalar
-paths. Residual: `caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds
-`reasoning_effort` / `reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits
-`reasoning_effort` to a short charset and length, so it cannot carry control-token text.
+template part holds the fused marker after the seam merge), the boundary, structural-container,
+key-collision, `ensure_ascii` and role paths, the empty-result and container paths and the scalar
+paths; `test_chat_format_hardening.cpp` checks `MergeChatFmtPromptParts` itself. Residual:
+`caps_apply_reasoning_effort` (`common/jinja/caps.cpp`) binds `reasoning_effort` /
+`reasoning_strength` as unmarked strings; `ValidateChatFmtRequest` limits `reasoning_effort` to a
+short charset and length, so it cannot carry control-token text.
 
 PR3 prerequisites (from the PR1 review; each blocks PlanChat output reaching live requests).
 Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
@@ -620,10 +667,12 @@ Items 2 to 6 are resolved on branch `feat/chat-seam-hardening` (tests in
 
 1. `tojson` input-mark loss, described above: tool results and tool definitions reached template
    parts as trusted text in the listed templates. Fix: SI patch 0001 (above) keeps request bytes and
-   request scalars input on the explicit data paths listed above, marks whole results input where a
-   transform removes or interprets request bytes, and leaves the implicit flows listed above
-   untracked; case (g) asserts zero leaks at every site a template renders, checks that each such
-   site reaches an input part, and records the others as absent.
+   request scalars input on the explicit data paths listed above, leaves a boundary where request
+   data renders as nothing (the seam never merges template text across it), marks whole results
+   input where a transform interprets request bytes or request input chose a container's items, and
+   leaves the implicit flows of the threat model untracked; case (g) asserts zero leaks at every
+   site a template renders, checks that each such site reaches an input part, and records the
+   others as absent.
 2. `ValidateRequest` has no size or depth bound on tool `parameters`, tool-call `arguments`,
    descriptions or message content. The recursive schema (`json-schema-to-grammar`) and Jinja
    paths can overflow the stack on deeply nested or very large input. Add byte and nesting limits

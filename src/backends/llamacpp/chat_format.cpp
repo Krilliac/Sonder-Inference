@@ -150,6 +150,25 @@ Status Invalid(const char* fixed_message) { return Status::Error(ErrorCode::kInv
 
 }  // namespace
 
+std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmtPromptPart>& rendered) {
+    std::vector<ChatFmtPromptPart> out;
+    bool input_since_last = false;  // an (empty) input part was dropped after out.back()
+    for (const ChatFmtPromptPart& part : rendered) {
+        if (part.text.empty()) {
+            input_since_last = input_since_last || part.is_input;
+            continue;
+        }
+        const bool barrier = input_since_last && !part.is_input;
+        if (!out.empty() && out.back().is_input == part.is_input && !barrier) {
+            out.back().text += part.text;
+        } else {
+            out.push_back(part);
+        }
+        input_since_last = false;
+    }
+    return out;
+}
+
 Status ValidateChatFmtRequest(const ChatFmtRequest& req) {
     if (req.messages.empty()) return Invalid("chat request has no messages");
     if (req.messages.size() > kMaxChatFmtMessages) return Invalid("chat request has too many messages");
@@ -1010,14 +1029,12 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
             common_params_sampling sampling;
             session.apply_sampling(sampling);
 
+            std::vector<ChatFmtPromptPart> rendered;
+            rendered.reserve(session.prompt().parts.size());
             for (const common_chat_prompt_part& part : session.prompt().parts) {
-                if (part.text.empty()) continue;
-                if (!plan.parts.empty() && plan.parts.back().is_input == part.is_input) {
-                    plan.parts.back().text += part.text;
-                } else {
-                    plan.parts.push_back(ChatFmtPromptPart{part.text, part.is_input});
-                }
+                rendered.push_back(ChatFmtPromptPart{part.text, part.is_input});
             }
+            plan.parts = MergeChatFmtPromptParts(rendered);
             const bool uses_tool_use = !request.tools.empty() && impl_->has_tool_use;
             plan.format = uses_tool_use ? impl_->handler_tool_use : impl_->handler_default;
             plan.parser_format = common_chat_format_name(session.format());

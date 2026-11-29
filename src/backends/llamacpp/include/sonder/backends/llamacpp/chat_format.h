@@ -108,7 +108,10 @@ struct ChatFmtPromptPart {
 };
 
 struct ChatFmtPlan {
-    std::vector<ChatFmtPromptPart> parts;  // non-empty parts, adjacent equal-flag parts merged
+    // Non-empty parts, adjacent equal-flag parts merged, except that two template parts separated by
+    // request data that rendered as nothing (an empty input part) stay apart: each part is tokenized
+    // on its own (MergeChatFmtPromptParts).
+    std::vector<ChatFmtPromptPart> parts;
     // Template handler that built the plan: a dedicated handler name ("qwen3-coder", "gpt-oss",
     // ...), "specialized" for a dedicated handler this seam does not name, or "autoparser".
     std::string format;
@@ -267,6 +270,13 @@ private:
 // rejected without recursion. Failures are kInvalidArgument with a fixed message that never
 // contains request text.
 [[nodiscard]] Status ValidateChatFmtRequest(const ChatFmtRequest& request);
+
+// The plan parts PlanChat builds from the rendered prompt parts: empty parts are dropped and adjacent
+// parts with the same flag are merged, but template text is never merged across an input part, even
+// an empty one. Request data that renders as nothing (an empty string, a null, a missing key) is
+// therefore still a tokenization boundary, so template fragments around it cannot fuse into one
+// special-token text. Pure and the same in both builds.
+[[nodiscard]] std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmtPromptPart>& rendered);
 
 // Test-only synchronisation points, so tests can order PlanChat against Unload deterministically
 // (no sleeps). The observer runs on the thread that reaches the point:
