@@ -160,6 +160,59 @@ template <typename Pred>
     return s;
 }
 
+// Host admission ticket bound to one shared start gate. The scheduler queues the
+// request (the runtime tracks it) but admits it only once the gate is open.
+// ready()/try_acquire() run on the scheduler coordinator, so they only read an
+// atomic and never block (RequestAdmission contract). wait() is used only on the
+// unscheduled path; it polls the gate and honours cancellation.
+class GatedAdmission final : public RequestAdmission {
+public:
+    GatedAdmission(std::shared_ptr<const std::atomic<bool>> open, std::uint64_t order)
+        : open_(std::move(open)), order_(order) {}
+    bool ready() const override { return open_->load(std::memory_order_acquire); }
+    std::uint64_t order() const noexcept override { return order_; }
+    bool try_acquire() override { return open_->load(std::memory_order_acquire); }
+    Status wait(const CancellationToken& cancel) override {
+        while (!open_->load(std::memory_order_acquire)) {
+            if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled");
+            std::this_thread::sleep_for(1ms);
+        }
+        return Status::success();
+    }
+    double queue_ms() const override { return 0.0; }
+
+private:
+    std::shared_ptr<const std::atomic<bool>> open_;
+    std::uint64_t order_;
+};
+
+// Runs fn(i, request_options) on n threads so that all n requests are guaranteed
+// to be in the scheduler together, instead of depending on thread start timing
+// (a loaded host can otherwise run them one after another). Each request carries
+// a GatedAdmission ticket; the gate opens once the runtime tracks all n requests,
+// or after `timeout`. The gate is opened and every thread joined on both paths,
+// so a failure can neither hang nor leave a joinable thread. Returns whether all
+// n requests were queued together before the gate opened.
+template <class Fn>
+[[maybe_unused]] bool run_gated(Rig& rig, int n, Fn fn, std::chrono::milliseconds timeout = 30000ms) {
+    detail::RequestRuntime* runtime = rig.engine->request_runtime();
+    if (runtime == nullptr) return false;
+    const std::size_t baseline = runtime->tracked_requests();
+    auto open = std::make_shared<std::atomic<bool>>(false);
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        RequestOptions ro;
+        ro.admission = std::make_shared<GatedAdmission>(open, static_cast<std::uint64_t>(i));
+        threads.emplace_back([&fn, i, ro = std::move(ro)] { fn(i, ro); });
+    }
+    const bool all_queued = wait_for(
+        [&] { return runtime->tracked_requests() >= baseline + static_cast<std::size_t>(n); }, timeout);
+    open->store(true, std::memory_order_release);
+    for (auto& t : threads) t.join();
+    return all_queued;
+}
+
 }  // namespace
 
 TEST_SUITE("engine_runtime") {
@@ -380,11 +433,11 @@ TEST_CASE("concurrent sessions are batched and produce the unscheduled output") 
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session());
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back([&, i] { results[i].emplace(sessions[i]->generate(prompts[i])); });
-    }
-    for (auto& t : threads) t.join();
+    // Batching needs the requests in the scheduler together, not merely started together.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(prompts[i], {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
 
     for (int i = 0; i < kSessions; ++i) {
         REQUIRE(results[i]->ok());
@@ -434,11 +487,11 @@ TEST_CASE("cache pressure preempts and recomputes without changing output") {
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session(SamplingConfig::greedy(24)));
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back([&, i] { results[i].emplace(sessions[i]->generate(prompts[i])); });
-    }
-    for (auto& t : threads) t.join();
+    // KV pressure needs the requests resident together; sequential runs never preempt.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(prompts[i], {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
 
     std::uint32_t preemptions = 0;
     for (int i = 0; i < kSessions; ++i) {
@@ -472,12 +525,11 @@ TEST_CASE("requeue limit turns repeated preemption into an unavailable error") {
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session(SamplingConfig::greedy(24)));
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back(
-            [&, i] { results[i].emplace(sessions[i]->generate(words(7, "q" + std::to_string(i) + "w"))); });
-    }
-    for (auto& t : threads) t.join();
+    // KV pressure needs the requests resident together; sequential runs never preempt.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(words(7, "q" + std::to_string(i) + "w"), {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
     int completed = 0;
     int unavailable = 0;
     for (auto& r : results) {
