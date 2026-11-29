@@ -339,8 +339,9 @@ struct ChatFmtSpecialToken {
 // (nodes <= their total bytes). For a template part of n bytes holding m special-token occurrences
 // (m can exceed n where texts nest), a part with no blocked occurrence costs one scan, O(n + m).
 // Otherwise the part is checked in passes. One pass scans, sorts the occurrences (O(m log m)) and
-// walks the length classes (span checks O(m * L) for the longest text length L, strip walks and
-// per-byte state up to O(n) per class), and stops at the first class holding a blocked candidate;
+// walks the length classes (span checks O(m * L) for the longest text length L, per-byte state O(n)
+// per class, strip walks O(c * w) per class for c candidates over a whitespace run of w bytes, so one
+// class can be quadratic), and stops at the first class holding a blocked candidate;
 // the pieces around the moved texts then get their own passes from an explicit worklist, with no
 // depth limit. So blocked texts of k different lengths take at least k passes even when nothing
 // was hidden, and a moved text that exposes another adds one. Every pass moves at least one byte,

@@ -589,8 +589,9 @@ is unspecified and may differ between builds. The filter handles that conservati
   explicit worklist with no depth limit, until no piece holds a blocked candidate.
 - Cost, for a part of n bytes with m occurrences (m can exceed n where texts nest): a part with no
   blocked occurrence costs one scan, O(n + m). Otherwise one pass scans, sorts (O(m log m)) and
-  walks the length classes (span checks O(m * L) for the longest text length L; strip walks and
-  per-byte state up to O(n) per class) and stops at the first class holding a blocked candidate,
+  walks the length classes (span checks O(m * L) for the longest text length L; per-byte state
+  O(n) per class; strip walks O(c * w) per class for c candidates and a whitespace run of w bytes, so
+  one class can be quadratic) and stops at the first class holding a blocked candidate,
   so blocked texts of k different lengths take at least k passes even when nothing was hidden, and
   a moved text that exposes another adds one. Every pass moves at least one byte, so there are at
   most n passes: the worst case is n times the cost of a pass.
@@ -794,7 +795,8 @@ paths; `test_chat_format_hardening.cpp` checks `MergeChatFmtPromptParts` and `Ch
 (synthetic tokens: longest-first overlap, USER_DEFINED, LSTRIP / RSTRIP, an allowlist of the wrong
 size, 100 trusted newlines of a non-allowlisted CONTROL|RSTRIP newline token, an equal-length
 overlap in both id orders, several ids sharing one text, a text shared by a USER_DEFINED and a
-CONTROL token, a second pass after a moved text, and four cases that reach the certainty check, each
+CONTROL token, a second pass after a moved text, and cases that reach the certainty check (three groups; the
+equal-length strip case is a regression guard that returns before it), each
 with an upstream order that emits the blocked text: an ambiguous equal-length pair over a shorter
 blocked text, a match a longer ambiguous pair may pre-empt, an RSTRIP and an LSTRIP strip reaching
 an equal-length match, and an equal-length blocked space a strip may remove; removing the certainty

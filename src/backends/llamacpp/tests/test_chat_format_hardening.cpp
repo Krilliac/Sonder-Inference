@@ -332,8 +332,9 @@ TEST_CASE("chat_format plan: the marker filter fails closed on long runs, ties a
         CHECK(blocked == 2);
     }
 
-    // The cases below reach the certainty check: no longer class holds a blocked text, so whether a
-    // blocked text is hidden depends on which longer matches every upstream order makes.
+    // The first three groups below reach the certainty check: no longer class holds a blocked text, so
+    // whether a blocked text is hidden depends on which longer matches every upstream order makes. The
+    // equal-length strip case after them returns at its first class; it is a regression guard only.
     SUBCASE("an ambiguous equal-length pair does not hide a shorter blocked text") {
         // <|q and q|> allowed, |> blocked, on <|q|>. If <|q goes first, q|> cannot match and |> is
         // emitted from the rest; if q|> goes first it covers |>. Some order emits it, so it moves.
