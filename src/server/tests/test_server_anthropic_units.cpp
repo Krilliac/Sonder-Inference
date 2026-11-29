@@ -784,6 +784,29 @@ TEST_CASE("reasoning_budget hardening: control chars, UTF-8 clamping, and pin vs
     }
 }
 
+TEST_CASE("reasoning_budget::apply keeps the budget for llamacpp (enforced in process) and drops it elsewhere") {
+    ChatJob job;
+    job.reasoning_budget_tokens = 128;
+    job.reasoning_budget_message = "wrap up";
+    ServerOptions pins;
+    {
+        RequestOptions req;
+        std::vector<std::string> warnings;
+        reasoning_budget::apply(job, {}, pins, "llamacpp", req, warnings);
+        CHECK(req.reasoning_budget_tokens == std::optional<std::int64_t>(128));
+        CHECK(req.reasoning_budget_message == std::optional<std::string>("wrap up"));
+        CHECK(warnings.empty());
+    }
+    {
+        RequestOptions req;
+        std::vector<std::string> warnings;
+        reasoning_budget::apply(job, {}, pins, "mock", req, warnings);
+        CHECK_FALSE(req.reasoning_budget_tokens.has_value());
+        CHECK_FALSE(req.reasoning_budget_message.has_value());
+        CHECK(warnings.size() == 2u);
+    }
+}
+
 TEST_CASE("json_schema_gbnf hardening: UTF-8/surrogates, JSON-safe whitespace, nullable ReDoS, type-const, cycles") {
     // 1. Multi-byte UTF-8 pattern atoms and Unicode character-class ranges stay atomic and valid UTF-8.
     {

@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "sonder/inference/backend_setup.hpp"
+#include "sonder/inference/device.hpp"
 #include "sonder/inference/error.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/launch_profile.hpp"
@@ -243,6 +244,15 @@ struct ServerOptions {
     // previous_response_id chaining.
     bool disable_response_store = false;
     std::chrono::milliseconds response_history_ttl{std::chrono::hours(1)};
+
+    // Hardware readings POST /v1/sonder/plan hands to the placement planner.
+    // Null (the default, and what serve uses) reads the live host:
+    // read_host_memory() and the server's short-lived cached
+    // enumerate_gpu_devices(). Tests set them so a plan does not depend on
+    // the free RAM or VRAM of the machine running the test. Called on request
+    // threads, possibly concurrently, so they must be thread-safe.
+    HostMemoryProvider plan_host_memory;
+    GpuInventoryProvider plan_gpu_inventory;
 };
 
 // Checks option combinations that the server refuses to start with

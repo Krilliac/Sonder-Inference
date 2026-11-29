@@ -581,6 +581,9 @@ struct TokenEvent {
     float sampled_probability = 0.0F;
     bool sampled_probability_post_sampling = false;
     std::vector<std::pair<Token, float>> sampled_candidates{};
+    // Bytes of an incomplete UTF-8 sequence still held back after this token
+    // (0 = the text released so far ends on a character boundary).
+    std::uint32_t utf8_pending_bytes = 0;
 };
 
 // Return false to stop generation (treated as cancellation).
@@ -1025,6 +1028,25 @@ private:
 // Length of the longest prefix of `s` that does not end in an incomplete
 // UTF-8 sequence. Invalid bytes are treated as complete single bytes.
 [[nodiscard]] std::size_t CompleteUtf8Prefix(std::string_view s) noexcept;
+
+// Fills ev.text / ev.utf8_pending_bytes from one token piece. Shared by every
+// decode path so the callback always sees the same UTF-8 signal.
+inline void PushTokenPiece(Utf8StreamBuffer& utf8, std::string_view piece, TokenEvent& ev) {
+    ev.text = utf8.Push(piece);
+    ev.utf8_pending_bytes = static_cast<std::uint32_t>(utf8.pending());
+}
+
+// End-of-generation flush: a leftover incomplete UTF-8 tail goes out as one
+// token == -1 event. Empties `utf8` even when there is no callback.
+inline void FlushUtf8Tail(Utf8StreamBuffer& utf8, const TokenCallback* on_token, std::int32_t generated_tokens) {
+    std::string tail = utf8.Flush();
+    if (tail.empty() || on_token == nullptr || !*on_token) return;
+    TokenEvent ev;
+    ev.token = -1;
+    ev.text = std::move(tail);
+    ev.index = generated_tokens;
+    (*on_token)(ev);
+}
 
 // Result of applying a server-wide --context-length to one model.
 struct ContextClampDecision {
