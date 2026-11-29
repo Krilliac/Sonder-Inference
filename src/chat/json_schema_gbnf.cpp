@@ -1,4 +1,4 @@
-#include "json_schema_gbnf.hpp"
+#include "chat/json_schema_gbnf.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -15,7 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include "sha256.hpp"
+#include "common/sha256.hpp"
 
 namespace sonder::inference::server::detail {
 
@@ -2154,7 +2154,7 @@ std::string normalized_schema_hash(GrammarConstraintKind kind, std::string_view 
     canonical.append(options.cache_key_fragment());
     canonical.push_back('\n');
     canonical.append(normalized_key);
-    return sha256_hex(canonical);
+    return sonder::inference::detail::sha256_hex(canonical);
 }
 
 GrammarMatcher::GrammarMatcher(std::shared_ptr<const CompiledGrammar> compiled, std::size_t max_bytes)

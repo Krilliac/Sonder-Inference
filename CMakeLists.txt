@@ -48,6 +48,8 @@ add_library(sonder_inference
     src/common/diag_log.cpp
     src/common/pq2_reblock.cpp
     src/common/sha256.cpp
+    src/chat/json_schema_gbnf.cpp
+    src/chat/tool_format_hermes.cpp
     src/engine/sampling_config.cpp
     src/devices/device.cpp
     src/devices/coopmat_canary.cpp

@@ -14,7 +14,6 @@ sonder_module_sources(
     src/http.cpp
     src/health_features.cpp
     src/identity.cpp
-    src/json_schema_gbnf.cpp
     src/launch_profile.cpp
     src/live_hub.cpp
     src/moe_placement.cpp
