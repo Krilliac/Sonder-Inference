@@ -307,6 +307,9 @@ std::string resolve_windows_gpu_backend_hint(
 // amdgpu sysfs + optional dynamic libnvidia-ml.so.1 on Linux, empty elsewhere.
 std::vector<GpuDeviceInfo> enumerate_gpu_devices();
 
+// Injectable seam. A null function means "use the live inventory".
+using GpuInventoryProvider = std::function<std::vector<GpuDeviceInfo>()>;
+
 // Effective usable VRAM pool in MiB. Discrete GPUs report dedicated_free when
 // prefer_free && dedicated_free.is_known(), else dedicated_total. Integrated
 // UMA GPUs (e.g. Ryzen APUs) include their shared/GTT pool rather than only

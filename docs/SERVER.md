@@ -99,6 +99,20 @@ itself.
 | `--moe-cache-cpu-share F` | unset | Rejected on the direct `llamacpp` backend (no execution consumer); configure `moe_cache_cpu_share` in a `llamaserver` launch profile or spawn JSON args. |
 | `--cache-ram-mib N` | `0` (off) | `llamacpp` only; bounded L2 host-RAM Radix prefix KV/SSM state cache in MiB (`0` to `65536`) with strict global LRU eviction before allocation. Retains evicted VRAM slot prefixes for fast restore on later cache misses. |
 | `--mmproj PATH` | none | `llamacpp` only; multimodal projector GGUF path (`libmtmd`, when built with `SONDER_WITH_MTMD`) for evaluating inline base64 image blocks on the direct `llamacpp` backend. |
+| `--mlock` | off | `llamacpp` only. Lock model weights in RAM (`LlamaCppBackendOptions::use_mlock`). |
+| `--no-prefix-coalesce` | coalescing on | `llamacpp` only. Do not coalesce simultaneous cold shared-prefix prefills (only matters with `--slots > 1` and the prefix cache on). The coalescing limits (`min_coalesce_prefix_tokens`, `max_followers_per_producer`, `max_coalesce_wait_ms`) stay internal. |
+| `--checkpoint-spacing-tokens N`, `--checkpoint-dense-spacing-tokens N` | `2048`, `1024` | `llamacpp` only; 64 to 1048576. Context checkpoint spacing in tokens for attention-only models and for hybrid/recurrent models. |
+| `--checkpoint-max-per-slot N` | `8` | `llamacpp` only; 1 to 64. Checkpoints kept per slot. |
+| `--spec-route-rule RULE` (repeatable) | none | `llamacpp` only. Per-route / per-task-class speculation rule `<selector>=<policy>`, at most 256 characters. The rule grammar is checked by the backend at startup (`ParseSpecRule`); a bad rule exits 2 in a build that has `llamacpp`. |
+| `--spec-batch` | off | `llamacpp` only. Opt-in bounded small-batch concurrent linear speculation across decode slots. |
+| `--spec-batch-max-slots N` | `4` | `llamacpp` only; 1 to 16. Decode slots eligible for concurrent speculation. |
+| `--spec-batch-max-aggregate-draft-tokens N` | `16` | `llamacpp` only; 0 to 1024 (0 = the default 16). Draft tokens verified across all concurrent slots per step. |
+| `--embed-batch-tokens N` | `2048` | `llamacpp` only; 0 to 4194304 (0 = auto). Embedding/rerank batch token budget. |
+| `--embed-max-sequences N` | `16` | `llamacpp` only; 0 to 64 (0 = auto). Sequences packed per embedding/rerank forward pass. |
+| `--lora-root DIR` (repeatable) | the `--model-dir` directories | `llamacpp` only. Directories a LoRA adapter file must live under; the backend checks the paths when an alias is first loaded. |
+| `--lora-alias A=BASE=PATH[@SCALE]` (repeatable) | none | `llamacpp` only. Serve model id `A` as base model `BASE` with the LoRA adapter at `PATH` applied at `SCALE` (0 to 4, default `1.0`). Also pass `--model A`: the alias is served only when it is a registered model id. Text after the last `@` that looks like a scale (empty, digits, sign, `.`, `e`, `nan`, `inf`) must be a finite number in range or the flag is a usage error; any other `@` stays in the path (`D:/x@y/a.gguf`). Repeat the alias to stack adapters in order; the same alias with a different base is an error. Alias syntax, scales and duplicate aliases are validated by the backend at startup. |
+| `--graph-telemetry-sample-every N` | `1` | `llamacpp` only; 1 to 1000000. At `--telemetry-level deep`, sample every Nth graph eval for `backend.layer.timing` / `backend.operator.activity`. Ignored below `deep`. |
+| `--no-graph-telemetry-timings` | timings on | `llamacpp` only. At `deep`, count layers and operators without timing each node. |
 | `--llamaserver-config PATH` | none | `llamaserver`: JSON config (mode, URL or executable, `args`, timeouts, guards including `spill_guard.uma_mode` (`true`\|`false`\|`"auto"`), opt-in `adaptive_speculation`, and a `tls` object); keys are in [integration/llama-server.md](integration/llama-server.md) and [GPU_SUPPORT.md](GPU_SUPPORT.md). An unreadable or invalid file is a usage error. |
 | `--llamaserver-mode attach\|spawn` | `attach` (`spawn` under a llamaserver profile) | Overrides the config's `mode`. |
 | `--llamaserver-url URL` | `http://127.0.0.1:8080` | Attach upstream URL. Refused with a single spawn `--profile`; permitted for multi-profile `llamaserver` attach mode. |
@@ -113,7 +127,12 @@ itself.
 | `--token-file PATH` | none | Bearer token (one line). Read once, kept in memory, never logged. A warning is printed when the file is readable by group or others. |
 | `--cors-origin ORIGIN` (repeatable) | none | Exact-match browser origin, allowed on every route. Must be a serialized origin as browsers send it: lowercase `scheme://host[:port]`, no path, trailing slash, query or wildcard (exit 2 otherwise). |
 | `--no-default-cors` | off | Drops the default origin list. |
-| `--telemetry-level off\|metrics\|standard\|deep` | `standard` | |
+| `--telemetry-level off\|metrics\|standard\|deep` | `standard` | `deep` is the only level that installs the ggml graph callback of the direct `llamacpp` backend and emits `backend.layer.timing` / `backend.operator.activity` (no request text); below `deep` nothing is installed and the cost is unchanged. Tune it with `--graph-telemetry-sample-every` and `--no-graph-telemetry-timings`; events are listed in [TELEMETRY.md](TELEMETRY.md#layer-and-operator-telemetry-deep). |
+| `--stage-profiling` | off | Per-request stage timing events (`TelemetryOptions::enable_stage_profiling`); unprofiled runs read no extra clocks. Refused with `--backend remote-mock` (the worker protocol rejects per-request profiling). |
+| `--token-probability-top-k N` | `5` | 0 to 10. Alternatives recorded per sampled token in `inference.sampling.candidates`; 0 disables candidate events and the backend probability probe. See [TELEMETRY.md](TELEMETRY.md). |
+| `--native-token-probabilities` | off | Opt in to the native `llamacpp` post-sampling probability probe at `standard` level (reads full-vocabulary logits on the CPU, so it gives up GPU sampling). `deep` enables it regardless. |
+| `--token-candidates-stride N` | `1` | 0 to 1000000 (0 is read as 1). Emit candidates for every Nth probability-bearing token. |
+| `--token-candidates-max-events N` | `256` | 0 to 1000000 (0 = no cap). Candidate events per request. |
 | `--telemetry-buffer N` | `8192` | Retained events for resume, per sequence stream (1 to 1048576): the main stream and the periodic `*.sample` stream each keep this many, so samples never evict lifecycle events and the reverse. Each retained window is contiguous. The default per-subscriber queue holds a whole replay (`2 x N`). |
 | `--telemetry PATH` | none | Also write JSONL to `PATH` (`-` for stderr). |
 | `--capture-text` | off | Include generated text in token events (same as `--text-capture on`). Requires `--token-file`. |
@@ -121,6 +140,13 @@ itself.
 | `--max-connections N` | `64` | A warning is printed when it plus 32 exceeds the open-file limit (`ulimit -n`). |
 | `--max-body-bytes N` | `4194304` | |
 | `--shutdown-grace-ms N` | `5000` | |
+| `--stream-keepalive-ms N` | `15000` | 0 to 600000 (0 = off). SSE `: keep-alive` comment interval during long prefill or idle waits. |
+| `--no-keep-alive` | keep-alive on | Close every HTTP connection after one response. Conflicts with `--keep-alive-timeout-ms` and `--max-keep-alive-requests`. |
+| `--keep-alive-timeout-ms N` | `15000` | 1 to 3600000. Idle time before a kept-alive connection closes. |
+| `--max-keep-alive-requests N` | `256` | 1 to 1000000. Requests served on one persistent connection. |
+| `--heartbeat-ms N` | `15000` | 1 to 600000. Heartbeat interval on idle telemetry streams. |
+| `--max-subscribers N` | `8` | 1 to 4096. Concurrent telemetry streams (SSE and NDJSON). |
+| `--subscriber-queue N` | `0` | 0 to 1048576. Events queued per telemetry subscriber before it is dropped as slow; 0 = twice `--telemetry-buffer`. |
 | `--ready-file PATH` | none | Written atomically once the socket **listens** (models may still be loading: poll health for 200): `{"url","pid","instance_id","api_version":1}`. Removed when `serve` returns, after a failed start as well as after a clean shutdown. A process killed outright (second signal, SIGKILL) leaves it behind: check that `pid` is alive. On Windows the rename can leave a handle with delete access on the file for a few milliseconds after it appears (longer under CPU load), so a reader that opens it without `FILE_SHARE_DELETE` (the C runtime and `std::ifstream` default) may get a sharing violation on its first attempt: retry the open. |
 | `--mock-delay-ms N` | `0` | Mock per-token delay. |
 | `--lazy-models` | off | Register the models at startup and load each on its first request (see [Model residency](#model-residency)). |
@@ -129,6 +155,11 @@ itself.
 | `--log-format text\|json` | `text` | Banner, access log and diagnostics on stderr. |
 | `--scheduler automatic\|gate\|account\|off` | `automatic` | Engine scheduling, see [Scheduling](#scheduling). `automatic` gates in-process backends per token and only admits and accounts remote-process backends (llamaserver, ollama); `off` disables the scheduler and the logical KV pool. |
 | `--kv-pool-tokens N` | `65536` | Logical KV pool size in tokens (16 to 16777216, rounded up to 16-token blocks). |
+| `--spill-preemption` | off | Enable cost-aware spill preemption (`SchedulingOptions::enable_spill_preemption`): a preempted request spills to a checkpoint instead of recomputing when spill plus restore is cheaper. `llamacpp` only (other backends cannot suspend and restore KV state). Conflicts with `--scheduler off`. |
+| `--spill-min-tokens N` | `1024` | 1 to 16777216. Smallest request considered for spilling. Needs `--spill-preemption`. |
+| `--kv-bytes-per-token N` | `4096` | 1 to 16777216. KV size per token used by the spill cost model. Needs `--spill-preemption`. |
+| `--prefill-tokens-per-sec F` | `2000` | Greater than 0, at most 1e9. Recompute speed used by the cost model. Needs `--spill-preemption`. |
+| `--spill-bandwidth-mib-per-sec F`, `--restore-bandwidth-mib-per-sec F` | `4096` each (4 GiB/s) | Greater than 0, at most 1e7. Spill and restore bandwidth used by the cost model. Need `--spill-preemption`. |
 | `--pin-enable-thinking on\|off` | none | Sent as `chat_template_kwargs.enable_thinking` (llama-server) / `think` (ollama) on every chat request. See [Thinking control](#thinking-control). |
 | `--pin-reasoning-effort E` | none | Same for `chat_template_kwargs.reasoning_effort` (1 to 64 of `[A-Za-z0-9._-]`). |
 | `--pin-mode override\|default` | `override` | `override` preserves today's behavior and replaces conflicting request thinking fields with a warning; `default` fills only unset `enable_thinking` and `reasoning_effort` fields, so explicit request values win. |
@@ -146,7 +177,9 @@ The `llamacpp`-only options (`--gpu-layers`, `--context-length`,
 `--threads`, `--no-mmap`,
 `--no-kv-unified`, `--no-prefix-cache`, `--slots`, `--spec-type`,
 `--spec-draft-max`, `--moe-cache-mib`, `--moe-cache-cpu-share`,
-`--cache-ram-mib`, `--mmproj`) are a usage error with any
+`--cache-ram-mib`, `--mmproj`, `--mlock`, `--no-prefix-coalesce`,
+`--checkpoint-*`, `--spec-route-rule`, `--spec-batch*`, `--embed-*`,
+`--lora-root`, `--lora-alias`, `--graph-telemetry-*`) are a usage error with any
 other backend, so a setting is never silently ignored. For `llamaserver` put
 the equivalent llama-server flags in the config's `args`, or use a profile.
 

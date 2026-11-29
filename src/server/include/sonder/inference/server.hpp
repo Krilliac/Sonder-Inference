@@ -23,6 +23,7 @@
 #include <vector>
 
 #include "sonder/inference/backend_setup.hpp"
+#include "sonder/inference/device.hpp"
 #include "sonder/inference/error.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/launch_profile.hpp"
@@ -203,6 +204,21 @@ struct ServerOptions {
     // the engine scheduler. --kv-pool-tokens: logical KV pool (0 = 65,536).
     SchedulerPolicy scheduler = SchedulerPolicy::automatic;
     std::uint64_t kv_pool_tokens = 0;
+    // Cost-aware spill preemption (SchedulingOptions::enable_spill_preemption and
+    // the cost model). Unset keeps the SchedulingOptions defaults (spill off).
+    std::optional<bool> spill_preemption;
+    std::optional<std::uint32_t> spill_min_tokens;
+    std::optional<std::uint64_t> kv_bytes_per_token;
+    std::optional<double> prefill_tokens_per_sec;
+    std::optional<double> spill_bandwidth_bytes_per_sec;
+    std::optional<double> restore_bandwidth_bytes_per_sec;
+    // TelemetryOptions stage profiling and token-probability knobs
+    // (docs/TELEMETRY.md). Unset keeps the TelemetryOptions defaults.
+    std::optional<bool> stage_profiling;
+    std::optional<int> token_probability_top_k;
+    std::optional<bool> native_token_probabilities;
+    std::optional<std::uint32_t> token_candidates_stride;
+    std::optional<std::uint32_t> token_candidates_max_events;
     // --pin-enable-thinking / --pin-reasoning-effort: forwarded on every chat
     // request; pin_mode controls whether conflicts are overridden or left
     // intact. Budget pins are default-only and applied by request glue.
@@ -228,6 +244,15 @@ struct ServerOptions {
     // previous_response_id chaining.
     bool disable_response_store = false;
     std::chrono::milliseconds response_history_ttl{std::chrono::hours(1)};
+
+    // Hardware readings POST /v1/sonder/plan hands to the placement planner.
+    // Null (the default, and what serve uses) reads the live host:
+    // read_host_memory() and the server's short-lived cached
+    // enumerate_gpu_devices(). Tests set them so a plan does not depend on
+    // the free RAM or VRAM of the machine running the test. Called on request
+    // threads, possibly concurrently, so they must be thread-safe.
+    HostMemoryProvider plan_host_memory;
+    GpuInventoryProvider plan_gpu_inventory;
 };
 
 // Checks option combinations that the server refuses to start with

@@ -79,27 +79,46 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
                       "'llamacpp_moe_cache_cpu_share' is not supported by the llamacpp backend "
                       "(no execution consumer); use llamaserver");
     }
-    // Guarded C++20 projection for extended llamacpp backend fields so server
-    // compiles against both current and Track 1-upgraded LlamaCppBackendOptions.
-    const auto wire_extended = [&setup](auto& dst) {
-        (void)setup;
-        if constexpr (requires { dst.moe_cache_mib; }) {
-            if (setup.llamacpp_moe_cache_mib) dst.moe_cache_mib = *setup.llamacpp_moe_cache_mib;
+    // Every field below exists on LlamaCppBackendOptions; direct assignment makes
+    // a rename a build error instead of a silently dropped flag.
+    if (setup.llamacpp_moe_cache_mib) lo.moe_cache_mib = *setup.llamacpp_moe_cache_mib;
+    if (setup.llamacpp_cache_ram_mib) lo.cache_ram_mib = *setup.llamacpp_cache_ram_mib;
+    if (setup.llamacpp_mmproj_path) lo.mmproj_path = *setup.llamacpp_mmproj_path;
+    if (setup.llamacpp_swa_kv_mode) lo.swa_kv_mode = *setup.llamacpp_swa_kv_mode;
+    if (setup.llamacpp_prefill_budget_busy) lo.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
+    lo.spec_route_rules = setup.llamacpp_spec_route_rules;
+    if (setup.llamacpp_use_mlock) lo.use_mlock = *setup.llamacpp_use_mlock;
+    if (setup.llamacpp_prefix_coalesce) lo.prefix_coalesce = *setup.llamacpp_prefix_coalesce;
+    if (setup.llamacpp_checkpoint_spacing_tokens) {
+        lo.checkpoint_spacing_tokens = *setup.llamacpp_checkpoint_spacing_tokens;
+    }
+    if (setup.llamacpp_checkpoint_dense_spacing_tokens) {
+        lo.checkpoint_dense_spacing_tokens = *setup.llamacpp_checkpoint_dense_spacing_tokens;
+    }
+    if (setup.llamacpp_checkpoint_max_per_slot) {
+        lo.checkpoint_max_per_slot = *setup.llamacpp_checkpoint_max_per_slot;
+    }
+    if (setup.llamacpp_spec_batch_enabled) lo.spec_batch_enabled = *setup.llamacpp_spec_batch_enabled;
+    if (setup.llamacpp_spec_batch_max_slots) lo.spec_batch_max_slots = *setup.llamacpp_spec_batch_max_slots;
+    if (setup.llamacpp_spec_batch_max_aggregate_draft_tokens) {
+        lo.spec_batch_max_aggregate_draft_tokens = *setup.llamacpp_spec_batch_max_aggregate_draft_tokens;
+    }
+    if (setup.llamacpp_embed_batch_tokens) lo.embed_batch_tokens = *setup.llamacpp_embed_batch_tokens;
+    if (setup.llamacpp_embed_max_sequences) lo.embed_max_sequences = *setup.llamacpp_embed_max_sequences;
+    if (setup.llamacpp_graph_telemetry_sample_every) {
+        lo.graph_telemetry_sample_every = *setup.llamacpp_graph_telemetry_sample_every;
+    }
+    if (setup.llamacpp_graph_telemetry_timings) lo.graph_telemetry_timings = *setup.llamacpp_graph_telemetry_timings;
+    lo.lora_roots = setup.llamacpp_lora_roots;
+    for (const auto& alias : setup.llamacpp_lora_aliases) {
+        LlamaCppLoraAliasOption opt;
+        opt.alias = alias.alias;
+        opt.base_model = alias.base_model;
+        for (const auto& adapter : alias.adapters) {
+            opt.adapters.push_back(LlamaCppLoraAdapterOption{adapter.first, adapter.second});
         }
-        if constexpr (requires { dst.cache_ram_mib; }) {
-            if (setup.llamacpp_cache_ram_mib) dst.cache_ram_mib = *setup.llamacpp_cache_ram_mib;
-        }
-        if constexpr (requires { dst.mmproj_path; }) {
-            if (setup.llamacpp_mmproj_path) dst.mmproj_path = *setup.llamacpp_mmproj_path;
-        }
-        if constexpr (requires { dst.swa_kv_mode; }) {
-            if (setup.llamacpp_swa_kv_mode) dst.swa_kv_mode = *setup.llamacpp_swa_kv_mode;
-        }
-        if constexpr (requires { dst.prefill_budget_busy; }) {
-            if (setup.llamacpp_prefill_budget_busy) dst.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
-        }
-    };
-    wire_extended(lo);
+        lo.lora_aliases.push_back(std::move(opt));
+    }
     for (const std::string& spec : setup.llamacpp_tensor_overrides) {
         auto parsed = parse_tensor_override(spec);
         if (!parsed) return parsed.status();

@@ -19,6 +19,7 @@
 #include "server_test_support.hpp"
 #include "sonder/inference/backend_setup.hpp"
 #include "sonder/inference/launch_profile.hpp"
+#include "src/request_path.hpp"
 #include "src/serve_options.hpp"
 
 using namespace server_test;
@@ -133,6 +134,17 @@ int build_cli(const std::vector<std::string>& args, det::ServeCliConfig& cfg, st
     log->close();
     err_text = err.str();
     return rc;
+}
+
+// Builds a llamacpp serve config that should be accepted. Builds without the
+// llamacpp backend (the default here) still parse every flag and fail only at
+// the final availability check, so that single error counts as accepted.
+bool build_llamacpp_accepted(const std::vector<std::string>& args, det::ServeCliConfig& cfg, std::string& err_text) {
+    const int rc = build_cli(args, cfg, err_text);
+    if (rc == 0) return true;
+    const auto first = err_text.find("error:");
+    return rc == 2 && first != std::string::npos && err_text.find("error:", first + 1) == std::string::npos &&
+           err_text.find("unknown or unavailable backend 'llamacpp'") != std::string::npos;
 }
 
 }  // namespace
@@ -1615,4 +1627,282 @@ TEST_CASE("serve_main: ollama_cloud base_url off the Ollama Cloud origin needs a
     CHECK(d.ollama_cloud_max_response_bytes == (std::uint64_t{64} << 20));
     std::error_code ec;
     fs::remove(lower, ec);
+}
+
+TEST_CASE("serve_main: server, scheduling and telemetry tuning flags reach ServerOptions and the engine options") {
+    // Without any flag nothing is set: behaviour matches the struct defaults.
+    {
+        det::ServeCliConfig cfg;
+        std::string err;
+        REQUIRE(build_cli({"--backend", "mock"}, cfg, err) == 0);
+        const srv::ServerOptions defaults;
+        CHECK(cfg.options.keep_alive == defaults.keep_alive);
+        CHECK(cfg.options.keep_alive_timeout == defaults.keep_alive_timeout);
+        CHECK(cfg.options.max_keep_alive_requests == defaults.max_keep_alive_requests);
+        CHECK(cfg.options.heartbeat_interval == defaults.heartbeat_interval);
+        CHECK(cfg.options.max_subscribers == defaults.max_subscribers);
+        CHECK(cfg.options.subscriber_queue == defaults.subscriber_queue);
+        CHECK_FALSE(cfg.options.spill_preemption.has_value());
+        CHECK_FALSE(cfg.options.stage_profiling.has_value());
+        CHECK_FALSE(cfg.options.token_probability_top_k.has_value());
+        si::SchedulingOptions sched;
+        det::apply_scheduling(cfg.options, sched);
+        const si::SchedulingOptions sched_defaults;
+        CHECK(sched.enable_spill_preemption == sched_defaults.enable_spill_preemption);
+        CHECK(sched.spill_min_tokens == sched_defaults.spill_min_tokens);
+        CHECK(sched.kv_bytes_per_token == sched_defaults.kv_bytes_per_token);
+        CHECK(sched.spill_bandwidth_bytes_per_sec == sched_defaults.spill_bandwidth_bytes_per_sec);
+        si::TelemetryOptions tel;
+        det::apply_telemetry_tuning(cfg.options, tel);
+        const si::TelemetryOptions tel_defaults;
+        CHECK(tel.enable_stage_profiling == tel_defaults.enable_stage_profiling);
+        CHECK(tel.token_probability_top_k == tel_defaults.token_probability_top_k);
+        CHECK(tel.native_token_probabilities == tel_defaults.native_token_probabilities);
+        CHECK(tel.token_candidates_stride == tel_defaults.token_candidates_stride);
+        CHECK(tel.token_candidates_max_events == tel_defaults.token_candidates_max_events);
+    }
+
+    det::ServeCliConfig cfg;
+    std::string err;
+    {
+        det::ServeCliConfig nk;
+        REQUIRE(build_cli({"--backend", "mock", "--no-keep-alive"}, nk, err) == 0);
+        CHECK_FALSE(nk.options.keep_alive);
+    }
+    REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--keep-alive-timeout-ms", "2500",
+                       "--max-keep-alive-requests", "9", "--heartbeat-ms", "700", "--max-subscribers", "3",
+                       "--subscriber-queue", "99", "--spill-preemption", "--spill-min-tokens", "2048",
+                       "--kv-bytes-per-token", "8192", "--prefill-tokens-per-sec", "1500.5",
+                       "--spill-bandwidth-mib-per-sec", "2048", "--restore-bandwidth-mib-per-sec", "1024",
+                       "--telemetry-level", "deep", "--stage-profiling", "--token-probability-top-k", "7",
+                       "--native-token-probabilities", "--token-candidates-stride", "4",
+                       "--token-candidates-max-events", "0"},
+                      cfg, err), err);
+    const srv::ServerOptions& o = cfg.options;
+    CHECK(o.keep_alive);
+    CHECK(o.keep_alive_timeout == std::chrono::milliseconds(2500));
+    CHECK(o.max_keep_alive_requests == 9u);
+    CHECK(o.heartbeat_interval == std::chrono::milliseconds(700));
+    CHECK(o.max_subscribers == 3u);
+    CHECK(o.subscriber_queue == 99u);
+    CHECK(o.telemetry_level == si::TelemetryLevel::deep);
+    si::SchedulingOptions sched;
+    det::apply_scheduling(o, sched);
+    CHECK(sched.enable_spill_preemption);
+    CHECK(sched.spill_min_tokens == 2048u);
+    CHECK(sched.kv_bytes_per_token == 8192u);
+    CHECK(sched.prefill_tokens_per_sec == doctest::Approx(1500.5));
+    CHECK(sched.spill_bandwidth_bytes_per_sec == doctest::Approx(2048.0 * 1024.0 * 1024.0));
+    CHECK(sched.restore_bandwidth_bytes_per_sec == doctest::Approx(1024.0 * 1024.0 * 1024.0));
+    si::TelemetryOptions tel;
+    det::apply_telemetry_tuning(o, tel);
+    CHECK(tel.enable_stage_profiling);
+    CHECK(tel.token_probability_top_k == 7);
+    CHECK(tel.native_token_probabilities);
+    CHECK(tel.token_candidates_stride == 4u);
+    CHECK(tel.token_candidates_max_events == 0u);
+
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--keep-alive-timeout-ms", "0"}, "--keep-alive-timeout-ms must be from 1 to 3600000"},
+             {{"--keep-alive-timeout-ms", "3600001"}, "--keep-alive-timeout-ms must be from 1 to 3600000"},
+             {{"--max-keep-alive-requests", "0"}, "--max-keep-alive-requests must be from 1 to 1000000"},
+             {{"--heartbeat-ms", "0"}, "--heartbeat-ms must be from 1 to 600000"},
+             {{"--heartbeat-ms", "abc"}, "--heartbeat-ms must be from 1 to 600000"},
+             {{"--max-subscribers", "0"}, "--max-subscribers must be from 1 to 4096"},
+             {{"--subscriber-queue", "1048577"}, "--subscriber-queue must be from 0 to 1048576"},
+             {{"--spill-min-tokens", "100"}, "requires --spill-preemption"},
+             {{"--spill-preemption", "--spill-min-tokens", "0"}, "--spill-min-tokens must be from 1 to 16777216"},
+             {{"--spill-preemption", "--kv-bytes-per-token", "0"}, "--kv-bytes-per-token must be from 1 to 16777216"},
+             {{"--spill-preemption", "--prefill-tokens-per-sec", "0"}, "--prefill-tokens-per-sec must be a number"},
+             {{"--spill-preemption", "--prefill-tokens-per-sec", "nan"}, "--prefill-tokens-per-sec must be a number"},
+             {{"--spill-preemption", "--prefill-tokens-per-sec", "-5"}, "--prefill-tokens-per-sec must be a number"},
+             {{"--spill-preemption", "--spill-bandwidth-mib-per-sec", "1e8"},
+              "--spill-bandwidth-mib-per-sec must be a number"},
+             {{"--spill-preemption", "--restore-bandwidth-mib-per-sec", "x"},
+              "--restore-bandwidth-mib-per-sec must be a number"},
+             {{"--spill-preemption", "--scheduler", "off"}, "conflicts with --scheduler off"},
+             {{"--token-probability-top-k", "11"}, "--token-probability-top-k must be from 0 to 10"},
+             {{"--token-candidates-stride", "1000001"}, "--token-candidates-stride must be from 0 to 1000000"},
+             {{"--token-candidates-max-events", "-1"}, "--token-candidates-max-events must be from 0 to 1000000"},
+             {{"--no-keep-alive=1"}, "--no-keep-alive takes no value"},
+             {{"--no-keep-alive", "--keep-alive-timeout-ms", "100"}, "--no-keep-alive conflicts with"},
+             {{"--no-keep-alive", "--max-keep-alive-requests", "5"}, "--no-keep-alive conflicts with"},
+             {{"--stage-profiling=1"}, "--stage-profiling takes no value"},
+         }) {
+        CAPTURE(bad.first.back());
+        std::vector<std::string> args{"--backend", "llamacpp", "--model", "x"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        det::ParsedServeArgs parsed;
+        std::string parse_err;
+        if (!det::parse_serve_args(args, parsed, parse_err)) {
+            CHECK(parse_err.find(bad.second) != std::string::npos);
+            continue;
+        }
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli(args, c, e) == 2);
+        CHECK(e.find(bad.second) != std::string::npos);
+    }
+
+    // Backends that cannot honour the flag refuse it instead of dropping it.
+    for (const char* backend : {"remote-mock", "llamaserver", "ollama", "mock"}) {
+        CAPTURE(backend);
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli({"--backend", backend, "--model", "x", "--spill-preemption"}, c, e) == 2);
+        CHECK(e.find("--spill-preemption applies only to --backend llamacpp") != std::string::npos);
+    }
+    {
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli({"--backend", "remote-mock", "--stage-profiling"}, c, e) == 2);
+        CHECK(e.find("--stage-profiling is not supported with --backend remote-mock") != std::string::npos);
+    }
+}
+
+TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are refused for other backends") {
+    std::string out;
+    std::string err;
+    CHECK(run({"--help"}, out, err) == 0);
+    for (const char* flag : {"--mlock", "--no-prefix-coalesce", "--checkpoint-spacing-tokens",
+                             "--checkpoint-max-per-slot", "--spec-route-rule", "--spec-batch", "--embed-batch-tokens",
+                             "--lora-root", "--lora-alias", "--graph-telemetry-sample-every", "--spill-preemption",
+                             "--stage-profiling", "--heartbeat-ms", "--no-keep-alive"}) {
+        CAPTURE(flag);
+        CHECK(out.find(flag) != std::string::npos);
+    }
+
+    // The unset case: nothing in BackendSetup changes.
+    {
+        det::ServeCliConfig cfg;
+        build_cli({"--backend", "llamacpp", "--model", "x", "--max-connections", "0"}, cfg, err);
+        const auto& b = cfg.options.backend;
+        CHECK_FALSE(b.llamacpp_use_mlock.has_value());
+        CHECK_FALSE(b.llamacpp_prefix_coalesce.has_value());
+        CHECK_FALSE(b.llamacpp_checkpoint_spacing_tokens.has_value());
+        CHECK(b.llamacpp_spec_route_rules.empty());
+        CHECK_FALSE(b.llamacpp_spec_batch_enabled.has_value());
+        CHECK_FALSE(b.llamacpp_embed_batch_tokens.has_value());
+        CHECK(b.llamacpp_lora_roots.empty());
+        CHECK(b.llamacpp_lora_aliases.empty());
+        CHECK_FALSE(b.llamacpp_graph_telemetry_sample_every.has_value());
+    }
+
+    det::ServeCliConfig cfg;
+    const int rc = build_cli({"--backend", "llamacpp", "--model", "x", "--mlock", "--no-prefix-coalesce",
+                              "--checkpoint-spacing-tokens", "4096", "--checkpoint-dense-spacing-tokens", "512",
+                              "--checkpoint-max-per-slot", "12", "--spec-route-rule", "chat=ngram",
+                              "--spec-route-rule", "code=suffix", "--spec-batch", "--spec-batch-max-slots", "6",
+                              "--spec-batch-max-aggregate-draft-tokens", "40", "--embed-batch-tokens", "1024",
+                              "--embed-max-sequences", "8", "--lora-root", "D:/loras", "--lora-alias",
+                              "code=base.gguf=D:/loras/a.gguf@0.5", "--lora-alias",
+                              "code=base.gguf=D:/loras/b.gguf", "--lora-alias", "chat=base.gguf=D:/x@y/c.gguf",
+                              "--graph-telemetry-sample-every", "25", "--no-graph-telemetry-timings",
+                              "--max-connections", "0"},
+                             cfg, err);
+    CHECK(rc == 2);
+    CHECK(err.find("--max-connections must be from 1 to 100000") != std::string::npos);
+    const auto& b = cfg.options.backend;
+    CHECK(b.llamacpp_use_mlock == std::optional<bool>(true));
+    CHECK(b.llamacpp_prefix_coalesce == std::optional<bool>(false));
+    CHECK(b.llamacpp_checkpoint_spacing_tokens == std::optional<std::uint32_t>(4096u));
+    CHECK(b.llamacpp_checkpoint_dense_spacing_tokens == std::optional<std::uint32_t>(512u));
+    CHECK(b.llamacpp_checkpoint_max_per_slot == std::optional<std::uint32_t>(12u));
+    CHECK(b.llamacpp_spec_route_rules == std::vector<std::string>{"chat=ngram", "code=suffix"});
+    CHECK(b.llamacpp_spec_batch_enabled == std::optional<bool>(true));
+    CHECK(b.llamacpp_spec_batch_max_slots == std::optional<std::uint32_t>(6u));
+    CHECK(b.llamacpp_spec_batch_max_aggregate_draft_tokens == std::optional<std::int32_t>(40));
+    CHECK(b.llamacpp_embed_batch_tokens == std::optional<std::uint32_t>(1024u));
+    CHECK(b.llamacpp_embed_max_sequences == std::optional<std::uint32_t>(8u));
+    CHECK(b.llamacpp_lora_roots == std::vector<std::string>{"D:/loras"});
+    REQUIRE(b.llamacpp_lora_aliases.size() == 2u);
+    CHECK(b.llamacpp_lora_aliases[0].alias == "code");
+    CHECK(b.llamacpp_lora_aliases[0].base_model == "base.gguf");
+    REQUIRE(b.llamacpp_lora_aliases[0].adapters.size() == 2u);
+    CHECK(b.llamacpp_lora_aliases[0].adapters[0].first == "D:/loras/a.gguf");
+    CHECK(b.llamacpp_lora_aliases[0].adapters[0].second == doctest::Approx(0.5f));
+    CHECK(b.llamacpp_lora_aliases[0].adapters[1].second == doctest::Approx(1.0f));
+    REQUIRE(b.llamacpp_lora_aliases[1].adapters.size() == 1u);
+    CHECK(b.llamacpp_lora_aliases[1].adapters[0].first == "D:/x@y/c.gguf");  // '@' without a number stays in the path
+    CHECK(b.llamacpp_graph_telemetry_sample_every == std::optional<std::uint32_t>(25u));
+    CHECK(b.llamacpp_graph_telemetry_timings == std::optional<bool>(false));
+
+    // '@' handling: a path with '@' and no scale, and the scale bounds 0 and 4.
+    for (const auto& good : std::vector<std::pair<std::string, std::pair<std::string, float>>>{
+             {"a=b=D:/x@y/c.gguf", {"D:/x@y/c.gguf", 1.0f}},
+             {"a=b=D:/x@2/c.gguf", {"D:/x@2/c.gguf", 1.0f}},
+             {"a=b=C:/m@home.gguf", {"C:/m@home.gguf", 1.0f}},
+             {"a=b=c.gguf@0", {"c.gguf", 0.0f}},
+             {"a=b=c.gguf@4", {"c.gguf", 4.0f}},
+             {"a=b=c.gguf@4.0", {"c.gguf", 4.0f}},
+             {"a=b=c.gguf@1e-3", {"c.gguf", 0.001f}},
+         }) {
+        CAPTURE(good.first);
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--lora-alias", good.first}, c, e), e);
+        REQUIRE(c.options.backend.llamacpp_lora_aliases.size() == 1u);
+        REQUIRE(c.options.backend.llamacpp_lora_aliases[0].adapters.size() == 1u);
+        CHECK(c.options.backend.llamacpp_lora_aliases[0].adapters[0].first == good.second.first);
+        CHECK(c.options.backend.llamacpp_lora_aliases[0].adapters[0].second == doctest::Approx(good.second.second));
+    }
+
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--lora-alias", "a=b=c.gguf@"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@nan"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@NaN"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@inf"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@-Infinity"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@-0.5"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@4.01"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@1000"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@1e-50"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@1e999"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@1.2.3"}, "--lora-alias scale after '@'"},
+             {{"--lora-alias", "a=b=c.gguf@+"}, "--lora-alias scale after '@'"},
+             {{"--checkpoint-spacing-tokens", "63"}, "--checkpoint-spacing-tokens must be an integer from 64"},
+             {{"--checkpoint-dense-spacing-tokens", "x"}, "--checkpoint-dense-spacing-tokens must be an integer"},
+             {{"--checkpoint-max-per-slot", "65"}, "--checkpoint-max-per-slot must be from 1 to 64"},
+             {{"--checkpoint-max-per-slot", "0"}, "--checkpoint-max-per-slot must be from 1 to 64"},
+             {{"--spec-route-rule", "nopolicy"}, "--spec-route-rule must be <selector>=<policy>"},
+             {{"--spec-batch-max-slots", "17"}, "--spec-batch-max-slots must be from 1 to 16"},
+             {{"--spec-batch-max-aggregate-draft-tokens", "1025"}, "must be from 0 to 1024"},
+             {{"--embed-batch-tokens", "4194305"}, "--embed-batch-tokens must be from 0 to 4194304"},
+             {{"--embed-max-sequences", "65"}, "--embed-max-sequences must be from 0 to 64"},
+             {{"--lora-root", ""}, "--lora-root must be a non-empty path"},
+             {{"--lora-alias", "a=b"}, "--lora-alias must be ALIAS=BASE_MODEL=ADAPTER_PATH"},
+             {{"--lora-alias", "=b=c"}, "--lora-alias must be ALIAS=BASE_MODEL=ADAPTER_PATH"},
+             {{"--lora-alias", "a=b="}, "--lora-alias must be ALIAS=BASE_MODEL=ADAPTER_PATH"},
+             {{"--lora-alias", "a=b=c", "--lora-alias", "a=other=d"}, "names two different base models"},
+             {{"--graph-telemetry-sample-every", "0"}, "--graph-telemetry-sample-every must be from 1 to 1000000"},
+             {{"--mlock=1"}, "--mlock takes no value"},
+         }) {
+        CAPTURE(bad.first.back());
+        std::vector<std::string> args{"--backend", "llamacpp", "--model", "x"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        det::ParsedServeArgs parsed;
+        std::string parse_err;
+        if (!det::parse_serve_args(args, parsed, parse_err)) {
+            CHECK(parse_err.find(bad.second) != std::string::npos);
+            continue;
+        }
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli(args, c, e) == 2);
+        CHECK(e.find(bad.second) != std::string::npos);
+    }
+
+    // Any other backend would ignore them: refused, never silently dropped.
+    for (const auto& flag : std::vector<std::vector<std::string>>{
+             {"--mlock"}, {"--no-prefix-coalesce"}, {"--spec-batch"}, {"--no-graph-telemetry-timings"},
+             {"--checkpoint-max-per-slot", "4"}, {"--spec-route-rule", "a=b"}, {"--embed-max-sequences", "4"},
+             {"--lora-root", "x"}, {"--lora-alias", "a=b=c"}, {"--graph-telemetry-sample-every", "2"}}) {
+        CAPTURE(flag.front());
+        std::vector<std::string> args{"--backend", "mock", "--model", "x"};
+        args.insert(args.end(), flag.begin(), flag.end());
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli(args, c, e) == 2);
+        CHECK(e.find("applies only to --backend llamacpp") != std::string::npos);
+    }
 }
