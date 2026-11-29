@@ -97,6 +97,27 @@ Against an older library they send the original `struct_size`. If you set
 any appended field in that case, they raise `UnsupportedError` rather than
 letting the library silently ignore it.
 
+## Stop sequences, logprobs, llama.cpp and devices
+
+```python
+cfg = si.SamplingConfig(stop=["
+
+"], logprobs=True, top_logprobs=3)
+with engine.create_session(model, cfg) as session:
+    result = session.generate("hello")
+    result.stop_reason            # StopReason.STOP_SEQUENCE when a stop matched
+    result.logprobs[0].top_logprobs[0].logprob
+
+engine.register_llamacpp_backend(["models"], context_length=8192, gpu_layers=-1,
+                                 devices=["Vulkan0"])    # UnsupportedError without llama.cpp
+model = engine.load_model("llamacpp", "model.gguf", device_id="gpu:0")
+```
+
+`logprobs` are reported per chunk through the structured request path
+(`generate()` / `chat()` select it automatically; `stream()` does not carry
+them). A library that predates `stop` / `logprobs` raises `UnsupportedError`
+instead of ignoring them (`Library.supports_stop_logprobs`).
+
 ## Chat
 
 `Session.chat()` accepts 1–1,024 `ChatMessage(role, content)` records or mappings

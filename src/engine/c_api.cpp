@@ -20,6 +20,9 @@
 #if defined(SONDER_HAS_OLLAMA_BACKEND)
 #include "sonder/inference/backends/ollama.hpp"
 #endif
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+#include "sonder/inference/backends/llamacpp.hpp"
+#endif
 
 using namespace sonder::inference;
 
@@ -156,7 +159,19 @@ static_assert(sizeof(sonder_sampling_config) > sizeof(sonder_sampling_config_v1)
 
 constexpr std::size_t kSamplingConfigMinSize = sizeof(sonder_sampling_config_v1);
 
+// Second layout: through logit_bias_count (no tail padding: size_t is last).
+constexpr std::size_t kSamplingConfigExtendedSize =
+    offsetof(sonder_sampling_config, logit_bias_count) + sizeof(std::size_t);
+static_assert(kSamplingConfigExtendedSize > kSamplingConfigMinSize);
+static_assert(sizeof(sonder_sampling_config) > kSamplingConfigExtendedSize);
+static_assert(offsetof(sonder_sampling_config, stop) == kSamplingConfigExtendedSize);
+
 bool has_extended_sampling_fields(const sonder_sampling_config& c) {
+    return c.struct_size >= kSamplingConfigExtendedSize;
+}
+
+// stop / logprobs / top_logprobs were appended after logit_bias_count.
+bool has_stop_logprob_fields(const sonder_sampling_config& c) {
     return c.struct_size >= sizeof(sonder_sampling_config);
 }
 
@@ -170,6 +185,19 @@ const char* check_c_sampling(const sonder_sampling_config& c) {
     }
     if (has_extended_sampling_fields(c) && c.logit_bias_count > SamplingConfig::kMaxLogitBiasEntries) {
         return "sonder_sampling_config.logit_bias_count exceeds the maximum";
+    }
+    if (has_stop_logprob_fields(c)) {
+        if (c.stop_count > 0 && c.stop == nullptr) {
+            return "sonder_sampling_config.stop is null but stop_count > 0";
+        }
+        if (c.stop_count > SamplingConfig::kMaxStopSequences) {
+            return "sonder_sampling_config.stop_count exceeds the maximum";
+        }
+        for (std::size_t i = 0; i < c.stop_count; ++i) {
+            if (c.stop[i] == nullptr) {
+                return "sonder_sampling_config.stop contains a null entry";
+            }
+        }
     }
     return nullptr;
 }
@@ -195,6 +223,14 @@ SamplingConfig from_c(const sonder_sampling_config& c) {
         for (std::size_t i = 0; i < c.logit_bias_count; ++i) {
             s.logit_bias.push_back(TokenLogitBias{c.logit_bias[i].token, c.logit_bias[i].bias});
         }
+    }
+    if (has_stop_logprob_fields(c)) {
+        s.stop.reserve(c.stop_count);
+        for (std::size_t i = 0; i < c.stop_count; ++i) {
+            s.stop.emplace_back(c.stop[i]);
+        }
+        s.logprobs = c.logprobs != 0;
+        s.top_logprobs = c.top_logprobs;
     }
     return s;
 }
@@ -442,6 +478,32 @@ const char* request_options_from_c(const sonder_request_metadata* metadata, Requ
     return nullptr;
 }
 
+constexpr std::size_t kMaxStringArrayEntries = 64;
+
+// Copies a borrowed array of NUL-terminated strings into `out`. Returns an
+// error message or nullptr; `out` is untouched on error.
+const char* copy_string_array(const char* const* values, std::size_t count, std::vector<std::string>& out) {
+    if (count == 0) {
+        return nullptr;
+    }
+    if (values == nullptr) {
+        return "string array is null but its count is > 0";
+    }
+    if (count > kMaxStringArrayEntries) {
+        return "string array count exceeds the maximum of 64";
+    }
+    std::vector<std::string> tmp;
+    tmp.reserve(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        if (values[i] == nullptr || values[i][0] == '\0') {
+            return "string array entries must be non-null and non-empty";
+        }
+        tmp.emplace_back(values[i]);
+    }
+    out = std::move(tmp);
+    return nullptr;
+}
+
 TokenCallback c_callback(sonder_token_callback callback, void* user_data) {
     if (!callback) {
         return {};
@@ -467,13 +529,24 @@ TokenCallback c_chunk_callback(sonder_chunk_callback callback, void* user_data) 
                 return false;
             }
         }
-        if (!chunk.text.empty()) {
+        if (!chunk.text.empty() || chunk.logprob.has_value()) {
             sonder_chunk_event ev{};
             ev.struct_size = sizeof(sonder_chunk_event);
             ev.kind = SONDER_CHUNK_TEXT;
             ev.index = chunk.index;
             ev.text = chunk.text.data();
             ev.text_length = chunk.text.size();
+            std::vector<sonder_top_logprob> tops;
+            if (chunk.logprob.has_value()) {
+                ev.has_logprob = 1;
+                ev.logprob = *chunk.logprob;
+                tops.reserve(chunk.top_logprobs.size());
+                for (const auto& t : chunk.top_logprobs) {
+                    tops.push_back(sonder_top_logprob{t.token.c_str(), t.logprob});
+                }
+                ev.top_logprobs = tops.empty() ? nullptr : tops.data();
+                ev.top_logprob_count = tops.size();
+            }
             if (callback(user_data, &ev) != 0) {
                 return false;
             }
@@ -749,8 +822,72 @@ sonder_status sonder_engine_register_ollama_backend(sonder_engine* engine, const
     });
 }
 
+void sonder_llamacpp_options_init(sonder_llamacpp_options* options) {
+    if (!options) {
+        return;
+    }
+    *options = sonder_llamacpp_options{};
+    options->struct_size = sizeof(sonder_llamacpp_options);
+    options->context_length = 4096;  // LlamaCppBackendOptions defaults
+    options->batch_size = 512;
+    options->threads = 0;
+    options->gpu_layers = -1;
+    options->main_gpu = 0;
+}
+
+sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, const sonder_llamacpp_options* options) {
+    return guarded([&] {
+        if (!engine) {
+            return fail(SONDER_ERROR_INVALID_ARGUMENT, "engine is null");
+        }
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+        LlamaCppBackendOptions o;
+        if (options) {
+            if (options->struct_size < sizeof(sonder_llamacpp_options)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_llamacpp_options.struct_size too small");
+            }
+            o.context_length = options->context_length;
+            o.batch_size = options->batch_size;
+            o.threads = options->threads;
+            o.gpu_layers = options->gpu_layers;
+            o.main_gpu = options->main_gpu;
+            if (const char* err = copy_string_array(options->model_dirs, options->model_dir_count, o.model_dirs)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+            if (const char* err = copy_string_array(options->devices, options->device_count, o.devices)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+            if (options->split_mode && options->split_mode[0] != '\0') {
+                o.split_mode = options->split_mode;
+            }
+        }
+        if (const Status vst = validate_llamacpp_options(o); !vst.ok()) {
+            return fail(vst);
+        }
+        auto st = engine->engine->register_backend(make_llamacpp_backend(std::move(o)));
+        return st.ok() ? ok() : fail(st);
+#else
+        (void)options;
+        return fail(SONDER_ERROR_UNSUPPORTED, "built without the llamacpp module (src/backends/llamacpp)");
+#endif
+    });
+}
+
 sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name, const char* model_name,
                                 sonder_model** out_model) {
+    return sonder_model_load_ex(engine, backend_name, model_name, nullptr, out_model);
+}
+
+void sonder_model_load_options_init(sonder_model_load_options* options) {
+    if (!options) {
+        return;
+    }
+    *options = sonder_model_load_options{};
+    options->struct_size = sizeof(sonder_model_load_options);
+}
+
+sonder_status sonder_model_load_ex(sonder_engine* engine, const char* backend_name, const char* model_name,
+                                   const sonder_model_load_options* options, sonder_model** out_model) {
     return guarded([&] {
         if (!engine || !backend_name || !model_name || !out_model) {
             return fail(SONDER_ERROR_INVALID_ARGUMENT, "null argument");
@@ -758,6 +895,20 @@ sonder_status sonder_model_load(sonder_engine* engine, const char* backend_name,
         *out_model = nullptr;
         ModelLoadOptions lo;
         lo.model = model_name;
+        if (options) {
+            if (options->struct_size < sizeof(sonder_model_load_options)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_model_load_options.struct_size too small");
+            }
+            if (options->reserved != 0) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_model_load_options.reserved must be 0");
+            }
+            if (options->device_id && options->device_id[0] != '\0') {
+                lo.device_id = options->device_id;
+            }
+            if (const char* err = copy_string_array(options->devices, options->device_count, lo.devices)) {
+                return fail(SONDER_ERROR_INVALID_ARGUMENT, err);
+            }
+        }
         auto loaded = engine->engine->load_model(backend_name, lo);
         if (!loaded.ok()) {
             return fail(loaded.status());
@@ -795,8 +946,18 @@ void sonder_sampling_config_init_sized(sonder_sampling_config* config, size_t si
     full.num_ctx = d.num_ctx;
     full.logit_bias = nullptr;
     full.logit_bias_count = 0;
+    full.stop = nullptr;
+    full.stop_count = 0;
+    full.logprobs = d.logprobs ? 1 : 0;
+    full.top_logprobs = d.top_logprobs;
     if (size >= sizeof(sonder_sampling_config)) {
         *config = full;
+        return;
+    }
+    if (size >= kSamplingConfigExtendedSize) {
+        // Caller built against the layout before stop/logprobs were appended.
+        full.struct_size = static_cast<uint32_t>(kSamplingConfigExtendedSize);
+        std::memcpy(config, &full, kSamplingConfigExtendedSize);
         return;
     }
     full.struct_size = static_cast<uint32_t>(kSamplingConfigMinSize);

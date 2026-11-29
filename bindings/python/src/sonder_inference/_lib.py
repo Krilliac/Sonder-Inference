@@ -94,6 +94,14 @@ def _declare(lib: ctypes.CDLL, path: str) -> None:
     fn("sonder_engine_register_mock_backend", status, c.c_void_p)
     fn("sonder_engine_register_ollama_backend", status, c.c_void_p, c.c_char_p)
 
+    # Additive: older libraries lack the llamacpp registration and load options.
+    if hasattr(lib, "sonder_engine_register_llamacpp_backend"):
+        fn("sonder_llamacpp_options_init", None, c.POINTER(S.CLlamaCppOptions))
+        fn("sonder_engine_register_llamacpp_backend", status, c.c_void_p, c.POINTER(S.CLlamaCppOptions))
+    if hasattr(lib, "sonder_model_load_ex"):
+        fn("sonder_model_load_options_init", None, c.POINTER(S.CModelLoadOptions))
+        fn("sonder_model_load_ex", status, c.c_void_p, c.c_char_p, c.c_char_p,
+           c.POINTER(S.CModelLoadOptions), c.POINTER(c.c_void_p))
     fn("sonder_model_load", status, c.c_void_p, c.c_char_p, c.c_char_p, c.POINTER(c.c_void_p))
     fn("sonder_model_release", None, c.c_void_p)
 
@@ -158,6 +166,7 @@ class Library:
                 f"(these bindings target version {SUPPORTED_ABI_VERSION})")
         _declare(cdll, path)
         self._extended_sampling: Optional[bool] = None
+        self._stop_logprob_sampling: Optional[bool] = None
         self._probe_lock = threading.Lock()
 
     @property
@@ -204,6 +213,30 @@ class Library:
                         self.cdll.sonder_sampling_config_validate(ctypes.byref(clean))
                     self._extended_sampling = rc != 0
         return self._extended_sampling
+
+    @property
+    def supports_stop_logprobs(self) -> bool:
+        """Whether the library reads the appended stop / logprobs fields.
+
+        Probed like :attr:`supports_extended_sampling`: ``top_logprobs = -1``
+        is rejected only by a library that reads the tail.
+        """
+        if not self.supports_extended_sampling:
+            return False  # the stop/logprob tail sits after the extended block
+        if self._stop_logprob_sampling is None:
+            with self._probe_lock:
+                if self._stop_logprob_sampling is None:
+                    cfg = S.CSamplingConfig()
+                    self.init_sampling(cfg)
+                    cfg.struct_size = ctypes.sizeof(S.CSamplingConfig)
+                    cfg.top_logprobs = -1  # invalid when read
+                    rc = self.cdll.sonder_sampling_config_validate(ctypes.byref(cfg))
+                    if rc != 0:
+                        clean = S.CSamplingConfig()
+                        self.init_sampling(clean)
+                        self.cdll.sonder_sampling_config_validate(ctypes.byref(clean))
+                    self._stop_logprob_sampling = rc != 0
+        return self._stop_logprob_sampling
 
     def status_string(self, status: int) -> str:
         return (self.cdll.sonder_status_string(int(status)) or b"").decode("utf-8", "replace")

@@ -59,11 +59,18 @@ class CSamplingConfig(c.Structure):
         ("num_ctx", c.c_int32),
         ("logit_bias", c.POINTER(CLogitBias)),
         ("logit_bias_count", c.c_size_t),
+        ("stop", c.POINTER(c.c_char_p)),
+        ("stop_count", c.c_size_t),
+        ("logprobs", c.c_int32),
+        ("top_logprobs", c.c_int32),
     ]
 
 
 #: struct_size a caller built against the original layout would send.
 SAMPLING_CONFIG_V1_SIZE = c.sizeof(CSamplingConfigV1)
+#: struct_size of the layout that ended after logit_bias_count (before
+#: stop/logprobs/top_logprobs were appended).
+SAMPLING_CONFIG_EXTENDED_SIZE = CSamplingConfig.stop.offset
 SAMPLING_CONFIG_SIZE = c.sizeof(CSamplingConfig)
 
 
@@ -113,6 +120,10 @@ GENERATION_STATS_SIZE = c.sizeof(CGenerationStats)
 TOKEN_CALLBACK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.c_void_p, c.c_size_t)
 
 
+class CTopLogprob(c.Structure):
+    _fields_ = [("token", c.c_char_p), ("logprob", c.c_float)]
+
+
 class CChunkEvent(c.Structure):
     _fields_ = [
         ("struct_size", c.c_uint32),
@@ -122,9 +133,15 @@ class CChunkEvent(c.Structure):
         ("text_length", c.c_size_t),
         ("tool_call_id", c.c_char_p),
         ("tool_call_name", c.c_char_p),
+        ("has_logprob", c.c_int32),
+        ("logprob", c.c_float),
+        ("top_logprobs", c.POINTER(CTopLogprob)),
+        ("top_logprob_count", c.c_size_t),
     ]
 
 
+#: struct_size of the chunk event layout before the logprob fields were appended.
+CHUNK_EVENT_BASE_SIZE = CChunkEvent.has_logprob.offset
 CHUNK_EVENT_SIZE = c.sizeof(CChunkEvent)
 CHUNK_CALLBACK = c.CFUNCTYPE(c.c_int, c.c_void_p, c.POINTER(CChunkEvent))
 
@@ -258,3 +275,35 @@ class CGpuInfo(c.Structure):
 
 
 GPU_INFO_SIZE = c.sizeof(CGpuInfo)
+
+
+class CLlamaCppOptions(c.Structure):
+    _fields_ = [
+        ("struct_size", c.c_uint32),
+        ("context_length", c.c_uint32),
+        ("batch_size", c.c_uint32),
+        ("threads", c.c_int32),
+        ("gpu_layers", c.c_int32),
+        ("main_gpu", c.c_int32),
+        ("model_dirs", c.POINTER(c.c_char_p)),
+        ("model_dir_count", c.c_size_t),
+        ("devices", c.POINTER(c.c_char_p)),
+        ("device_count", c.c_size_t),
+        ("split_mode", c.c_char_p),
+    ]
+
+
+LLAMACPP_OPTIONS_SIZE = c.sizeof(CLlamaCppOptions)
+
+
+class CModelLoadOptions(c.Structure):
+    _fields_ = [
+        ("struct_size", c.c_uint32),
+        ("reserved", c.c_uint32),
+        ("device_id", c.c_char_p),
+        ("devices", c.POINTER(c.c_char_p)),
+        ("device_count", c.c_size_t),
+    ]
+
+
+MODEL_LOAD_OPTIONS_SIZE = c.sizeof(CModelLoadOptions)
