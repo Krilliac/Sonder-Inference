@@ -746,6 +746,9 @@ TEST_CASE("scheduler counters return to idle after requests finish") {
     REQUIRE(res.ok());
     CHECK(res.value().outcome == RequestOutcome::completed);
 
+    // generate() returns once the KV cache is freed; the step thread retires the
+    // sequence from the scheduler on its next step, so wait for that first.
+    REQUIRE(wait_for([&] { return rig.engine->scheduler_counters().active_sequences == 0; }));
     const auto after = rig.engine->scheduler_counters();
     CHECK(after.active);
     CHECK(after.steps > 0);

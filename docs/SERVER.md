@@ -502,7 +502,9 @@ engine runs a scheduler. `kv` (a logical block pool, not device memory) and
 the server is starting or draining (no engine yet or any more), and when the
 scheduling modules are not built; `mode` still names the configured policy
 in those cases. The
-object is present on the 503 responses too. The block is cached for 1 s, so
+object is present on the 503 responses too. A request that has just returned can still count in
+`counters.active_sequences` for about one scheduler step, until the step
+thread retires it. The block is cached for 1 s, so
 polling never scans the KV block table more than once a second.
 `counters.queued_sequences` is the scheduler's waiting list (requests that
 passed admission and wait for KV or a batch slot, including preempted ones);
