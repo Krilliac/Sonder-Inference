@@ -642,7 +642,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=0 start= end=[]
-== g input-marking per site (1 = request text reached template parts)
+== g input-marking per site (1 = request text reached template parts, absent = site not rendered)
 user_content=0 tool_result=0 tool_description=0
 arg_value=0 arg_key=0 schema_property=0 schema_value=0 schema_nested=0
 == g template-owned markers (special = one control token in this vocab)

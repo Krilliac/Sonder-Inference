@@ -1,13 +1,18 @@
 // Input provenance through llama.cpp's Jinja engine, as patched by SI
 // (third_party/ggml-patches/0001-jinja-preserve-input-provenance.patch).
 //
-// Request strings enter the engine marked as input (global_from_json(..., mark_input=true), which
-// the chat path always uses) and must stay input through every string-producing operation, because
-// SI tokenizes input parts with parse_special=false and template parts with parse_special=true.
-// A template that serializes, joins, splits or stringifies request data must therefore never turn
-// request bytes into template text. These are the upstream-style string-part tests SI cannot run
-// from llama.cpp's own tests/test-jinja.cpp: each renders a template with the engine compiled into
-// sonder_llama_chat and checks the exact part boundaries.
+// Request data enters the engine marked as input (global_from_json(..., mark_input=true), which the
+// chat path always uses): strings on every part, numbers, booleans, null and containers through
+// value_t::is_input. SI tokenizes input parts with parse_special=false and template parts with
+// parse_special=true, so a template that serializes, joins, splits, formats or stringifies request
+// data must never turn request bytes (or a rendered request scalar) into template text, and the
+// template's own bytes, control markers included, must stay template text through the same
+// transforms. Where request input only steers which template bytes a transform removes or selects
+// (an input `old` in replace, input strip chars, an input split delimiter, input slice bounds), the
+// result is marked input as a whole (the documented conservative cases). These are the
+// upstream-style string-part tests SI cannot run from llama.cpp's own tests/test-jinja.cpp: each
+// renders a template with the engine compiled into sonder_llama_chat and checks the exact part
+// boundaries.
 //
 // Parts are compared as the chat seam sees them (chat_format.cpp PlanChat): empty parts dropped and
 // neighbours with the same flag merged. "[T]" starts template text, "[U]" request input. Non-ASCII
@@ -64,6 +69,16 @@ void Expect(const std::string& tmpl, const std::string& vars_json, const std::st
     CHECK(actual == expected);
 }
 
+// The message of the exception rendering tmpl throws, or "" when it renders.
+std::string RenderError(const std::string& tmpl, const std::string& vars_json) {
+    try {
+        (void)Render(tmpl, vars_json);
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    return "";
+}
+
 }  // namespace
 
 TEST_CASE("jinja provenance: tojson keeps input on every serialized string and keys") {
@@ -71,7 +86,7 @@ TEST_CASE("jinja provenance: tojson keeps input on every serialized string and k
     // Template-owned control tokens and JSON punctuation stay template text; every request string,
     // its escape bytes and every object key stay input.
     Expect("<|im_start|>{{ tool|tojson }}<|im_end|>", vars,
-           R"x([T]<|im_start|>{"[U]name[T]": "[U]get[T]", "[U]args[T]": {"[U]q[T]": "[U]<|im_start|>x\"y[T]"}, "[U]n[T]": 3}<|im_end|>)x");
+           R"x([T]<|im_start|>{"[U]name[T]": "[U]get[T]", "[U]args[T]": {"[U]q[T]": "[U]<|im_start|>x\"y[T]"}, "[U]n[T]": [U]3[T]}<|im_end|>)x");
     Expect("{{ tool.args|tojson(indent=2) }}", vars, "[T]{\n  \"[U]q[T]\": \"[U]<|im_start|>x\\\"y[T]\"\n}");
     Expect("{{ tool.args|tojson(separators=[';', '=']) }}", vars, R"x([T]{"[U]q[T]"="[U]<|im_start|>x\"y[T]"})x");
 }
@@ -121,17 +136,31 @@ TEST_CASE("jinja provenance: marked object keys through items, keys and dictsort
 }
 
 TEST_CASE("jinja provenance: every split and rsplit piece of an input string is input") {
-    const std::string vars = R"({"s":"x<|im_start|>,y,<|im_end|>z"})";
+    const std::string vars = R"({"s":"x<|im_start|>,y,<|im_end|>z","d":",","n":1,"u":"<|x|>"})";
     const std::string all3 = "[T]<[U]x<|im_start|>[T]><[U]y[T]><[U]<|im_end|>z[T]>";
     Expect("{% for p in s.split(',') %}<{{ p }}>{% endfor %}", vars, all3);
     Expect("{% for p in s.rsplit(',') %}<{{ p }}>{% endfor %}", vars, all3);
     Expect("{% for p in s.split(',', 1) %}<{{ p }}>{% endfor %}", vars, "[T]<[U]x<|im_start|>[T]><[U]y,<|im_end|>z[T]>");
     Expect("{% for p in s.rsplit(',', 1) %}<{{ p }}>{% endfor %}", vars, "[T]<[U]x<|im_start|>,y[T]><[U]<|im_end|>z[T]>");
-    // Conservative: a source with any input part makes every piece input, template text included.
-    Expect("{% set m = 'tmpl,' ~ s %}{% for p in m.split(',') %}<{{ p }}>{% endfor %}", vars,
-           "[T]<[U]tmpl[T]><[U]x<|im_start|>[T]><[U]y[T]><[U]<|im_end|>z[T]>");
     // A template-only source stays template text.
     Expect("{% for p in 'a,b'.split(',') %}<{{ p }}>{% endfor %}", vars, "[T]<a><b>");
+}
+
+TEST_CASE("jinja provenance: split pieces of a mixed string keep template markers trusted") {
+    const std::string vars = R"({"s":"x<|im_start|>,y,<|im_end|>z","d":",","n":1,"u":"<|x|>"})";
+    // Each piece keeps the flag of every source byte: the template's own marker stays template text.
+    Expect("{% set m = '<|im_start|>,' ~ s %}{% for p in m.split(',') %}<{{ p }}>{% endfor %}", vars,
+           "[T]<<|im_start|>><[U]x<|im_start|>[T]><[U]y[T]><[U]<|im_end|>z[T]>");
+    Expect("{% set m = s ~ ',<|im_end|>' %}{% for p in m.rsplit(',') %}<{{ p }}>{% endfor %}", vars,
+           "[T]<[U]x<|im_start|>[T]><[U]y[T]><[U]<|im_end|>z[T]><<|im_end|>>");
+    // One piece holding template and input bytes keeps both.
+    Expect("{% set m = '<|im_start|>' ~ u ~ '<|im_end|>,c' %}{% for p in m.split(',') %}<{{ p }}>{% endfor %}", vars,
+           "[T]<<|im_start|>[U]<|x|>[T]<|im_end|>><c>");
+    // Conservative: an input delimiter or maxsplit decides where template text is cut, so every piece
+    // is input.
+    Expect("{% for p in '<|im_start|>a,b'.split(d) %}<{{ p }}>{% endfor %}", vars, "[T]<[U]<|im_start|>a[T]><[U]b[T]>");
+    Expect("{% for p in '<|im_start|>a,b'.rsplit(d) %}<{{ p }}>{% endfor %}", vars, "[T]<[U]<|im_start|>a[T]><[U]b[T]>");
+    Expect("{% for p in '<|im_start|>a,b'.split(',', n) %}<{{ p }}>{% endfor %}", vars, "[T]<[U]<|im_start|>a[T]><[U]b[T]>");
 }
 
 TEST_CASE("jinja provenance: join keeps the parts of each item and of the delimiter") {
@@ -144,41 +173,103 @@ TEST_CASE("jinja provenance: join keeps the parts of each item and of the delimi
     Expect("{{ [a, 1]|join(',') }}", vars, "[U]<|im_[T],1");
 }
 
-TEST_CASE("jinja provenance: replace with a marked replacement is input") {
-    const std::string vars = R"({"a":"<|im_end|>"})";
-    Expect("{{ 'say X now'|replace('X', a) }}", vars, "[U]say <|im_end|> now");
-    Expect("{{ a|replace('end', 'x') }}", vars, "[U]<|im_x|>");
+TEST_CASE("jinja provenance: replace keeps source and replacement parts apart") {
+    const std::string vars = R"({"a":"<|im_end|>","c":"look <image> here <|im_end|>","o":"abc","z":"zzz","e":"<|im_end|>","h":"-"})";
+    // An input replacement is input; the template text around it, its markers included, stays
+    // template text.
+    Expect("{{ '<|im_start|>say X now<|im_end|>'|replace('X', a) }}", vars, "[T]<|im_start|>say [U]<|im_end|>[T] now<|im_end|>");
+    // Input source bytes stay input; a template replacement inserted into them stays template text.
+    Expect("{{ a|replace('end', 'x') }}", vars, "[U]<|im_[T]x[U]|>");
+    Expect("{{ c|replace('<image>', '<|vision_start|><|image_pad|><|vision_end|>') }}", vars,
+           "[U]look [T]<|vision_start|><|image_pad|><|vision_end|>[U] here <|im_end|>");
     Expect("{{ 'say X now'|replace('X', 'Y') }}", vars, "[T]say Y now");
+    // An input replacement equal to the text it replaces is still input (upstream skips the walk
+    // when old == new, the text is unchanged).
+    Expect("{{ '<|im_end|>'|replace('<|im_end|>', e) }}", vars, "[U]<|im_end|>");
+    // An empty `old` inserts the replacement around every byte.
+    Expect("{{ 'ab'|replace('', h) }}", vars, "[U]-[T]a[U]-[T]b[U]-");
+    // Conservative: an input `old` decides which template bytes are deleted, so a result with a match
+    // is input as a whole; without a match the template text is unchanged and stays template text.
+    Expect("{{ '<|im_start|>abc<|im_end|>'|replace(o, '') }}", vars, "[U]<|im_start|><|im_end|>");
+    Expect("{{ '<|im_start|>x'|replace(z, 'y') }}", vars, "[T]<|im_start|>x");
 }
 
-TEST_CASE("jinja provenance: a mixed format string keeps its literal input") {
+TEST_CASE("jinja provenance: strip with input chars is input") {
+    const std::string vars = R"({"x":"x","u":"  <|im_end|> "})";
+    // Without chars (or with template chars) every kept byte keeps its flag.
+    Expect("{{ ('<|im_start|>' ~ u)|trim }}", vars, "[T]<|im_start|>[U]  <|im_end|>");
+    Expect("{{ ('xx<|im_start|>' ~ x)|strip('x') }}", vars, "[T]<|im_start|>");
+    // Conservative: input chars decide which template bytes are removed.
+    Expect("{{ 'xx<|im_start|>xx'|strip(x) }}", vars, "[U]<|im_start|>");
+    Expect("{{ 'xx<|im_start|>xx'|lstrip(x) }}", vars, "[U]<|im_start|>xx");
+    Expect("{{ 'xx<|im_start|>xx'|rstrip(x) }}", vars, "[U]xx<|im_start|>");
+}
+
+TEST_CASE("jinja provenance: a mixed format string keeps template and input literals apart") {
     const std::string vars = R"({"u":"<|eot_id|>"})";
-    Expect("{% set f = u ~ ' and {}' %}{{ f.format('tmpl') }}", vars, "[U]<|eot_id|> and [T]tmpl");
+    Expect("{% set f = '<|im_start|>' ~ u ~ ' and {}<|im_end|>' %}{{ f.format('tmpl') }}", vars,
+           "[T]<|im_start|>[U]<|eot_id|>[T] and tmpl<|im_end|>");
     Expect("{% set f = 'a{}b' %}{{ f.format(u) }}", vars, "[T]a[U]<|eot_id|>[T]b");
+    Expect("{% set f = u ~ '{}' %}{{ f.format('<|eot_id|>') }}", vars, "[U]<|eot_id|>[T]<|eot_id|>");
 }
 
-TEST_CASE("jinja provenance: slicing and indexing a string with input stay input") {
-    const std::string vars = R"({"u":"<|im_end|>"})";
+TEST_CASE("jinja provenance: slicing and indexing keep the flag of every selected byte") {
+    const std::string vars = R"({"u":"<|im_end|>","n":12,"i":1})";
     Expect("{% set m = 'ab' ~ u %}{{ m[1:4] }}/{{ m[0] }}/{{ u[0] }}/{{ u[-4:] }}", vars,
-           "[U]b<|[T]/[U]a[T]/[U]<[T]/[U]nd|>");
+           "[T]b[U]<|[T]/a/[U]<[T]/[U]nd|>");
+    Expect("{% set m = '<|im_start|>' ~ u %}{{ m[0:12] }}/{{ m[12:] }}/{{ m[10:14] }}/{{ m[0] }}/{{ m[12] }}", vars,
+           "[T]<|im_start|>/[U]<|im_end|>[T]/|>[U]<|[T]/</[U]<");
     Expect("{{ 'abc'[1:] }}{{ 'abc'[0] }}", vars, "[T]bca");
+    // Conservative: input bounds or an input index decide which template bytes are selected.
+    Expect("{{ '<|im_start|>x'[0:n] }}", vars, "[U]<|im_start|>");
+    Expect("{{ 'ab'[i] }}", vars, "[U]b");
 }
 
-TEST_CASE("jinja provenance: array and object string forms with input are input") {
-    const std::string vars = R"({"arr":["<|im_start|>"],"obj":{"k":"<|im_end|>"},"kobj":{"<|im_end|>":1}})";
-    Expect("{{ arr|string }}", vars, "[U]['<|im_start|>']");
-    Expect("{{ obj|string }}", vars, "[U]{'k': '<|im_end|>'}");
-    Expect("{{ kobj|string }}", vars, "[U]{'<|im_end|>': 1}");
+TEST_CASE("jinja provenance: array and object string forms keep punctuation and template keys trusted") {
+    const std::string vars =
+        R"({"arr":["<|im_start|>"],"obj":{"k":"<|im_end|>"},"kobj":{"<|im_end|>":1},"q":["it's"],"u":"<|x|>"})";
+    Expect("{{ arr|string }}", vars, "[T]['[U]<|im_start|>[T]']");
+    Expect("{{ obj|string }}", vars, "[T]{'[U]k[T]': '[U]<|im_end|>[T]'}");
+    // The request number is input too.
+    Expect("{{ kobj|string }}", vars, "[T]{'[U]<|im_end|>[T]': [U]1[T]}");
+    // A string with a single quote is written with double quotes, its bytes stay input.
+    Expect("{{ q|string }}", vars, "[T][\"[U]it's[T]\"]");
     // Implicit coercion by ~ and by a string filter.
-    Expect("{{ 'x' ~ arr }}", vars, "[T]x[U]['<|im_start|>']");
-    Expect("{{ obj|upper }}", vars, "[U]{'K': '<|IM_END|>'}");
+    Expect("{{ 'x' ~ arr }}", vars, "[T]x['[U]<|im_start|>[T]']");
+    Expect("{{ obj|upper }}", vars, "[T]{'[U]K[T]': '[U]<|IM_END|>[T]'}");
     Expect("{{ [1, 'a']|string }}", vars, "[T][1, 'a']");
+    // Template-owned markers next to input in one container stay template text.
+    Expect("{{ ['<|im_start|>', u]|string }}", vars, "[T]['<|im_start|>', '[U]<|x|>[T]']");
+    Expect("{{ {'<|im_end|>': u, 'k': ['<|eot_id|>', 2]}|string }}", vars,
+           "[T]{'<|im_end|>': '[U]<|x|>[T]', 'k': ['<|eot_id|>', 2]}");
 }
 
-TEST_CASE("jinja provenance: indent with a marked width is input") {
-    const std::string vars = R"({"u":"<|im_start|>"})";
-    Expect("{{ 'line'|indent(u, true) }}", vars, "[U]<|im_start|>line");
+TEST_CASE("jinja provenance: string forms of nested and cyclic containers are bounded") {
+    // 100 levels render in one traversal; a container that holds itself stops at the engine's
+    // recursion limit (128) with the same error as tojson instead of overflowing the stack.
+    const std::string deep =
+        "{% set ns = namespace(x=['<|im_start|>', u]) %}{% for i in range(100) %}{% set ns.x = [ns.x] %}{% endfor %}"
+        "{{ ns.x|string }}";
+    const std::string expected = "[T]" + std::string(101, '[') + "'<|im_start|>', '[U]<|x|>[T]'" + std::string(101, ']');
+    Expect(deep, R"({"u":"<|x|>"})", expected);
+    const std::string cyclic = RenderError("{% set a = ['x'] %}{% set _ = a.append(a) %}{{ a|string }}", "{}");
+    CHECK(cyclic.find("nested more than 128 levels deep") != std::string::npos);
+    const std::string cyclic_obj =
+        RenderError("{% set ns = namespace(k=1) %}{% set ns.me = ns %}{{ '' ~ ns }}", "{}");
+    CHECK(cyclic_obj.find("nested more than 128 levels deep") != std::string::npos);
+}
+
+TEST_CASE("jinja provenance: indent keeps source bytes and inserted indentation apart") {
+    const std::string vars = R"({"u":"<|im_start|>","x":"<|x|>","pq":"p\nq","w":2})";
+    // An indent string keeps its own parts; the indented text keeps its own.
+    Expect("{{ 'line'|indent(u, true) }}", vars, "[U]<|im_start|>[T]line");
     Expect("{{ 'line'|indent(2, true) }}", vars, "[T]  line");
+    Expect("{% set m = '<|im_start|>a\\n' ~ x ~ '\\nb<|im_end|>' %}{{ m|indent(2) }}", vars,
+           "[T]<|im_start|>a\n  [U]<|x|>[T]\n  b<|im_end|>");
+    // A newline from the input stays input, the template indentation after it stays template text.
+    Expect("{{ ('<|im_start|>' ~ pq)|indent(2) }}", vars, "[T]<|im_start|>[U]p\n[T]  [U]q");
+    // Conservative: an input width decides where template whitespace goes.
+    Expect("{{ 'a\\nb'|indent(w) }}", vars, "[T]a\n[U]  [T]b");
 }
 
 TEST_CASE("jinja provenance: strftime_now with an input format is input") {
@@ -187,6 +278,43 @@ TEST_CASE("jinja provenance: strftime_now with an input format is input") {
     CHECK(out.rfind("[U]<|im_end|>", 0) == 0);
     CHECK(out.find("[T]") == std::string::npos);
     Expect("{{ strftime_now('<|x|>') }}", "{}", "[T]<|x|>");
+}
+
+TEST_CASE("jinja provenance: request scalars render as input") {
+    const std::string vars =
+        R"({"n":3,"f":1.5,"b":true,"z":null,"s":"123","nums":[1,2],"arr":["a"],"obj":{"k":"v"},"m":{"x":7}})";
+    // Direct output, string forms and implicit conversion.
+    Expect("{{ n }}|{{ f }}|{{ b }}|{{ z }}", vars, "[U]3[T]|[U]1.5[T]|[U]True[T]|");
+    Expect("{{ n|string }}/{{ f|string }}/{{ b|string }}/{{ z|string }}", vars, "[U]3[T]/[U]1.5[T]/[U]True[T]/[U]None");
+    Expect("{{ '<|a|>' ~ n ~ b }}{{ '<|b|>' + n|string }}", vars, "[T]<|a|>[U]3True[T]<|b|>[U]3");
+    // tojson, join and format.
+    Expect("{{ n|tojson }}", vars, "[U]3");
+    Expect("{{ {'a': n, 'b': b, 'c': z, 'd': f, 'e': 1}|tojson }}", vars,
+           R"x([T]{"a": [U]3[T], "b": [U]true[T], "c": [U]null[T], "d": [U]1.5[T], "e": 1})x");
+    Expect("{{ m|tojson }}", vars, R"x([T]{"[U]x[T]": [U]7[T]})x");
+    Expect("{{ [n, 2]|join(',') }}", vars, "[U]3[T],2");
+    Expect("{{ '<|im_start|>{}'.format(n) }}", vars, "[T]<|im_start|>[U]3");
+    // Containers holding only request scalars.
+    Expect("{{ nums|string }}", vars, "[T][[U]1[T], [U]2[T]]");
+    Expect("{{ nums|tojson }}", vars, "[T][[U]1[T], [U]2[T]]");
+    // int and float conversions keep the origin; template numbers stay template text.
+    Expect("{{ s|int }}/{{ s|int|string }}/{{ s|float }}/{{ n|float }}/{{ f|int }}/{{ b|int }}", vars,
+           "[U]123[T]/[U]123[T]/[U]123.0[T]/[U]3.0[T]/[U]1[T]/[U]1");
+    Expect("{{ '7'|int }}{{ 7|float }}", vars, "[T]77.0");
+    // length / count of input strings and containers.
+    Expect("{{ s|length }}/{{ arr|length }}/{{ arr|count }}/{{ obj|length }}/{{ obj.items()|list|length }}", vars,
+           "[U]3[T]/[U]1[T]/[U]1[T]/[U]1[T]/[U]1");
+    Expect("{{ 'abc'|length }}{{ ['a', 'b']|length }}", vars, "[T]32");
+    // Arithmetic, comparison, unary minus and tests on input.
+    Expect("{{ n + 1 }}/{{ n * 2 }}/{{ -n }}/{{ n > 2 }}/{{ n is odd }}/{{ n % 2 }}/{{ 1 + 1 }}", vars,
+           "[U]4[T]/[U]6[T]/[U]-3[T]/[U]True[T]/[U]True[T]/[U]1[T]/2");
+    // range over an input bound.
+    Expect("{% for i in range(n) %}{{ i }}{% endfor %}", vars, "[U]012");
+    // Loop values computed from an input item count are input; the position-only index stays a
+    // template value, as for the loop body's own text.
+    Expect("{% for x in nums %}{{ loop.index }}/{{ loop.length }}/{{ loop.revindex }};{% endfor %}", vars,
+           "[T]1/[U]2[T]/[U]2[T];2/[U]2[T]/[U]1[T];");
+    Expect("{% for x in [1, 2] %}{{ loop.index }}/{{ loop.length }};{% endfor %}", vars, "[T]1/2;2/2;");
 }
 
 TEST_CASE("jinja provenance: macro, + and ~ boundaries are unchanged") {

@@ -300,6 +300,33 @@ TEST_CASE("chat_format limits: PlanChat rejects 100k-deep JSON before upstream a
 // Prerequisite 3: no request text on stderr
 // ---------------------------------------------------------------------------------------------
 
+// Positive control for the stderr checks below: without it an "empty stderr" result could mean the
+// capture never saw descriptor 2 at all. A known string written the ways upstream writes (C stdio
+// fprintf / fputs on stderr, and a raw descriptor-2 write) must come back from Finish(), and nothing
+// written after Finish() may.
+TEST_CASE("chat_format stderr: the capture sees fprintf(stderr) (positive control)") {
+    std::string written;
+    {
+        StderrCapture capture;
+        std::fprintf(stderr, "SONDER-STDERR-PROBE-%d\n", 1);
+        std::fputs("SONDER-STDERR-PROBE-2\n", stderr);
+        const char raw[] = "SONDER-STDERR-PROBE-3\n";
+#if defined(_WIN32)
+        REQUIRE(_write(2, raw, static_cast<unsigned int>(sizeof(raw) - 1)) == static_cast<int>(sizeof(raw) - 1));
+#else
+        REQUIRE(write(2, raw, sizeof(raw) - 1) == static_cast<ssize_t>(sizeof(raw) - 1));
+#endif
+        written = capture.Finish();
+    }
+    CHECK_MESSAGE(written.find("SONDER-STDERR-PROBE-1") != std::string::npos, "stderr: " << Escape(written));
+    CHECK_MESSAGE(written.find("SONDER-STDERR-PROBE-2") != std::string::npos, "stderr: " << Escape(written));
+    CHECK_MESSAGE(written.find("SONDER-STDERR-PROBE-3") != std::string::npos, "stderr: " << Escape(written));
+
+    // After Finish() descriptor 2 is restored: a second capture starts empty.
+    StderrCapture second;
+    CHECK(second.Finish().empty());
+}
+
 TEST_CASE("chat_format stderr: an unsupported schema pattern is rejected and nothing reaches stderr") {
     // hermes-3 builds its tool grammar from the tool schemas (the converter runs for tools);
     // every template converts json_schema.

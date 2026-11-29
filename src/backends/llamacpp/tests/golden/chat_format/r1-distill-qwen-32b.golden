@@ -166,9 +166,9 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
-== g input-marking per site (1 = request text reached template parts)
-user_content=0 tool_result=0 tool_description=0
-arg_value=0 arg_key=0 schema_property=0 schema_value=0 schema_nested=0
+== g input-marking per site (1 = request text reached template parts, absent = site not rendered)
+user_content=0 tool_result=0 tool_description=absent
+arg_value=0 arg_key=0 schema_property=absent schema_value=absent schema_nested=absent
 == g template-owned markers (special = one control token in this vocab)
 <｜Assistant｜>=text <｜end▁of▁sentence｜>=text
 == u5 tool_choice prompt comparison (case b)

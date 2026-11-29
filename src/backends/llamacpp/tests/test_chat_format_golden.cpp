@@ -422,7 +422,9 @@ void RunTemplate(const TemplateCase& tc) {
     // No site may leak in any template. Before SI patch 0001 (third_party/ggml-patches) tool
     // results, tool descriptions, tool-call arguments and schema keys and values leaked wherever a
     // template passed them through `tojson`, `join`, `split` or `|string`, which upstream did not
-    // input-mark.
+    // input-mark. A site the template does not render at all (the whole prompt is the same with
+    // neutral text there, e.g. tools in the R1-distill templates) is recorded as "absent", not as a
+    // pass: the comparison says nothing about it.
     if (plans.count("g_control_token_injection") != 0u) {
         const ChatFmtPlan& injected = plans["g_control_token_injection"];
         std::vector<std::string> leaks;
@@ -433,14 +435,21 @@ void RunTemplate(const TemplateCase& tc) {
             std::unique_ptr<ChatFmtStream> unused;
             std::string leak = "error";
             if (be.PlanChat(CaseG(sites), neutral, unused).ok()) {
-                leak = TemplateParts(injected) == TemplateParts(neutral) ? "0" : "1";
+                if (JoinParts(injected) == JoinParts(neutral)) {
+                    leak = "absent";
+                } else {
+                    leak = TemplateParts(injected) == TemplateParts(neutral) ? "0" : "1";
+                }
             }
             const std::string site_name = site.name;
-            CHECK_MESSAGE(leak == "0", "request text from " << site_name << " reached the template parts of " << tc_name
-                                                            << " (" << leak << ")");
+            CHECK_MESSAGE((leak == "0" || leak == "absent"), "request text from " << site_name
+                                                                                  << " reached the template parts of "
+                                                                                  << tc_name << " (" << leak << ")");
             leaks.push_back(site_name + "=" + leak);
         }
-        os << "== g input-marking per site (1 = request text reached template parts)\n";
+        // Every template renders user content, so case (g) always checks at least that site.
+        CHECK(leaks[0] == "user_content=0");
+        os << "== g input-marking per site (1 = request text reached template parts, absent = site not rendered)\n";
         os << leaks[0] << " " << leaks[1] << " " << leaks[2] << "\n";
         os << leaks[3] << " " << leaks[4] << " " << leaks[5] << " " << leaks[6] << " " << leaks[7] << "\n";
 
