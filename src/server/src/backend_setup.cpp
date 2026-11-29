@@ -98,6 +98,57 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
         if constexpr (requires { dst.prefill_budget_busy; }) {
             if (setup.llamacpp_prefill_budget_busy) dst.prefill_budget_busy = *setup.llamacpp_prefill_budget_busy;
         }
+        if constexpr (requires { dst.spec_route_rules; }) {
+            dst.spec_route_rules = setup.llamacpp_spec_route_rules;
+        }
+        if constexpr (requires { dst.use_mlock; }) {
+            if (setup.llamacpp_use_mlock) dst.use_mlock = *setup.llamacpp_use_mlock;
+        }
+        if constexpr (requires { dst.prefix_coalesce; }) {
+            if (setup.llamacpp_prefix_coalesce) dst.prefix_coalesce = *setup.llamacpp_prefix_coalesce;
+        }
+        if constexpr (requires { dst.checkpoint_spacing_tokens; }) {
+            if (setup.llamacpp_checkpoint_spacing_tokens) {
+                dst.checkpoint_spacing_tokens = *setup.llamacpp_checkpoint_spacing_tokens;
+            }
+            if (setup.llamacpp_checkpoint_dense_spacing_tokens) {
+                dst.checkpoint_dense_spacing_tokens = *setup.llamacpp_checkpoint_dense_spacing_tokens;
+            }
+            if (setup.llamacpp_checkpoint_max_per_slot) {
+                dst.checkpoint_max_per_slot = *setup.llamacpp_checkpoint_max_per_slot;
+            }
+        }
+        if constexpr (requires { dst.spec_batch_enabled; }) {
+            if (setup.llamacpp_spec_batch_enabled) dst.spec_batch_enabled = *setup.llamacpp_spec_batch_enabled;
+            if (setup.llamacpp_spec_batch_max_slots) dst.spec_batch_max_slots = *setup.llamacpp_spec_batch_max_slots;
+            if (setup.llamacpp_spec_batch_max_aggregate_draft_tokens) {
+                dst.spec_batch_max_aggregate_draft_tokens = *setup.llamacpp_spec_batch_max_aggregate_draft_tokens;
+            }
+        }
+        if constexpr (requires { dst.embed_batch_tokens; }) {
+            if (setup.llamacpp_embed_batch_tokens) dst.embed_batch_tokens = *setup.llamacpp_embed_batch_tokens;
+            if (setup.llamacpp_embed_max_sequences) dst.embed_max_sequences = *setup.llamacpp_embed_max_sequences;
+        }
+        if constexpr (requires { dst.graph_telemetry_sample_every; }) {
+            if (setup.llamacpp_graph_telemetry_sample_every) {
+                dst.graph_telemetry_sample_every = *setup.llamacpp_graph_telemetry_sample_every;
+            }
+            if (setup.llamacpp_graph_telemetry_timings) {
+                dst.graph_telemetry_timings = *setup.llamacpp_graph_telemetry_timings;
+            }
+        }
+        if constexpr (requires { dst.lora_roots; }) {
+            dst.lora_roots = setup.llamacpp_lora_roots;
+            for (const auto& alias : setup.llamacpp_lora_aliases) {
+                LlamaCppLoraAliasOption opt;
+                opt.alias = alias.alias;
+                opt.base_model = alias.base_model;
+                for (const auto& adapter : alias.adapters) {
+                    opt.adapters.push_back(LlamaCppLoraAdapterOption{adapter.first, adapter.second});
+                }
+                dst.lora_aliases.push_back(std::move(opt));
+            }
+        }
     };
     wire_extended(lo);
     for (const std::string& spec : setup.llamacpp_tensor_overrides) {

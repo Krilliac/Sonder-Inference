@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
 #include <cmath>
+#include <system_error>
 #include <cstdint>
 #include <cstdlib>
 #include <fstream>
@@ -38,6 +40,16 @@ Server:
   --shutdown-grace-ms N   time in-flight requests get on shutdown (default 5000)
   --stream-keepalive-ms N SSE `: keep-alive` heartbeat interval during long
                           prefill waits in ms (0..600000, default 15000; 0 = off)
+  --no-keep-alive         close every HTTP connection after one response
+  --keep-alive-timeout-ms N  idle time before a kept-alive connection closes
+                          (1..3600000, default 15000)
+  --max-keep-alive-requests N  requests served on one connection (1..1000000,
+                          default 256)
+  --heartbeat-ms N        idle telemetry stream heartbeat in ms (1..600000,
+                          default 15000)
+  --max-subscribers N     concurrent telemetry streams (1..4096, default 8)
+  --subscriber-queue N    events queued per telemetry subscriber (0..1048576;
+                          default 0 = twice --telemetry-buffer)
   --disable-response-store  disable in-memory /v1/responses history storage
                           (rejects previous_response_id chaining)
   --response-history-ttl S  TTL in seconds for /v1/responses history entries
@@ -117,6 +129,33 @@ Backend:
   --moe-cache-cpu-share F unused on llamacpp (rejected; use llamaserver profile/args)
   --cache-ram-mib N       llama.cpp: bounded L2 host-RAM prefix state cache in MiB
                           (0..65536, default 0 = off)
+  --mlock                 llama.cpp: lock model weights in RAM
+  --no-prefix-coalesce    llama.cpp: do not coalesce simultaneous cold shared-prefix
+                          prefills (--slots > 1)
+  --checkpoint-spacing-tokens N  llama.cpp: context checkpoint spacing (64..1048576,
+                          default 2048)
+  --checkpoint-dense-spacing-tokens N  same for hybrid/recurrent models (64..1048576,
+                          default 1024)
+  --checkpoint-max-per-slot N  llama.cpp: checkpoints kept per slot (1..64, default 8)
+  --spec-route-rule RULE  llama.cpp: per-route speculation rule <selector>=<policy>
+                          (repeatable; checked at startup)
+  --spec-batch            llama.cpp: concurrent linear speculation across decode slots
+                          (default off)
+  --spec-batch-max-slots N  llama.cpp: slots eligible for it (1..16, default 4)
+  --spec-batch-max-aggregate-draft-tokens N  llama.cpp: draft tokens verified across
+                          all slots per step (0..1024, default 16)
+  --embed-batch-tokens N  llama.cpp: embedding/rerank batch token budget (0..4194304,
+                          default 2048; 0 = auto)
+  --embed-max-sequences N llama.cpp: sequences packed per embedding forward pass
+                          (0..64, default 16; 0 = auto)
+  --lora-root DIR         llama.cpp: directory LoRA adapter files must live under
+                          (repeatable; default the --model-dir directories)
+  --lora-alias A=BASE=PATH[@SCALE]  llama.cpp: serve model id A as base model BASE
+                          plus the LoRA adapter at PATH (repeat the alias for more
+                          adapters; scale default 1.0)
+  --graph-telemetry-sample-every N  llama.cpp: sample every Nth graph eval at
+                          --telemetry-level deep (1..1000000, default 1)
+  --no-graph-telemetry-timings  llama.cpp: count layers/ops at deep without timing them
   --mmproj PATH           llama.cpp: multimodal projector GGUF path
                           (--batch-size through --mmproj: --backend
                           llamacpp only; llama-server takes them in its spawn args)
@@ -145,6 +184,14 @@ Telemetry (Observatory envelope v1; live at /v1/telemetry/sse and /v1/telemetry/
   --telemetry PATH        also write JSONL to PATH ('-' for stderr)
   --capture-text          include generated text in token events (requires --token-file);
                           same as --text-capture on
+  --stage-profiling       per-request stage timing events (default off)
+  --token-probability-top-k N  alternatives recorded per sampled token (0..10,
+                          default 5; 0 disables candidate events)
+  --native-token-probabilities  llamacpp: read full-vocab logits at standard level
+                          for token probabilities (default off, costs CPU time)
+  --token-candidates-stride N  emit candidates every Nth token (0..1000000, default 1)
+  --token-candidates-max-events N  candidate events per request (0..1000000, default
+                          256; 0 = no cap)
   --text-capture P        telemetry text capture policy: off (default), on (generated
                           text in token events) or full (on, plus prompt text in
                           request.started); env SONDER_INFER_TEXT_CAPTURE; on/full
@@ -207,6 +254,23 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"spec-type", Kind::value},              {"spec-draft-max", Kind::value},
         {"moe-cache-mib", Kind::value},          {"moe-cache-cpu-share", Kind::value},
         {"cache-ram-mib", Kind::value},          {"mmproj", Kind::value},
+        {"no-keep-alive", Kind::flag},           {"keep-alive-timeout-ms", Kind::value},
+        {"max-keep-alive-requests", Kind::value}, {"heartbeat-ms", Kind::value},
+        {"max-subscribers", Kind::value},        {"subscriber-queue", Kind::value},
+        {"spill-preemption", Kind::flag},        {"spill-min-tokens", Kind::value},
+        {"kv-bytes-per-token", Kind::value},     {"prefill-tokens-per-sec", Kind::value},
+        {"spill-bandwidth-mib-per-sec", Kind::value}, {"restore-bandwidth-mib-per-sec", Kind::value},
+        {"stage-profiling", Kind::flag},         {"token-probability-top-k", Kind::value},
+        {"native-token-probabilities", Kind::flag}, {"token-candidates-stride", Kind::value},
+        {"token-candidates-max-events", Kind::value},
+        {"mlock", Kind::flag},                   {"no-prefix-coalesce", Kind::flag},
+        {"checkpoint-spacing-tokens", Kind::value}, {"checkpoint-dense-spacing-tokens", Kind::value},
+        {"checkpoint-max-per-slot", Kind::value}, {"spec-route-rule", Kind::repeat},
+        {"spec-batch", Kind::flag},              {"spec-batch-max-slots", Kind::value},
+        {"spec-batch-max-aggregate-draft-tokens", Kind::value},
+        {"embed-batch-tokens", Kind::value},     {"embed-max-sequences", Kind::value},
+        {"lora-root", Kind::repeat},             {"lora-alias", Kind::repeat},
+        {"graph-telemetry-sample-every", Kind::value}, {"no-graph-telemetry-timings", Kind::flag},
         {"profiles", Kind::value},
         {"profile", Kind::repeat},               {"all-profiles", Kind::flag},
         {"vram-budget-mib", Kind::value},        {"allow-overcommit", Kind::flag},
@@ -231,6 +295,21 @@ bool parse_uint(const std::string& text, std::uint64_t max, std::uint64_t& out) 
         return false;
     }
     out = n;
+    return true;
+}
+
+// Finite double in (0, max] from plain decimal text (digits, '.', exponent);
+// rejects signs, spaces, "nan" and "inf".
+bool parse_positive_double(const std::string& text, double max, double& out) {
+    if (text.empty() || text.size() > 32 || text.find_first_not_of("0123456789.eE+-") != std::string::npos ||
+        text.front() == '+' || text.front() == '-') {
+        return false;
+    }
+    double value = 0.0;
+    const char* const last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc{} || ptr != last || !std::isfinite(value) || value <= 0.0 || value > max) return false;
+    out = value;
     return true;
 }
 
@@ -627,14 +706,19 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                                  "batch-size", "ubatch-size", "prefill-budget-busy", "cache-type-k",
                                  "cache-type-v", "flash-attn", "swa-kv-mode", "threads", "slots", "spec-type",
                                  "spec-draft-max",
-                                 "moe-cache-mib", "cache-ram-mib", "mmproj"}) {
+                                 "moe-cache-mib", "cache-ram-mib", "mmproj", "checkpoint-spacing-tokens",
+                                 "checkpoint-dense-spacing-tokens", "checkpoint-max-per-slot",
+                                 "spec-route-rule", "spec-batch-max-slots", "spec-batch-max-aggregate-draft-tokens",
+                                 "embed-batch-tokens", "embed-max-sequences", "lora-root", "lora-alias",
+                                 "graph-telemetry-sample-every"}) {
             if (a.get(flag)) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
             }
         }
         for (const char* flag :
-             {"no-mmap", "no-kv-unified", "no-prefix-cache", "startup-smoke-test", "allow-q4-k-cache"}) {
+             {"no-mmap", "no-kv-unified", "no-prefix-cache", "startup-smoke-test", "allow-q4-k-cache", "mlock",
+              "no-prefix-coalesce", "spec-batch", "no-graph-telemetry-timings"}) {
             if (a.flags.count(flag) != 0) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -711,6 +795,98 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         }
         o.backend.llamacpp_mmproj_path = *v;
     }
+    if (a.flags.count("mlock") != 0) o.backend.llamacpp_use_mlock = true;
+    if (a.flags.count("no-prefix-coalesce") != 0) o.backend.llamacpp_prefix_coalesce = false;
+    for (const auto& [flag, dst] :
+         {std::pair<const char*, std::optional<std::uint32_t>*>{"checkpoint-spacing-tokens",
+                                                                &o.backend.llamacpp_checkpoint_spacing_tokens},
+          {"checkpoint-dense-spacing-tokens", &o.backend.llamacpp_checkpoint_dense_spacing_tokens}}) {
+        if (auto v = a.get(flag)) {
+            if (!parse_uint(*v, 1u << 20, n) || n < 64) {
+                return usage_error(std::string("--") + flag + " must be an integer from 64 to 1048576");
+            }
+            *dst = static_cast<std::uint32_t>(n);
+        }
+    }
+    if (auto v = a.get("checkpoint-max-per-slot")) {
+        if (!parse_uint(*v, 64, n) || n == 0) return usage_error("--checkpoint-max-per-slot must be from 1 to 64");
+        o.backend.llamacpp_checkpoint_max_per_slot = static_cast<std::uint32_t>(n);
+    }
+    for (const std::string& rule : a.all("spec-route-rule")) {
+        if (rule.empty() || rule.size() > 256 || rule.find('=') == std::string::npos ||
+            rule.find_first_of(std::string("\0\r\n", 3)) != std::string::npos) {
+            return usage_error("--spec-route-rule must be <selector>=<policy> (at most 256 characters)");
+        }
+        o.backend.llamacpp_spec_route_rules.push_back(rule);
+    }
+    if (a.flags.count("spec-batch") != 0) o.backend.llamacpp_spec_batch_enabled = true;
+    if (auto v = a.get("spec-batch-max-slots")) {
+        if (!parse_uint(*v, 16, n) || n == 0) return usage_error("--spec-batch-max-slots must be from 1 to 16");
+        o.backend.llamacpp_spec_batch_max_slots = static_cast<std::uint32_t>(n);
+    }
+    if (auto v = a.get("spec-batch-max-aggregate-draft-tokens")) {
+        if (!parse_uint(*v, 1024, n)) {
+            return usage_error("--spec-batch-max-aggregate-draft-tokens must be from 0 to 1024");
+        }
+        o.backend.llamacpp_spec_batch_max_aggregate_draft_tokens = static_cast<std::int32_t>(n);
+    }
+    if (auto v = a.get("embed-batch-tokens")) {
+        if (!parse_uint(*v, 1u << 22, n)) return usage_error("--embed-batch-tokens must be from 0 to 4194304");
+        o.backend.llamacpp_embed_batch_tokens = static_cast<std::uint32_t>(n);
+    }
+    if (auto v = a.get("embed-max-sequences")) {
+        if (!parse_uint(*v, 64, n)) return usage_error("--embed-max-sequences must be from 0 to 64");
+        o.backend.llamacpp_embed_max_sequences = static_cast<std::uint32_t>(n);
+    }
+    for (const std::string& root : a.all("lora-root")) {
+        if (root.empty() || root.find_first_of(std::string("\0\r\n", 3)) != std::string::npos) {
+            return usage_error("--lora-root must be a non-empty path without NUL or newline characters");
+        }
+        o.backend.llamacpp_lora_roots.push_back(root);
+    }
+    for (const std::string& spec_item : a.all("lora-alias")) {
+        const std::string form = "--lora-alias must be ALIAS=BASE_MODEL=ADAPTER_PATH[@SCALE]";
+        const auto first = spec_item.find('=');
+        const auto second = first == std::string::npos ? std::string::npos : spec_item.find('=', first + 1);
+        if (second == std::string::npos) return usage_error(form);
+        std::string alias = spec_item.substr(0, first);
+        std::string base = spec_item.substr(first + 1, second - first - 1);
+        std::string path = spec_item.substr(second + 1);
+        double scale = 1.0;
+        if (const auto at = path.rfind('@'); at != std::string::npos) {
+            // "@SCALE" counts only when what follows is a number; otherwise the
+            // '@' belongs to the path.
+            double parsed_scale = 0.0;
+            if (parse_positive_double(path.substr(at + 1), 1000.0, parsed_scale)) {
+                scale = parsed_scale;
+                path.resize(at);
+            }
+        }
+        if (alias.empty() || base.empty() || path.empty() ||
+            spec_item.find_first_of(std::string("\0\r\n", 3)) != std::string::npos) {
+            return usage_error(form);
+        }
+        auto it = std::find_if(o.backend.llamacpp_lora_aliases.begin(), o.backend.llamacpp_lora_aliases.end(),
+                               [&](const auto& existing) { return existing.alias == alias; });
+        if (it == o.backend.llamacpp_lora_aliases.end()) {
+            BackendSetup::LlamaCppLoraAliasConfig entry;
+            entry.alias = std::move(alias);
+            entry.base_model = std::move(base);
+            entry.adapters.emplace_back(std::move(path), static_cast<float>(scale));
+            o.backend.llamacpp_lora_aliases.push_back(std::move(entry));
+        } else if (it->base_model != base) {
+            return usage_error("--lora-alias " + alias + " names two different base models");
+        } else {
+            it->adapters.emplace_back(std::move(path), static_cast<float>(scale));
+        }
+    }
+    if (auto v = a.get("graph-telemetry-sample-every")) {
+        if (!parse_uint(*v, 1000000, n) || n == 0) {
+            return usage_error("--graph-telemetry-sample-every must be from 1 to 1000000");
+        }
+        o.backend.llamacpp_graph_telemetry_sample_every = static_cast<std::uint32_t>(n);
+    }
+    if (a.flags.count("no-graph-telemetry-timings") != 0) o.backend.llamacpp_graph_telemetry_timings = false;
     if (primary && primary->backend == kLaunchProfileBackendLlamaCpp) {
         const BackendSetup base_backend = o.backend;
         const std::string base_device = o.device;
@@ -1008,6 +1184,93 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     if (auto v = a.get("stream-keepalive-ms")) {
         if (!parse_uint(*v, 600000, n)) return usage_error("--stream-keepalive-ms must be from 0 to 600000");
         o.stream_keepalive_interval = std::chrono::milliseconds(n);
+    }
+    if (a.flags.count("no-keep-alive") != 0) o.keep_alive = false;
+    if (auto v = a.get("keep-alive-timeout-ms")) {
+        if (!parse_uint(*v, 3600000, n) || n == 0) {
+            return usage_error("--keep-alive-timeout-ms must be from 1 to 3600000");
+        }
+        o.keep_alive_timeout = std::chrono::milliseconds(n);
+    }
+    if (auto v = a.get("max-keep-alive-requests")) {
+        if (!parse_uint(*v, 1000000, n) || n == 0) {
+            return usage_error("--max-keep-alive-requests must be from 1 to 1000000");
+        }
+        o.max_keep_alive_requests = static_cast<std::size_t>(n);
+    }
+    if (auto v = a.get("heartbeat-ms")) {
+        if (!parse_uint(*v, 600000, n) || n == 0) return usage_error("--heartbeat-ms must be from 1 to 600000");
+        o.heartbeat_interval = std::chrono::milliseconds(n);
+    }
+    if (auto v = a.get("max-subscribers")) {
+        if (!parse_uint(*v, 4096, n) || n == 0) return usage_error("--max-subscribers must be from 1 to 4096");
+        o.max_subscribers = static_cast<std::size_t>(n);
+    }
+    if (auto v = a.get("subscriber-queue")) {
+        if (!parse_uint(*v, 1u << 20, n)) return usage_error("--subscriber-queue must be from 0 to 1048576");
+        o.subscriber_queue = static_cast<std::size_t>(n);
+    }
+    {
+        const bool spill = a.flags.count("spill-preemption") != 0;
+        if (spill) o.spill_preemption = true;
+        for (const char* flag : {"spill-min-tokens", "kv-bytes-per-token", "prefill-tokens-per-sec",
+                                 "spill-bandwidth-mib-per-sec", "restore-bandwidth-mib-per-sec"}) {
+            if (a.get(flag) && !spill) {
+                return usage_error(std::string("--") + flag + " tunes spill preemption and requires --spill-preemption");
+            }
+        }
+        if (spill && o.scheduler == SchedulerPolicy::off) {
+            return usage_error("--spill-preemption needs the scheduler; it conflicts with --scheduler off");
+        }
+        if (auto v = a.get("spill-min-tokens")) {
+            if (!parse_uint(*v, 1u << 24, n) || n == 0) {
+                return usage_error("--spill-min-tokens must be from 1 to 16777216");
+            }
+            o.spill_min_tokens = static_cast<std::uint32_t>(n);
+        }
+        if (auto v = a.get("kv-bytes-per-token")) {
+            if (!parse_uint(*v, 1u << 24, n) || n == 0) {
+                return usage_error("--kv-bytes-per-token must be from 1 to 16777216");
+            }
+            o.kv_bytes_per_token = n;
+        }
+        double rate = 0.0;
+        if (auto v = a.get("prefill-tokens-per-sec")) {
+            if (!parse_positive_double(*v, 1e9, rate)) {
+                return usage_error("--prefill-tokens-per-sec must be a number greater than 0 and at most 1e9");
+            }
+            o.prefill_tokens_per_sec = rate;
+        }
+        if (auto v = a.get("spill-bandwidth-mib-per-sec")) {
+            if (!parse_positive_double(*v, 1e7, rate)) {
+                return usage_error("--spill-bandwidth-mib-per-sec must be a number greater than 0 and at most 1e7");
+            }
+            o.spill_bandwidth_bytes_per_sec = rate * 1024.0 * 1024.0;
+        }
+        if (auto v = a.get("restore-bandwidth-mib-per-sec")) {
+            if (!parse_positive_double(*v, 1e7, rate)) {
+                return usage_error("--restore-bandwidth-mib-per-sec must be a number greater than 0 and at most 1e7");
+            }
+            o.restore_bandwidth_bytes_per_sec = rate * 1024.0 * 1024.0;
+        }
+    }
+    if (a.flags.count("stage-profiling") != 0) o.stage_profiling = true;
+    if (a.flags.count("native-token-probabilities") != 0) o.native_token_probabilities = true;
+    if (auto v = a.get("token-probability-top-k")) {
+        if (!parse_uint(*v, static_cast<std::uint64_t>(kMaxTelemetryTopK), n)) {
+            return usage_error("--token-probability-top-k must be from 0 to " + std::to_string(kMaxTelemetryTopK));
+        }
+        o.token_probability_top_k = static_cast<int>(n);
+    }
+    if (auto v = a.get("token-candidates-stride")) {
+        if (!parse_uint(*v, 1000000, n)) return usage_error("--token-candidates-stride must be from 0 to 1000000");
+        o.token_candidates_stride = static_cast<std::uint32_t>(n);
+    }
+    if (auto v = a.get("token-candidates-max-events")) {
+        if (!parse_uint(*v, 1000000, n)) {
+            return usage_error("--token-candidates-max-events must be from 0 to 1000000");
+        }
+        o.token_candidates_max_events = static_cast<std::uint32_t>(n);
     }
     o.disable_response_store = a.flags.count("disable-response-store") != 0;
     if (auto v = a.get("response-history-ttl")) {

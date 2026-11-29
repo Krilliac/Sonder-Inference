@@ -1753,6 +1753,7 @@ struct Server::Impl {
         eo.telemetry.role = "inference";
         eo.telemetry.synthetic = synthetic;
         eo.telemetry.queue_capacity = std::max<std::size_t>(4096, opts.telemetry_buffer);
+        apply_telemetry_tuning(opts, eo.telemetry);
         eo.telemetry_sinks.push_back(hub);
         for (const auto& s : opts.extra_sinks) {
             eo.telemetry_sinks.push_back(s);

@@ -387,7 +387,9 @@ not 0:
 Volume bounds (`TelemetryOptions`): `token_candidates_stride` (default 1;
 emit for every n-th probability-bearing token of the request, counting from
 the first; 0 is read as 1) and `token_candidates_max_events` (default 256 per
-request; 0 = no cap). The shape follows Observatory's proposal in its
+request; 0 = no cap). `sonder-infer serve` sets them with `--token-probability-top-k`,
+`--native-token-probabilities`, `--token-candidates-stride` and `--token-candidates-max-events`, and
+`TelemetryOptions::enable_stage_profiling` with `--stage-profiling` (docs/SERVER.md). The shape follows Observatory's proposal in its
 `docs/TELEMETRY_PROTOCOL.md` ("3D Inference: reserved and proposed events"),
 with two differences: it is emitted at `standard` rather than `deep` (the
 bounds above keep the volume down, and the panels then work at the default
@@ -420,7 +422,8 @@ stripping trailing ` (view)` / ` (reshaped)` / ` (cont)` tags).
 level and the server's own TelemetryBus to the backend (`BackendSetup::
 telemetry_level` / `telemetry_bus`), so these events arrive on
 `/v1/telemetry/sse` alongside the engine's; at `standard` and below the
-backend stays uninstrumented. The events carry no request text, so the text
+backend stays uninstrumented. `serve --graph-telemetry-sample-every N` sets the sampling stride and
+`--no-graph-telemetry-timings` switches to counting-only mode. The events carry no request text, so the text
 capture policy does not apply to them.
 
 | Event | Level | Attributes |
