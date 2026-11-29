@@ -408,6 +408,9 @@ void RunTemplate(const TemplateCase& tc) {
             CHECK_FALSE(plan.parts[i].text.empty());
             if (i > 0) CHECK_FALSE((plan.parts[i].is_input && plan.parts[i - 1].is_input));
         }
+        // Layer 1 (literal-marker allowlist) moves nothing in a bundled template: every control
+        // token in its template text is one it writes verbatim (or BOS / EOS, or a handler literal).
+        CHECK(plan.blocked_special_tokens == 0);
         CHECK(std::is_sorted(plan.preserved_token_ids.begin(), plan.preserved_token_ids.end()));
         CHECK(plan.preserved_token_ids.size() == plan.preserved_tokens.size());
 
@@ -541,7 +544,8 @@ void RunTemplate(const TemplateCase& tc) {
     }
 
     os << "== executed " << executed << " rendered " << rendered << "\n";
-    MESSAGE(tc_name << ": handler=" << info.handler << " executed=" << executed << " rendered=" << rendered);
+    MESSAGE(tc_name << ": handler=" << info.handler << " executed=" << executed << " rendered=" << rendered
+                    << " marker_allowlist=" << info.marker_allowlist_size << "/" << info.marker_allowlist_size_tool_use);
     CHECK(executed == static_cast<int>(Conversations().size()));
     CHECK(rendered > 0);
 

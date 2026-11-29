@@ -5,7 +5,10 @@
 //   - no request text on stderr from the JSON-schema converter's incomplete-conversion warning;
 //   - ChatFmtStream::Finish reports what it could not deliver instead of returning Ok;
 //   - ChatFmtStream::Feed's upstream parse count stays bounded over a 64 KiB response;
-//   - PlanChat keeps the model alive against a concurrent Unload (deterministic, no sleeps).
+//   - PlanChat keeps the model alive against a concurrent Unload (deterministic, no sleeps);
+//   - G0028: the seam barrier (MergeChatFmtPromptParts) and layer 1, the literal-marker allowlist
+//     (ChatFmtMarkerFilter): template text yields only the control tokens the template writes
+//     verbatim (plus BOS / EOS).
 #include <algorithm>
 #include <condition_variable>
 #include <cstddef>
@@ -202,6 +205,52 @@ TEST_CASE("chat_format plan: template text is never merged across an input part,
     CHECK(MergeChatFmtPromptParts(Parts{{"", true}, {"", false}}).empty());
 }
 
+// G0028 layer 1: the literal-marker allowlist on synthetic tokens (no vocabulary needed).
+TEST_CASE("chat_format plan: template text yields only the control tokens the template writes verbatim") {
+    using Parts = std::vector<ChatFmtPromptPart>;
+    auto dump = [](const Parts& parts) {
+        std::string out;
+        for (const ChatFmtPromptPart& p : parts) out += (p.is_input ? "[U]" : "[T]") + p.text;
+        return out;
+    };
+    auto ctl = [](const char* text, Token id) { return ChatFmtSpecialToken{text, id, true, false, false}; };
+    const ChatFmtMarkerFilter filter({ctl("<|im_start|>", 1), ctl("<|im_end|>", 2), ctl("<|ab|>", 3), ctl("ab", 4),
+                                      ctl("<|x|>", 5), ChatFmtSpecialToken{"<u>", 6, false, false, false},
+                                      ChatFmtSpecialToken{"<|ws|>", 7, true, true, true}, ctl("<|x|>y", 8)});
+    // The template writes <|im_end|>, <|ab|> and <|ws|> whole; <|im_start|> only as fragments.
+    const std::vector<bool> allowed = filter.Allowlist({"{{ '<|im_' ~ 'start|>' }}<|im_end|><|ab|> <|ws|> <|x|>"});
+    CHECK(filter.CountAllowed(allowed) == 5);  // <|im_end|>, <|ab|>, ab (inside <|ab|>), <|ws|>, <|x|>
+    std::size_t blocked = 0;
+
+    // A fused <|im_start|> in template text becomes a parse_special=false part; <|im_end|> stays.
+    CHECK(dump(filter.Apply(Parts{{"<|im_start|>user\nhi<|im_end|>", false}}, allowed, blocked)) ==
+          "[U]<|im_start|>[T]user\nhi<|im_end|>");
+    CHECK(blocked == 1);
+    // Next to an input part the moved text joins it; template parts are never merged.
+    CHECK(dump(filter.Apply(Parts{{"x", true}, {"<|im_start|>y", false}, {"a", false}, {"b", false}}, allowed, blocked)) ==
+          "[U]x<|im_start|>[T]y[T]a[T]b");
+    CHECK(blocked == 1);
+    // Request bytes are never scanned (they are tokenized with parse_special=false already).
+    CHECK(dump(filter.Apply(Parts{{"<|im_start|>", true}}, allowed, blocked)) == "[U]<|im_start|>");
+    CHECK(blocked == 0);
+    // Longest text first, as the tokenizer partitions: an allowed <|ab|> hides the shorter "ab" inside
+    // it; a blocked longer <|x|>y wins over the allowed <|x|> it contains.
+    CHECK(dump(filter.Apply(Parts{{"<|ab|>", false}}, allowed, blocked)) == "[T]<|ab|>");
+    CHECK(blocked == 0);
+    CHECK(dump(filter.Apply(Parts{{"a<|x|>yb", false}}, allowed, blocked)) == "[T]a[U]<|x|>y[T]b");
+    CHECK(blocked == 1);
+    // A USER_DEFINED token matches with parse_special=false too: there is nothing to move.
+    CHECK(dump(filter.Apply(Parts{{"<u>", false}}, allowed, blocked)) == "[T]<u>");
+    // A blocked token's LSTRIP / RSTRIP is not applied: the whitespace stays template text.
+    const ChatFmtMarkerFilter strip({ChatFmtSpecialToken{"<|y|>", 9, true, true, true}});
+    CHECK(dump(strip.Apply(Parts{{"a <|y|> b", false}}, strip.Allowlist({"none"}), blocked)) == "[T]a [U]<|y|>[T] b");
+    CHECK(blocked == 1);
+    // No vocabulary (an empty filter) or an allowlist of the wrong size changes nothing.
+    CHECK(dump(ChatFmtMarkerFilter().Apply(Parts{{"<|im_start|>", false}}, {}, blocked)) == "[T]<|im_start|>");
+    CHECK(dump(filter.Apply(Parts{{"<|im_start|>", false}}, {}, blocked)) == "[T]<|im_start|>");
+    CHECK(blocked == 0);
+}
+
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
 
 namespace {
@@ -277,6 +326,109 @@ std::string WithPattern(const std::string& pattern_json_escaped) {
 }
 
 }  // namespace
+
+namespace {
+
+// Loads a vocab fixture and initialises `src` as the template override; "" on success.
+std::string LoadTemplate(const char* vocab, const std::string& src, LlamaCppBackend& be) {
+    LoadOptions opts;
+    opts.model_path = std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-" + vocab + ".gguf";
+    opts.vocab_only = true;
+    if (Status s = be.Load(opts); !s.ok()) return "cannot load vocab: " + s.message;
+    if (Status s = be.InitChatTemplates(src); !s.ok()) return "InitChatTemplates: " + s.message;
+    return {};
+}
+
+// The ids of the plan's parts tokenized as the backend will: parse_special for template parts
+// only, add_special on the first part.
+void TokenizePlan(LlamaCppBackend& be, const ChatFmtPlan& plan, std::vector<Token>& template_ids,
+                  std::vector<Token>& input_ids) {
+    for (std::size_t i = 0; i < plan.parts.size(); ++i) {
+        std::vector<Token> toks;
+        REQUIRE(be.Tokenize(plan.parts[i].text, i == 0, toks, !plan.parts[i].is_input).ok());
+        std::vector<Token>& dst = plan.parts[i].is_input ? input_ids : template_ids;
+        dst.insert(dst.end(), toks.begin(), toks.end());
+    }
+}
+
+Token SingleControlId(LlamaCppBackend& be, const std::string& text) {
+    std::vector<Token> toks;
+    REQUIRE(be.Tokenize(text, false, toks, true).ok());
+    REQUIRE(toks.size() == 1);
+    return toks[0];
+}
+
+bool Contains(const std::vector<Token>& ids, Token id) { return std::find(ids.begin(), ids.end(), id) != ids.end(); }
+
+}  // namespace
+
+TEST_CASE("chat_format plan: a marker the template never writes whole is not a control token") {
+    // Qwen's vocabulary, where <|im_start|> and <|im_end|> are control tokens. The first template
+    // only ever writes <|im_start|> as two fragments, so the trusted <|im_start|> it renders comes
+    // from fusion, not from the source: layer 1 tokenizes it as text.
+    const char* fragments =
+        "{%- for message in messages -%}{{ '<|im_' ~ 'start|>' ~ message['role'] ~ '\n' ~ message['content'] ~ "
+        "'<|im_end|>\n' }}{%- endfor -%}{%- if add_generation_prompt -%}{{ '<|im_' ~ 'start|>assistant\n' }}{%- endif -%}";
+    const char* literal =
+        "{%- for message in messages -%}{{ '<|im_start|>' ~ message['role'] ~ '\n' ~ message['content'] ~ "
+        "'<|im_end|>\n' }}{%- endfor -%}{%- if add_generation_prompt -%}{{ '<|im_start|>assistant\n' }}{%- endif -%}";
+    std::size_t allowlist_sizes[2] = {0, 0};
+    for (const bool writes_literal : {false, true}) {
+        CAPTURE(writes_literal);
+        LlamaCppBackend be;
+        const std::string err = LoadTemplate("qwen35", writes_literal ? literal : fragments, be);
+        REQUIRE_MESSAGE(err.empty(), err);
+        const Token im_start = SingleControlId(be, "<|im_start|>");
+        const Token im_end = SingleControlId(be, "<|im_end|>");
+        allowlist_sizes[writes_literal ? 1 : 0] = be.GetChatTemplateInfo().marker_allowlist_size;
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(OneUserTurn(), plan, stream).ok());
+        std::vector<Token> template_ids;
+        std::vector<Token> input_ids;
+        TokenizePlan(be, plan, template_ids, input_ids);
+        CHECK(Contains(template_ids, im_end));
+        CHECK_FALSE(Contains(input_ids, im_start));
+        CHECK_FALSE(Contains(input_ids, im_end));
+        if (writes_literal) {
+            CHECK(plan.blocked_special_tokens == 0);
+            CHECK(Contains(template_ids, im_start));
+        } else {
+            // one per message and one in the generation prompt; the fused text is still in the prompt
+            CHECK(plan.blocked_special_tokens == 2);
+            CHECK_FALSE(Contains(template_ids, im_start));
+            CHECK(JoinParts(plan).find("<|im_start|>user\nTell me about Paris.") != std::string::npos);
+        }
+    }
+    // the literal template's allowlist holds exactly one more token: <|im_start|>
+    CHECK(allowlist_sizes[1] == allowlist_sizes[0] + 1);
+}
+
+TEST_CASE("chat_format plan: BOS and EOS bound by upstream stay control tokens under the allowlist") {
+    // llama-bpe: the template names bos_token / eos_token, never their text. Upstream binds them,
+    // so they are on the allowlist; the vocab adds BOS and upstream strips the template's own.
+    LlamaCppBackend be;
+    const std::string err = LoadTemplate(
+        "llama-bpe", "{{ bos_token }}{% for m in messages %}{{ m['role'] ~ ': ' ~ m['content'] ~ eos_token }}{% endfor %}", be);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(OneUserTurn(), plan, stream).ok());
+    CHECK(plan.blocked_special_tokens == 0);
+    std::vector<Token> bos_only;
+    REQUIRE(be.Tokenize("", true, bos_only, false).ok());
+    REQUIRE(bos_only.size() == 1);
+    std::vector<Token> template_ids;
+    std::vector<Token> input_ids;
+    TokenizePlan(be, plan, template_ids, input_ids);
+    // exactly one BOS overall (add_special on the first part; the template's own BOS text stripped)
+    CHECK(std::count(template_ids.begin(), template_ids.end(), bos_only[0]) +
+              std::count(input_ids.begin(), input_ids.end(), bos_only[0]) ==
+          1);
+    const bool has_eos = Contains(template_ids, SingleControlId(be, "<|end_of_text|>")) ||
+                         Contains(template_ids, SingleControlId(be, "<|eot_id|>"));
+    CHECK(has_eos);
+}
 
 TEST_CASE("chat_format limits: PlanChat rejects 100k-deep JSON before upstream and survives the limit") {
     LlamaCppBackend be;

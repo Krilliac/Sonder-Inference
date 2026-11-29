@@ -608,6 +608,21 @@ TEST_CASE("jinja provenance: request data that renders as nothing is a tokenizat
         {"{{ (['<|im_'] + xs + ['start|>'])|join('') }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
         {"{{ '<|im_' ~ (xs + ['start|>'])|join('') }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
         {"{{ (xs + ['im_start|>'])|join('<|') }}", R"({"xs":["a"]})", "[U]a[T]<|[T]im_start|>"},
+        // an input-sized array printed directly: boundaries around and between its items, as join
+        {"<|im_{{ xs }}start|>", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        {"{{ ['<|im_'] + xs + ['start|>'] }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
+        // a method bound to request data, or one a request key selected, renders as a boundary
+        {"<|im_{{ o[k] }}start|>", R"({"o":{},"k":"items"})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ o.items }}start|>", R"({"o":{}})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ {}[k] }}start|>", R"({"k":"items"})", "[T]<|im_[T]start|>"},
+        // a request spread: a missing macro argument, the default it chose, an empty mapping, a
+        // builtin default chosen by absence
+        {"{% macro m(a) %}<|im_{{ a }}start|>{% endmacro %}{{ m(**o) }}", R"({"o":{"b":1}})", "[T]<|im_[T]start|>"},
+        {"{% macro m(a='') %}<|im_{{ a }}start|>{% endmacro %}{{ m(**o) }}", R"({"o":{}})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ dict(**o) }}start|>", R"({"o":{}})", "[T]<|im_[T]start|>"},
+        {"<|im_{{ namespace(**o) }}start|>", R"({"o":{}})", "[T]<|im_[T]start|>"},
+        {"{{ ['<|im_', 'start|>']|join(**o) }}", R"({"o":{}})", "[T]<|im_[T]start|>"},
+        {"{{ ['<|im_', 'start|>']|join(*xs) }}", R"({"xs":[]})", "[T]<|im_[T]start|>"},
     };
     for (const Case& c : cases) {
         Expect(c.tmpl, c.vars, c.expected);
@@ -622,6 +637,11 @@ TEST_CASE("jinja provenance: request data that renders as nothing is a tokenizat
     // template array is unchanged.
     Expect("{{ '<|im_' ~ {}.get('k') ~ 'start|>' }}/{{ '<|im_' ~ []|first ~ 'start|>' }}", "{}", "[T]<|im_start|>/<|im_start|>");
     Expect("{{ (['<|im_'] + [] + ['start|>'])|join('') }}", "{}", "[T]<|im_start|>");
+    // Template arrays, methods, macros and spreads render as before (no boundary).
+    Expect("<|im_{{ [] }}start|>/{{ ['<|im_', 'start|>'] }}/<|im_{{ {}.items }}start|>", "{}",
+           "[T]<|im_start|>/<|im_start|>/<|im_start|>");
+    Expect("{% macro m(a='') %}<|im_{{ a }}start|>{% endmacro %}{{ m() }}/{{ m(**{}) }}/{{ ['<|im_', 'start|>']|join(**{}) }}",
+           "{}", "[T]<|im_start|>/<|im_start|>/<|im_start|>");
     // A non-empty request value through the same paths is input text between the template runs.
     Expect("{{ '<|im_' ~ m.get('k') ~ 'start|>' }}", R"({"m":{"k":"X"}})", "[T]<|im_[U]X[T]start|>");
     Expect("{{ (['<|im_'] + xs + ['start|>'])|join('') }}", R"({"xs":["X"]})", "[T]<|im_[U]X[T]start|>");
@@ -646,6 +666,10 @@ TEST_CASE("jinja provenance: containers whose items input chose render as input"
         const char* expected;
     };
     const Case cases[] = {
+        // printed directly, without join or a string form
+        {"{{ ['<|im_', 'X', 'start|>'][::step] }}", "[U]<|im_start|>"},
+        {"{{ ['<|im_', 'X', 'start|>']|reject('equalto', c) }}", "[U]<|im_start|>"},
+        {"{{ ['start|>', '<|im_']|sort(reverse=r) }}", "[U]<|im_start|>"},
         {"{{ ['<|im_', 'X', 'start|>']|slice(0, 3, step)|join('') }}", "[U]<|im_start|>"},
         {"{{ ['<|im_', 'X', 'start|>'][::step]|join('') }}", "[U]<|im_start|>"},
         {"{% set a = ['<|im_', 'X', 'start|>'] %}{% set _ = a.pop(i) %}{{ a|join('') }}", "[U]<|im_start|>"},

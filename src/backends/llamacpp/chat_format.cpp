@@ -35,6 +35,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -165,6 +166,212 @@ std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmt
             out.push_back(part);
         }
         input_since_last = false;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------------------------
+// ChatFmtMarkerFilter (G0028 layer 1, both builds)
+// ---------------------------------------------------------------------------------------------
+
+ChatFmtMarkerFilter::ChatFmtMarkerFilter(std::vector<ChatFmtSpecialToken> tokens) : tokens_(std::move(tokens)) {
+    nodes_.emplace_back();
+    // Insert by ascending id so a text shared by several tokens maps to the lowest id.
+    std::vector<std::int32_t> order(tokens_.size());
+    for (std::size_t i = 0; i < order.size(); ++i) order[i] = static_cast<std::int32_t>(i);
+    std::sort(order.begin(), order.end(), [this](std::int32_t a, std::int32_t b) {
+        return tokens_[static_cast<std::size_t>(a)].id < tokens_[static_cast<std::size_t>(b)].id;
+    });
+    for (const std::int32_t ti : order) {
+        const std::string& text = tokens_[static_cast<std::size_t>(ti)].text;
+        if (text.empty()) continue;
+        std::int32_t node = 0;
+        for (const char ch : text) {
+            const auto c = static_cast<unsigned char>(ch);
+            std::int32_t child = Child(node, c);
+            if (child < 0) {
+                child = static_cast<std::int32_t>(nodes_.size());
+                nodes_.emplace_back();
+                auto& next = nodes_[static_cast<std::size_t>(node)].next;
+                next.insert(std::lower_bound(next.begin(), next.end(), std::make_pair(c, std::int32_t{-1})),
+                            std::make_pair(c, child));
+            }
+            node = child;
+        }
+        Node& end = nodes_[static_cast<std::size_t>(node)];
+        if (end.term < 0) end.term = ti;
+    }
+    // Fail and output links, breadth first.
+    std::vector<std::int32_t> queue;
+    queue.reserve(nodes_.size());
+    for (const auto& [c, child] : nodes_[0].next) {
+        (void)c;
+        nodes_[static_cast<std::size_t>(child)].fail = 0;
+        queue.push_back(child);
+    }
+    for (std::size_t qi = 0; qi < queue.size(); ++qi) {
+        const std::int32_t u = queue[qi];
+        const std::size_t n_children = nodes_[static_cast<std::size_t>(u)].next.size();
+        for (std::size_t k = 0; k < n_children; ++k) {
+            const auto [c, v] = nodes_[static_cast<std::size_t>(u)].next[k];
+            std::int32_t f = nodes_[static_cast<std::size_t>(u)].fail;
+            while (f != 0 && Child(f, c) < 0) f = nodes_[static_cast<std::size_t>(f)].fail;
+            const std::int32_t fc = Child(f, c);
+            const std::int32_t fail = (fc >= 0 && fc != v) ? fc : 0;
+            Node& vn = nodes_[static_cast<std::size_t>(v)];
+            vn.fail = fail;
+            const Node& fn = nodes_[static_cast<std::size_t>(fail)];
+            vn.out = fn.term >= 0 ? fail : fn.out;
+            queue.push_back(v);
+        }
+    }
+}
+
+std::int32_t ChatFmtMarkerFilter::Child(std::int32_t node, unsigned char c) const noexcept {
+    const auto& next = nodes_[static_cast<std::size_t>(node)].next;
+    const auto it = std::lower_bound(next.begin(), next.end(), std::make_pair(c, std::int32_t{-1}));
+    return (it != next.end() && it->first == c) ? it->second : -1;
+}
+
+void ChatFmtMarkerFilter::Scan(std::string_view text, std::vector<Occurrence>& out) const {
+    out.clear();
+    if (nodes_.size() <= 1) return;
+    std::int32_t state = 0;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        while (state != 0 && Child(state, c) < 0) state = nodes_[static_cast<std::size_t>(state)].fail;
+        const std::int32_t next = Child(state, c);
+        state = next >= 0 ? next : 0;
+        std::int32_t n = nodes_[static_cast<std::size_t>(state)].term >= 0 ? state : nodes_[static_cast<std::size_t>(state)].out;
+        while (n >= 0) {
+            const std::int32_t ti = nodes_[static_cast<std::size_t>(n)].term;
+            const std::size_t len = tokens_[static_cast<std::size_t>(ti)].text.size();
+            out.push_back(Occurrence{i + 1 - len, len, ti});
+            n = nodes_[static_cast<std::size_t>(n)].out;
+        }
+    }
+}
+
+std::vector<bool> ChatFmtMarkerFilter::Allowlist(const std::vector<std::string_view>& sources) const {
+    std::vector<bool> allowed(tokens_.size(), false);
+    std::vector<Occurrence> occ;
+    for (const std::string_view src : sources) {
+        Scan(src, occ);
+        for (const Occurrence& o : occ) allowed[static_cast<std::size_t>(o.token)] = true;
+    }
+    // A token sharing its text with an allowed one is allowed too (Scan reports the lowest id).
+    std::unordered_set<std::string_view> allowed_texts;
+    for (std::size_t i = 0; i < tokens_.size(); ++i) {
+        if (allowed[i]) allowed_texts.insert(tokens_[i].text);
+    }
+    for (std::size_t i = 0; i < tokens_.size(); ++i) {
+        if (!allowed[i] && allowed_texts.count(tokens_[i].text) != 0) allowed[i] = true;
+    }
+    return allowed;
+}
+
+std::size_t ChatFmtMarkerFilter::CountAllowed(const std::vector<bool>& allowed) const {
+    std::size_t n = 0;
+    for (std::size_t i = 0; i < tokens_.size() && i < allowed.size(); ++i) {
+        if (allowed[i] && tokens_[i].needs_parse_special) ++n;
+    }
+    return n;
+}
+
+namespace {
+
+bool IsTokenizerSpace(char c) noexcept { return std::isspace(static_cast<unsigned char>(c)) != 0; }
+
+void PushPart(std::vector<ChatFmtPromptPart>& out, std::string text, bool is_input) {
+    if (text.empty()) return;
+    // A moved special-token text joins a neighbouring input part; template parts stay apart (the
+    // seam barrier may have separated them).
+    if (is_input && !out.empty() && out.back().is_input) {
+        out.back().text += text;
+        return;
+    }
+    out.push_back(ChatFmtPromptPart{std::move(text), is_input});
+}
+
+}  // namespace
+
+void ChatFmtMarkerFilter::SplitPart(const std::string& text, const std::vector<bool>& allowed,
+                                    std::vector<ChatFmtPromptPart>& out, std::size_t& blocked, int depth) const {
+    std::vector<Occurrence> occ;
+    Scan(text, occ);
+    const auto is_blocked = [&](std::int32_t ti) {
+        const ChatFmtSpecialToken& t = tokens_[static_cast<std::size_t>(ti)];
+        return t.needs_parse_special && !allowed[static_cast<std::size_t>(ti)];
+    };
+    if (depth > 64 || std::none_of(occ.begin(), occ.end(), [&](const Occurrence& o) { return is_blocked(o.token); })) {
+        PushPart(out, text, false);
+        return;
+    }
+    // Replay tokenizer_st_partition over the occurrences: tokens longest text first (ties by id;
+    // upstream's std::sort leaves equal lengths unordered), each one's matches left to right in the
+    // bytes no earlier match covered; LSTRIP / RSTRIP drop the whitespace next to a match.
+    std::sort(occ.begin(), occ.end(), [this](const Occurrence& a, const Occurrence& b) {
+        if (a.len != b.len) return a.len > b.len;
+        const Token ia = tokens_[static_cast<std::size_t>(a.token)].id;
+        const Token ib = tokens_[static_cast<std::size_t>(b.token)].id;
+        if (ia != ib) return ia < ib;
+        return a.begin < b.begin;
+    });
+    std::vector<char> covered(text.size(), 0);
+    std::vector<Occurrence> cut;  // matches of blocked tokens
+    std::int32_t current = -1;
+    std::size_t current_end = 0;
+    for (const Occurrence& o : occ) {
+        if (o.token != current) {
+            current = o.token;
+            current_end = 0;
+        }
+        if (o.begin < current_end) continue;
+        if (std::any_of(covered.begin() + static_cast<std::ptrdiff_t>(o.begin),
+                        covered.begin() + static_cast<std::ptrdiff_t>(o.begin + o.len), [](char c) { return c != 0; })) {
+            continue;
+        }
+        std::fill(covered.begin() + static_cast<std::ptrdiff_t>(o.begin),
+                  covered.begin() + static_cast<std::ptrdiff_t>(o.begin + o.len), char{1});
+        current_end = o.begin + o.len;
+        const ChatFmtSpecialToken& t = tokens_[static_cast<std::size_t>(o.token)];
+        if (t.lstrip) {
+            for (std::size_t j = o.begin; j > 0 && covered[j - 1] == 0 && IsTokenizerSpace(text[j - 1]); --j) covered[j - 1] = 2;
+        }
+        if (t.rstrip) {
+            for (std::size_t j = o.begin + o.len; j < text.size() && covered[j] == 0 && IsTokenizerSpace(text[j]); ++j) covered[j] = 2;
+        }
+        if (is_blocked(o.token)) cut.push_back(o);
+    }
+    if (cut.empty()) {
+        PushPart(out, text, false);
+        return;
+    }
+    std::sort(cut.begin(), cut.end(), [](const Occurrence& a, const Occurrence& b) { return a.begin < b.begin; });
+    std::size_t pos = 0;
+    for (const Occurrence& o : cut) {
+        // the text before it is tokenized on its own, so check it again (it may hold a match the
+        // blocked one hid)
+        if (o.begin > pos) SplitPart(text.substr(pos, o.begin - pos), allowed, out, blocked, depth + 1);
+        PushPart(out, text.substr(o.begin, o.len), true);
+        ++blocked;
+        pos = o.begin + o.len;
+    }
+    if (pos < text.size()) SplitPart(text.substr(pos), allowed, out, blocked, depth + 1);
+}
+
+std::vector<ChatFmtPromptPart> ChatFmtMarkerFilter::Apply(const std::vector<ChatFmtPromptPart>& parts,
+                                                          const std::vector<bool>& allowed, std::size_t& blocked) const {
+    blocked = 0;
+    if (allowed.size() != tokens_.size() || tokens_.empty()) return parts;
+    std::vector<ChatFmtPromptPart> out;
+    out.reserve(parts.size());
+    for (const ChatFmtPromptPart& part : parts) {
+        if (part.is_input) {
+            PushPart(out, part.text, true);
+        } else {
+            SplitPart(part.text, allowed, out, blocked, 0);
+        }
     }
     return out;
 }
@@ -908,7 +1115,50 @@ struct ChatTemplateSet::Impl {
     std::string handler_default;
     std::string handler_tool_use;
     bool has_tool_use = false;
+    ChatFmtMarkerFilter markers;           // the vocabulary's special tokens (G0028 layer 1)
+    std::vector<bool> allowed_default;     // per markers.tokens(): written verbatim by the template
+    std::vector<bool> allowed_tool_use;
 };
+
+namespace {
+
+// Every token tokenizer_st_partition considers (CONTROL, UNKNOWN or USER_DEFINED), with the
+// attributes that change how it matches.
+std::vector<ChatFmtSpecialToken> VocabSpecialTokens(const llama_vocab* vocab) {
+    std::vector<ChatFmtSpecialToken> out;
+    const std::int32_t n = llama_vocab_n_tokens(vocab);
+    for (llama_token id = 0; id < n; ++id) {
+        const auto attr = static_cast<std::uint32_t>(llama_vocab_get_attr(vocab, id));
+        constexpr std::uint32_t kSpecial = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNKNOWN;
+        if ((attr & kSpecial) == 0) continue;
+        const char* text = llama_vocab_get_text(vocab, id);
+        if (text == nullptr || *text == '\0') continue;
+        ChatFmtSpecialToken t;
+        t.text = text;
+        t.id = static_cast<Token>(id);
+        t.needs_parse_special = (attr & (LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_UNKNOWN)) != 0;
+        t.lstrip = (attr & LLAMA_TOKEN_ATTR_LSTRIP) != 0;
+        t.rstrip = (attr & LLAMA_TOKEN_ATTR_RSTRIP) != 0;
+        out.push_back(std::move(t));
+    }
+    return out;
+}
+
+// Special-token text upstream's C++ adds to the prompt outside the template on the paths SI's Plan
+// reaches (SI never sets continue_final_message, so the continuation appends in common/parsers/*.cpp
+// and chat-auto-parser-generator.cpp never run). The allowlist includes exactly these:
+//  - gemma4 (common/parsers/gemma4.cpp): appends "<|turn>model\n" when add_generation_prompt is set
+//    and the rendered prompt ends with "<turn|>\n";
+//  - gpt-oss / llm-jp-harmony (common/parsers/gpt-oss.cpp, llm-jp-harmony.cpp): replace_last turns
+//    the last "<|return|>" of template text into "<|end|>" when is_inference (upstream's default)
+//    and add_generation_prompt is false.
+std::vector<std::string_view> HandlerPromptLiterals(const std::string& handler) {
+    if (handler == "gemma4") return {"<|turn>model\n"};
+    if (handler == "gpt-oss" || handler == "llm-jp-harmony") return {"<|end|>"};
+    return {};
+}
+
+}  // namespace
 
 ChatTemplateSet::ChatTemplateSet(std::unique_ptr<Impl> impl) noexcept : impl_(std::move(impl)) {}
 ChatTemplateSet::~ChatTemplateSet() = default;
@@ -981,6 +1231,22 @@ Status ChatTemplateSet::Create(const void* model_handle, std::string_view templa
                 }
             }
             ti.handler = impl->handler_default;
+
+            // G0028 layer 1: per template, the special tokens whose text the source contains
+            // verbatim, plus the BOS / EOS texts upstream binds as bos_token / eos_token and the
+            // handler's own prompt literals (HandlerPromptLiterals).
+            impl->markers = ChatFmtMarkerFilter(VocabSpecialTokens(vocab));
+            const auto allowlist_for = [&](const std::string& src, const std::string& handler) {
+                std::vector<std::string_view> sources = {src, bos, eos};
+                for (const std::string_view lit : HandlerPromptLiterals(handler)) sources.push_back(lit);
+                return impl->markers.Allowlist(sources);
+            };
+            impl->allowed_default = allowlist_for(src_default, impl->handler_default);
+            ti.marker_allowlist_size = impl->markers.CountAllowed(impl->allowed_default);
+            if (impl->has_tool_use) {
+                impl->allowed_tool_use = allowlist_for(src_tool_use, impl->handler_tool_use);
+                ti.marker_allowlist_size_tool_use = impl->markers.CountAllowed(impl->allowed_tool_use);
+            }
             ti.supports_tools = tools_probe->original_caps().supports_tools;
             ti.supports_tool_calls = tools_probe->original_caps().supports_tool_calls;
             try {
@@ -1034,8 +1300,11 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
             for (const common_chat_prompt_part& part : session.prompt().parts) {
                 rendered.push_back(ChatFmtPromptPart{part.text, part.is_input});
             }
-            plan.parts = MergeChatFmtPromptParts(rendered);
             const bool uses_tool_use = !request.tools.empty() && impl_->has_tool_use;
+            // Layer 1: template text may produce only the control tokens the template writes verbatim.
+            plan.parts = impl_->markers.Apply(MergeChatFmtPromptParts(rendered),
+                                              uses_tool_use ? impl_->allowed_tool_use : impl_->allowed_default,
+                                              plan.blocked_special_tokens);
             plan.format = uses_tool_use ? impl_->handler_tool_use : impl_->handler_default;
             plan.parser_format = common_chat_format_name(session.format());
             plan.generation_prompt = session.generation_prompt();

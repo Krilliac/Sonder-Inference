@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
@@ -104,7 +105,9 @@ struct ChatFmtRequest {
 
 struct ChatFmtPromptPart {
     std::string text;
-    bool is_input = false;  // request data: tokenize with parse_special=false
+    // Tokenize with parse_special=false: request data, or special-token text the template source
+    // does not contain verbatim (ChatFmtMarkerFilter). false: template text, parse_special=true.
+    bool is_input = false;
 };
 
 struct ChatFmtPlan {
@@ -112,6 +115,9 @@ struct ChatFmtPlan {
     // request data that rendered as nothing (an empty input part) stay apart: each part is tokenized
     // on its own (MergeChatFmtPromptParts).
     std::vector<ChatFmtPromptPart> parts;
+    // Special-token texts in template text that the template source does not contain verbatim,
+    // moved into parse_special=false parts by ChatFmtMarkerFilter (0 for every bundled template).
+    std::size_t blocked_special_tokens = 0;
     // Template handler that built the plan: a dedicated handler name ("qwen3-coder", "gpt-oss",
     // ...), "specialized" for a dedicated handler this seam does not name, or "autoparser".
     std::string format;
@@ -224,6 +230,11 @@ struct ChatTemplateInfo {
     bool supports_tools = false;
     bool supports_tool_calls = false;
     bool supports_enable_thinking = false;
+    // Size of the literal-marker allowlist (ChatFmtMarkerFilter): the control / unknown special
+    // tokens whose text the default template (with its BOS / EOS and handler literals) contains
+    // verbatim, and the same for the tool_use variant (0 when there is none).
+    std::size_t marker_allowlist_size = 0;
+    std::size_t marker_allowlist_size_tool_use = 0;
     std::string error;           // bounded, never template text
 };
 
@@ -277,6 +288,71 @@ private:
 // therefore still a tokenization boundary, so template fragments around it cannot fuse into one
 // special-token text. Pure and the same in both builds.
 [[nodiscard]] std::vector<ChatFmtPromptPart> MergeChatFmtPromptParts(const std::vector<ChatFmtPromptPart>& rendered);
+
+// One special token of a vocabulary as llama.cpp's tokenizer partitions text before BPE / SPM
+// (llama-vocab.cpp tokenizer_st_partition at the pin): every token with the CONTROL, UNKNOWN or
+// USER_DEFINED attribute.
+struct ChatFmtSpecialToken {
+    std::string text;
+    Token id = 0;
+    // CONTROL or UNKNOWN: matched only with parse_special=true (USER_DEFINED tokens match either way)
+    bool needs_parse_special = false;
+    bool lstrip = false;  // LLAMA_TOKEN_ATTR_LSTRIP: whitespace before a match is dropped
+    bool rstrip = false;  // LLAMA_TOKEN_ATTR_RSTRIP: whitespace after a match is dropped
+};
+
+// Layer 1 of the G0028 guarantee (literal-marker allowlist). A control token can enter the prompt
+// only from template text, and only when the template source contains that token's text verbatim:
+// every other special-token text that template text tokenized with parse_special=true would turn
+// into a control token is moved into its own parse_special=false part. Fusion of template fragments
+// (request data that renders as nothing between them) can then only produce markers the template
+// writes literally anyway, which is the same as the template choosing them by control flow.
+//
+// Immutable after construction; Allowlist and Apply are const and safe to call concurrently. Cost:
+// the constructor builds an Aho-Corasick automaton over the special-token texts once (nodes <= the
+// total text bytes); Apply scans each template part once (linear in its length plus the number of
+// special-token occurrences) and, only for a part holding a blocked occurrence, replays the
+// tokenizer's partition over that part's occurrences (sorted, longest text first). No allocation
+// for a part without occurrences beyond the scan state.
+class ChatFmtMarkerFilter {
+public:
+    ChatFmtMarkerFilter() = default;
+    explicit ChatFmtMarkerFilter(std::vector<ChatFmtSpecialToken> tokens);
+
+    // Per token (index into tokens()): true when its text occurs verbatim in one of `sources`.
+    [[nodiscard]] std::vector<bool> Allowlist(const std::vector<std::string_view>& sources) const;
+    // The tokens Allowlist allowed that need parse_special (the size ChatTemplateInfo reports).
+    [[nodiscard]] std::size_t CountAllowed(const std::vector<bool>& allowed) const;
+
+    // `parts` with every special-token text that a template part would tokenize to a CONTROL or
+    // UNKNOWN token not in `allowed` moved into a parse_special=false part. Template parts are
+    // never merged with each other; a moved text next to an input part joins it. `blocked`
+    // receives the number of moved texts. Empty `allowed` (no vocabulary) changes nothing.
+    [[nodiscard]] std::vector<ChatFmtPromptPart> Apply(const std::vector<ChatFmtPromptPart>& parts,
+                                                       const std::vector<bool>& allowed, std::size_t& blocked) const;
+
+    [[nodiscard]] const std::vector<ChatFmtSpecialToken>& tokens() const noexcept { return tokens_; }
+
+private:
+    struct Node {
+        std::vector<std::pair<unsigned char, std::int32_t>> next;  // sorted by byte
+        std::int32_t fail = 0;
+        std::int32_t term = -1;  // token index whose text ends here (the lowest id for a shared text)
+        std::int32_t out = -1;   // nearest node on the fail chain with a term
+    };
+    struct Occurrence {
+        std::size_t begin;
+        std::size_t len;
+        std::int32_t token;
+    };
+    [[nodiscard]] std::int32_t Child(std::int32_t node, unsigned char c) const noexcept;
+    void Scan(std::string_view text, std::vector<Occurrence>& out) const;
+    void SplitPart(const std::string& text, const std::vector<bool>& allowed, std::vector<ChatFmtPromptPart>& out,
+                   std::size_t& blocked, int depth) const;
+
+    std::vector<ChatFmtSpecialToken> tokens_;
+    std::vector<Node> nodes_;
+};
 
 // Test-only synchronisation points, so tests can order PlanChat against Unload deterministically
 // (no sleeps). The observer runs on the thread that reaches the point:
