@@ -213,6 +213,32 @@ template <class Fn>
     return all_queued;
 }
 
+// One-shot release flag for ordering tests. The stalled party (a thinking
+// backend, a slow client, a request that must keep its KV blocks) waits on it;
+// the test releases it only after the other request has completed. A
+// regression that makes the other request wait for the stalled one cannot
+// complete it first, so the wait expires instead of hanging and records
+// timed_out, which the test asserts on. Polls an atomic (1 ms), so it is safe from any thread.
+struct ReleaseFlag {
+    std::atomic<bool> released{false};
+    std::atomic<bool> timed_out{false};
+
+    // Returns false when cancelled. On expiry sets timed_out and returns true.
+    bool wait(const CancellationToken* cancel, std::chrono::milliseconds bound = 30000ms) {
+        const auto deadline = std::chrono::steady_clock::now() + bound;
+        while (!released.load(std::memory_order_acquire)) {
+            if (cancel != nullptr && cancel->cancelled()) return false;
+            if (std::chrono::steady_clock::now() > deadline) {
+                timed_out.store(true, std::memory_order_release);
+                return true;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+    void release() noexcept { released.store(true, std::memory_order_release); }
+};
+
 }  // namespace
 
 TEST_SUITE("engine_runtime") {
@@ -702,28 +728,38 @@ TEST_CASE("cancelling a queued request releases it without admission") {
     std::optional<Result<GenerationResult>> ra;
     std::optional<Result<GenerationResult>> rb;
     // A: 8 prompt tokens (2 blocks). B: 12 prompt tokens (3 blocks) -> cannot be admitted while A runs.
+    // A holds its blocks (blocked in its first chunk callback) until B has been
+    // cancelled; otherwise a loaded host can let A finish and B get admitted first.
+    ReleaseFlag a_hold;
     std::thread ta([&] {
         ra.emplace(a->generate(words(7, "a"), [&](const TokenChunk&) {
-            ++a_chunks;
+            if (++a_chunks == 1) (void)a_hold.wait(nullptr);
             return true;
         }));
     });
-    REQUIRE(wait_for([&] { return a_chunks.load() >= 1; }));
+    if (!wait_for([&] { return a_chunks.load() >= 1; }, 30000ms)) {
+        a_hold.release();
+        ta.join();
+        FAIL("request A never produced its first chunk");
+    }
     std::thread tb([&] {
         rb.emplace(b->generate(words(11, "b"), [&](const TokenChunk&) {
             ++b_chunks;
             return true;
         }));
     });
-    REQUIRE(wait_for([&] { return rig.events_of("scheduler.enqueued").size() == 2; }));
+    const bool b_queued = wait_for([&] { return rig.events_of("scheduler.enqueued").size() == 2; }, 30000ms);
     std::this_thread::sleep_for(20ms);
     CHECK(b_chunks.load() == 0);
     b->cancel();
     tb.join();
+    a_hold.release();
+    ta.join();
+    REQUIRE_MESSAGE(b_queued, "request B was never enqueued");
+    CHECK_FALSE_MESSAGE(a_hold.timed_out.load(), "request A was not held until B was cancelled (30 s bound)");
     REQUIRE(rb->ok());
     CHECK(rb->value().outcome == RequestOutcome::cancelled);
     CHECK(rb->value().text.empty());
-    ta.join();
     REQUIRE(ra->ok());
     CHECK(ra->value().outcome == RequestOutcome::completed);
     CHECK(rig.engine->kv_usage().sequences == 0);
@@ -805,32 +841,6 @@ TEST_CASE("workload class is reported and higher classes are scheduled") {
 }
 
 // --- Stalled requests must not freeze the lock-step scheduler -------------
-
-// One-shot release flag for the "does not freeze other requests" tests. The
-// stalled party (a thinking backend, a slow client) waits on it; the test
-// releases it only after the other request has completed. A regression that
-// makes the other request wait for the stalled one cannot complete it first,
-// so the wait expires instead of hanging and records timed_out, which the test
-// asserts on. Polls an atomic (1 ms), so it is safe from any thread.
-struct ReleaseFlag {
-    std::atomic<bool> released{false};
-    std::atomic<bool> timed_out{false};
-
-    // Returns false when cancelled. On expiry sets timed_out and returns true.
-    bool wait(const CancellationToken* cancel, std::chrono::milliseconds bound = 30000ms) {
-        const auto deadline = std::chrono::steady_clock::now() + bound;
-        while (!released.load(std::memory_order_acquire)) {
-            if (cancel != nullptr && cancel->cancelled()) return false;
-            if (std::chrono::steady_clock::now() > deadline) {
-                timed_out.store(true, std::memory_order_release);
-                return true;
-            }
-            std::this_thread::sleep_for(1ms);
-        }
-        return true;
-    }
-    void release() noexcept { released.store(true, std::memory_order_release); }
-};
 
 // A streaming backend (no token logits, like Ollama) whose model "thinks"
 // before its first visible chunk: it emits nothing until `release` is
