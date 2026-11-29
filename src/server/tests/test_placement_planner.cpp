@@ -665,6 +665,73 @@ TEST_CASE("placement planner: CPU-only fallback and placement_plan_to_json seria
     CHECK(root.find("warnings")->is_array());
 }
 
+TEST_CASE("placement planner: CPU-only ctx_size steps down to the largest context that fits available host RAM") {
+    const si::GgufModelInfo model = dense_model(16, 256, 4);  // ~4 GiB weights
+    si::PlacementPlanRequest req;
+    req.profile_name = "cpu-ctx-stepdown";
+    req.model_path = "/models/small.gguf";
+    req.device_hint = "cpu";
+    req.target_ctx_size = 32768;
+    req.min_ctx_size = 8192;
+    req.allow_quantized_kv = false;  // leaves no_repack and ctx_size as the only levers
+
+    // Ample host RAM: no step-down.
+    const si::PlacementPlan ample = si::plan_model_placement(model, {make_rtx_5070_ti()}, host_ram(64, 48), req);
+    verify_plan_contracts(ample);
+    CHECK(ample.recommended_backend_hint == "cpu");
+    CHECK(ample.profile.ctx_size == 32768u);
+    CHECK(ample.fits_in_host_ram);
+    CHECK_FALSE(any_contains(ample.reasons, "stepped CPU ctx_size"));
+
+    // Available RAM halfway between the footprint at min_ctx_size and at
+    // target_ctx_size: the context must step down, but not to the floor. The
+    // planner turns on no_repack first when that shrinks the footprint, so
+    // measure with it on (identical bytes when the model has nothing to repack).
+    si::LaunchProfile at_min = ample.profile;
+    at_min.no_repack = true;
+    at_min.ctx_size = 8192u;
+    si::LaunchProfile at_target = at_min;
+    at_target.ctx_size = 32768u;
+    const std::uint64_t min_bytes = si::estimate_vram(model, at_min).host_resident_bytes;
+    const std::uint64_t target_bytes = si::estimate_vram(model, at_target).host_resident_bytes;
+    REQUIRE(min_bytes < target_bytes);
+    const std::uint64_t avail = min_bytes + (target_bytes - min_bytes) / 2;
+
+    si::HostMemory tight;
+    tight.total_physical = si::MemoryReading::known(64 * kGiB);
+    tight.available_physical = si::MemoryReading::known(avail);
+    tight.source = "test";
+    const si::PlacementPlan plan = si::plan_model_placement(model, {make_rtx_5070_ti()}, tight, req);
+    verify_plan_contracts(plan);
+    CHECK(plan.recommended_backend_hint == "cpu");
+    CHECK(plan.budget_mib == avail / kMiB);
+    CHECK(plan.fits_in_host_ram);
+    CHECK(plan.profile.cache_type_k == std::string("f16"));
+    CHECK(plan.profile.cache_type_v == std::string("f16"));
+    REQUIRE(plan.profile.ctx_size.has_value());
+    const std::uint32_t ctx = *plan.profile.ctx_size;
+    CHECK(ctx > 8192u);
+    CHECK(ctx < 32768u);
+    CHECK((ctx % 4096u) == 0u);
+    CHECK(plan.estimate.host_resident_bytes <= avail);
+    CHECK(any_contains(plan.reasons, "stepped CPU ctx_size from 32768 to " + std::to_string(ctx)));
+
+    // Largest fitting context: one more 4096 step would exceed available RAM.
+    si::LaunchProfile one_more = plan.profile;
+    one_more.ctx_size = ctx + 4096u;
+    CHECK(si::estimate_vram(model, one_more).host_resident_bytes > avail);
+
+    // Too little RAM even at min_ctx_size: floor at min_ctx_size and report the overflow.
+    si::HostMemory starved = tight;
+    starved.available_physical = si::MemoryReading::known(min_bytes / 2);
+    const si::PlacementPlan floor_plan = si::plan_model_placement(model, {}, starved, req);
+    verify_plan_contracts(floor_plan);
+    CHECK(floor_plan.profile.ctx_size == 8192u);
+    CHECK_FALSE(floor_plan.fits_in_host_ram);
+    CHECK(any_contains(floor_plan.reasons, "stepped CPU ctx_size down to min_ctx_size (8192)"));
+    CHECK(any_contains(floor_plan.warnings, "exceeds available physical RAM"));
+}
+
 TEST_CASE("placement planner disables mmproj offload on CPU fallback and uses Vulkan for mixed-vendor hints") {
     const si::GgufModelInfo model = bonsai_2_9b_mtp_model();
 

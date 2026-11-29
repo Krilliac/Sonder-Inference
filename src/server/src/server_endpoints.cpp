@@ -854,7 +854,10 @@ std::variant<json::Object, ApiError> execute_plan_request(const ServerOptions& o
         }
     }
 
-    PlacementPlan plan = plan_model_placement(info.value(), cached_gpu_inventory(), read_host_memory(), plan_req);
+    const std::vector<GpuDeviceInfo> gpus =
+        opts.plan_gpu_inventory ? opts.plan_gpu_inventory() : cached_gpu_inventory();
+    const HostMemory host = opts.plan_host_memory ? opts.plan_host_memory() : read_host_memory();
+    PlacementPlan plan = plan_model_placement(info.value(), gpus, host, plan_req);
 
     // Strictly redact any filesystem paths in the HTTP response to basename only.
     plan.profile.model = path_basename(plan.profile.model);

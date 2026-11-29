@@ -965,6 +965,50 @@ std::string make_synthetic_gguf_bytes() {
     return w.finish();
 }
 
+// Fixed hardware readings for POST /v1/sonder/plan, so a plan never depends on
+// the free RAM or VRAM of the machine running the test.
+constexpr std::uint64_t kPlanMiB = 1024ull * 1024ull;
+constexpr std::uint64_t kPlanGiB = 1024ull * kPlanMiB;
+
+si::HostMemory fake_plan_host(std::uint64_t total_gib, std::uint64_t available_gib) {
+    si::HostMemory h;
+    h.total_physical = si::MemoryReading::known(total_gib * kPlanGiB);
+    h.available_physical = si::MemoryReading::known(available_gib * kPlanGiB);
+    h.source = "test";
+    return h;
+}
+
+si::GpuDeviceInfo fake_plan_rtx_16g(std::uint64_t free_mib) {
+    si::GpuDeviceInfo g;
+    g.id = "gpu:0";
+    g.name = "NVIDIA GeForce RTX 5070 Ti";
+    g.vendor = si::GpuVendor::nvidia;
+    g.vendor_id = 0x10DEu;
+    g.device_id = 0x2C05u;
+    g.dedicated_total = si::MemoryReading::known(16ull * kPlanGiB);
+    g.dedicated_free = si::MemoryReading::known(free_mib * kPlanMiB);
+    g.shared_total = si::MemoryReading::known(16ull * kPlanGiB);
+    g.is_integrated_uma = false;
+    g.backend_hint = "cuda";
+    g.source = "test";
+    return g;
+}
+
+// Ample RAM and an almost idle 16 GiB GPU: the synthetic model fits at its
+// requested context, whatever the test host has free.
+void use_ample_plan_hardware(srv::ServerOptions& o) {
+    o.plan_host_memory = [] { return fake_plan_host(64, 48); };
+    o.plan_gpu_inventory = [] { return std::vector<si::GpuDeviceInfo>{fake_plan_rtx_16g(15u * 1024u)}; };
+}
+
+bool any_string_contains(const json::Value& array, const std::string& needle) {
+    if (!array.is_array()) return false;
+    for (const json::Value& item : array.as_array()) {
+        if (item.is_string() && item.as_string().find(needle) != std::string::npos) return true;
+    }
+    return false;
+}
+
 void write_binary_file(const std::filesystem::path& path, const std::string& content) {
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     REQUIRE_MESSAGE(out.good(), "failed to create test fixture file");
@@ -1272,6 +1316,7 @@ TEST_CASE("plan: plans a synthetic GGUF in model_dirs and via bound profile with
     o.profile_bindings.push_back(std::move(binding));
     o.backend.llamaserver_args = {
         "--model", bound_gguf_path.string(), "--alias", "bound-prof", "--mmproj", bound_mmproj_path.string()};
+    use_ample_plan_hardware(o);
     Fixture f(o);
 
     // 1. Plan by clean basename inside model_dirs with explicit tuning overrides.
@@ -1365,6 +1410,7 @@ TEST_CASE("plan: plans a synthetic GGUF in model_dirs and via bound profile with
     o_missing_mm.backend.llamaserver_args = {
         "--model", bound_gguf_path.string(), "--alias", "bound-nomm", "--mmproj",
         (bound_dir.path / "does-not-exist-mmproj.gguf").string()};
+    use_ample_plan_hardware(o_missing_mm);
     Fixture f_nomm(o_missing_mm);
     const Reply nomm_r = post(f_nomm.port, "/v1/sonder/plan", R"({"profile":"bound-nomm","device_hint":"cpu"})");
     REQUIRE(nomm_r.status == 200);
@@ -1372,6 +1418,58 @@ TEST_CASE("plan: plans a synthetic GGUF in model_dirs and via bound profile with
     CHECK(nomm_doc.find("profile")->find("model")->as_string() == "bound-model.gguf");
     CHECK(nomm_doc.find("profile")->find("mmproj") == nullptr);
     CHECK(nomm_r.body.find(bound_dir.path.filename().string()) == std::string::npos);
+}
+
+TEST_CASE("plan: ctx_size follows the injected hardware readings, not the live host's free VRAM") {
+    // Regression: the plan test above read live free VRAM. On the self-hosted
+    // runner (WSL on a busy RTX 5070 Ti, 561 of 16303 MiB free) the planner
+    // stepped ctx_size from 2048 to min_ctx_size 1024 and the test failed.
+    TempModelDir model_dir("sonder-plan-probe-models");
+    write_binary_file(model_dir.path / "synthetic-bonsai.gguf", make_synthetic_gguf_bytes());
+    const std::string body =
+        R"({"model":"synthetic-bonsai.gguf","ctx_size":2048,"min_ctx_size":1024,"parallel":2,"vram_headroom_mib":512,"prefer_free_vram":true,"allow_quantized_kv":false,"allow_speculative":false,"allow_moe_cpu_offload":true,"allow_hybrid_gpu_spread":true})";
+
+    auto busy_opts = Fixture::defaults();
+    busy_opts.backend.model_dirs = {model_dir.path.string()};
+    busy_opts.plan_host_memory = [] { return fake_plan_host(64, 48); };
+    busy_opts.plan_gpu_inventory = [] { return std::vector<si::GpuDeviceInfo>{fake_plan_rtx_16g(561u)}; };
+    Fixture busy(busy_opts);
+    const Reply busy_r = post(busy.port, "/v1/sonder/plan", body);
+    REQUIRE(busy_r.status == 200);
+    const json::Value busy_doc = busy_r.json();
+    CHECK_MESSAGE(busy_doc.find("profile")->find("ctx_size")->as_uint() == 1024u, busy_r.body);
+    CHECK(any_string_contains(*busy_doc.find("reasons"), "stepped ctx_size down from 2048"));
+
+    auto idle_opts = Fixture::defaults();
+    idle_opts.backend.model_dirs = {model_dir.path.string()};
+    use_ample_plan_hardware(idle_opts);
+    Fixture idle(idle_opts);
+    const Reply idle_r = post(idle.port, "/v1/sonder/plan", body);
+    REQUIRE(idle_r.status == 200);
+    const json::Value idle_doc = idle_r.json();
+    CHECK(idle_doc.find("recommended_backend_hint")->as_string() == "cuda");
+    CHECK(idle_doc.find("profile")->find("ctx_size")->as_uint() == 2048u);
+    CHECK(idle_doc.find("fits_in_vram")->as_bool());
+    CHECK_FALSE(any_string_contains(*idle_doc.find("reasons"), "stepped ctx_size down"));
+
+    // No GPU and too little host RAM for the CPU plan: the injected host
+    // reading, not the live one, decides fits_in_host_ram.
+    auto cpu_opts = Fixture::defaults();
+    cpu_opts.backend.model_dirs = {model_dir.path.string()};
+    cpu_opts.plan_host_memory = [] {
+        si::HostMemory h = fake_plan_host(1, 0);
+        h.available_physical = si::MemoryReading::known(kPlanMiB);
+        return h;
+    };
+    cpu_opts.plan_gpu_inventory = [] { return std::vector<si::GpuDeviceInfo>{}; };
+    Fixture cpu(cpu_opts);
+    const Reply cpu_r = post(cpu.port, "/v1/sonder/plan", body);
+    REQUIRE(cpu_r.status == 200);
+    const json::Value cpu_doc = cpu_r.json();
+    CHECK(cpu_doc.find("recommended_backend_hint")->as_string() == "cpu");
+    CHECK(cpu_doc.find("budget_mib")->as_uint() == 1u);
+    CHECK_FALSE(cpu_doc.find("fits_in_host_ram")->as_bool());
+    CHECK(cpu_doc.find("profile")->find("ctx_size")->as_uint() == 1024u);
 }
 
 TEST_CASE("NAT-08: gpu_inventory_json includes additive device telemetry when populated") {
