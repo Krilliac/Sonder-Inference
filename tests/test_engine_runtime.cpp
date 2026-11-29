@@ -160,6 +160,105 @@ template <typename Pred>
     return s;
 }
 
+// Host admission ticket bound to one shared start gate. The scheduler queues the
+// request (the runtime tracks it) but admits it only once the gate is open.
+// ready()/try_acquire() run on the scheduler coordinator, so they only read an
+// atomic and never block (RequestAdmission contract). wait() is used only on the
+// unscheduled path; it polls the gate and honours cancellation.
+class GatedAdmission final : public RequestAdmission {
+public:
+    GatedAdmission(std::shared_ptr<const std::atomic<bool>> open, std::uint64_t order)
+        : open_(std::move(open)), order_(order) {}
+    bool ready() const override { return open_->load(std::memory_order_acquire); }
+    std::uint64_t order() const noexcept override { return order_; }
+    bool try_acquire() override { return open_->load(std::memory_order_acquire); }
+    Status wait(const CancellationToken& cancel) override {
+        while (!open_->load(std::memory_order_acquire)) {
+            if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled");
+            std::this_thread::sleep_for(1ms);
+        }
+        return Status::success();
+    }
+    double queue_ms() const override { return 0.0; }
+
+private:
+    std::shared_ptr<const std::atomic<bool>> open_;
+    std::uint64_t order_;
+};
+
+// Runs fn(i, request_options) on n threads so that all n requests are guaranteed
+// to be in the scheduler together, instead of depending on thread start timing
+// (a loaded host can otherwise run them one after another). Each request carries
+// a GatedAdmission ticket; the gate opens once the runtime tracks all n requests,
+// or after `timeout`. A scope guard opens the gate and joins every started thread
+// on every exit, including a std::thread constructor throwing partway through,
+// so a failure can neither hang nor leave a joinable thread. Returns whether all
+// n requests were queued together before the gate opened.
+template <class Fn>
+[[maybe_unused]] bool run_gated(Rig& rig, int n, Fn fn, std::chrono::milliseconds timeout = 30000ms) {
+    detail::RequestRuntime* runtime = rig.engine->request_runtime();
+    if (runtime == nullptr) return false;
+    const std::size_t baseline = runtime->tracked_requests();
+    auto open = std::make_shared<std::atomic<bool>>(false);
+    std::vector<std::thread> threads;
+    struct OpenAndJoin {
+        std::atomic<bool>& open;
+        std::vector<std::thread>& threads;
+        ~OpenAndJoin() {
+            open.store(true, std::memory_order_release);
+            for (auto& t : threads) {
+                if (t.joinable()) t.join();
+            }
+        }
+    } guard{*open, threads};
+    threads.reserve(static_cast<std::size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        RequestOptions ro;
+        ro.admission = std::make_shared<GatedAdmission>(open, static_cast<std::uint64_t>(i));
+        threads.emplace_back([&fn, i, ro = std::move(ro)] { fn(i, ro); });
+    }
+    // The guard opens the gate and joins after this value is computed.
+    return wait_for(
+        [&] { return runtime->tracked_requests() >= baseline + static_cast<std::size_t>(n); }, timeout);
+}
+
+// One-shot release flag for ordering tests. The stalled party (a thinking
+// backend, a slow client, a request that must keep its KV blocks) waits on it,
+// and the test releases it only after the other request has completed. If the
+// other request cannot complete within `bound`, the wait expires (it never
+// hangs) and records timed_out, which the test asserts on. What a timeout
+// proves depends on the test; see the comments at each use. Polls an atomic
+// every 1 ms, so it is safe from any thread.
+struct ReleaseFlag {
+    std::atomic<bool> released{false};
+    std::atomic<bool> timed_out{false};
+
+    // Returns false when cancelled. On expiry sets timed_out and returns true.
+    bool wait(const CancellationToken* cancel, std::chrono::milliseconds bound = 30000ms) {
+        const auto deadline = std::chrono::steady_clock::now() + bound;
+        while (!released.load(std::memory_order_acquire)) {
+            if (cancel != nullptr && cancel->cancelled()) return false;
+            if (std::chrono::steady_clock::now() > deadline) {
+                timed_out.store(true, std::memory_order_release);
+                return true;
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+        return true;
+    }
+    void release() noexcept { released.store(true, std::memory_order_release); }
+};
+
+// Step stall timeout for the "does not freeze other requests" tests. The fixed
+// runtime waits for a stalled request once (one step, then the request is
+// lagging and leaves the step barrier), so the fast request pays about one
+// stall. A runtime that kept waiting for the stalled request on every step
+// would make each of the fast request's ~13 steps (prefill + 12 tokens) pay a
+// full stall: ~65 s, more than twice ReleaseFlag's 30 s bound, so timed_out
+// trips. A full freeze trips it as well. The fixed path (~5 s) stays far below
+// the bound even on a loaded host. No wall-clock assertion is involved.
+[[maybe_unused]] constexpr std::uint32_t kNoFreezeStepStallMs = 5000;
+
 }  // namespace
 
 TEST_SUITE("engine_runtime") {
@@ -380,11 +479,11 @@ TEST_CASE("concurrent sessions are batched and produce the unscheduled output") 
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session());
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back([&, i] { results[i].emplace(sessions[i]->generate(prompts[i])); });
-    }
-    for (auto& t : threads) t.join();
+    // Batching needs the requests in the scheduler together, not merely started together.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(prompts[i], {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
 
     for (int i = 0; i < kSessions; ++i) {
         REQUIRE(results[i]->ok());
@@ -434,11 +533,11 @@ TEST_CASE("cache pressure preempts and recomputes without changing output") {
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session(SamplingConfig::greedy(24)));
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back([&, i] { results[i].emplace(sessions[i]->generate(prompts[i])); });
-    }
-    for (auto& t : threads) t.join();
+    // KV pressure needs the requests resident together; sequential runs never preempt.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(prompts[i], {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
 
     std::uint32_t preemptions = 0;
     for (int i = 0; i < kSessions; ++i) {
@@ -472,12 +571,11 @@ TEST_CASE("requeue limit turns repeated preemption into an unavailable error") {
     std::vector<std::optional<Result<GenerationResult>>> results(kSessions);
     std::vector<std::shared_ptr<Session>> sessions;
     for (int i = 0; i < kSessions; ++i) sessions.push_back(rig.session(SamplingConfig::greedy(24)));
-    std::vector<std::thread> threads;
-    for (int i = 0; i < kSessions; ++i) {
-        threads.emplace_back(
-            [&, i] { results[i].emplace(sessions[i]->generate(words(7, "q" + std::to_string(i) + "w"))); });
-    }
-    for (auto& t : threads) t.join();
+    // KV pressure needs the requests resident together; sequential runs never preempt.
+    const bool queued_together = run_gated(rig, kSessions, [&](int i, const RequestOptions& ro) {
+        results[i].emplace(sessions[i]->generate(words(7, "q" + std::to_string(i) + "w"), {}, std::nullopt, ro));
+    });
+    REQUIRE_MESSAGE(queued_together, "the concurrent requests were not all queued in the scheduler within 30 s");
     int completed = 0;
     int unavailable = 0;
     for (auto& r : results) {
@@ -650,28 +748,38 @@ TEST_CASE("cancelling a queued request releases it without admission") {
     std::optional<Result<GenerationResult>> ra;
     std::optional<Result<GenerationResult>> rb;
     // A: 8 prompt tokens (2 blocks). B: 12 prompt tokens (3 blocks) -> cannot be admitted while A runs.
+    // A holds its blocks (blocked in its first chunk callback) until B has been
+    // cancelled; otherwise a loaded host can let A finish and B get admitted first.
+    ReleaseFlag a_hold;
     std::thread ta([&] {
         ra.emplace(a->generate(words(7, "a"), [&](const TokenChunk&) {
-            ++a_chunks;
+            if (++a_chunks == 1) (void)a_hold.wait(nullptr);
             return true;
         }));
     });
-    REQUIRE(wait_for([&] { return a_chunks.load() >= 1; }));
+    if (!wait_for([&] { return a_chunks.load() >= 1; }, 30000ms)) {
+        a_hold.release();
+        ta.join();
+        FAIL("request A never produced its first chunk");
+    }
     std::thread tb([&] {
         rb.emplace(b->generate(words(11, "b"), [&](const TokenChunk&) {
             ++b_chunks;
             return true;
         }));
     });
-    REQUIRE(wait_for([&] { return rig.events_of("scheduler.enqueued").size() == 2; }));
+    const bool b_queued = wait_for([&] { return rig.events_of("scheduler.enqueued").size() == 2; }, 30000ms);
     std::this_thread::sleep_for(20ms);
     CHECK(b_chunks.load() == 0);
     b->cancel();
     tb.join();
+    a_hold.release();
+    ta.join();
+    REQUIRE_MESSAGE(b_queued, "request B was never enqueued");
+    CHECK_FALSE_MESSAGE(a_hold.timed_out.load(), "request A was not held until B was cancelled (30 s bound)");
     REQUIRE(rb->ok());
     CHECK(rb->value().outcome == RequestOutcome::cancelled);
     CHECK(rb->value().text.empty());
-    ta.join();
     REQUIRE(ra->ok());
     CHECK(ra->value().outcome == RequestOutcome::completed);
     CHECK(rig.engine->kv_usage().sequences == 0);
@@ -755,12 +863,13 @@ TEST_CASE("workload class is reported and higher classes are scheduled") {
 // --- Stalled requests must not freeze the lock-step scheduler -------------
 
 // A streaming backend (no token logits, like Ollama) whose model "thinks"
-// before its first visible chunk: it emits nothing for `think` and then
-// streams `tokens` chunks. The thinking phase is exactly what a reasoning
-// model, a cold weight load or Ollama queueing looks like to the engine.
+// before its first visible chunk: it emits nothing until `release` is
+// released (or its bound expires) and then streams `tokens` chunks. The
+// thinking phase is exactly what a reasoning model, a cold weight load or
+// Ollama queueing looks like to the engine.
 class ThinkingModel final : public BackendModel {
 public:
-    ThinkingModel(std::chrono::milliseconds think, int tokens) : think_(think), tokens_(tokens) {
+    ThinkingModel(std::shared_ptr<ReleaseFlag> release, int tokens) : release_(std::move(release)), tokens_(tokens) {
         desc_.name = "thinker";
         desc_.backend = "thinker";
         desc_.format = "test";
@@ -768,11 +877,7 @@ public:
     const ModelDescriptor& descriptor() const override { return desc_; }
     Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken& cancel,
                                    const TokenCallback& on_chunk) override {
-        const auto until = std::chrono::steady_clock::now() + think_;
-        while (std::chrono::steady_clock::now() < until) {
-            if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled");
-            std::this_thread::sleep_for(1ms);
-        }
+        if (!release_->wait(&cancel)) return Status(ErrorCode::cancelled, "cancelled");
         GenerateStats st;
         for (int i = 0; i < tokens_; ++i) {
             const std::string text = " t" + std::to_string(i);
@@ -788,13 +893,13 @@ public:
 
 private:
     ModelDescriptor desc_;
-    std::chrono::milliseconds think_;
+    std::shared_ptr<ReleaseFlag> release_;
     int tokens_;
 };
 
 class ThinkingBackend final : public Backend {
 public:
-    explicit ThinkingBackend(std::chrono::milliseconds think) : think_(think) {}
+    explicit ThinkingBackend(std::shared_ptr<ReleaseFlag> release) : release_(std::move(release)) {}
     std::string name() const override { return "thinker"; }
     std::string description() const override { return "test backend that thinks before streaming"; }
     BackendCapabilities capabilities() const override {
@@ -805,20 +910,23 @@ public:
     Result<std::string> probe() override { return std::string("test"); }
     Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
     Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
-        return std::shared_ptr<BackendModel>(std::make_shared<ThinkingModel>(think_, 4));
+        return std::shared_ptr<BackendModel>(std::make_shared<ThinkingModel>(release_, 4));
     }
 
 private:
-    std::chrono::milliseconds think_;
+    std::shared_ptr<ReleaseFlag> release_;
 };
 
 TEST_CASE("a backend thinking before its first chunk does not freeze other requests") {
     MockBackendOptions mock;
     mock.token_delay = 1ms;
     mock.default_completion_tokens = 12;
-    Rig rig(mock, {});
+    SchedulingOptions sched;
+    sched.step_stall_timeout_ms = kNoFreezeStepStallMs;
+    Rig rig(mock, sched);
     REQUIRE(rig.model);
-    REQUIRE(rig.engine->register_backend(std::make_shared<ThinkingBackend>(3000ms)).ok());
+    auto thinking = std::make_shared<ReleaseFlag>();
+    REQUIRE(rig.engine->register_backend(std::make_shared<ThinkingBackend>(thinking)).ok());
     ModelLoadOptions lo;
     lo.model = "thinker";
     auto thinker = rig.engine->load_model("thinker", lo);
@@ -831,17 +939,24 @@ TEST_CASE("a backend thinking before its first chunk does not freeze other reque
     std::optional<Result<GenerationResult>> slow_result;
     std::thread tb([&] { slow_result.emplace(slow.value()->generate("think hard")); });
     // The thinker holds a grant it cannot use until its first chunk.
-    REQUIRE(wait_for([&] { return !rig.events_of("scheduler.prefill.completed").empty(); }));
+    if (!wait_for([&] { return !rig.events_of("scheduler.prefill.completed").empty(); }, 30000ms)) {
+        thinking->release();
+        tb.join();
+        FAIL("the thinker never completed its scheduler prefill");
+    }
 
-    const auto t0 = std::chrono::steady_clock::now();
+    // The thinker keeps thinking until the fast request has completed. A runtime
+    // that froze behind the thinker, or waited for it on every step, cannot
+    // complete the fast request within the 30 s bound (kNoFreezeStepStallMs).
     auto fast = rig.session()->generate("quick question");
-    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    const bool fast_finished_while_thinking = !thinking->timed_out.load(std::memory_order_acquire);
+    thinking->release();
+    tb.join();
+    CHECK_MESSAGE(fast_finished_while_thinking,
+                  "the fast request did not complete while the thinker was still thinking (30 s bound)");
     REQUIRE(fast.ok());
     CHECK(fast.value().outcome == RequestOutcome::completed);
     CHECK(fast.value().stats.completion_tokens == 12);
-    // Before the fix the fast request waited for the whole thinking phase.
-    CHECK(elapsed < 2000ms);
-    tb.join();
     REQUIRE(slow_result->ok());
     CHECK(slow_result->value().outcome == RequestOutcome::completed);
     CHECK(slow_result->value().text == " t0 t1 t2 t3");
@@ -855,31 +970,42 @@ TEST_CASE("a session blocked in its chunk callback (slow client) does not freeze
     MockBackendOptions mock;
     mock.token_delay = 1ms;
     mock.default_completion_tokens = 12;
-    Rig rig(mock, {});
+    SchedulingOptions sched;
+    sched.step_stall_timeout_ms = kNoFreezeStepStallMs;
+    Rig rig(mock, sched);
     REQUIRE(rig.model);
 
     std::atomic<bool> blocked{false};
+    ReleaseFlag reading;
     std::optional<Result<GenerationResult>> slow_result;
     std::thread tb([&] {
         int chunks = 0;
         slow_result.emplace(rig.session()->generate("slow reader", [&](const TokenChunk&) {
             if (++chunks == 2) {
                 blocked.store(true);
-                std::this_thread::sleep_for(3000ms);  // a client that stopped reading
+                (void)reading.wait(nullptr);  // a client that stopped reading until released
             }
             return true;
         }));
     });
-    REQUIRE(wait_for([&] { return blocked.load(); }));
+    if (!wait_for([&] { return blocked.load(); }, 30000ms)) {
+        reading.release();
+        tb.join();
+        FAIL("the slow reader never reached its second chunk");
+    }
 
-    const auto t0 = std::chrono::steady_clock::now();
+    // The slow client stays blocked until the fast request has completed. A
+    // runtime that froze behind it, or waited for it on every step, cannot
+    // complete the fast request within the 30 s bound (kNoFreezeStepStallMs).
     auto fast = rig.session()->generate("fast reader");
-    const auto elapsed = std::chrono::steady_clock::now() - t0;
+    const bool fast_finished_while_blocked = !reading.timed_out.load(std::memory_order_acquire);
+    reading.release();
+    tb.join();
+    CHECK_MESSAGE(fast_finished_while_blocked,
+                  "the fast request did not complete while the slow client was blocked (30 s bound)");
     REQUIRE(fast.ok());
     CHECK(fast.value().outcome == RequestOutcome::completed);
     CHECK(fast.value().stats.completion_tokens == 12);
-    CHECK(elapsed < 2000ms);
-    tb.join();
     REQUIRE(slow_result->ok());
     CHECK(slow_result->value().outcome == RequestOutcome::completed);
     CHECK(slow_result->value().stats.completion_tokens == 12);
