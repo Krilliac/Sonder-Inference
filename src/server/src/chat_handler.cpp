@@ -622,6 +622,23 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
         return;
     }
     const GenerationResult& r = result.value();
+    if (is_preempted(r)) {
+        // Physically preempted: the partial reply must not look like a normal
+        // completion. Same error path as a failed request (mid-stream error
+        // event once headers are out, plain 503 otherwise).
+        session->close();
+        const ApiError e = preempted_error();
+        if (sse.headers_sent()) {
+            if (anthropic) {
+                (void)send_frame("event: error\ndata: " + json::Value(anthropic_error_body(e)).dump() + "\n\n");
+            } else {
+                (void)send_event(error_body(e));
+            }
+        } else {
+            ex.send_error(e);
+        }
+        return;
+    }
     if (grammar_matcher) {
         if (!job.stream && !r.text.empty()) {
             (void)grammar_matcher->accept_chunk(r.text);
@@ -953,6 +970,16 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
         return;
     }
     const GenerationResult& r = result.value();
+    if (is_preempted(r)) {
+        session->close();
+        const ApiError e = preempted_error();
+        if (sse.headers_sent()) {
+            (void)send_event(error_body(e));
+        } else {
+            ex.send_error(e);
+        }
+        return;
+    }
     json::Object meta{
         {"api_version", kApiVersion},  {"request_id", r.request_id},
         {"session_id", session->id()}, {"backend", backend},

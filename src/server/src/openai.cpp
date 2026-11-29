@@ -1205,6 +1205,17 @@ std::variant<Correlation, ApiError> parse_correlation(const RequestHead& head) {
     return c;
 }
 
+bool is_preempted(const GenerationResult& result) noexcept {
+    return result.outcome != RequestOutcome::cancelled && result.stats.stop_reason == StopReason::suspended;
+}
+
+ApiError preempted_error() {
+    ApiError e = make_error(503, "preempted",
+                            "the request was preempted under memory pressure before it finished; it can be retried");
+    e.retry_after = 1;
+    return e;
+}
+
 const char* finish_reason(const GenerationResult& result) noexcept {
     if (result.outcome == RequestOutcome::cancelled) {
         return "cancelled";

@@ -1847,6 +1847,70 @@ TEST_CASE("sse keepalive: emits keep-alive comments during long prefill across s
     }
 }
 
+TEST_CASE("preempted (suspended) results are a retryable 503, never a normal stop") {
+    auto backend = std::make_shared<ScriptedToolBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"tool:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = backend;
+    Fixture f(opts);
+    {
+        std::lock_guard<std::mutex> lock(backend->model->mu);
+        backend->model->stop_reason = si::StopReason::suspended;
+        si::TokenChunk c;
+        c.text = "partial";
+        backend->model->chunks = {c};
+    }
+    const auto check_error_doc = [](const json::Value& doc) {
+        const auto* err = doc.find("error");
+        REQUIRE(err != nullptr);
+        CHECK(err->find("code")->as_string() == "preempted");
+        CHECK(err->find("type")->as_string() == "service_unavailable");
+        CHECK(err->find("message")->as_string().find("retried") != std::string::npos);
+    };
+
+    // Non-streaming chat: 503 + Retry-After, no completion body.
+    {
+        const Reply r = post(f.port, "/v1/chat/completions", R"({"messages":[{"role":"user","content":"hi"}]})");
+        CHECK(r.status == 503);
+        CHECK(r.header("retry-after") == "1");
+        check_error_doc(r.json());
+        CHECK(r.body.find("\"finish_reason\"") == std::string::npos);
+    }
+    // Streaming chat: headers are already out, so the error arrives as an SSE
+    // error event and the stream never reports finish_reason "stop".
+    {
+        const Reply r = post(f.port, "/v1/chat/completions",
+                             R"({"messages":[{"role":"user","content":"hi"}],"stream":true})");
+        CHECK(r.status == 200);
+        const auto events = sse_data(r.body);
+        bool saw_error = false;
+        for (const auto& e : events) {
+            if (e == "[DONE]") continue;
+            auto p = json::parse(e);
+            REQUIRE_MESSAGE(p.ok(), e);
+            if (p.value().find("error") != nullptr) {
+                saw_error = true;
+                check_error_doc(p.value());
+            }
+            if (const auto* choices = p.value().find("choices"); choices && choices->is_array()) {
+                for (const auto& ch : choices->as_array()) {
+                    const auto* fr = ch.find("finish_reason");
+                    CHECK_FALSE((fr != nullptr && fr->is_string() && fr->as_string() == "stop"));
+                }
+            }
+        }
+        CHECK(saw_error);
+    }
+    // Responses API non-streaming.
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"hi"})");
+        CHECK(r.status == 503);
+        CHECK(r.header("retry-after") == "1");
+        check_error_doc(r.json());
+    }
+}
+
 TEST_CASE("streaming tool_calls: incremental deltas, parallel calls, id synthesis, and tool_choice") {
     auto backend = std::make_shared<ScriptedToolBackend>();
     auto opts = Fixture::defaults();

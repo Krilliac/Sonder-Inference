@@ -437,7 +437,7 @@ reject with `never_fits` or `invalid_request`, both caller errors (400).
 | 429 | `rate_limit_error` | `overloaded` (the telemetry subscriber cap; also reserved for an engine scheduler rejection before execution, which the current request runtime cannot produce, see below), `Retry-After: 1` |
 | 500 | `server_error` | `internal_error` |
 | 501 | `not_implemented_error` | `not_implemented` |
-| 503 | `service_unavailable` | `not_ready`: returned only before admission, nothing executed, safe to send elsewhere. `backend_unavailable`: the backend failed while executing, not safe to replay. `overloaded`: connection cap |
+| 503 | `service_unavailable` | `not_ready`: returned only before admission, nothing executed, safe to send elsewhere. `backend_unavailable`: the backend failed while executing, not safe to replay. `overloaded`: connection cap. `preempted`, `Retry-After: 1`: the engine physically preempted (suspended) the request under KV memory pressure; the server has no resume path, so chat, completions and Responses return this error instead of a truncated reply, safe to retry. When the stream has already started it arrives as the usual mid-stream error event (`data: {"error":...}`, `event: error` on the Anthropic and Responses streams) and the stream never ends with `finish_reason` `"stop"` |
 
 ## Routes
 

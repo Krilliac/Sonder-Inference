@@ -1206,6 +1206,16 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     }
 
     const GenerationResult& r = result.value();
+    if (is_preempted(r)) {
+        session->close();
+        const ApiError e = preempted_error();
+        if (sse.headers_sent()) {
+            (void)send_frame(sse_named_event("error", error_body(e)));
+        } else {
+            ex.send_error(e);
+        }
+        return;
+    }
     if (grammar_matcher) {
         if (!job.stream && !r.text.empty()) {
             (void)grammar_matcher->accept_chunk(r.text);
