@@ -1179,7 +1179,40 @@ struct LlamaCppBackend::Impl {
         return picked;
     }
 
+    void PruneCancelledPending() noexcept {
+        std::vector<PendingRequest*> cancelled;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu);
+            for (std::size_t i = 0; i < pending_queue.size();) {
+                PendingRequest* p = pending_queue[i];
+                bool is_cancelled = false;
+                try {
+                    is_cancelled =
+                        (p != nullptr && p->should_cancel != nullptr && *p->should_cancel && (*p->should_cancel)());
+                } catch (...) {
+                    is_cancelled = true;
+                }
+                if (is_cancelled) {
+                    cancelled.push_back(PopPendingAtLocked(i));
+                    stat_queue_cancelled.fetch_add(1, std::memory_order_relaxed);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        for (PendingRequest* task : cancelled) {
+            GenerateResult res;
+            res.status = Status::Ok();
+            res.stop_reason = StopReason::kCancelled;
+            std::lock_guard<std::mutex> dlock(task->done_mu);
+            task->result = std::move(res);
+            task->done = true;
+            task->done_cv.notify_one();
+        }
+    }
+
     void HandOffOrReleaseSingleSlot() noexcept {
+        PruneCancelledPending();
         PendingRequest* next = nullptr;
         {
             std::lock_guard<std::mutex> qlock(queue_mu);
@@ -5286,6 +5319,59 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
     }
 
     const std::size_t queued_bytes = EstimateQueuedPromptBytes(request);
+    auto wait_for_queued_completion = [&](Impl::PendingRequest& task, bool allow_single_slot_grant,
+                                          GenerateResult& completed_out) -> bool {
+        auto ready = [&] { return task.done || (allow_single_slot_grant && task.granted_single_slot); };
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        if (!should_cancel) {
+            task.done_cv.wait(dlock, ready);
+        } else {
+            while (!ready()) {
+                if (task.done_cv.wait_for(dlock, std::chrono::milliseconds(5), ready)) {
+                    break;
+                }
+                dlock.unlock();
+                bool cancel_now = false;
+                try {
+                    cancel_now = should_cancel();
+                } catch (...) {
+                    cancel_now = true;
+                }
+                if (cancel_now) {
+                    bool self_pruned = false;
+                    {
+                        std::lock_guard<std::mutex> qlock(impl_->queue_mu);
+                        for (std::size_t i = 0; i < impl_->pending_queue.size(); ++i) {
+                            if (impl_->pending_queue[i] == &task) {
+                                (void)impl_->PopPendingAtLocked(i);
+                                impl_->stat_queue_cancelled.fetch_add(1, std::memory_order_relaxed);
+                                self_pruned = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (self_pruned) {
+                        completed_out = GenerateResult{};
+                        completed_out.status = Status::Ok();
+                        completed_out.stop_reason = StopReason::kCancelled;
+                        if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+                            impl_->worker_cv.notify_one();
+                        }
+                        return true;
+                    }
+                    dlock.lock();
+                    task.done_cv.wait(dlock, ready);
+                    break;
+                }
+                dlock.lock();
+            }
+        }
+        if (task.done) {
+            completed_out = std::move(task.result);
+            return true;
+        }
+        return false;
+    };
 
     // When n_slots > 1, dispatch through the single-owner continuous-batching
     // worker loop so concurrent callers share the llama_context in lockstep.
@@ -5328,9 +5414,9 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         }
         impl_->worker_cv.notify_one();
 
-        std::unique_lock<std::mutex> dlock(task.done_mu);
-        task.done_cv.wait(dlock, [&] { return task.done; });
-        return std::move(task.result);
+        GenerateResult completed;
+        (void)wait_for_queued_completion(task, /*allow_single_slot_grant=*/false, completed);
+        return completed;
     }
 
     // Single-slot execution (n_slots == 1): run uncontended requests directly on
@@ -5373,10 +5459,9 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         }
 
         if (!run_immediately) {
-            std::unique_lock<std::mutex> dlock(task.done_mu);
-            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
-            if (task.done) {
-                return std::move(task.result);
+            GenerateResult completed;
+            if (wait_for_queued_completion(task, /*allow_single_slot_grant=*/true, completed)) {
+                return completed;
             }
         }
     }
@@ -7760,6 +7845,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             break;
         }
 
+        // 0b. Prune cancelled pending requests independently of slot availability.
+        if (pending_count.load(std::memory_order_acquire) > 0) {
+            PruneCancelledPending();
+        }
+
         // 1. Sleep cleanly when no active requests are in flight.
         if (active.empty()) {
             worker_decode_session.Release();
@@ -7773,6 +7863,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // 2. Admit pending requests into free slots (zero lock overhead when queue is empty).
         if (pending_count.load(std::memory_order_acquire) > 0) {
             while (true) {
+                PruneCancelledPending();
                 PendingRequest* exclusive_task = nullptr;
                 PendingRequest* admitted_task = nullptr;
                 SlotSelection sel{};

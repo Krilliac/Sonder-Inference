@@ -394,3 +394,206 @@ TEST_CASE("llamacpp backend: pending request queue enforces count and prompt byt
         be.Unload();
     }
 }
+
+TEST_CASE("llamacpp backend: cancelled queued request completes immediately without waiting for a free slot") {
+    const std::string gguf_path = WriteTinyVariedLlamaGguf("cancel_pending_prune.gguf");
+    const ScopedFileRemove cleanup{gguf_path};
+
+    // 1. Single-slot (n_slots=1): second queued request cancelled while first is running.
+    {
+        LlamaCppBackend be;
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_ctx = 128;
+        opts.n_batch = 32;
+        opts.n_slots = 1;
+        opts.max_pending_requests = 1;
+        REQUIRE(be.Load(opts).ok());
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool first_in_token = false;
+        bool release_first = false;
+
+        auto first = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, [&](const TokenEvent& ev) {
+                if (ev.index == 0) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    first_in_token = true;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_first; });
+                }
+                return true;
+            });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return first_in_token; }));
+        }
+
+        std::atomic<bool> cancel_second{false};
+        auto second = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3, 4};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(
+                req, [](const TokenEvent&) { return true; },
+                [&] { return cancel_second.load(std::memory_order_acquire); });
+        });
+
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 1u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(be.GetQueueStats().pending_requests == 1u);
+
+        // Cancel the queued second request while the first request still holds the sole slot.
+        cancel_second.store(true, std::memory_order_release);
+        const bool completed_while_first_running =
+            (second.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready);
+        REQUIRE(completed_while_first_running);
+
+        const GenerateResult r2 = second.get();
+        CHECK(r2.status.ok());
+        CHECK(r2.stop_reason == StopReason::kCancelled);
+        CHECK(r2.generated_tokens == 0);
+        CHECK_FALSE(r2.queue_overloaded);
+
+        const QueueStats after_cancel = be.GetQueueStats();
+        CHECK(after_cancel.pending_requests == 0u);
+        CHECK(after_cancel.pending_prompt_bytes == 0u);
+        CHECK(after_cancel.cancelled_pending_requests == 1u);
+
+        // Because the cancelled request freed its queue slot (max_pending_requests == 1),
+        // a third request can enqueue cleanly before the first slot finishes.
+        auto third = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, {});
+        });
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 1u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(be.GetQueueStats().pending_requests == 1u);
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_first = true;
+        }
+        cv.notify_all();
+
+        const GenerateResult r1 = first.get();
+        const GenerateResult r3 = third.get();
+        CHECK(r1.status.ok());
+        CHECK(r3.status.ok());
+        CHECK(r3.generated_tokens == 2);
+        be.Unload();
+    }
+
+    // 2. Multi-slot (n_slots=2): queued regular and exclusive requests are pruned before slot admission.
+    {
+        LlamaCppBackend be;
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_ctx = 256;
+        opts.n_batch = 32;
+        opts.n_slots = 2;
+        opts.prefix_coalesce = false;
+        opts.max_pending_requests = 2;
+        REQUIRE(be.Load(opts).ok());
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool holder_in_token = false;
+        bool release_holder = false;
+
+        auto holder = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3};
+            req.max_new_tokens = 3;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, [&](const TokenEvent& ev) {
+                if (ev.index == 0) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    holder_in_token = true;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_holder; });
+                }
+                return true;
+            });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return holder_in_token; }));
+        }
+
+        std::atomic<bool> cancel_queued{false};
+        auto q_regular = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3, 4};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(
+                req, [](const TokenEvent&) { return true; },
+                [&] { return cancel_queued.load(std::memory_order_acquire); });
+        });
+        auto q_exclusive = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3, 4};
+            req.max_new_tokens = 2;
+            req.reset_context = false;  // marks PendingRequest::exclusive = true
+            req.sampling.temperature = 0.0f;
+            return be.Generate(
+                req, [](const TokenEvent&) { return true; },
+                [&] { return cancel_queued.load(std::memory_order_acquire); });
+        });
+
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 2u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(be.GetQueueStats().pending_requests == 2u);
+
+        cancel_queued.store(true, std::memory_order_release);
+        REQUIRE(q_regular.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready);
+        REQUIRE(q_exclusive.wait_for(std::chrono::milliseconds(250)) == std::future_status::ready);
+
+        const GenerateResult res_reg = q_regular.get();
+        const GenerateResult res_exc = q_exclusive.get();
+        CHECK(res_reg.status.ok());
+        CHECK(res_reg.stop_reason == StopReason::kCancelled);
+        CHECK(res_exc.status.ok());
+        CHECK(res_exc.stop_reason == StopReason::kCancelled);
+
+        const QueueStats st = be.GetQueueStats();
+        CHECK(st.pending_requests == 0u);
+        CHECK(st.pending_prompt_bytes == 0u);
+        CHECK(st.cancelled_pending_requests == 2u);
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_holder = true;
+        }
+        cv.notify_all();
+
+        const GenerateResult h_res = holder.get();
+        CHECK(h_res.status.ok());
+
+        // Subsequent request runs normally (verifies pending_exclusive_count returned to 0).
+        GenerateRequest follow_req;
+        follow_req.prompt = {1, 2, 3};
+        follow_req.max_new_tokens = 2;
+        follow_req.sampling.temperature = 0.0f;
+        const GenerateResult follow_res = be.Generate(follow_req, {});
+        CHECK(follow_res.status.ok());
+        CHECK(follow_res.generated_tokens == 2);
+        be.Unload();
+    }
+}
