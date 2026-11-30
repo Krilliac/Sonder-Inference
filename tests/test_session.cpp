@@ -13,7 +13,14 @@
 #include <set>
 #include <thread>
 
+#include "engine/request_runtime.hpp"
 #include "test_helpers.hpp"
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::detail {
+std::size_t test_take_pending_kv_copies(RequestRuntime& runtime);
+}  // namespace sonder::inference::detail
+#endif
 
 using namespace sonder::inference;
 using namespace std::chrono_literals;
@@ -1165,5 +1172,38 @@ TEST_CASE("periodic sampler survives backend runtime_status exceptions and keeps
         CHECK(line.find("CANARY_TAKE_EVENTS_EXCEPTION") == std::string::npos);
     }
 }
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS) && defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+TEST_CASE("engine runtime drains KV copy-on-write BlockCopy records on fork and append") {
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 8;
+    eo.scheduling.kv_num_blocks = 64;
+    Engine engine(std::move(eo));
+
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    const TokenId base_tokens[] = {1, 2, 3, 4, 5};  // partial 8-token tail block
+    auto parent = rt->ensure_logical_sequence(0, base_tokens, 0xABCD1234ULL, ModelArchitecture::attention_only, 4);
+    REQUIRE(parent.ok());
+
+    for (int i = 0; i < 32; ++i) {
+        auto child = rt->fork_logical_sequence(parent.value().sequence_id);
+        REQUIRE(child.ok());
+        const TokenId suffix[] = {static_cast<TokenId>(100 + i)};
+        auto appended = rt->append_logical_sequence(child.value().sequence_id, suffix);
+        REQUIRE(appended.ok());
+        CHECK(appended.value().copy_on_write_count == 1u);
+        rt->release_logical_sequence(child.value().sequence_id);
+    }
+    rt->release_logical_sequence(parent.value().sequence_id);
+
+    CHECK(detail::test_take_pending_kv_copies(*rt) == 0u);
+}
+#endif
 
 }

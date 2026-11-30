@@ -611,7 +611,9 @@ public:
         }
         kvc::AppendResult ar;
         if (!tokens.empty()) {
-            if (Status st = cache_.append_tokens(seq_id, tokens, &ar); !st.ok()) {
+            const Status st = cache_.append_tokens(seq_id, tokens, &ar);
+            (void)cache_.take_pending_copies();
+            if (!st.ok()) {
                 (void)cache_.free_sequence(seq_id);
                 return st;
             }
@@ -666,7 +668,9 @@ public:
         }
         kvc::AppendResult ar;
         if (!suffix_tokens.empty()) {
-            if (Status st = cache_.append_tokens(seq_id, suffix_tokens, &ar); !st.ok()) {
+            const Status st = cache_.append_tokens(seq_id, suffix_tokens, &ar);
+            (void)cache_.take_pending_copies();
+            if (!st.ok()) {
                 return st;
             }
         }
@@ -740,6 +744,13 @@ public:
         c.batch_token_occupancy = s.batch_token_occupancy();
         return c;
     }
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    std::size_t take_pending_kv_copies_for_test() {
+        std::lock_guard<std::mutex> lock(mu_);
+        return cache_.take_pending_copies().size();
+    }
+#endif
 
 private:
     class ScopedReleaseReason {
@@ -847,6 +858,7 @@ private:
         n = std::min(n, r.tokens.size() - offset);
         const std::span<const kvc::TokenId> span(r.tokens.data() + offset, n);
         Status st = cache_.append_tokens(r.id, span, &result);
+        (void)cache_.take_pending_copies();
         flush_cache_events(r.ctx, r.id);
         if (!st.ok()) {
             {
@@ -1216,6 +1228,15 @@ private:
 
 }  // namespace
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+std::size_t test_take_pending_kv_copies(RequestRuntime& runtime) {
+    if (auto* sr = dynamic_cast<SchedulingRuntime*>(&runtime)) {
+        return sr->take_pending_kv_copies_for_test();
+    }
+    return 0;
+}
+#endif
+
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions& options, TelemetryBus& bus,
                                                      TelemetryContext engine_context,
                                                      CheckpointStoreOptions checkpoint_options) {
@@ -1230,6 +1251,10 @@ std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions& op
 #else  // modules not built
 
 namespace sonder::inference::detail {
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+std::size_t test_take_pending_kv_copies(RequestRuntime&) { return 0; }
+#endif
 
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions&, TelemetryBus&, TelemetryContext,
                                                      CheckpointStoreOptions) {
