@@ -47,6 +47,7 @@ const char* state_name(State s) noexcept;
 enum class Route {
     none,
     health,
+    metrics,
     models,
     identity,
     sonder_node,

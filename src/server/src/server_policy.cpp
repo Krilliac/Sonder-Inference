@@ -29,6 +29,7 @@ const char* state_name(State s) noexcept {
 
 RouteInfo lookup_route(std::string_view path) {
     if (path == "/v1/sonder/health") return {Route::health, "GET"};
+    if (path == "/metrics") return {Route::metrics, "GET"};
     if (path == "/v1/models") return {Route::models, "GET"};
     if (path == "/v1/sonder/identity") return {Route::identity, "GET"};
     if (path == "/v1/sonder/node") return {Route::sonder_node, "GET"};

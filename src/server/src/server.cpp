@@ -133,6 +133,10 @@ struct Server::Impl {
     std::mutex conns_mu;
     std::vector<std::pair<std::thread, std::shared_ptr<ConnFlags>>> conns;
     std::atomic<std::size_t> active{0};
+    std::atomic<std::uint64_t> http_requests_total{0};
+    std::atomic<std::uint64_t> http_requests_2xx{0};
+    std::atomic<std::uint64_t> http_requests_4xx{0};
+    std::atomic<std::uint64_t> http_requests_5xx{0};
 
     std::mutex inflight_mu;
     std::condition_variable inflight_cv;
@@ -164,10 +168,30 @@ struct Server::Impl {
 
     void access_log(const Exchange& ex) const { log_line(format_access_log(opts.log_format, ex)); }
 
+    void record_http_response(int status) noexcept {
+        if (status <= 0) {
+            return;
+        }
+        http_requests_total.fetch_add(1, std::memory_order_relaxed);
+        if (status >= 200 && status < 300) {
+            http_requests_2xx.fetch_add(1, std::memory_order_relaxed);
+        } else if (status >= 400 && status < 500) {
+            http_requests_4xx.fetch_add(1, std::memory_order_relaxed);
+        } else if (status >= 500 && status < 600) {
+            http_requests_5xx.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+
     // ------------------------------------------------------------ writing
 
     bool write_raw(Exchange& ex, std::string_view data) const {
         return send_raw(ex, data, opts.write_stall_timeout, hard_stop);
+    }
+
+    void write_text(Exchange& ex, int status, const std::string& content_type, const std::string& body,
+                    const Headers& extra = {}) const {
+        if (stopping.load()) ex.keep_alive = false;
+        send_response(ex, status, content_type, body, opts.write_stall_timeout, hard_stop, extra);
     }
 
     void write_json(Exchange& ex, int status, const json::Object& body, const Headers& extra = {}) const {
@@ -434,7 +458,7 @@ struct Server::Impl {
         return std::nullopt;
     }
 
-    void handle_health(Exchange& ex) {
+    HealthSnapshot collect_health_snapshot() {
         const State s = state.load();
         bool available = false;
         std::string version;
@@ -466,11 +490,32 @@ struct Server::Impl {
                 sched = sched_health_cache;
             }
         }
-        const HealthSnapshot snapshot{
+        std::uint64_t inflight_count = 0;
+        {
+            std::lock_guard<std::mutex> lock(inflight_mu);
+            inflight_count = static_cast<std::uint64_t>(inflight.size());
+        }
+        const HttpMetricsSnapshot http_metrics{
+            static_cast<std::uint64_t>(active.load(std::memory_order_relaxed)),
+            inflight_count,
+            http_requests_total.load(std::memory_order_relaxed),
+            http_requests_2xx.load(std::memory_order_relaxed),
+            http_requests_4xx.load(std::memory_order_relaxed),
+            http_requests_5xx.load(std::memory_order_relaxed)};
+        return HealthSnapshot{
             opts, s, available, std::move(version), std::move(b), *residency, hub->stats(), emitted, dropped,
             admission.queued(), log_queue.stats(), instance_id, node_id, started_at, synthetic,
-            grammar_cache.stats(), std::move(sched)};
-        write_json(ex, s == State::ready ? 200 : 503, build_health_body(snapshot));
+            grammar_cache.stats(), std::move(sched), http_metrics};
+    }
+
+    void handle_health(Exchange& ex) {
+        const HealthSnapshot snapshot = collect_health_snapshot();
+        write_json(ex, snapshot.state == State::ready ? 200 : 503, build_health_body(snapshot));
+    }
+
+    void handle_metrics(Exchange& ex) {
+        const HealthSnapshot snapshot = collect_health_snapshot();
+        write_text(ex, 200, "text/plain; version=0.0.4; charset=utf-8", build_metrics_body(snapshot));
     }
 
     void handle_models(Exchange& ex) {
@@ -1619,6 +1664,7 @@ struct Server::Impl {
             flags.in_head.store(false, std::memory_order_release);
             if (!head_ok) {
                 if (ex.status != 0) {
+                    record_http_response(ex.status);
                     access_log(ex);
                     sock.shutdown_write();
                     linger(ex, hard_stop);
@@ -1648,6 +1694,7 @@ struct Server::Impl {
                 ex.unread_input = *head.content_length - buffered;
             }
             dispatch(ex, head, buffer, head_bytes, flags);
+            record_http_response(ex.status);
             access_log(ex);
 
             const bool continue_alive = ex.keep_alive && !stopping.load() && !hard_stop.load() &&
@@ -1672,6 +1719,7 @@ struct Server::Impl {
         }
         switch (checked.route) {
             case Route::health: handle_health(ex); break;
+            case Route::metrics: handle_metrics(ex); break;
             case Route::models: handle_models(ex); break;
             case Route::identity: handle_identity(ex, head); break;
             case Route::sonder_node: handle_node(ex); break;
@@ -1764,7 +1812,9 @@ struct Server::Impl {
     }
 
     void reject_overloaded(Socket client, const std::string& reason) {
-        access_log(reject_overloaded_socket(client, reason, hard_stop));
+        const Exchange ex = reject_overloaded_socket(client, reason, hard_stop);
+        record_http_response(ex.status);
+        access_log(ex);
     }
 
     // Sleeps `d` on the accept thread, waking early when stopping.

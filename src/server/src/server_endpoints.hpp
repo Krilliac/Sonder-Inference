@@ -60,6 +60,15 @@ struct SchedulerHealth {
     std::optional<SchedulerCounters> counters;
 };
 
+struct HttpMetricsSnapshot {
+    std::uint64_t active_connections = 0;
+    std::uint64_t inflight_requests = 0;
+    std::uint64_t requests_total = 0;
+    std::uint64_t requests_2xx = 0;
+    std::uint64_t requests_4xx = 0;
+    std::uint64_t requests_5xx = 0;
+};
+
 struct HealthSnapshot {
     const ServerOptions& opts;
     State state = State::starting;
@@ -78,9 +87,11 @@ struct HealthSnapshot {
     bool synthetic = false;
     CompiledGrammarCacheStats grammar_cache{};
     SchedulerHealth scheduler{};
+    HttpMetricsSnapshot http{};
 };
 
 json::Object build_health_body(const HealthSnapshot& snapshot);
+std::string build_metrics_body(const HealthSnapshot& snapshot);
 
 json::Object build_models_body(const ServerOptions& opts, const ModelResidency& residency,
                                const std::shared_ptr<Backend>& backend, bool synthetic);
