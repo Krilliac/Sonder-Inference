@@ -3482,3 +3482,119 @@ TEST_CASE("residency and embeddings: latest tag alias resolves to canonical serv
         CHECK_FALSE(doc.find("data")->as_array().empty());
     }
 }
+
+TEST_CASE("residency lazy acquire: request deadline and client disconnect abort wait without cancelling peer load") {
+    // 0. Direct ModelResidency::acquire unit checks: pre-expired deadline and cancelled predicate refuse cold loads.
+    {
+        std::atomic<int> unit_loads{0};
+        auto r = std::make_shared<det::ModelResidency>(
+            det::ResidencyConfig{},
+            [&](const std::string&) -> si::Result<std::shared_ptr<si::Model>> {
+                unit_loads.fetch_add(1);
+                return si::Status(si::ErrorCode::unsupported, "should not load");
+            },
+            [](det::Eviction&) {});
+        REQUIRE(r->add("mock:cold", "mock", true));
+
+        const auto exp = r->acquire("mock:cold", det::ModelResidency::Clock::now() - std::chrono::milliseconds(5));
+        CHECK_FALSE(exp.ok());
+        CHECK(exp.status().code() == si::ErrorCode::timeout);
+        CHECK(unit_loads.load() == 0);
+        CHECK(r->snapshot()[0].pins == 0u);
+
+        const auto canc = r->acquire("mock:cold", std::nullopt, [] { return true; });
+        CHECK_FALSE(canc.ok());
+        CHECK(canc.status().code() == si::ErrorCode::cancelled);
+        CHECK(unit_loads.load() == 0);
+        CHECK(r->snapshot()[0].pins == 0u);
+    }
+
+    struct GatedLazyBackend final : si::Backend {
+        std::shared_ptr<si::Backend> inner = si::make_mock_backend();
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_load = true;
+        int entered = 0;
+        std::atomic<int> load_calls{0};
+
+        std::string name() const override { return inner->name(); }
+        std::string description() const override { return "gated lazy mock"; }
+        si::BackendCapabilities capabilities() const override { return inner->capabilities(); }
+        si::Result<std::string> probe() override { return inner->probe(); }
+        si::Result<std::vector<si::ModelDescriptor>> list_models() override { return inner->list_models(); }
+        si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& options) override {
+            load_calls.fetch_add(1);
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                ++entered;
+                cv.notify_all();
+                cv.wait(lock, [this] { return !hold_load; });
+            }
+            return inner->load_model(options);
+        }
+        bool wait_entered(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+            std::unique_lock<std::mutex> lock(mu);
+            return cv.wait_for(lock, timeout, [this] { return entered > 0; });
+        }
+        void release_loads() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                hold_load = false;
+            }
+            cv.notify_all();
+        }
+    };
+
+    auto be = std::make_shared<GatedLazyBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"mock:lazy_alpha"};
+    opts.lazy_models = true;
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    Fixture f(opts);
+
+    // 1. Start primary request triggering cold load of mock:lazy_alpha.
+    Reply r_primary;
+    std::thread t_primary([&] {
+        r_primary = post(f.port, "/v1/chat/completions",
+                         R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"first"}],"max_tokens":2})");
+    });
+    REQUIRE(be->wait_entered());
+
+    // 2. Joined request with short deadline_ms times out with 504 BEFORE load finishes, releasing its own pin only.
+    {
+        Conn c_exp(f.port);
+        c_exp.send(build_request(
+            "POST", "/v1/chat/completions", f.port, {},
+            R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"impatient"}],"max_tokens":2,"deadline_ms":60})"));
+        const std::string raw = c_exp.read_all(std::chrono::milliseconds(1500));
+        const Reply r_exp = parse_reply(raw);
+        CHECK(r_exp.status == 504);
+        if (!r_exp.body.empty()) {
+            CHECK(r_exp.json().find("error")->find("code")->as_string() == "deadline_exceeded");
+        }
+    }
+
+    // 3. Joined request whose client disconnects while waiting abandons its pin while primary load continues.
+    {
+        Conn c_disc(f.port);
+        c_disc.send(build_request(
+            "POST", "/v1/chat/completions", f.port, {},
+            R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"gone"}],"max_tokens":2})"));
+        REQUIRE(eventually([&] {
+            const auto h = get(f.port, "/v1/sonder/health").json();
+            return h.find("models")->as_array()[0].find("in_flight")->as_uint() >= 2u;
+        }));
+        c_disc.close();
+        CHECK(eventually([&] {
+            const auto h = get(f.port, "/v1/sonder/health").json();
+            return h.find("models")->as_array()[0].find("in_flight")->as_uint() == 1u;
+        }, std::chrono::milliseconds(1500)));
+    }
+
+    // 4. Release the single backend load: primary request still succeeds cleanly with 1 total load.
+    be->release_loads();
+    t_primary.join();
+    CHECK(r_primary.status == 200);
+    CHECK(be->load_calls.load() == 1);
+}

@@ -252,7 +252,9 @@ std::optional<std::string> ModelResidency::resolve(const std::string& id_or_alia
     return std::nullopt;
 }
 
-Result<ModelResidency::Pin> ModelResidency::acquire(const std::string& id_or_alias) {
+Result<ModelResidency::Pin> ModelResidency::acquire(const std::string& id_or_alias,
+                                                    std::optional<Clock::time_point> deadline,
+                                                    CancelPredicate is_cancelled) {
     std::unique_lock<std::mutex> lock(mu_);
     const auto found = find_locked(id_or_alias);
     if (!found) {
@@ -261,6 +263,44 @@ Result<ModelResidency::Pin> ModelResidency::acquire(const std::string& id_or_ali
     const std::size_t i = *found;
     // Pinned from here on, including while the load runs: never evicted.
     ++entries_[i].pins;
+
+    const auto check_abort_locked = [&]() -> std::optional<Status> {
+        if (deadline.has_value() && Clock::now() >= *deadline) {
+            return Status(ErrorCode::timeout, "request deadline expired while acquiring model '" + entries_[i].id + "'");
+        }
+        if (is_cancelled) {
+            lock.unlock();
+            bool cancelled = false;
+            try {
+                cancelled = is_cancelled();
+            } catch (...) {
+                cancelled = false;
+            }
+            lock.lock();
+            if (cancelled) {
+                return Status(ErrorCode::cancelled, "cancelled while acquiring model '" + entries_[i].id + "'");
+            }
+        }
+        return std::nullopt;
+    };
+
+    const auto wait_slice_locked = [&](auto&& ready_pred) -> std::optional<Status> {
+        while (!ready_pred()) {
+            if (auto st = check_abort_locked()) {
+                return st;
+            }
+            if (ready_pred()) {
+                break;
+            }
+            Clock::time_point wake = Clock::now() + std::chrono::milliseconds(20);
+            if (deadline.has_value() && *deadline < wake) {
+                wake = *deadline;
+            }
+            load_cv_.wait_until(lock, wake, ready_pred);
+        }
+        return std::nullopt;
+    };
+
     std::optional<std::uint64_t> joined;  // generation of the load this request waits for
     for (;;) {
         Entry& e = entries_[i];  // re-read after every unlock: add() may grow the vector
@@ -277,21 +317,41 @@ Result<ModelResidency::Pin> ModelResidency::acquire(const std::string& id_or_ali
         }
         if (e.state == ResidencyState::unloading) {
             // Wait until the evicted handle is released, then load anew.
-            load_cv_.wait(lock, [&] { return entries_[i].state != ResidencyState::unloading; });
+            if (auto st = wait_slice_locked([&] { return entries_[i].state != ResidencyState::unloading; })) {
+                lock.unlock();
+                release(i);
+                return *st;
+            }
             continue;
         }
         if (e.state == ResidencyState::loading) {
             // Join the load in progress instead of starting another.
             joined = e.load_generation;
-            load_cv_.wait(lock, [&] {
-                const Entry& x = entries_[i];
-                return x.state != ResidencyState::loading || x.load_generation != *joined;
-            });
+            if (auto st = wait_slice_locked([&] {
+                    const Entry& x = entries_[i];
+                    return x.state != ResidencyState::loading || x.load_generation != *joined;
+                })) {
+                lock.unlock();
+                release(i);
+                return *st;
+            }
+            continue;
+        }
+        // Unloaded: refuse expired or cancelled requests before starting an expensive cold load.
+        if (auto st = check_abort_locked()) {
+            if (entries_[i].state == ResidencyState::resident) {
+                continue;
+            }
+            lock.unlock();
+            release(i);
+            return *st;
+        }
+        if (entries_[i].state != ResidencyState::unloaded) {
             continue;
         }
         // Unloaded: resolve pre-load footprint estimate (optional estimator
         // runs unlocked; re-check state afterwards in case another request won).
-        const std::string id = e.id;
+        const std::string id = entries_[i].id;
         std::optional<ModelResourceFootprint> dynamic_est;
         if (estimator_) {
             lock.unlock();
@@ -301,6 +361,17 @@ Result<ModelResidency::Pin> ModelResidency::acquire(const std::string& id_or_ali
                 dynamic_est = std::nullopt;
             }
             lock.lock();
+            if (entries_[i].state != ResidencyState::unloaded) {
+                continue;
+            }
+            if (auto st = check_abort_locked()) {
+                if (entries_[i].state == ResidencyState::resident) {
+                    continue;
+                }
+                lock.unlock();
+                release(i);
+                return *st;
+            }
             if (entries_[i].state != ResidencyState::unloaded) {
                 continue;
             }

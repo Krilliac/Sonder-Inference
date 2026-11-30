@@ -343,6 +343,87 @@ struct Server::Impl {
         write_error(ex, err);
     }
 
+    std::optional<ModelResidency::Pin> acquire_inference_model(
+        Exchange& ex, std::string_view kind, const std::string& served_id, const Correlation& corr,
+        std::optional<RequestPriority> job_prio, std::string_view requested_model,
+        std::optional<std::uint64_t> job_deadline_ms) {
+        const auto eff_deadline_ms = corr.deadline_ms ? corr.deadline_ms : job_deadline_ms;
+        std::optional<ModelResidency::Clock::time_point> deadline;
+        if (eff_deadline_ms.has_value()) {
+            deadline = ex.started + std::chrono::milliseconds(static_cast<std::int64_t>(*eff_deadline_ms));
+        }
+        bool peer_closed = false;
+        auto pinned = residency->acquire(served_id, deadline, [&] {
+            if (stopping.load() || hard_stop.load()) {
+                return true;
+            }
+            if (peer_gone(ex.sock)) {
+                peer_closed = true;
+                return true;
+            }
+            return false;
+        });
+        if (pinned.ok()) {
+            return std::move(pinned).value();
+        }
+        if (peer_closed) {
+            ex.status = 499;
+            if (Engine* e = engine_ptr()) {
+                TelemetryContext ctx = e->engine_context();
+                ctx.request_id = ex.request_id;
+                ctx.synthetic_work = synthetic;
+                emit_pre_execution_failure(e->telemetry(), std::move(ctx), kind, "client_disconnected", corr, job_prio,
+                                           served_id, requested_model, /*cancelled=*/true);
+            }
+            return std::nullopt;
+        }
+        if (pinned.status().code() == ErrorCode::timeout) {
+            fail_inference_request(
+                ex, kind,
+                make_error(504, "deadline_exceeded",
+                           "request deadline expired while acquiring model '" + served_id + "'; nothing was executed"),
+                corr, job_prio, served_id, requested_model);
+            return std::nullopt;
+        }
+        fail_inference_request(ex, kind, load_failure_error(served_id, pinned.status()), corr, job_prio, served_id,
+                               requested_model);
+        return std::nullopt;
+    }
+
+    std::optional<ModelResidency::Pin> acquire_utility_model(Exchange& ex, const std::string& served_id,
+                                                             const Correlation& corr) {
+        std::optional<ModelResidency::Clock::time_point> deadline;
+        if (corr.deadline_ms.has_value()) {
+            deadline = ex.started + std::chrono::milliseconds(static_cast<std::int64_t>(*corr.deadline_ms));
+        }
+        bool peer_closed = false;
+        auto pinned = residency->acquire(served_id, deadline, [&] {
+            if (stopping.load() || hard_stop.load()) {
+                return true;
+            }
+            if (peer_gone(ex.sock)) {
+                peer_closed = true;
+                return true;
+            }
+            return false;
+        });
+        if (pinned.ok()) {
+            return std::move(pinned).value();
+        }
+        if (peer_closed) {
+            ex.status = 499;
+            return std::nullopt;
+        }
+        if (pinned.status().code() == ErrorCode::timeout) {
+            write_error(ex, make_error(504, "deadline_exceeded",
+                                       "request deadline expired while acquiring model '" + served_id +
+                                           "'; nothing was executed"));
+            return std::nullopt;
+        }
+        write_error(ex, load_failure_error(served_id, pinned.status()));
+        return std::nullopt;
+    }
+
     void handle_health(Exchange& ex) {
         const State s = state.load();
         bool available = false;
@@ -519,13 +600,12 @@ struct Server::Impl {
         // loads it first when it is not resident (lazy residency, or evicted
         // after its idle TTL). Released after the response, when the session
         // (declared later, destroyed earlier) is gone.
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "chat", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "chat", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -680,13 +760,12 @@ struct Server::Impl {
                 corr, job.priority_class, job.model, job.model);
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "chat", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "chat", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -841,13 +920,12 @@ struct Server::Impl {
                 corr, job.priority_class, job.model, job.model);
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "generate", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "generate", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
         if (!job.grammar.empty() && !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
                 ex, "generate",
@@ -978,13 +1056,12 @@ struct Server::Impl {
                 corr, job.priority_class, job.model, job.model);
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "embed", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "embed", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1089,13 +1166,12 @@ struct Server::Impl {
                 corr, job.priority_class, job.model, job.model);
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "rerank", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "rerank", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1200,13 +1276,12 @@ struct Server::Impl {
                 corr, job.priority_class, job.model, job.model);
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            fail_inference_request(ex, "score", load_failure_error(*served_id, pinned.status()), corr,
-                                   job.priority_class, *served_id, job.model);
+        auto pinned =
+            acquire_inference_model(ex, "score", *served_id, corr, job.priority_class, job.model, job.deadline_ms);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1306,12 +1381,11 @@ struct Server::Impl {
             write_error(ex, make_error(404, "model_not_found", "model '" + job.model + "' is not served", "model"));
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            write_error(ex, load_failure_error(*served_id, pinned.status()));
+        auto pinned = acquire_utility_model(ex, *served_id, corr);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
         auto res = pin.model()->backend_model().tokenize(job.content);
         if (!res.ok()) {
             if (res.status().code() == ErrorCode::unsupported) {
@@ -1375,12 +1449,11 @@ struct Server::Impl {
             write_error(ex, make_error(404, "model_not_found", "model '" + job.model + "' is not served", "model"));
             return;
         }
-        auto pinned = residency->acquire(*served_id);
-        if (!pinned.ok()) {
-            write_error(ex, load_failure_error(*served_id, pinned.status()));
+        auto pinned = acquire_utility_model(ex, *served_id, corr);
+        if (!pinned) {
             return;
         }
-        const ModelResidency::Pin pin = std::move(pinned).value();
+        const ModelResidency::Pin pin = std::move(*pinned);
         auto res = pin.model()->backend_model().detokenize(job.tokens);
         if (!res.ok()) {
             if (res.status().code() == ErrorCode::unsupported) {

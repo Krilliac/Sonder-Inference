@@ -142,6 +142,9 @@ public:
     // Optional dynamic pre-load footprint estimator invoked without the
     // residency lock held before reserving bytes for a cold load.
     using FootprintEstimator = std::function<std::optional<ModelResourceFootprint>(const std::string& id)>;
+    // Optional cancellation predicate invoked without the residency lock held
+    // while waiting on an in-flight load/unload or before starting a cold load.
+    using CancelPredicate = std::function<bool()>;
 
     ModelResidency(ResidencyConfig config, Loader loader, Evictor evictor, FootprintObserver observer = {},
                    FootprintEstimator estimator = {});
@@ -214,10 +217,11 @@ public:
 
     // Pins `id_or_alias`, loading it first when it is not resident. A load
     // already in progress is joined, not repeated; its failure is returned
-    // to every request that joined it. Errors: not_found (not registered),
-    // unavailable (byte budget cannot admit alongside pinned/loading models),
-    // or the loader's status.
-    Result<Pin> acquire(const std::string& id_or_alias);
+    // to every request that joined it. When `deadline` expires or
+    // `is_cancelled` returns true while waiting or before starting a cold load,
+    // releases only this caller's pin and returns `timeout` or `cancelled`.
+    Result<Pin> acquire(const std::string& id_or_alias, std::optional<Clock::time_point> deadline = std::nullopt,
+                        CancelPredicate is_cancelled = {});
 
     // Evicts models idle for at least the TTL at `now`. Returns how many.
     std::size_t sweep(Clock::time_point now = Clock::now());
