@@ -804,6 +804,7 @@ public:
 
     void release_checkpoint_retention(std::uint64_t id) override {
         std::uint64_t target_seq = 0;
+        bool wake_loop = false;
         {
             MuGuard lock(*this);
             Req* r = find(id);
@@ -815,8 +816,13 @@ public:
             const bool terminal = !state || sch::is_terminal(*state);
             if (terminal || !r->gated) {
                 free_cache(*r, "completed");
+                ++generation_;
+                wake_loop = true;
                 target_seq = last_queued_event_seq_;
             }
+        }
+        if (wake_loop) {
+            notify_loop_one();
         }
         drain_events_unlocked(target_seq);
     }
@@ -884,14 +890,20 @@ public:
     }
 
     Result<LogicalBranchInfo> truncate_logical_sequence(std::uint64_t seq_id, std::size_t new_length) override {
-        MuGuard lock(*this);
-        if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
-            return Status(ErrorCode::not_found, "logical KV sequence not found");
+        LogicalBranchInfo info;
+        {
+            MuGuard lock(*this);
+            if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
+                return Status(ErrorCode::not_found, "logical KV sequence not found");
+            }
+            if (Status st = cache_.truncate(seq_id, new_length); !st.ok()) {
+                return st;
+            }
+            ++generation_;
+            info = branch_info_locked(seq_id, 0);
         }
-        if (Status st = cache_.truncate(seq_id, new_length); !st.ok()) {
-            return st;
-        }
-        return branch_info_locked(seq_id, 0);
+        notify_loop_one();
+        return info;
     }
 
     Result<LogicalBranchInfo> append_logical_sequence(std::uint64_t seq_id,
@@ -915,9 +927,17 @@ public:
         if (seq_id == 0) {
             return;
         }
-        MuGuard lock(*this);
-        if (cache_.has_sequence(seq_id)) {
-            (void)cache_.free_sequence(seq_id);
+        bool wake_loop = false;
+        {
+            MuGuard lock(*this);
+            if (cache_.has_sequence(seq_id)) {
+                (void)cache_.free_sequence(seq_id);
+                ++generation_;
+                wake_loop = true;
+            }
+        }
+        if (wake_loop) {
+            notify_loop_one();
         }
     }
 

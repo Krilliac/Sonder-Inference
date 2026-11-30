@@ -1818,6 +1818,76 @@ TEST_CASE("KV-blocked queued request is admitted after a logical KV release with
         rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::seconds(5));
     CHECK(admitted.ok());
     rt->release_logical_sequence(seq_id);
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+}
+
+TEST_CASE("KV-blocked queued request is admitted after release_checkpoint_retention with no other submit or finish") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 8;
+    Engine engine(std::move(eo));
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    // An ungated request with checkpoint retention holds 6 of the 8 blocks even
+    // after the scheduler completes its logical prefill.
+    detail::RuntimeRequestSpec holder;
+    for (TokenId t = 0; t < 24; ++t) {
+        holder.prompt_tokens.push_back(static_cast<TokenId>(2000 + t));
+    }
+    holder.max_new_tokens = 1;
+    holder.fingerprint = 0x5EED0003ULL;
+    holder.architecture = ModelArchitecture::hybrid;
+    holder.gated = false;
+    holder.retain_for_checkpoint = true;
+    auto holder_sub = rt->submit(std::move(holder));
+    REQUIRE(holder_sub.ok());
+    const std::uint64_t holder_id = holder_sub.value().id;
+    REQUIRE(holder_id != 0u);
+    JoinOnExit finish_holder{[&] { (void)rt->finish(holder_id, RequestOutcome::completed); }};
+
+    REQUIRE(rt->admit_backend(holder_id, CancellationToken{},
+                              std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                .ok());
+    const auto holder_done_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().active_sequences > 0u && std::chrono::steady_clock::now() < holder_done_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().active_sequences == 0u);
+    REQUIRE(rt->kv_usage().pinned_blocks == 6u);
+
+    // A 12-token prompt needs 3 blocks, so it queues blocked on KV.
+    detail::RuntimeRequestSpec queued;
+    for (TokenId t = 1; t <= 12; ++t) {
+        queued.prompt_tokens.push_back(t);
+    }
+    queued.max_new_tokens = 1;
+    queued.fingerprint = 0xF00D0004ULL;
+    auto sub = rt->submit(std::move(queued));
+    REQUIRE(sub.ok());
+    const std::uint64_t id = sub.value().id;
+    REQUIRE(id != 0u);
+    JoinOnExit finish_queued{[&] { (void)rt->finish(id, RequestOutcome::cancelled); }};
+
+    const auto blocked_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().admission_kv_blocked == 0u && std::chrono::steady_clock::now() < blocked_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().admission_kv_blocked > 0u);
+    CHECK(rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
+              .code() == ErrorCode::timeout);
+
+    rt->release_checkpoint_retention(holder_id);
+
+    const Status admitted =
+        rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    CHECK(admitted.ok());
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
 }
 #endif
 
