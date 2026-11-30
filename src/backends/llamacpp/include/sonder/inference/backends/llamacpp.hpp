@@ -173,6 +173,31 @@ struct LlamaCppBackendOptions {
     std::vector<LlamaCppLoraAliasOption> lora_aliases{};
     // Opt-in startup greedy smoke test after load (default off).
     bool startup_smoke_test = false;
+    // Template-aware chat (wf/si-design-chat-templates-2026-11-29.md 5.3, 5.8). Defaults keep the
+    // pre-template behaviour; the server flags that set these arrive with the next PR. For a live
+    // check before then, a host process can set SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE and
+    // SONDER_LLAMACPP_NATIVE_TOOLS (read once when the backend is created, overriding the two
+    // defaults below only when the option still has its default value).
+    //
+    // chat_template_engine: "legacy" (default here: llama_chat_apply_template, as before), "auto"
+    // (the model's own Jinja template when it initialises, else legacy) or "jinja" (load fails
+    // when the template does not initialise). With the jinja engine, a chat with no tools and no
+    // tool history renders through the model's template, so enable_thinking / reasoning_effort
+    // reach it and reasoning is split by the template's own parser.
+    std::string chat_template_engine = "legacy";
+    // Jinja source replacing the GGUF template (empty = the GGUF's). Read once at load: at most
+    // 256 KiB, UTF-8, no NUL byte. Used by both engines.
+    std::string chat_template_file;
+    // native_tools: advertise Capability::tool_calling, so the HTTP layer passes tools through
+    // structured and stops injecting its own tool prompt; the backend then renders tools itself
+    // (template-native on the jinja engine when the template supports tools, else SI's Hermes
+    // prompt, grammar and parser) and streams tool-call deltas. Default off.
+    bool native_tools = false;
+    // With native_tools: "auto" (template-native when possible) or "hermes" (always SI's format).
+    std::string tool_call_format = "auto";
+    // Template-built tool grammar: "lazy" (armed by the template's triggers, as llama-server),
+    // "forced" (only for tool_choice required / named) or "off" (parse only).
+    std::string tool_grammar = "lazy";
     // Per-request embedding limits on the tokenized inputs (0 = no limit). A single input is
     // always bounded by the context window as well.
     std::uint32_t embed_max_total_tokens = 262144;
