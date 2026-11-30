@@ -63,8 +63,22 @@ Linux). The default CI presets stay unchanged and never fetch llama.cpp.
 
 ### 2a. Template-native chat formatting seam (`SONDER_LLAMACPP_CHAT_TEMPLATES`)
 
-Design: `wf/si-design-chat-templates-2026-11-29.md` (PR1 of that plan). Nothing calls the seam
-yet, so default request handling is unchanged.
+Design: `wf/si-design-chat-templates-2026-11-29.md`. The core adapter (`llamacpp_core_backend.cpp`)
+initialises templates on load when `chat_template_engine` is `auto` or `jinja`, and routes Jinja
+chat turns, template-native / `sonder-hermes` tool plans (`chat_plan.cpp`), and tool-grammar
+preflight (`tool_grammar_preflight.cpp`) through `PlanChat`. `LlamaCppBackendOptions` keeps
+`chat_template_engine = "legacy"` and `native_tools = false` by default, so default request
+handling stays on the legacy path unless opted in via options or environment overrides:
+
+- `SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE`: exact lowercase `auto`, `jinja`, or `legacy`
+  (`ParseChatTemplateEngine`). Read once when the backend is created (`ApplyChatEnvOverrides`);
+  applies only while `LlamaCppBackendOptions::chat_template_engine` still has its `"legacy"`
+  default, so an explicit host option always wins. Unrecognised values log one diagnostic line and
+  are ignored.
+- `SONDER_LLAMACPP_NATIVE_TOOLS`: ASCII case-insensitive `1` / `true` / `on` (enables
+  `native_tools = true`) or `0` / `false` / `off` (leaves it `false`). Read once when the backend
+  is created; applies only while `LlamaCppBackendOptions::native_tools` is still at its `false`
+  default. Unrecognised values log one diagnostic line and are ignored.
 
 - Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default ON since the licence record in
   docs/LICENSE_REVIEW.md was approved on 2026-11-29; only read when
