@@ -270,9 +270,9 @@ std::optional<ResponseHistoryStore::Entry> ResponseHistoryStore::get(const std::
     return *it->second;
 }
 
-void ResponseHistoryStore::put(Entry entry) {
+ResponseHistoryStore::PutResult ResponseHistoryStore::put(Entry entry) {
     if (ttl_.count() <= 0) {
-        return;
+        return PutResult::disabled;
     }
     // Strip raw binary media blobs from retained history to prevent O(N^2) RAM
     // amplification across chained previous_response_id turns.
@@ -288,11 +288,11 @@ void ResponseHistoryStore::put(Entry entry) {
         m.media.shrink_to_fit();
     }
     if (entry.messages.size() > kMaxMessagesPerEntry) {
-        return;
+        return PutResult::too_many_messages;
     }
     entry.approx_bytes = estimate_entry_bytes(entry);
     if (entry.approx_bytes > kMaxEntryBytes || entry.approx_bytes > max_bytes_) {
-        return;
+        return PutResult::entry_too_large;
     }
     const TimePoint current = now();
     entry.expires_at = current + ttl_;
@@ -301,7 +301,7 @@ void ResponseHistoryStore::put(Entry entry) {
     auto it = index_.find(entry.id);
     if (it != index_.end()) {
         if (!constant_time_equals(it->second->caller_scope, entry.caller_scope)) {
-            return;
+            return PutResult::scope_conflict;
         }
         const auto list_it = it->second;
         const std::size_t old_b = list_it->approx_bytes;
@@ -316,6 +316,7 @@ void ResponseHistoryStore::put(Entry entry) {
     const std::string key = entry.id;
     lru_.push_front(std::move(entry));
     index_[key] = lru_.begin();
+    return PutResult::stored;
 }
 
 std::size_t ResponseHistoryStore::size() const {
@@ -1281,7 +1282,22 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         if (!r.reasoning.empty()) assistant_turn.reasoning_content = r.reasoning;
         assistant_turn.tool_calls = final_calls;
         entry.messages.push_back(std::move(assistant_turn));
-        history.put(std::move(entry));
+        switch (history.put(std::move(entry))) {
+            case ResponseHistoryStore::PutResult::stored:
+                break;
+            case ResponseHistoryStore::PutResult::disabled:
+                warnings.emplace_back("response_history_not_stored: history store is disabled");
+                break;
+            case ResponseHistoryStore::PutResult::too_many_messages:
+                warnings.emplace_back("response_history_not_stored: conversation exceeds 256 messages");
+                break;
+            case ResponseHistoryStore::PutResult::entry_too_large:
+                warnings.emplace_back("response_history_not_stored: entry exceeds response history byte limit");
+                break;
+            case ResponseHistoryStore::PutResult::scope_conflict:
+                warnings.emplace_back("response_history_not_stored: response id collided with another caller scope");
+                break;
+        }
     }
 
     std::optional<std::string> incomplete_reason;

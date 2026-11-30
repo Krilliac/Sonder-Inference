@@ -2754,3 +2754,104 @@ TEST_CASE("NAT-07 make_model_load_options: a profile devices list reaches ModelL
     CHECK(unmapped_lo.devices.empty());
     CHECK(unmapped_lo.device_id == "cpu:0");
 }
+
+TEST_CASE("responses_handler: oversized history entry refusal surfaces warning in sonder metadata") {
+    // 1. Direct ResponseHistoryStore::put result checks.
+    {
+        ResponseHistoryStore store;
+        ResponseHistoryStore::Entry ok_entry;
+        ok_entry.id = "resp_ok";
+        ok_entry.caller_scope = "scope_a";
+        ok_entry.messages.push_back(ChatMessage{"user", "hello"});
+        CHECK(store.put(ok_entry) == ResponseHistoryStore::PutResult::stored);
+
+        ResponseHistoryStore::Entry conflict_entry = ok_entry;
+        conflict_entry.caller_scope = "scope_b";
+        CHECK(store.put(conflict_entry) == ResponseHistoryStore::PutResult::scope_conflict);
+
+        ResponseHistoryStore::Entry huge_entry;
+        huge_entry.id = "resp_huge";
+        huge_entry.messages.push_back(ChatMessage{"assistant", std::string(ResponseHistoryStore::kMaxEntryBytes + 512u, 'x')});
+        CHECK(store.put(huge_entry) == ResponseHistoryStore::PutResult::entry_too_large);
+
+        ResponseHistoryStore::Entry many_msgs;
+        many_msgs.id = "resp_many";
+        many_msgs.messages.assign(ResponseHistoryStore::kMaxMessagesPerEntry + 1u, ChatMessage{"user", "m"});
+        CHECK(store.put(many_msgs) == ResponseHistoryStore::PutResult::too_many_messages);
+
+        ResponseHistoryStore disabled_store(16, 65536, std::chrono::milliseconds(0));
+        CHECK(disabled_store.put(ok_entry) == ResponseHistoryStore::PutResult::disabled);
+    }
+
+    // 2. End-to-end HTTP /v1/responses surfaces warning in sonder.warnings when entry exceeds 4 MiB.
+    struct OversizedReplyBackend final : Backend {
+        struct ModelImpl final : BackendModel {
+            ModelDescriptor desc;
+            std::string reply_text;
+            explicit ModelImpl(std::string text) : reply_text(std::move(text)) {
+                desc.name = "big:test";
+                desc.backend = "big-test";
+                desc.context_length = 4096;
+            }
+            const ModelDescriptor& descriptor() const override { return desc; }
+            bool has_native_chat() const override { return true; }
+            Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                           const TokenCallback&) override {
+                return Status(ErrorCode::unsupported, "unused");
+            }
+            Result<GenerateStats> chat(const ChatRequest&, const CancellationToken&,
+                                       const TokenCallback& on_chunk) override {
+                if (on_chunk) (void)on_chunk(TokenChunk{reply_text, 0});
+                GenerateStats st;
+                st.prompt_tokens = 4;
+                st.completion_tokens = 1;
+                st.chunks = 1;
+                st.token_counts_from_backend = true;
+                st.stop_reason = StopReason::end_of_sequence;
+                return st;
+            }
+        };
+        std::shared_ptr<ModelImpl> model;
+        explicit OversizedReplyBackend(std::size_t bytes)
+            : model(std::make_shared<ModelImpl>(std::string(bytes, 'z'))) {}
+        std::string name() const override { return "big-test"; }
+        std::string description() const override { return "oversized reply backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        Result<std::string> probe() override { return std::string("big-1"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    auto be = std::make_shared<OversizedReplyBackend>(ResponseHistoryStore::kMaxEntryBytes + 1024u);
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"big:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    const server_test::Reply r1 =
+        server_test::post(f.port, "/v1/responses", R"({"model":"big:test","input":"make huge","store":true})");
+    REQUIRE_MESSAGE(r1.status == 200, r1.body);
+    const auto doc = r1.json();
+    const std::string resp_id = doc.find("id")->as_string();
+    const auto* warnings = doc.find("sonder")->find("warnings");
+    REQUIRE((warnings != nullptr && warnings->is_array() && !warnings->as_array().empty()));
+    bool saw_storage_warning = false;
+    for (const auto& w : warnings->as_array()) {
+        if (w.is_string() && w.as_string().find("history") != std::string::npos) {
+            saw_storage_warning = true;
+        }
+    }
+    CHECK(saw_storage_warning);
+
+    const server_test::Reply r2 = server_test::post(
+        f.port, "/v1/responses",
+        R"({"model":"big:test","previous_response_id":")" + resp_id + R"(","input":"follow up"})");
+    CHECK(r2.status == 404);
+}
