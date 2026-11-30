@@ -3598,3 +3598,110 @@ TEST_CASE("residency lazy acquire: request deadline and client disconnect abort 
     CHECK(r_primary.status == 200);
     CHECK(be->load_calls.load() == 1);
 }
+
+TEST_CASE("responses API streaming: output_index is allocated once and matches final response output items") {
+    auto backend = std::make_shared<ScriptedToolBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"tool:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = backend;
+    Fixture f(opts);
+
+    // 1. Reasoning + text + sparse function call: output_index 0 (reasoning), 1 (message), 2 (function_call).
+    {
+        std::lock_guard<std::mutex> lock(backend->model->mu);
+        backend->model->stop_reason = si::StopReason::tool_calls;
+        si::TokenChunk c0;
+        c0.reasoning = "think first";
+        si::TokenChunk c1;
+        c1.text = "Calling weather";
+        si::TokenChunk c2;
+        c2.tool_call_deltas.push_back(si::ToolCallDelta{2, "call_w", "get_weather", R"({"city":"NYC"})"});
+        backend->model->chunks = {c0, c1, c2};
+    }
+    {
+        const Reply r = post(
+            f.port, "/v1/responses",
+            R"({"input":"go","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        std::optional<std::int64_t> text_idx;
+        std::string text_item_id;
+        std::optional<std::int64_t> fn_idx;
+        std::string fn_item_id;
+        json::Array final_output;
+        for (const auto& [ev, data] : frames) {
+            auto p = json::parse(data);
+            REQUIRE(p.ok());
+            if (ev == "response.output_text.delta") {
+                text_idx = p.value().find("output_index")->as_int();
+                text_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.function_call_arguments.delta") {
+                fn_idx = p.value().find("output_index")->as_int();
+                fn_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.completed") {
+                final_output = p.value().find("response")->find("output")->as_array();
+            }
+        }
+        REQUIRE(text_idx.has_value());
+        REQUIRE(fn_idx.has_value());
+        REQUIRE(final_output.size() == 3u);
+        CHECK(final_output[0].find("type")->as_string() == "reasoning");
+        CHECK(*text_idx == 1);
+        REQUIRE(static_cast<std::size_t>(*text_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("id")->as_string() == text_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("type")->as_string() == "message");
+        CHECK(*fn_idx == 2);
+        REQUIRE(static_cast<std::size_t>(*fn_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(*fn_idx)].find("id")->as_string() == fn_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*fn_idx)].find("type")->as_string() == "function_call");
+    }
+
+    // 2. Function call delta arrives BEFORE text, followed by another delta for the same function call:
+    //    indices stay stable across chunks and match final response.completed output order.
+    {
+        std::lock_guard<std::mutex> lock(backend->model->mu);
+        backend->model->stop_reason = si::StopReason::tool_calls;
+        si::TokenChunk c0;
+        c0.tool_call_deltas.push_back(si::ToolCallDelta{0, "call_first", "get_weather", R"({"city":)"});
+        si::TokenChunk c1;
+        c1.text = "Note";
+        si::TokenChunk c2;
+        c2.tool_call_deltas.push_back(si::ToolCallDelta{0, "", "", R"("LA"})"});
+        backend->model->chunks = {c0, c1, c2};
+    }
+    {
+        const Reply r = post(
+            f.port, "/v1/responses",
+            R"({"input":"interleaved","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        std::vector<std::int64_t> fn_indices;
+        std::string fn_item_id;
+        std::optional<std::int64_t> text_idx;
+        std::string text_item_id;
+        json::Array final_output;
+        for (const auto& [ev, data] : frames) {
+            auto p = json::parse(data);
+            REQUIRE(p.ok());
+            if (ev == "response.function_call_arguments.delta") {
+                fn_indices.push_back(p.value().find("output_index")->as_int());
+                fn_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.output_text.delta") {
+                text_idx = p.value().find("output_index")->as_int();
+                text_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.completed") {
+                final_output = p.value().find("response")->find("output")->as_array();
+            }
+        }
+        REQUIRE(fn_indices.size() == 2u);
+        CHECK(fn_indices[0] == fn_indices[1]);
+        REQUIRE(text_idx.has_value());
+        CHECK(fn_indices[0] != *text_idx);
+        REQUIRE(final_output.size() == 2u);
+        REQUIRE(static_cast<std::size_t>(fn_indices[0]) < final_output.size());
+        REQUIRE(static_cast<std::size_t>(*text_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(fn_indices[0])].find("id")->as_string() == fn_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("id")->as_string() == text_item_id);
+    }
+}
