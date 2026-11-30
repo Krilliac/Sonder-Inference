@@ -167,6 +167,8 @@ the OFF build does not fetch llama.cpp. Not verified on MSVC in this slice.
 Known noise: when a request is cancelled mid-`llama_decode`, llama.cpp logs
 `llama_decode: failed to decode, ret = 2` at error level. That is the expected
 abort path. Set `SONDER_LLAMACPP_VERBOSE=1` to see llama.cpp's info logs.
+KV rotation policy also honours upstream's `LLAMA_ATTN_ROT_DISABLE` (`std::atoi != 0` marks Hadamard
+K-rotation unsupported and refuses `q4_0` K-cache loads; see [KV_CACHE.md](../KV_CACHE.md#llama_attn_rot_disable-and-q4_0-k-cache-rotation-policy-llamacpp)).
 
 Offline builds: `-DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.0.0.tar.gz` (a local copy of the
 pinned archive; FetchContent still verifies the manifest SHA-256 and applies all SI patches).

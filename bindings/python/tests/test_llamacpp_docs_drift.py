@@ -38,3 +38,12 @@ def test_llamacpp_doc_chat_format_paths_are_repo_root_relative() -> None:
     assert "src/backends/llamacpp/tests/golden/chat_format/*.golden" in text
     assert list((REPO_ROOT / "src/backends/llamacpp/tests/golden/chat_format").glob("*.golden"))
 
+
+def test_kv_cache_and_llamacpp_docs_cover_llama_attn_rot_disable() -> None:
+    kv_text = KV_CACHE_DOC.read_text(encoding="utf-8")
+    lc_text = LLAMACPP_DOC.read_text(encoding="utf-8")
+    assert "LLAMA_ATTN_ROT_DISABLE" in kv_text
+    assert "q4_0" in kv_text.lower()
+    assert "attn_rot" in kv_text
+    assert "LLAMA_ATTN_ROT_DISABLE" in lc_text
+
