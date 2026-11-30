@@ -1206,4 +1206,47 @@ TEST_CASE("engine runtime drains KV copy-on-write BlockCopy records on fork and 
 }
 #endif
 
+#if defined(SONDER_HAS_SAMPLER_CHAIN)
+TEST_CASE("session cumulative response byte cap counts retained logprobs and top_logprobs") {
+    MockBackendOptions mo;
+    mo.token_logits = true;
+    mo.default_completion_tokens = 12;
+    sonder_test::Harness h(mo);
+    SamplingConfig sc = SamplingConfig::greedy(8);
+    sc.logprobs = true;
+    sc.top_logprobs = 5;
+    auto session = h.session(sc);
+    REQUIRE(session);
+
+    RequestOptions uncap;
+    uncap.max_response_bytes = 0;
+    auto base = session->generate("logprob cap check", {}, sc, uncap);
+    REQUIRE(base.ok());
+    REQUIRE(base.value().text.size() < 64u);
+    REQUIRE(base.value().logprobs.size() == 8u);
+
+    // Budget comfortably exceeds raw text bytes (< 64) yet is far smaller than
+    // 8 retained TokenLogprob records + 40 TopLogprob entries.
+    RequestOptions capped;
+    capped.retain_text = true;
+    capped.max_response_bytes = 96;
+    auto r = session->generate("logprob cap check", {}, sc, capped);
+    CHECK_FALSE(r.ok());
+    if (!r.ok()) {
+        CHECK(r.status().code() == ErrorCode::protocol_error);
+    }
+    CHECK(session->state() == SessionState::idle);
+
+    // When retain_text is false, result.logprobs is not retained so the text-only stream fits.
+    RequestOptions streaming;
+    streaming.retain_text = false;
+    streaming.max_response_bytes = 96;
+    auto sr = session->generate("logprob cap check", {}, sc, streaming);
+    CHECK(sr.ok());
+    if (sr.ok()) {
+        CHECK(sr.value().logprobs.empty());
+    }
+}
+#endif
+
 }

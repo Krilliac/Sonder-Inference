@@ -2642,6 +2642,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     std::chrono::steady_clock::time_point t_first{};
     bool have_first = false;
     std::size_t delivered_bytes = exact_resume != nullptr ? static_cast<std::size_t>(exact_resume->delivered_offset_bytes) : 0;
+    std::size_t response_bytes = delivered_bytes;
     const std::uint64_t resume_chunk_base = exact_resume != nullptr ? exact_resume->delivered_chunks : 0;
     std::optional<Status> output_limit_failure;
 
@@ -2651,19 +2652,34 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         float probability = 0.0f;
         std::optional<std::string> text;
     };
+    const auto add_bytes_sat = [](std::size_t a, std::size_t b) noexcept -> std::size_t {
+        return a > std::numeric_limits<std::size_t>::max() - b ? std::numeric_limits<std::size_t>::max() : a + b;
+    };
     const auto deliver = [&](const TokenChunk& chunk, std::optional<TokenId> token_id, float probability,
                              auto&& fill_sonder_candidates) -> bool {
-        std::size_t chunk_bytes = chunk.text.size() + chunk.reasoning.size();
+        std::size_t chunk_bytes = add_bytes_sat(chunk.text.size(), chunk.reasoning.size());
         for (const auto& tcd : chunk.tool_call_deltas) {
-            chunk_bytes += tcd.id.size() + tcd.name.size() + tcd.arguments_delta.size();
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.id.size());
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.name.size());
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.arguments_delta.size());
+        }
+        std::size_t retained_chunk_bytes = chunk_bytes;
+        if (request_options.retain_text && chunk.logprob.has_value()) {
+            retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, sizeof(TokenLogprob));
+            retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, chunk.text.size());
+            for (const auto& tlp : chunk.top_logprobs) {
+                retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, sizeof(TopLogprob));
+                retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, tlp.token.size());
+            }
         }
         if (request_options.max_response_bytes > 0 &&
-            (chunk_bytes > request_options.max_response_bytes ||
-             delivered_bytes > request_options.max_response_bytes - chunk_bytes)) {
+            (retained_chunk_bytes > request_options.max_response_bytes ||
+             response_bytes > request_options.max_response_bytes - retained_chunk_bytes)) {
             output_limit_failure = Status(ErrorCode::protocol_error, "response output exceeds cumulative byte limit");
             return false;
         }
-        delivered_bytes += chunk_bytes;
+        delivered_bytes = add_bytes_sat(delivered_bytes, chunk_bytes);
+        response_bytes = add_bytes_sat(response_bytes, retained_chunk_bytes);
         const auto now = std::chrono::steady_clock::now();
         if (!have_first) {
             have_first = true;
