@@ -16,6 +16,7 @@
 #include "anthropic.hpp"
 #include "chat_handler.hpp"
 #include "http.hpp"
+#include "identity.hpp"
 #include "json_schema_gbnf.hpp"
 #include "live_hub.hpp"
 #include "common/log_queue.hpp"
@@ -32,6 +33,15 @@
 #include "sonder/inference/json.hpp"
 
 namespace sonder::inference::server {
+
+namespace detail {
+IdentityResult gguf_backend_identity_with_template(const std::string& backend, const std::string& model_id,
+                                                   const std::string& gguf_path, std::uint64_t context_tokens,
+                                                   const std::optional<std::string>& backend_version,
+                                                   const std::vector<GpuDeviceInfo>* gpus,
+                                                   const std::string& chat_template_file,
+                                                   const std::optional<BackendRuntimeStatus>& runtime_status);
+}  // namespace detail
 
 using namespace detail;  // NOLINT(google-build-using-namespace)
 
@@ -499,7 +509,75 @@ struct Server::Impl {
             b = backend;
         }
         const std::optional<std::string> probed = available ? std::optional<std::string>(version) : std::nullopt;
-        write_json(ex, 200, build_identity_body(opts, *residency, *served_id, synthetic, probed, b));
+        json::Object doc = build_identity_body(opts, *residency, *served_id, synthetic, probed, b);
+        const std::optional<BackendRuntimeStatus> rt_status =
+            (b && b->name() == "llamacpp") ? b->runtime_status() : std::nullopt;
+        const bool has_rt_tpl = rt_status.has_value() && rt_status->diagnostics.has_value() &&
+                                rt_status->diagnostics->find("chat_template") != nullptr;
+        if (has_rt_tpl) {
+            const std::shared_ptr<Model> resident = residency->resident_model(*served_id);
+            std::string backend_name;
+            std::optional<ModelDescriptor> last_desc;
+            const ModelDescriptor* descriptor = nullptr;
+            if (resident != nullptr) {
+                backend_name = resident->backend_name();
+                descriptor = &resident->descriptor();
+            } else {
+                for (const auto& m : residency->snapshot()) {
+                    if (m.id == *served_id) {
+                        backend_name = m.backend;
+                    }
+                }
+                last_desc = residency->last_descriptor(*served_id);
+                if (last_desc.has_value()) {
+                    descriptor = &*last_desc;
+                }
+            }
+            if (backend_name == "llamacpp" && descriptor != nullptr) {
+                std::string load_name = *served_id;
+                if (const ModelProfileBinding* binding = find_profile_binding(opts, *served_id);
+                    binding != nullptr && !binding->load_name.empty()) {
+                    load_name = binding->load_name;
+                }
+                std::string gguf_path;
+                const std::filesystem::path direct = path_from_utf8(load_name);
+                std::error_code direct_ec;
+                if (const auto st = std::filesystem::status(direct, direct_ec);
+                    !direct_ec && std::filesystem::is_regular_file(st)) {
+                    gguf_path = load_name;
+                } else if (!direct.is_absolute()) {
+                    for (const std::string& dir : opts.backend.model_dirs) {
+                        if (dir.empty()) continue;
+                        const std::filesystem::path cand = path_from_utf8(dir) / direct;
+                        std::error_code dir_ec;
+                        if (const auto cst = std::filesystem::status(cand, dir_ec);
+                            !dir_ec && std::filesystem::is_regular_file(cst)) {
+                            gguf_path = path_to_utf8(cand);
+                            break;
+                        }
+                    }
+                }
+                if (!gguf_path.empty()) {
+                    std::string prev_hw;
+                    if (const json::Value* bi = doc.find("backend_identity"); bi != nullptr && bi->is_object()) {
+                        if (const json::Value* hw = bi->find("hardware"); hw != nullptr && hw->is_string()) {
+                            prev_hw = hw->as_string();
+                        }
+                    }
+                    IdentityResult eff = gguf_backend_identity_with_template(
+                        backend_name, *served_id, gguf_path, descriptor->context_length, probed, nullptr,
+                        std::string(), rt_status);
+                    if (!prev_hw.empty() && eff.backend_identity.is_object()) {
+                        json::Object bi_obj = eff.backend_identity.as_object();
+                        bi_obj.set("hardware", prev_hw);
+                        eff.backend_identity = std::move(bi_obj);
+                    }
+                    doc.set("backend_identity", std::move(eff.backend_identity));
+                    doc.set("reason", eff.reason ? json::Value(*eff.reason) : json::Value(nullptr));
+                }
+            }
+        }
+        write_json(ex, 200, doc);
     }
 
     void handle_node(Exchange& ex) {

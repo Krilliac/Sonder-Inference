@@ -2855,3 +2855,124 @@ TEST_CASE("responses_handler: oversized history entry refusal surfaces warning i
         R"({"model":"big:test","previous_response_id":")" + resp_id + R"(","input":"follow up"})");
     CHECK(r2.status == 404);
 }
+
+namespace sonder::inference::server::detail {
+IdentityResult gguf_backend_identity_with_template(const std::string& backend, const std::string& model_id,
+                                                   const std::string& gguf_path, std::uint64_t context_tokens,
+                                                   const std::optional<std::string>& backend_version,
+                                                   const std::vector<GpuDeviceInfo>* gpus,
+                                                   const std::string& chat_template_file,
+                                                   const std::optional<BackendRuntimeStatus>& runtime_status);
+}  // namespace sonder::inference::server::detail
+
+TEST_CASE("identity: effective chat template override updates template_digest or reports incomplete identity") {
+    struct FakeLlamaCppTemplateBackend final : Backend {
+        ModelDescriptor desc;
+        mutable std::mutex mu;
+        std::optional<json::Object> diagnostics;
+
+        FakeLlamaCppTemplateBackend() {
+            desc.name = "tpl-model.gguf";
+            desc.backend = "llamacpp";
+            desc.format = "gguf";
+            desc.context_length = 4096;
+        }
+        std::string name() const override { return "llamacpp"; }
+        std::string description() const override { return "fake llamacpp template backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            std::lock_guard<std::mutex> lock(mu);
+            BackendRuntimeStatus st;
+            st.diagnostics = diagnostics;
+            return st;
+        }
+        Result<std::string> probe() override { return std::string("llama.cpp test"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{desc};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(std::make_shared<StubLlamaCppBackendModel>(desc));
+        }
+    };
+
+    TempGgufDir dir;
+    const std::string gguf_tpl = "{% for m in messages %}GGUF:{{ m.content }}{% endfor %}";
+    const std::string override_tpl = "{% for m in messages %}OVERRIDE:{{ m.content }}{% endfor %}";
+    const std::string file_tpl = "{% for m in messages %}FILE:{{ m.content }}{% endfor %}";
+    const std::string gguf_bytes =
+        build_complete_synthetic_gguf({"<s>", "a", "b", "</s>"}, gguf_tpl, "tpl-override-payload");
+    const std::string gguf_path = dir.write_file("tpl-model.gguf", gguf_bytes);
+    const std::string tpl_file_path = dir.write_file("custom.jinja", file_tpl);
+    const std::string bad_nul_path = dir.write_file("bad_nul.jinja", std::string("abc\0def", 7));
+
+    // Direct unit checks on gguf_backend_identity_with_template (default, file override, invalid file override).
+    {
+        const std::vector<GpuDeviceInfo> no_gpus;
+        const auto def_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, {}, std::nullopt);
+        REQUIRE(def_id.backend_identity.is_object());
+        CHECK(def_id.backend_identity.find("template_digest")->as_string() == sha256_hex(gguf_tpl));
+
+        const auto file_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, tpl_file_path,
+            std::nullopt);
+        REQUIRE(file_id.backend_identity.is_object());
+        CHECK(file_id.backend_identity.find("template_digest")->as_string() == sha256_hex(file_tpl));
+
+        const auto bad_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, bad_nul_path,
+            std::nullopt);
+        CHECK(bad_id.backend_identity.is_null());
+        REQUIRE(bad_id.reason.has_value());
+        CHECK_FALSE(bad_id.reason->empty());
+    }
+
+    auto be = std::make_shared<FakeLlamaCppTemplateBackend>();
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"tpl-model.gguf"};
+    opts.backend.backend = "llamacpp";
+    opts.backend.model_dirs = {dir.dir_string()};
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    // 1. No override configured -> reports GGUF tokenizer.chat_template digest.
+    {
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        REQUIRE(doc.find("backend_identity")->is_object());
+        CHECK(doc.find("backend_identity")->find("template_digest")->as_string() == sha256_hex(gguf_tpl));
+    }
+
+    // 2. Override active with measured source_sha256 -> reports effective override digest.
+    {
+        {
+            std::lock_guard<std::mutex> lock(be->mu);
+            be->diagnostics = json::Object{
+                {"chat_template",
+                 json::Object{{"overridden", true}, {"source_sha256", sha256_hex(override_tpl)}}}};
+        }
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        REQUIRE_MESSAGE(doc.find("backend_identity")->is_object(), r.body);
+        CHECK(doc.find("backend_identity")->find("template_digest")->as_string() == sha256_hex(override_tpl));
+    }
+
+    // 3. Override active without a measurable source_sha256 -> returns null identity with reason.
+    {
+        {
+            std::lock_guard<std::mutex> lock(be->mu);
+            be->diagnostics = json::Object{{"chat_template", json::Object{{"overridden", true}}}};
+        }
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("backend_identity")->is_null());
+        REQUIRE(doc.find("reason") != nullptr);
+        CHECK(doc.find("reason")->is_string());
+        CHECK_FALSE(doc.find("reason")->as_string().empty());
+    }
+}
