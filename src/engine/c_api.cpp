@@ -7,6 +7,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -126,21 +127,75 @@ struct sonder_session {
 
 namespace {
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+thread_local bool g_test_fail_error_alloc = false;
+
+template <class T>
+struct LastErrorAllocator {
+    using value_type = T;
+    LastErrorAllocator() noexcept = default;
+    template <class U>
+    LastErrorAllocator(const LastErrorAllocator<U>&) noexcept {}
+    T* allocate(std::size_t n) {
+        if (g_test_fail_error_alloc) {
+            throw std::bad_alloc();
+        }
+        return std::allocator<T>{}.allocate(n);
+    }
+    void deallocate(T* p, std::size_t n) noexcept { std::allocator<T>{}.deallocate(p, n); }
+    template <class U>
+    bool operator==(const LastErrorAllocator<U>&) const noexcept {
+        return true;
+    }
+    template <class U>
+    bool operator!=(const LastErrorAllocator<U>&) const noexcept {
+        return false;
+    }
+};
+
+struct LastErrorString {
+    std::basic_string<char, std::char_traits<char>, LastErrorAllocator<char>> str;
+    LastErrorString& operator=(std::string_view sv) {
+        str.assign(sv.data(), sv.size());
+        return *this;
+    }
+    void clear() noexcept { str.clear(); }
+    const char* c_str() const noexcept { return str.c_str(); }
+};
+
+thread_local LastErrorString g_last_error;
+#else
 thread_local std::string g_last_error;
+#endif
 
-sonder_status to_c(ErrorCode code) { return static_cast<sonder_status>(static_cast<int>(code)); }
+thread_local const char* g_last_error_static = nullptr;
 
-sonder_status fail(const Status& st) {
-    g_last_error = st.to_string();
+sonder_status to_c(ErrorCode code) noexcept { return static_cast<sonder_status>(static_cast<int>(code)); }
+
+sonder_status fail(const Status& st) noexcept {
+    try {
+        g_last_error = st.to_string();
+        g_last_error_static = nullptr;
+    } catch (...) {
+        g_last_error.clear();
+        g_last_error_static = to_string(st.code());
+    }
     return to_c(st.code());
 }
 
-sonder_status fail(sonder_status code, const char* message) {
-    g_last_error = message;
+sonder_status fail(sonder_status code, const char* message) noexcept {
+    try {
+        g_last_error = message ? message : "";
+        g_last_error_static = nullptr;
+    } catch (...) {
+        g_last_error.clear();
+        g_last_error_static = to_string(static_cast<ErrorCode>(code));
+    }
     return code;
 }
 
-sonder_status ok() {
+sonder_status ok() noexcept {
+    g_last_error_static = nullptr;
     g_last_error.clear();
     return SONDER_OK;
 }
@@ -641,11 +696,24 @@ template <class F>
 sonder_status guarded(F&& f) noexcept {
     try {
         return f();
+    } catch (const std::bad_alloc&) {
+        g_last_error.clear();
+        g_last_error_static = "internal: out of memory";
+        return SONDER_ERROR_INTERNAL;
     } catch (const std::exception& e) {
-        g_last_error = std::string("internal: ") + e.what();
+        try {
+            std::string msg("internal: ");
+            msg.append(e.what() ? e.what() : "exception");
+            g_last_error = msg;
+            g_last_error_static = nullptr;
+        } catch (...) {
+            g_last_error.clear();
+            g_last_error_static = "internal: exception (out of memory)";
+        }
         return SONDER_ERROR_INTERNAL;
     } catch (...) {
-        g_last_error = "internal: unknown exception";
+        g_last_error.clear();
+        g_last_error_static = "internal: unknown exception";
         return SONDER_ERROR_INTERNAL;
     }
 }
@@ -657,7 +725,7 @@ extern "C" {
 uint32_t sonder_abi_version(void) { return SONDER_ABI_VERSION; }
 const char* sonder_version_string(void) { return version_string(); }
 const char* sonder_status_string(sonder_status status) { return to_string(static_cast<ErrorCode>(status)); }
-const char* sonder_last_error_message(void) { return g_last_error.c_str(); }
+const char* sonder_last_error_message(void) { return g_last_error_static ? g_last_error_static : g_last_error.c_str(); }
 
 void sonder_engine_options_init(sonder_engine_options* options) {
     if (!options) {
@@ -1234,11 +1302,19 @@ sonder_status sonder_session_embed(sonder_session* session, const char* const* i
 }
 
 sonder_status sonder_session_cancel(sonder_session* session) {
-    if (!session) {
-        return fail(SONDER_ERROR_INVALID_ARGUMENT, "session is null");
-    }
-    session->session->cancel();
-    return ok();
+    return guarded([&] {
+        if (!session) {
+            return fail(SONDER_ERROR_INVALID_ARGUMENT, "session is null");
+        }
+        session->session->cancel();
+        return ok();
+    });
 }
 
 }  // extern "C"
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::detail {
+void test_set_c_api_error_alloc_fail(bool fail_alloc) noexcept { g_test_fail_error_alloc = fail_alloc; }
+}  // namespace sonder::inference::detail
+#endif

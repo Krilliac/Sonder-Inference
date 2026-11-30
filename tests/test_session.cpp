@@ -14,10 +14,12 @@
 #include <thread>
 
 #include "engine/request_runtime.hpp"
+#include "sonder_inference.h"
 #include "test_helpers.hpp"
 
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
 namespace sonder::inference::detail {
+void test_set_c_api_error_alloc_fail(bool fail_alloc) noexcept;
 std::size_t test_take_pending_kv_copies(RequestRuntime& runtime);
 }  // namespace sonder::inference::detail
 #endif
@@ -1246,6 +1248,90 @@ TEST_CASE("session cumulative response byte cap counts retained logprobs and top
     if (sr.ok()) {
         CHECK(sr.value().logprobs.empty());
     }
+}
+#endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+TEST_CASE("C ABI exception guard survives bad_alloc and error string allocation failure") {
+    struct TerminateGuard {
+        std::terminate_handler prev;
+        TerminateGuard()
+            : prev(std::set_terminate([] {
+                  std::fprintf(stderr, "TERMINATE_CALLED_FROM_C_ABI_GUARD\n");
+                  std::fflush(stderr);
+                  std::_Exit(3);
+              })) {}
+        ~TerminateGuard() { std::set_terminate(prev); }
+    } terminate_guard;
+
+    struct AllocFailScope {
+        explicit AllocFailScope(bool on) noexcept { detail::test_set_c_api_error_alloc_fail(on); }
+        ~AllocFailScope() noexcept { detail::test_set_c_api_error_alloc_fail(false); }
+    };
+
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &engine) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(engine) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(engine, "mock", "mock:tiny", &model) == SONDER_OK);
+    sonder_sampling_config cfg;
+    sonder_sampling_config_init(&cfg);
+    cfg.max_tokens = 2;
+    sonder_session* session = nullptr;
+    REQUIRE(sonder_session_create(engine, model, &cfg, &session) == SONDER_OK);
+
+    // 1. Callback throws std::bad_alloc while error-string allocation also fails.
+    {
+        auto throw_bad_alloc = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw std::bad_alloc();
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "oom", throw_bad_alloc, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 2. Callback throws std::runtime_error (long message > SSO) while error-string allocation fails.
+    {
+        auto throw_runtime = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw std::runtime_error("long exception message exceeding small string optimization buffer capacity");
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "err", throw_runtime, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 3. Callback throws non-std::exception while error-string allocation fails.
+    {
+        auto throw_int = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw 77;
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "unk", throw_int, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 4. Normal error reporting resets any static fallback message once allocation succeeds again.
+    CHECK(sonder_sampling_config_validate(nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(std::string(sonder_last_error_message()).find("null") != std::string::npos);
+
+    sonder_session_destroy(session);
+    sonder_model_release(model);
+    sonder_engine_destroy(engine);
 }
 #endif
 
