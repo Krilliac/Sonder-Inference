@@ -2,9 +2,11 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <ctime>
 #include <fstream>
 #include <limits>
@@ -14,6 +16,53 @@
 #include "sonder/inference/engine.hpp"
 
 namespace sonder::inference {
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace detail {
+namespace {
+thread_local std::uint64_t g_bus_lock_acquisitions_on_thread = 0;
+thread_local std::uint32_t g_bus_lock_depth_on_thread = 0;
+thread_local bool g_envelope_serialized_under_bus_lock_on_thread = false;
+
+class ScopedBusLockProbe {
+public:
+    ScopedBusLockProbe() noexcept {
+        ++g_bus_lock_acquisitions_on_thread;
+        ++g_bus_lock_depth_on_thread;
+    }
+    ~ScopedBusLockProbe() noexcept { release(); }
+    ScopedBusLockProbe(const ScopedBusLockProbe&) = delete;
+    ScopedBusLockProbe& operator=(const ScopedBusLockProbe&) = delete;
+
+    void release() noexcept {
+        if (active_) {
+            --g_bus_lock_depth_on_thread;
+            active_ = false;
+        }
+    }
+
+private:
+    bool active_ = true;
+};
+
+void note_envelope_serialized_on_thread() noexcept {
+    if (g_bus_lock_depth_on_thread > 0) {
+        g_envelope_serialized_under_bus_lock_on_thread = true;
+    }
+}
+}  // namespace
+
+std::uint64_t telemetry_bus_lock_acquisitions_on_this_thread() noexcept {
+    return g_bus_lock_acquisitions_on_thread;
+}
+
+bool take_telemetry_serialized_under_bus_lock_on_this_thread() noexcept {
+    const bool was = g_envelope_serialized_under_bus_lock_on_thread;
+    g_envelope_serialized_under_bus_lock_on_thread = false;
+    return was;
+}
+}  // namespace detail
+#endif
 
 TelemetryStream telemetry_stream_of(std::string_view event_type) noexcept {
     constexpr std::string_view suffix = ".sample";
@@ -366,17 +415,61 @@ std::vector<std::string> MemoryTelemetrySink::lines() const {
 // detached thread only touches this object and its own sink references, never
 // the TelemetryBus.
 struct TelemetryBus::Shared {
+    static constexpr std::string_view kSeqMid = "\",\"sequence\":";
+    static constexpr std::size_t kMaxSeqDigits = 20;
+
     struct Queued {
         TelemetryStream stream;
         std::uint64_t sequence;
-        std::string line;
+        std::size_t offset = 0;
+        std::string buffer;
+
+        [[nodiscard]] std::string_view view() const noexcept {
+            return std::string_view(buffer).substr(offset);
+        }
     };
 
-    Shared(TelemetryOptions opts, std::string id) : options(std::move(opts)), instance_id(std::move(id)) {}
+    Shared(TelemetryOptions opts, std::string id) : options(std::move(opts)), instance_id(std::move(id)) {
+        prefix_before_seq = "{\"schema\":\"";
+        prefix_before_seq += kObservatorySchema;
+        prefix_before_seq += "\",\"event_id\":";
+        std::string quoted_id;
+        json::append_escaped(quoted_id, instance_id);
+        // Strip the closing '"' so "-<seq>\"" or "-s<seq>\"" can be appended directly.
+        prefix_before_seq.append(quoted_id.data(), quoted_id.size() - 1);
+        max_header_bytes = prefix_before_seq.size() + 2 + kMaxSeqDigits + kSeqMid.size() + kMaxSeqDigits;
+
+        for (std::size_t s_idx = 0; s_idx < kTelemetryStreamCount; ++s_idx) {
+            for (std::size_t syn_idx = 0; syn_idx < 2; ++syn_idx) {
+                json::Object producer{{"name", options.producer_name},
+                                      {"version", version_string()},
+                                      {"node_id", options.node_id},
+                                      {"instance_id", instance_id}};
+                if (static_cast<TelemetryStream>(s_idx) == TelemetryStream::samples) {
+                    producer.set("stream", "samples");
+                }
+                if (!options.role.empty()) {
+                    producer.set("role", options.role);
+                }
+                const auto synthetic = syn_idx == 1 ? std::optional<bool>(true) : options.synthetic;
+                if (synthetic) {
+                    producer.set("synthetic", *synthetic);
+                }
+                producer_json[s_idx * 2 + syn_idx] = json::Value(std::move(producer)).dump();
+            }
+        }
+    }
+
+    [[nodiscard]] const std::string& producer_json_for(TelemetryStream stream, bool synthetic_work) const noexcept {
+        return producer_json[static_cast<std::size_t>(stream) * 2 + (synthetic_work ? 1u : 0u)];
+    }
 
     // Immutable after construction.
     const TelemetryOptions options;
     const std::string instance_id;
+    std::string prefix_before_seq;
+    std::size_t max_header_bytes = 0;
+    std::array<std::string, kTelemetryStreamCount * 2> producer_json;
 
     mutable std::mutex mutex;
     std::condition_variable cv;
@@ -393,6 +486,11 @@ struct TelemetryBus::Shared {
     bool stopped = false;
     bool exited = false;
     bool clean = true;  // false once shutdown() abandoned the writer
+    // True when at least one healthy sink is registered and shutdown has not started.
+    std::atomic<bool> active{false};
+    // Approximate queue size updated under `mutex` so full-queue drops avoid
+    // envelope construction/serialization before acquiring `mutex` once.
+    std::atomic<std::size_t> queue_depth{0};
     // Set by shutdown() when the writer did not exit in time; the writer then
     // starts no further sink call. Atomic because the writer reads it with
     // the mutex released.
@@ -470,6 +568,9 @@ void TelemetryBus::add_sink(std::shared_ptr<TelemetrySink> sink) {
     }
     std::lock_guard<std::mutex> lock(shared_->mutex);
     shared_->sinks.push_back(std::move(sink));
+    if (!shared_->stopping) {
+        shared_->active.store(true, std::memory_order_release);
+    }
 }
 
 bool TelemetryBus::enabled(TelemetryLevel level) const noexcept {
@@ -479,8 +580,7 @@ bool TelemetryBus::enabled(TelemetryLevel level) const noexcept {
     if (static_cast<int>(level) > static_cast<int>(options_.level)) {
         return false;
     }
-    std::lock_guard<std::mutex> lock(shared_->mutex);
-    return !shared_->sinks.empty() && !shared_->stopping;
+    return shared_->active.load(std::memory_order_acquire);
 }
 
 std::uint64_t TelemetryBus::emitted_events() const noexcept { return shared_->emitted.load(); }
@@ -499,7 +599,70 @@ bool TelemetryBus::emit(std::string_view event_type, const TelemetryContext& con
         return false;
     }
     Shared& s = *shared_;
+    // Under queue pressure, skip envelope construction and serialization and
+    // confirm drop-on-full under a single lock so drop reporting stays exact.
+    if (s.queue_depth.load(std::memory_order_relaxed) >= options_.queue_capacity) {
+        std::unique_lock<std::mutex> full_lock(s.mutex);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        detail::ScopedBusLockProbe full_probe;
+#endif
+        if (s.stopping || s.sinks.empty()) {
+            return false;
+        }
+        if (s.queue.size() >= options_.queue_capacity) {
+            s.dropped.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    detail::note_envelope_serialized_on_thread();
+#endif
+    const TelemetryStream stream = telemetry_stream_of(event_type);
+    const std::string wall_time = utc_timestamp_now();
+    const std::uint64_t mono = monotonic_ns();
+    std::string buffer;
+    buffer.reserve(s.max_header_bytes + 256);
+    buffer.append(s.max_header_bytes, '\0');
+    buffer += ",\"event_type\":";
+    json::append_escaped(buffer, event_type);
+    buffer += ",\"wall_time\":\"";
+    buffer += wall_time;
+    buffer += "\",\"mono_ns\":";
+    {
+        char mono_buf[24];
+        const auto res = std::to_chars(mono_buf, mono_buf + sizeof(mono_buf), mono);
+        buffer.append(mono_buf, static_cast<std::size_t>(res.ptr - mono_buf));
+    }
+    buffer += ",\"session_id\":";
+    json::append_escaped(buffer, context.session_id.empty() ? std::string_view("unscoped")
+                                                            : std::string_view(context.session_id));
+    const auto append_opt = [&buffer](std::string_view key_prefix, const std::optional<std::string>& val) {
+        buffer += key_prefix;
+        if (val.has_value()) {
+            json::append_escaped(buffer, *val);
+        } else {
+            buffer += "null";
+        }
+    };
+    append_opt(",\"run_id\":", context.run_id);
+    append_opt(",\"request_id\":", context.request_id);
+    append_opt(",\"agent_id\":", context.agent_id);
+    append_opt(",\"task_id\":", context.task_id);
+    append_opt(",\"model_instance_id\":", context.model_instance_id);
+    append_opt(",\"device_id\":", context.device_id);
+    buffer += ",\"producer\":";
+    buffer += s.producer_json_for(stream, context.synthetic_work);
+    buffer += ",\"sampling\":{\"level\":\"";
+    buffer += to_string(level);
+    buffer += "\",\"sampled\":true},\"attributes\":";
+    json::Value(std::move(attributes)).dump_to(buffer);
+    buffer.push_back('}');
+
     std::unique_lock<std::mutex> lock(s.mutex);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    detail::ScopedBusLockProbe lock_probe;
+#endif
     if (s.stopping || s.sinks.empty()) {
         return false;
     }
@@ -507,12 +670,33 @@ bool TelemetryBus::emit(std::string_view event_type, const TelemetryContext& con
         s.dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    const TelemetryStream stream = telemetry_stream_of(event_type);
     const std::uint64_t seq = s.next_sequence[static_cast<std::size_t>(stream)]++;
-    s.queue.push_back(Shared::Queued{
-        stream, seq, json::Value(make_envelope(event_type, context, std::move(attributes), seq, level)).dump()});
+    char seq_buf[Shared::kMaxSeqDigits];
+    const auto seq_res = std::to_chars(seq_buf, seq_buf + sizeof(seq_buf), seq);
+    const std::size_t seq_len = static_cast<std::size_t>(seq_res.ptr - seq_buf);
+    const std::string_view dash =
+        stream == TelemetryStream::samples ? std::string_view("-s") : std::string_view("-");
+    const std::size_t header_len =
+        s.prefix_before_seq.size() + dash.size() + seq_len + Shared::kSeqMid.size() + seq_len;
+    const std::size_t offset = s.max_header_bytes - header_len;
+    char* dst = buffer.data() + offset;
+    std::memcpy(dst, s.prefix_before_seq.data(), s.prefix_before_seq.size());
+    dst += s.prefix_before_seq.size();
+    std::memcpy(dst, dash.data(), dash.size());
+    dst += dash.size();
+    std::memcpy(dst, seq_buf, seq_len);
+    dst += seq_len;
+    std::memcpy(dst, Shared::kSeqMid.data(), Shared::kSeqMid.size());
+    dst += Shared::kSeqMid.size();
+    std::memcpy(dst, seq_buf, seq_len);
+
+    s.queue.push_back(Shared::Queued{stream, seq, offset, std::move(buffer)});
+    s.queue_depth.store(s.queue.size(), std::memory_order_relaxed);
     ++s.enqueued_count;
     s.emitted.fetch_add(1, std::memory_order_relaxed);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    lock_probe.release();
+#endif
     lock.unlock();
     s.cv.notify_one();
     return true;
@@ -554,11 +738,15 @@ void TelemetryBus::Shared::writer_loop(const std::shared_ptr<Shared>& shared) {
         }
         std::deque<Shared::Queued> batch;
         batch.swap(s.queue);
+        s.queue_depth.store(0, std::memory_order_relaxed);
         auto sinks = s.sinks;
         lock.unlock();
         auto retire_sink = [&](std::shared_ptr<TelemetrySink> failed) {
             lock.lock();
             std::erase(s.sinks, failed);
+            if (s.sinks.empty() || s.stopping) {
+                s.active.store(false, std::memory_order_release);
+            }
             s.failed_sinks.fetch_add(1, std::memory_order_relaxed);
             lock.unlock();
             // Retain shared ownership through registry removal, then discard
@@ -568,13 +756,14 @@ void TelemetryBus::Shared::writer_loop(const std::shared_ptr<Shared>& shared) {
                 if (alias == failed) alias.reset();
             }
         };
-        for (const auto& [stream, sequence, line] : batch) {
+        for (const auto& item : batch) {
+            const std::string_view line = item.view();
             for (const auto& sink : sinks) {
                 if (!sink) continue;
                 // shutdown() gave up on this writer: start no further sink call.
                 if (s.abandoned.load()) break;
                 try {
-                    sink->write_stream_event(stream, sequence, line);
+                    sink->write_stream_event(item.stream, item.sequence, line);
                 } catch (...) {
                     retire_sink(sink);
                 }
@@ -615,7 +804,7 @@ void TelemetryBus::Shared::enqueue_drop_report_locked(bool final_report) {
     ctx.session_id = instance_id;
     // telemetry.dropped is a main-stream event.
     const std::uint64_t seq = next_sequence[static_cast<std::size_t>(TelemetryStream::main)]++;
-    queue.push_back(Queued{TelemetryStream::main, seq,
+    queue.push_back(Queued{TelemetryStream::main, seq, 0,
                            json::Value(build_envelope(options, instance_id, "telemetry.dropped", ctx,
                                                       json::Object{{"dropped_events", dropped_now},
                                                                    {"emitted_events", emitted.load()},
@@ -623,6 +812,7 @@ void TelemetryBus::Shared::enqueue_drop_report_locked(bool final_report) {
                                                                    {"final", final_report}},
                                                       seq, TelemetryLevel::metrics))
                                .dump()});
+    queue_depth.store(queue.size(), std::memory_order_relaxed);
     ++enqueued_count;
     reported_dropped = dropped_now;
     last_drop_report = std::chrono::steady_clock::now();
@@ -647,6 +837,7 @@ bool TelemetryBus::shutdown() {
         s.enqueue_drop_report_locked(true);
     }
     s.stopping = true;
+    s.active.store(false, std::memory_order_release);
     s.cv.notify_all();
     const auto timeout = std::max(options_.shutdown_timeout, std::chrono::milliseconds(0));
     const bool exited = s.exit_cv.wait_for(lock, timeout, [&s] { return s.exited; });
@@ -665,6 +856,7 @@ bool TelemetryBus::shutdown() {
         s.clean = false;
         std::deque<Shared::Queued> discarded;
         discarded.swap(s.queue);
+        s.queue_depth.store(0, std::memory_order_relaxed);
         s.cv.notify_all();
         lock.unlock();
         discarded.clear();  // freed with the mutex released

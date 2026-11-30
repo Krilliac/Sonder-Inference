@@ -4,6 +4,9 @@
 // requests keep completing.
 #include <doctest/doctest.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -1157,3 +1160,209 @@ TEST_CASE("serve telemetry level standard/metrics/off keeps llamacpp layer telem
     }
 }
 #endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::detail {
+std::uint64_t telemetry_bus_lock_acquisitions_on_this_thread() noexcept;
+bool take_telemetry_serialized_under_bus_lock_on_this_thread() noexcept;
+}  // namespace sonder::inference::detail
+#endif
+
+namespace {
+class BlockingTelemetrySink final : public si::TelemetrySink {
+public:
+    void write_stream_event(si::TelemetryStream stream, std::uint64_t sequence, std::string_view line) override {
+        std::unique_lock<std::mutex> lock(mu_);
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait(lock, [this] { return open_; });
+        seen_.push_back({stream, sequence, std::string(line)});
+    }
+    void write(std::string_view) override {}
+
+    bool wait_entered() {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+    }
+
+    void open() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    struct Entry {
+        si::TelemetryStream stream;
+        std::uint64_t sequence;
+        std::string line;
+    };
+
+    std::vector<Entry> entries() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return seen_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool open_ = false;
+    std::vector<Entry> seen_;
+};
+}  // namespace
+
+TEST_CASE("TelemetryBus emit serializes outside mutex with single lock and gap-free contention ordering") {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    {
+        auto gate = std::make_shared<BlockingTelemetrySink>();
+        si::TelemetryOptions opts;
+        opts.level = si::TelemetryLevel::deep;
+        opts.queue_capacity = 2;
+        opts.drop_report_interval = std::chrono::hours(1);
+        opts.synthetic = false;
+        si::TelemetryBus bus(opts);
+
+        // Before any sink is attached, enabled() is lock-free and false.
+        const auto before_no_sink = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK_FALSE(bus.enabled(si::TelemetryLevel::metrics));
+        CHECK(si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_no_sink == 0);
+
+        bus.add_sink(gate);
+
+        // With an active sink, enabled() must not acquire the bus mutex.
+        const auto before_enabled = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK(bus.enabled(si::TelemetryLevel::standard));
+        CHECK(si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_enabled == 0);
+
+        si::TelemetryContext ctx;
+        ctx.session_id = "sess-lock-check";
+        ctx.run_id = "run-lock-1";
+        ctx.request_id = "req-lock-1";
+        ctx.agent_id = "agent-1";
+        ctx.task_id = "task-1";
+        ctx.model_instance_id = "inst-1";
+        ctx.device_id = "gpu-0";
+        ctx.synthetic_work = true;
+
+        (void)si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        const auto before_emit = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        REQUIRE(bus.emit("inference.token.generated", ctx,
+                         json::Object{{"index", 0}, {"text", "hello \"world\"\n\xF0\x9F\x9A\x80"}},
+                         si::TelemetryLevel::standard));
+        const auto emit_locks = si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_emit;
+        const bool serialized_under_lock = si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        CHECK(emit_locks == 1);
+        CHECK_FALSE(serialized_under_lock);
+
+        // Wait until writer pops event 0 and blocks inside the sink, then fill queue_capacity (2).
+        REQUIRE(gate->wait_entered());
+        REQUIRE(bus.emit("device.memory.sample", ctx, json::Object{{"vram", 1234}}, si::TelemetryLevel::metrics));
+        REQUIRE(bus.emit("inference.token.generated", ctx, json::Object{{"index", 1}}, si::TelemetryLevel::standard));
+
+        // Queue is now full: drop-on-full takes at most 1 lock and skips envelope serialization.
+        (void)si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        const auto before_drop = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK_FALSE(bus.emit("inference.token.generated", ctx, json::Object{{"index", 2}},
+                             si::TelemetryLevel::standard));
+        const auto drop_locks = si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_drop;
+        CHECK(drop_locks <= 1);
+        CHECK_FALSE(si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread());
+        CHECK(bus.dropped_events() == 1);
+
+        gate->open();
+        REQUIRE(bus.shutdown());
+
+        // Verify exact envelope structure parity against make_envelope on both streams.
+        const auto entries = gate->entries();
+        REQUIRE(entries.size() == 4);  // 2 main + 1 sample + 1 final telemetry.dropped
+        auto first_parsed = json::parse(entries[0].line);
+        REQUIRE(first_parsed.ok());
+        const auto expected_env = json::Value(bus.make_envelope(
+            "inference.token.generated", ctx,
+            json::Object{{"index", 0}, {"text", "hello \"world\"\n\xF0\x9F\x9A\x80"}}, 0,
+            si::TelemetryLevel::standard));
+        CHECK(first_parsed.value().find("schema")->as_string() == expected_env.find("schema")->as_string());
+        CHECK(first_parsed.value().find("event_id")->as_string() == expected_env.find("event_id")->as_string());
+        CHECK(first_parsed.value().find("sequence")->as_uint() == 0u);
+        CHECK(first_parsed.value().find("event_type")->as_string() == "inference.token.generated");
+        CHECK(first_parsed.value().find("session_id")->as_string() == "sess-lock-check");
+        CHECK(first_parsed.value().find("run_id")->as_string() == "run-lock-1");
+        CHECK(first_parsed.value().find("request_id")->as_string() == "req-lock-1");
+        CHECK(first_parsed.value().find("agent_id")->as_string() == "agent-1");
+        CHECK(first_parsed.value().find("task_id")->as_string() == "task-1");
+        CHECK(first_parsed.value().find("model_instance_id")->as_string() == "inst-1");
+        CHECK(first_parsed.value().find("device_id")->as_string() == "gpu-0");
+        CHECK(first_parsed.value().find("producer")->dump() == expected_env.find("producer")->dump());
+        CHECK(first_parsed.value().find("sampling")->dump() == expected_env.find("sampling")->dump());
+        CHECK(first_parsed.value().find("attributes")->dump() == expected_env.find("attributes")->dump());
+    }
+#endif
+
+    // Contention check (unpressured and drop-on-full): 8 concurrent producers across both streams
+    // must deliver strictly ordered, gap-free per-stream sequence numbers.
+    for (const std::size_t cap : {std::size_t{4096}, std::size_t{16}}) {
+        CAPTURE(cap);
+        auto sink = std::make_shared<BlockingTelemetrySink>();
+        sink->open();
+        si::TelemetryOptions opts;
+        opts.level = si::TelemetryLevel::standard;
+        opts.queue_capacity = cap;
+        opts.drop_report_interval = std::chrono::hours(1);
+        opts.synthetic = true;
+        si::TelemetryBus bus(opts);
+        bus.add_sink(sink);
+
+        constexpr unsigned kProducers = 8;
+        constexpr unsigned kPerProducer = 200;
+        std::atomic<std::uint64_t> accepted{0};
+        std::vector<std::thread> producers;
+        producers.reserve(kProducers);
+        for (unsigned p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p] {
+                si::TelemetryContext ctx;
+                ctx.session_id = "sess-p-" + std::to_string(p);
+                for (unsigned i = 0; i < kPerProducer; ++i) {
+                    const char* type = (i % 4 == 0) ? "device.memory.sample" : "inference.token.generated";
+                    if (bus.emit(type, ctx, json::Object{{"p", p}, {"i", i}}, si::TelemetryLevel::standard)) {
+                        accepted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& t : producers) t.join();
+        REQUIRE(bus.shutdown());
+
+        const std::uint64_t total_attempts = static_cast<std::uint64_t>(kProducers) * kPerProducer;
+        CHECK(accepted.load() == bus.emitted_events());
+        CHECK(accepted.load() + bus.dropped_events() == total_attempts);
+        if (cap >= total_attempts) {
+            CHECK(bus.dropped_events() == 0);
+        }
+
+        std::uint64_t expected_seq[2] = {0, 0};
+        std::uint64_t drop_reports = 0;
+        const auto entries = sink->entries();
+        for (const auto& entry : entries) {
+            const std::size_t sidx = entry.stream == si::TelemetryStream::samples ? 1u : 0u;
+            CHECK(entry.sequence == expected_seq[sidx]);
+            auto parsed = json::parse(entry.line);
+            REQUIRE(parsed.ok());
+            CHECK(parsed.value().find("sequence")->as_uint() == expected_seq[sidx]);
+            const std::string want_id =
+                bus.instance_id() + (sidx == 1u ? "-s" : "-") + std::to_string(expected_seq[sidx]);
+            CHECK(parsed.value().find("event_id")->as_string() == want_id);
+            if (parsed.value().find("event_type")->as_string() == "telemetry.dropped") {
+                ++drop_reports;
+            }
+            ++expected_seq[sidx];
+        }
+        if (bus.dropped_events() > 0) {
+            CHECK(drop_reports >= 1u);
+        } else {
+            CHECK(drop_reports == 0u);
+        }
+        CHECK(expected_seq[0] + expected_seq[1] == accepted.load() + drop_reports);
+    }
+}
