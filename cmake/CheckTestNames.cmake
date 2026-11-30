@@ -19,7 +19,13 @@ set(_bad "")
 set(_checked 0)
 foreach(_file IN LISTS _sources)
     file(READ "${_file}" _text)
-    # Protect the list separator before splitting the file into lines.
+    # Protect everything CMake's list handling treats specially before
+    # splitting the file into lines: ';' separates elements, and a ';' between
+    # an unbalanced '[' and a later ']' is NOT a separator, which would merge
+    # several source lines into one element and hide every TEST_CASE after the
+    # first. So '[' and ']' are masked too.
+    string(REPLACE "[" "<LBRACKET>" _text "${_text}")
+    string(REPLACE "]" "<RBRACKET>" _text "${_text}")
     string(REPLACE ";" "<SEMICOLON>" _text "${_text}")
     string(REPLACE "\n" ";" _lines "${_text}")
     set(_lineno 0)
@@ -30,6 +36,8 @@ foreach(_file IN LISTS _sources)
             math(EXPR _checked "${_checked} + 1")
             if(_raw MATCHES "<SEMICOLON>")
                 string(REPLACE "<SEMICOLON>" ";" _name "${_raw}")
+                string(REPLACE "<LBRACKET>" "[" _name "${_name}")
+                string(REPLACE "<RBRACKET>" "]" _name "${_name}")
                 file(RELATIVE_PATH _rel "${SOURCE_DIR}" "${_file}")
                 string(APPEND _bad "  ${_rel}:${_lineno}: \"${_name}\"\n")
             endif()
