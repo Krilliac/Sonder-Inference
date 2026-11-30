@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "device_health.hpp"
+#include "llamacpp_internal.hpp"
 #include "ggml.h"
 #include "gguf.h"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
@@ -287,7 +288,7 @@ TEST_CASE("llamacpp backend: pending request queue enforces count and prompt byt
         const GenerateResult over2 = be.Generate(over_req, {});
 
         CHECK_FALSE(over1.status.ok());
-        CHECK(over1.status.code == ErrorCode::kDecodeFailed);
+        CHECK(over1.status.code == ErrorCode::kOverloaded);
         CHECK(over1.stop_reason == StopReason::kError);
         CHECK(over1.queue_overloaded);
         CHECK_FALSE(over2.status.ok());
@@ -372,7 +373,7 @@ TEST_CASE("llamacpp backend: pending request queue enforces count and prompt byt
         over_bytes_req.sampling.temperature = 0.0f;
         const GenerateResult over_bytes = be.Generate(over_bytes_req, {});
         CHECK_FALSE(over_bytes.status.ok());
-        CHECK(over_bytes.status.code == ErrorCode::kDecodeFailed);
+        CHECK(over_bytes.status.code == ErrorCode::kOverloaded);
         CHECK(over_bytes.stop_reason == StopReason::kError);
         CHECK(over_bytes.queue_overloaded);
         CHECK(be.GetQueueStats().pending_requests == 1u);
@@ -596,4 +597,13 @@ TEST_CASE("llamacpp backend: cancelled queued request completes immediately with
         CHECK(follow_res.generated_tokens == 2);
         be.Unload();
     }
+}
+
+TEST_CASE("llamacpp backend: queue overload maps to retryable unavailable, decode failure stays backend_error") {
+    namespace core = sonder::inference;
+    CHECK(core::llamacpp_detail::MapLlamaCppErrorCode(sonder::backends::llamacpp::ErrorCode::kOverloaded) ==
+          core::ErrorCode::unavailable);
+    CHECK(core::llamacpp_detail::MapLlamaCppErrorCode(sonder::backends::llamacpp::ErrorCode::kDecodeFailed) ==
+          core::ErrorCode::backend_error);
+    CHECK(ToString(sonder::backends::llamacpp::ErrorCode::kOverloaded) == "overloaded");
 }

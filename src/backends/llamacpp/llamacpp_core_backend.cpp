@@ -290,6 +290,24 @@ void PopulateGenerateStats(const sonder::backends::llamacpp::GenerateResult& res
     }
 }
 
+namespace lc = sonder::backends::llamacpp;
+
+ErrorCode MapLlamaCppErrorCode(lc::ErrorCode code) {
+    switch (code) {
+        case lc::ErrorCode::kOk: return ErrorCode::ok;
+        case lc::ErrorCode::kInvalidArgument: return ErrorCode::invalid_argument;
+        case lc::ErrorCode::kFileNotFound: return ErrorCode::not_found;
+        case lc::ErrorCode::kLoadFailed: return ErrorCode::backend_error;
+        case lc::ErrorCode::kNotLoaded: return ErrorCode::invalid_state;
+        case lc::ErrorCode::kTokenizeFailed: return ErrorCode::backend_error;
+        case lc::ErrorCode::kContextOverflow: return ErrorCode::invalid_argument;
+        case lc::ErrorCode::kDecodeFailed: return ErrorCode::backend_error;
+        case lc::ErrorCode::kUnsupported: return ErrorCode::unsupported;
+        case lc::ErrorCode::kOverloaded: return ErrorCode::unavailable;
+    }
+    return ErrorCode::internal;
+}
+
 }  // namespace llamacpp_detail
 
 namespace {
@@ -320,20 +338,7 @@ using llamacpp_detail::ThinkingSplitResult;
 using llamacpp_detail::ThinkingStreamSplitter;
 using llamacpp_detail::ToLlamaSampling;
 
-ErrorCode MapError(lc::ErrorCode code) {
-    switch (code) {
-        case lc::ErrorCode::kOk: return ErrorCode::ok;
-        case lc::ErrorCode::kInvalidArgument: return ErrorCode::invalid_argument;
-        case lc::ErrorCode::kFileNotFound: return ErrorCode::not_found;
-        case lc::ErrorCode::kLoadFailed: return ErrorCode::backend_error;
-        case lc::ErrorCode::kNotLoaded: return ErrorCode::invalid_state;
-        case lc::ErrorCode::kTokenizeFailed: return ErrorCode::backend_error;
-        case lc::ErrorCode::kContextOverflow: return ErrorCode::invalid_argument;
-        case lc::ErrorCode::kDecodeFailed: return ErrorCode::backend_error;
-        case lc::ErrorCode::kUnsupported: return ErrorCode::unsupported;
-    }
-    return ErrorCode::internal;
-}
+ErrorCode MapError(lc::ErrorCode code) { return llamacpp_detail::MapLlamaCppErrorCode(code); }
 
 Status ToStatus(const lc::Status& s) { return s.ok() ? Status::success() : Status(MapError(s.code), s.message); }
 

@@ -5281,7 +5281,7 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
     };
     auto reject_overload = [&](std::string msg) {
         impl_->stat_queue_rejected.fetch_add(1, std::memory_order_relaxed);
-        result.status = Status::Error(ErrorCode::kDecodeFailed, std::move(msg));
+        result.status = Status::Error(ErrorCode::kOverloaded, std::move(msg));
         result.stop_reason = StopReason::kError;
         result.queue_overloaded = true;
         return result;

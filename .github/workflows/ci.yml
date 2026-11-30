@@ -192,11 +192,14 @@ jobs:
       - name: Test
         run: ctest --preset ci-windows
 
-  # Blocking Linux/GCC CPU build of the llama.cpp backend (SONDER_WITH_LLAMA_CPP=ON).
+  # Linux/GCC CPU build of the llama.cpp backend (SONDER_WITH_LLAMA_CPP=ON).
   # Reuses cmake/llamacpp-pin.json and the SHA-256-keyed tarball cache.
+  # Non-blocking (continue-on-error) until this lane has been green a few times; it has never
+  # run yet. Remove continue-on-error to make it blocking, as llamacpp-windows already is.
   llamacpp-linux:
     name: ubuntu-latest (llama.cpp backend)
     runs-on: ubuntu-latest
+    continue-on-error: true
     env:
       # Floor for registered sonder.llamacpp.* tests (3012e5a registers 98).
       LLAMACPP_MIN_TESTS: 98

@@ -39,6 +39,7 @@ enum class ErrorCode {
     kContextOverflow,
     kDecodeFailed,
     kUnsupported,
+    kOverloaded,  // pending-request queue admission bound hit; retryable
 };
 
 struct Status {

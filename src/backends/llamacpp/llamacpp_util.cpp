@@ -21,6 +21,7 @@ std::string_view ToString(ErrorCode code) noexcept {
         case ErrorCode::kContextOverflow: return "context_overflow";
         case ErrorCode::kDecodeFailed: return "decode_failed";
         case ErrorCode::kUnsupported: return "unsupported";
+        case ErrorCode::kOverloaded: return "overloaded";
     }
     return "unknown";
 }
