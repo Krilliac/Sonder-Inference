@@ -11,9 +11,14 @@ side), 6.1 and 7.1 of the Sonder ecosystem integration contract v1
 under [Deviations from the contract text](#deviations-from-the-contract-text)).
 
 The server is written in-house over POSIX sockets and Winsock, in the spirit
-of ADR-013: no third-party code, HTTP/1.1 only, `Connection: close` on every
-response, one thread per connection, and no TLS on the listening side (TLS to
-an upstream is an optional build feature, see [TLS to an upstream](#tls-to-an-upstream)).
+of ADR-013: no third-party code, one thread per connection, bounded HTTP/1.1
+keep-alive by default (`ServerOptions::keep_alive = true`,
+`keep_alive_timeout = 15000` ms, `max_keep_alive_requests = 256`; `Connection:
+close` is sent on SSE and NDJSON streams, pre-dispatch and framing/transport
+errors, unread input, HTTP/1.0 or client `Connection: close`, shutdown,
+`--no-keep-alive`, and when `max_keep_alive_requests` is reached), and no TLS
+on the listening side (TLS to an upstream is an optional build feature, see
+[TLS to an upstream](#tls-to-an-upstream)).
 It never emulates the Ollama API and never presents itself as Ollama.
 
 Setup (installing, running as a service, putting a TLS-terminating reverse
@@ -352,7 +357,11 @@ reverse proxy (also [SETUP.md](SETUP.md)).
 ## Common behaviour
 
 Every response carries `X-Sonder-Inference-Api: 1`, `Cache-Control: no-store`,
-`Connection: close` and `X-Sonder-Request-Id`. For an allowed `Origin`:
+`X-Sonder-Request-Id`, and either `Connection: keep-alive` (plus `Keep-Alive:
+timeout=…, max=…` on eligible HTTP/1.1 exchanges) or `Connection: close` (on
+streams, pre-dispatch and framing/transport errors, HTTP/1.0, client
+`Connection: close`, shutdown, `--no-keep-alive`, or at
+`max_keep_alive_requests`). For an allowed `Origin`:
 `Access-Control-Allow-Origin: <origin>`, `Vary: Origin` and
 `Access-Control-Expose-Headers: X-Sonder-Inference-Api, X-Sonder-Request-Id,
 Retry-After`. Normal JSON response bodies carry `"sonder": {"api_version":
@@ -1069,7 +1078,7 @@ Accepted request fields:
   backed by a bounded in-memory LRU chain (up to 256 stored responses) that
   replays prior turn history and maps directly onto the backend `session_key`
   so consecutive turns reuse cached KV prefixes automatically. Unknown or
-  evicted response IDs return 400 `invalid_request`.
+  evicted response IDs return 404 `not_found`.
 - `tools`, `tool_choice`, `text.format` (`{"type":"text"}`,
   `{"type":"json_object"}`, or `{"type":"json_schema", ...}`),
   `max_output_tokens`, `temperature`, `top_p`, `stream`, and `reasoning`.
