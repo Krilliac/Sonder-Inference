@@ -7,11 +7,13 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <new>
 #include <stdexcept>
 #include <set>
 #include <thread>
+#include <utility>
 
 #include "engine/request_runtime.hpp"
 #include "sonder_inference.h"
@@ -40,6 +42,19 @@ template <class Marker>
         throw;  // Rethrow the actual live exception object, without capture/copy.
     }
 }
+
+// Runs `fn` on scope exit, including stack unwinding from a failed REQUIRE, so
+// a test can never leave a joinable std::thread behind (std::terminate).
+class JoinOnExit {
+public:
+    explicit JoinOnExit(std::function<void()> fn) : fn_(std::move(fn)) {}
+    JoinOnExit(const JoinOnExit&) = delete;
+    JoinOnExit& operator=(const JoinOnExit&) = delete;
+    ~JoinOnExit() { fn_(); }
+
+private:
+    std::function<void()> fn_;
+};
 }  // namespace
 
 TEST_SUITE("session") {
@@ -1423,6 +1438,128 @@ TEST_CASE("top_logprobs selects tied top logits in canonical token id order acro
     }
     CHECK(got_tokens == std::vector<std::string>{"tok_2", "tok_5", "tok_7", "tok_9", "tok_11"});
 }
+
+namespace {
+// Generates one greedy token over a fixed logits vector (scheduling off) and
+// returns that token's top_logprobs. Token text is "tok_<id>".
+Result<std::vector<TopLogprob>> fixed_logits_top_logprobs(std::vector<float> logits, std::int32_t top_k) {
+    struct FixedLogitsStream final : public TokenStream {
+        std::vector<TokenId> prompt{1, 2};
+        std::vector<float> logits;
+        explicit FixedLogitsStream(std::vector<float> l) : logits(std::move(l)) {}
+        std::size_t vocab_size() const override { return logits.size(); }
+        const std::vector<TokenId>& prompt_tokens() const override { return prompt; }
+        Result<std::span<const float>> next_logits(const CancellationToken&) override {
+            return std::span<const float>(logits);
+        }
+        Status accept(TokenId token, std::string& piece) override {
+            piece = "tok_" + std::to_string(token);
+            return Status::success();
+        }
+        bool is_end_of_generation(TokenId) const override { return false; }
+    };
+
+    struct FixedLogitsModel final : public BackendModel {
+        ModelDescriptor desc{"fixed:model", "fixed-logits", "mock", "mock", "0", "none", 0, 4096, true};
+        std::vector<float> logits;
+        explicit FixedLogitsModel(std::vector<float> l) : logits(std::move(l)) {}
+        const ModelDescriptor& descriptor() const override { return desc; }
+        Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                       const TokenCallback&) override {
+            return Status(ErrorCode::unsupported, "use token_logits");
+        }
+        Result<std::vector<TokenId>> tokenize(std::string_view) override { return std::vector<TokenId>{1, 2}; }
+        Result<std::string> detokenize(std::span<const TokenId> tokens) override {
+            if (tokens.empty()) return std::string{};
+            return "tok_" + std::to_string(tokens[0]);
+        }
+        Result<std::unique_ptr<TokenStream>> open_token_stream(const GenerateRequest&) override {
+            return std::unique_ptr<TokenStream>(std::make_unique<FixedLogitsStream>(logits));
+        }
+    };
+
+    struct FixedLogitsBackend final : public Backend {
+        std::shared_ptr<FixedLogitsModel> model;
+        explicit FixedLogitsBackend(std::vector<float> l) : model(std::make_shared<FixedLogitsModel>(std::move(l))) {}
+        std::string name() const override { return "fixed-logits"; }
+        std::string description() const override { return "fixed logits test backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::tokenization).add(Capability::token_logits).add(Capability::logprobs);
+        }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = false;
+    Engine engine(std::move(eo));
+    if (Status st = engine.register_backend(std::make_shared<FixedLogitsBackend>(std::move(logits))); !st.ok()) {
+        return st;
+    }
+    auto loaded = engine.load_model("fixed-logits", {"fixed:model", "cpu:0"});
+    if (!loaded.ok()) return loaded.status();
+
+    SamplingConfig sc = SamplingConfig::greedy(1);
+    sc.repeat_penalty = 1.0f;
+    sc.logprobs = true;
+    sc.top_logprobs = top_k;
+    auto sess = engine.create_session(loaded.value(), SessionOptions{.sampling = sc});
+    if (!sess.ok()) return sess.status();
+    auto res = sess.value()->generate("fixed");
+    if (!res.ok()) return res.status();
+    if (res.value().logprobs.size() != 1u) {
+        return Status(ErrorCode::internal, "expected exactly one logprob record");
+    }
+    return res.value().logprobs[0].top_logprobs;
+}
+}  // namespace
+
+TEST_CASE("top_logprobs larger than the vocabulary returns every token in logit order") {
+    // k = kMaxTopLogprobs (20) over a 3-token vocabulary.
+    auto top = fixed_logits_top_logprobs({0.5f, 2.0f, 1.0f}, SamplingConfig::kMaxTopLogprobs);
+    REQUIRE(top.ok());
+    REQUIRE(top.value().size() == 3u);
+    CHECK(top.value()[0].token == "tok_1");
+    CHECK(top.value()[1].token == "tok_2");
+    CHECK(top.value()[2].token == "tok_0");
+    double total = 0.0;
+    for (const auto& entry : top.value()) {
+        CHECK(std::isfinite(entry.logprob));
+        CHECK(entry.logprob <= 0.0f);
+        total += std::exp(static_cast<double>(entry.logprob));
+    }
+    CHECK(total == doctest::Approx(1.0).epsilon(1e-4));
+}
+
+TEST_CASE("top_logprobs ranks -inf logits last, in token id order, with the -1e9 sentinel") {
+    // Only ids 10 and 40 are finite; k = 5 forces three -inf entries in.
+    std::vector<float> logits(64, -std::numeric_limits<float>::infinity());
+    logits[10] = 2.0f;
+    logits[40] = 1.0f;
+    auto top = fixed_logits_top_logprobs(std::move(logits), 5);
+    REQUIRE(top.ok());
+    REQUIRE(top.value().size() == 5u);
+    std::vector<std::string> got;
+    for (const auto& entry : top.value()) {
+        got.push_back(entry.token);
+    }
+    CHECK(got == std::vector<std::string>{"tok_10", "tok_40", "tok_0", "tok_1", "tok_2"});
+    // log-sum-exp over the finite logits: 2 + log(1 + e^-1).
+    const double lse = 2.0 + std::log1p(std::exp(-1.0));
+    CHECK(top.value()[0].logprob == doctest::Approx(2.0 - lse).epsilon(1e-4));
+    CHECK(top.value()[1].logprob == doctest::Approx(1.0 - lse).epsilon(1e-4));
+    for (std::size_t i = 2; i < top.value().size(); ++i) {
+        CHECK(top.value()[i].logprob == -1e9f);
+    }
+}
 #endif
 
 #if defined(SONDER_INFERENCE_TEST_HOOKS) && defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
@@ -1517,13 +1654,22 @@ TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling o
         ro.on_backend_start = [&] { leader_started.store(true); };
         (void)s_leader->generate("leader prompt", {}, std::nullopt, ro);
     });
-    const auto start_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-    while (!leader_started.load() && std::chrono::steady_clock::now() < start_dl) {
+    // A failed REQUIRE throws; never let it destroy a joinable std::thread.
+    JoinOnExit leader_join{[&] {
+        if (leader.joinable()) leader.join();
+    }};
+    const auto leader_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!leader_started.load() && std::chrono::steady_clock::now() < leader_dl) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     REQUIRE(leader_started.load());
 
     std::vector<std::thread> waiters;
+    JoinOnExit waiters_join{[&] {
+        for (auto& t : waiters) {
+            if (t.joinable()) t.join();
+        }
+    }};
     std::atomic<int> waiter_done{0};
     for (int i = 0; i < 4; ++i) {
         waiters.emplace_back([&, i] {
@@ -1564,7 +1710,13 @@ TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling o
             },
             std::nullopt, ro);
     });
-    while (!blocker_started.load() && std::chrono::steady_clock::now() < start_dl) {
+    // Release before joining: the blocker spins until release_blocker is set.
+    JoinOnExit blocker_join{[&] {
+        release_blocker.store(true);
+        if (blocker.joinable()) blocker.join();
+    }};
+    const auto blocker_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!blocker_started.load() && std::chrono::steady_clock::now() < blocker_dl) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     REQUIRE(blocker_started.load());
@@ -1576,6 +1728,10 @@ TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling o
         ro.priority_class = RequestPriority::background;
         cancel_res = s_cancel->generate("queued cancel", {}, std::nullopt, ro);
     });
+    JoinOnExit cancel_join{[&] {
+        s_cancel->cancel();
+        if (cancel_thread.joinable()) cancel_thread.join();
+    }};
     std::this_thread::sleep_for(std::chrono::milliseconds(15));
     const auto t_cancel = std::chrono::steady_clock::now();
     s_cancel->cancel();
@@ -1596,9 +1752,72 @@ TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling o
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_dl).count();
     CHECK(dl_res.status().code() == ErrorCode::timeout);
     CHECK(dl_ms < 500);
+}
 
-    release_blocker.store(true);
-    blocker.join();
+TEST_CASE("KV-blocked queued request is admitted after a logical KV release with no other submit or finish") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 8;
+    Engine engine(std::move(eo));
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    // A session-owned logical branch holds 6 of the 8 blocks.
+    std::vector<TokenId> held(24);
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        held[i] = static_cast<TokenId>(1000 + i);
+    }
+    auto seq = rt->ensure_logical_sequence(0, held, 0x5EED0001ULL, ModelArchitecture::attention_only, 4);
+    REQUIRE(seq.ok());
+    const std::uint64_t seq_id = seq.value().sequence_id;
+    REQUIRE(seq.value().block_count == 6u);
+
+    // A 12-token prompt needs 3 blocks, so it queues blocked on KV. It has no
+    // host admission ticket, so the loop sleeps with no periodic recheck.
+    detail::RuntimeRequestSpec spec;
+    for (TokenId t = 1; t <= 12; ++t) {
+        spec.prompt_tokens.push_back(t);
+    }
+    spec.max_new_tokens = 1;
+    spec.fingerprint = 0xF00D0002ULL;
+    auto sub = rt->submit(std::move(spec));
+    REQUIRE(sub.ok());
+    const std::uint64_t id = sub.value().id;
+    REQUIRE(id != 0u);
+    // Finish the request on every exit path so the runtime never keeps it.
+    JoinOnExit finish_guard{[&] { (void)rt->finish(id, RequestOutcome::cancelled); }};
+
+    // scheduler_counters() reads under the runtime mutex, which the loop holds
+    // from plan_step() until it records the generation it will wait on. Once
+    // the blocked admission is visible, the loop has committed to sleeping
+    // unless something bumps that generation: the release below is the only
+    // event, so without a wake this stays blocked deterministically.
+    const auto blocked_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().admission_kv_blocked == 0u && std::chrono::steady_clock::now() < blocked_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().admission_kv_blocked > 0u);
+    CHECK(rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
+              .code() == ErrorCode::timeout);
+
+    SUBCASE("release_logical_sequence") {
+        rt->release_logical_sequence(seq_id);
+    }
+    SUBCASE("truncate_logical_sequence") {
+        auto truncated = rt->truncate_logical_sequence(seq_id, 4);
+        REQUIRE(truncated.ok());
+        CHECK(truncated.value().block_count == 1u);
+    }
+
+    const Status admitted =
+        rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    CHECK(admitted.ok());
+    rt->release_logical_sequence(seq_id);
 }
 #endif
 

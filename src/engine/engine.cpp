@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <exception>
 #include <limits>
 
 #include "common/diag_log.hpp"
@@ -312,6 +313,7 @@ void Engine::sample_backend_runtime() {
             backends.push_back(kv.second);
         }
     }
+    std::exception_ptr first_error;
     for (const auto& backend : backends) {
         try {
             const auto status = backend->runtime_status();  // cheap snapshot
@@ -320,17 +322,13 @@ void Engine::sample_backend_runtime() {
             }
             const std::string name = backend->name();
             if (status->take_events) {
-                try {
-                    for (auto& [type, attrs] : status->take_events()) {
-                        attrs.set("backend", name);
-                        // Native physical KV events (`kv.*`) are standard-level; the other
-                        // backend observations stay at metrics.
-                        const TelemetryLevel level =
-                            type.rfind("kv.", 0) == 0 ? TelemetryLevel::standard : TelemetryLevel::metrics;
-                        telemetry_->emit(std::move(type), engine_context(), std::move(attrs), level);
-                    }
-                } catch (...) {
-                    throw;
+                for (auto& [type, attrs] : status->take_events()) {
+                    attrs.set("backend", name);
+                    // Native physical KV events (`kv.*`) are standard-level; the other
+                    // backend observations stay at metrics.
+                    const TelemetryLevel level =
+                        type.rfind("kv.", 0) == 0 ? TelemetryLevel::standard : TelemetryLevel::metrics;
+                    telemetry_->emit(std::move(type), engine_context(), std::move(attrs), level);
                 }
             }
             if (status->warmup) {
@@ -382,8 +380,16 @@ void Engine::sample_backend_runtime() {
                 telemetry_->emit("backend.warning", engine_context(), std::move(attrs), TelemetryLevel::metrics);
             }
         } catch (...) {
-            // Isolate per-backend sampling failures so remaining backends and future ticks continue.
+            // Isolate per-backend sampling failures so the remaining backends are
+            // still sampled; the first failure is rethrown below so the sampler
+            // loop records it through its one-time diagnostic.
+            if (!first_error) {
+                first_error = std::current_exception();
+            }
         }
+    }
+    if (first_error) {
+        std::rethrow_exception(first_error);
     }
 }
 

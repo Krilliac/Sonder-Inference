@@ -346,7 +346,20 @@ public:
             }
         });
         cancel_watcher_thread_ = std::thread([this] { cancel_watcher_loop(); });
-        thread_ = std::thread([this] { loop(); });
+        try {
+            thread_ = std::thread([this] { loop(); });
+        } catch (...) {
+            // The destructor does not run for a throwing constructor, and a
+            // joinable std::thread member would call std::terminate when it is
+            // destroyed: stop and join the watcher before propagating.
+            {
+                std::lock_guard<std::mutex> clk(cancel_mu_);
+                stop_cancel_watcher_ = true;
+            }
+            cancel_cv_.notify_all();
+            cancel_watcher_thread_.join();
+            throw;
+        }
     }
 
     ~SchedulingRuntime() override {
@@ -500,10 +513,16 @@ public:
                 }
             }
         }
-        drain_events_unlocked(target_seq);
+        // Wake the loop before draining: the drain may wait on emit_mu_ while
+        // another thread emits, and admission must not wait behind telemetry.
+        // Ordering is unaffected: events carry their mu_-assigned sequence and
+        // are emitted in that order by whichever thread drains them, and the
+        // loop drains everything queued (including this enqueued event) before
+        // it publishes any grant.
         if (wake_loop) {
             notify_loop_one();
         }
+        drain_events_unlocked(target_seq);
         if (reject_status) {
             return *reject_status;
         }
@@ -700,12 +719,14 @@ public:
             target_seq = last_queued_event_seq_;
             wake_loop = true;
         }
+        // Wake the loop first so freed KV can admit queued work without
+        // waiting on emit_mu_ (see submit() for why ordering still holds).
+        if (wake_loop) {
+            notify_loop_one();
+        }
         drain_events_unlocked(target_seq);
         if (self_waiter) {
             notify_waiter(*self_waiter);
-        }
-        if (wake_loop) {
-            notify_loop_one();
         }
         return summary;
     }
