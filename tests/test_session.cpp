@@ -23,6 +23,7 @@ void test_set_c_api_error_alloc_fail(bool fail_alloc) noexcept;
 std::size_t test_take_pending_kv_copies(RequestRuntime& runtime);
 std::uint64_t test_runtime_locked_emits(const RequestRuntime& runtime);
 std::uint64_t test_runtime_locked_notifies(const RequestRuntime& runtime);
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime& runtime);
 }  // namespace sonder::inference::detail
 #endif
 
@@ -1486,6 +1487,119 @@ TEST_CASE("scheduler loop releases runtime mutex before telemetry emission and c
     CHECK(saw_batch_completed);
 }
 
+TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling or per-token notify_all") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.mode = SchedulerMode::gate;
+    eo.scheduling.strict_priority_admission = true;
+    eo.scheduling.max_running_sequences = 1;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 128;
+
+    Engine engine(std::move(eo));
+    MockBackendOptions mo;
+    mo.token_delay = std::chrono::milliseconds(5);
+    mo.default_completion_tokens = 12;
+    REQUIRE(engine.register_backend(make_mock_backend(mo)).ok());
+    auto loaded = engine.load_model(kMockBackendName, {"mock:tiny", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    // 1. Run one active request (~60 ms, 12 tokens) while 4 queued requests wait.
+    std::atomic<bool> leader_started{false};
+    auto s_leader = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(12)}).value();
+    std::thread leader([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::interactive;
+        ro.on_backend_start = [&] { leader_started.store(true); };
+        (void)s_leader->generate("leader prompt", {}, std::nullopt, ro);
+    });
+    const auto start_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!leader_started.load() && std::chrono::steady_clock::now() < start_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(leader_started.load());
+
+    std::vector<std::thread> waiters;
+    std::atomic<int> waiter_done{0};
+    for (int i = 0; i < 4; ++i) {
+        waiters.emplace_back([&, i] {
+            auto sw = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+            RequestOptions ro;
+            ro.priority_class = (i == 3) ? RequestPriority::interactive : RequestPriority::background;
+            auto res = sw->generate("waiter " + std::to_string(i), {}, std::nullopt, ro);
+            if (res.ok() && res.value().outcome == RequestOutcome::completed) {
+                waiter_done.fetch_add(1);
+            }
+        });
+    }
+    leader.join();
+    for (auto& t : waiters) {
+        t.join();
+    }
+    CHECK(waiter_done.load() == 4);
+
+    const detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+    CHECK(detail::test_runtime_unproductive_wait_wakeups(*rt) <= 8u);
+
+    // 2. Verify queued cancellation and admission deadline still wake promptly without 2 ms polling.
+    std::atomic<bool> blocker_started{false};
+    std::atomic<bool> release_blocker{false};
+    auto s_blocker = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(4)}).value();
+    std::thread blocker([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::interactive;
+        ro.on_backend_start = [&] { blocker_started.store(true); };
+        (void)s_blocker->generate(
+            "blocker",
+            [&](const TokenChunk&) {
+                while (!release_blocker.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                return false;
+            },
+            std::nullopt, ro);
+    });
+    while (!blocker_started.load() && std::chrono::steady_clock::now() < start_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(blocker_started.load());
+
+    auto s_cancel = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+    Result<GenerationResult> cancel_res = Status(ErrorCode::internal, "unset");
+    std::thread cancel_thread([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::background;
+        cancel_res = s_cancel->generate("queued cancel", {}, std::nullopt, ro);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto t_cancel = std::chrono::steady_clock::now();
+    s_cancel->cancel();
+    cancel_thread.join();
+    const auto cancel_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_cancel).count();
+    REQUIRE(cancel_res.ok());
+    CHECK(cancel_res.value().outcome == RequestOutcome::cancelled);
+    CHECK(cancel_ms < 500);
+
+    auto s_deadline = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+    RequestOptions dl_ro;
+    dl_ro.priority_class = RequestPriority::background;
+    dl_ro.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+    const auto t_dl = std::chrono::steady_clock::now();
+    auto dl_res = s_deadline->generate("queued deadline", {}, std::nullopt, dl_ro);
+    const auto dl_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_dl).count();
+    CHECK(dl_res.status().code() == ErrorCode::timeout);
+    CHECK(dl_ms < 500);
+
+    release_blocker.store(true);
+    blocker.join();
+}
 #endif
 
 }

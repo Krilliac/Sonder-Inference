@@ -192,6 +192,7 @@ struct Req {
     sch::PreemptionMode last_preemption_mode = sch::PreemptionMode::Recompute;
     const char* last_preemption_reason = nullptr;
     RuntimeRequestSummary summary;
+    std::shared_ptr<std::condition_variable> waiter = std::make_shared<std::condition_variable>();
 };
 
 struct EvBypassed {
@@ -344,20 +345,36 @@ public:
                 free_cache(*r, release_reason_);
             }
         });
+        cancel_watcher_thread_ = std::thread([this] { cancel_watcher_loop(); });
         thread_ = std::thread([this] { loop(); });
     }
 
     ~SchedulingRuntime() override {
+        std::vector<std::shared_ptr<std::condition_variable>> waiters;
         std::uint64_t target_seq = 0;
         {
             MuGuard lock(*this);
             stopping_ = true;
             target_seq = last_queued_event_seq_;
+            for (auto& [_, r] : reqs_) {
+                if (r.waiter) waiters.push_back(r.waiter);
+            }
         }
         drain_events_unlocked(target_seq);
-        notify_cv_all();
+        notify_loop_all();
+        for (auto& w : waiters) {
+            notify_waiter(*w);
+        }
         if (thread_.joinable()) {
             thread_.join();
+        }
+        {
+            std::lock_guard<std::mutex> clk(cancel_mu_);
+            stop_cancel_watcher_ = true;
+        }
+        cancel_cv_.notify_all();
+        if (cancel_watcher_thread_.joinable()) {
+            cancel_watcher_thread_.join();
         }
         std::uint64_t final_seq = 0;
         {
@@ -485,7 +502,7 @@ public:
         }
         drain_events_unlocked(target_seq);
         if (wake_loop) {
-            notify_cv_all();
+            notify_loop_one();
         }
         if (reject_status) {
             return *reject_status;
@@ -567,8 +584,20 @@ public:
     // cancel through the session's token, preserving partial-result semantics.
     Status wait_for_grant(std::uint64_t id, const CancellationToken& cancel,
                           std::optional<std::chrono::steady_clock::time_point> deadline, bool consume) {
+        struct CancelWatchScope {
+            SchedulingRuntime& self;
+            std::uint64_t watch_id = 0;
+            ~CancelWatchScope() {
+                if (watch_id != 0) {
+                    self.remove_cancel_watch(watch_id);
+                }
+            }
+        } watch_scope{*this};
         std::unique_lock<std::mutex> lock(mu_);
         MuOwnerScope owner_scope(*this);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        bool waited = false;
+#endif
         for (;;) {
             auto it = reqs_.find(id);
             if (it == reqs_.end()) return Status(ErrorCode::internal, "unknown scheduled request");
@@ -584,12 +613,29 @@ public:
                 return Status::success();
             }
             if (stopping_) return Status(ErrorCode::unavailable, "engine is shutting down");
+            auto waiter = r.waiter;
+            if (watch_scope.watch_id == 0 && cancel.can_be_cancelled()) {
+                ScopedMuUnlocked unlock(*this, lock);
+                watch_scope.watch_id = add_cancel_watch(cancel, waiter);
+                continue;
+            }
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            if (waited) {
+                unproductive_wait_wakeups_.fetch_add(1, std::memory_order_relaxed);
+            }
+            waited = true;
+#endif
             ScopedMuOwnerDrop drop(*this);
-            cv_.wait_for(lock, std::chrono::milliseconds(2));
+            if (deadline) {
+                waiter->wait_until(lock, *deadline);
+            } else {
+                waiter->wait(lock);
+            }
         }
     }
 
     void token_produced(std::uint64_t id, TokenId token) override {
+        bool wake_loop = false;
         {
             MuGuard lock(*this);
             auto it = reqs_.find(id);
@@ -598,20 +644,28 @@ public:
             }
             Req& r = it->second;
             r.tokens.push_back(token);
+            const bool was_pending = r.pending > 0;
             if (r.pending > 0) {
                 --r.pending;
             }
             if (r.pending == 0) {
                 r.lagging = false;
             }
-            ++generation_;
+            if (was_pending && r.pending == 0) {
+                ++generation_;
+                wake_loop = loop_waiting_progress_ ||
+                            (active_barrier_plan_ != nullptr && step_consumed(*active_barrier_plan_));
+            }
         }
-        notify_cv_all();
+        if (wake_loop) {
+            notify_loop_one();
+        }
     }
 
     RuntimeRequestSummary finish(std::uint64_t id, RequestOutcome outcome) override {
         RuntimeRequestSummary summary;
         std::uint64_t target_seq = 0;
+        std::shared_ptr<std::condition_variable> self_waiter;
         bool wake_loop = false;
         {
             MuGuard lock(*this);
@@ -622,6 +676,7 @@ public:
             Req& r = it->second;
             r.done = true;
             r.restored_checkpoint.reset();
+            self_waiter = r.waiter;
             const auto state = scheduler_.state(id);
             bool terminal = !state || sch::is_terminal(*state);
             if (!terminal) {
@@ -646,8 +701,11 @@ public:
             wake_loop = true;
         }
         drain_events_unlocked(target_seq);
+        if (self_waiter) {
+            notify_waiter(*self_waiter);
+        }
         if (wake_loop) {
-            notify_cv_all();
+            notify_loop_one();
         }
         return summary;
     }
@@ -909,6 +967,9 @@ public:
     std::uint64_t locked_notifies_for_test() const noexcept {
         return loop_locked_notifies_.load(std::memory_order_relaxed);
     }
+    std::uint64_t unproductive_wait_wakeups_for_test() const noexcept {
+        return unproductive_wait_wakeups_.load(std::memory_order_relaxed);
+    }
 #endif
 
 private:
@@ -1002,13 +1063,31 @@ private:
         const char* prev_;
     };
 
-    void notify_cv_all() noexcept {
+    void notify_loop_one() noexcept {
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
         if (g_tls_runtime_mu_owner == this) {
             loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
         }
 #endif
-        cv_.notify_all();
+        loop_cv_.notify_one();
+    }
+
+    void notify_loop_all() noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        loop_cv_.notify_all();
+    }
+
+    void notify_waiter(std::condition_variable& waiter) noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        waiter.notify_all();
     }
 
     Req* find(sch::RequestId id) {
@@ -1209,16 +1288,21 @@ private:
         }
     }
 
-    void queue_req_wakeup(const Req&) { pending_cv_notify_ = true; }
+    void queue_req_wakeup(const Req& r) {
+        if (r.waiter) {
+            pending_req_wakeups_.push_back(r.waiter);
+        }
+    }
 
-    void flush_unlocked(std::unique_lock<std::mutex>& lock, std::vector<PendingGrant>& local_grants) {
+    void flush_unlocked(std::unique_lock<std::mutex>& lock, std::vector<PendingGrant>& local_grants,
+                        std::vector<std::shared_ptr<std::condition_variable>>& wakeups) {
         const std::uint64_t target_seq = last_queued_event_seq_;
         local_grants.clear();
+        wakeups.clear();
         local_grants.swap(pending_credit_grants_);
-        bool notify_all = pending_cv_notify_;
-        pending_cv_notify_ = false;
+        wakeups.swap(pending_req_wakeups_);
         const bool need_emit = target_seq > 0 && emitted_event_seq_.load(std::memory_order_acquire) < target_seq;
-        if (!need_emit && local_grants.empty() && !notify_all) {
+        if (!need_emit && local_grants.empty() && wakeups.empty()) {
             return;
         }
         if (need_emit) {
@@ -1233,13 +1317,79 @@ private:
                     if (pg.gated) {
                         ++r->pending;
                     }
-                    notify_all = true;
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
                 }
             }
         }
-        if (notify_all) {
+        if (!wakeups.empty()) {
             ScopedMuUnlocked unlock(*this, lock);
-            notify_cv_all();
+            for (auto& w : wakeups) {
+                notify_waiter(*w);
+            }
+        }
+    }
+
+    std::uint64_t add_cancel_watch(const CancellationToken& cancel,
+                                   std::shared_ptr<std::condition_variable> waiter) {
+        std::uint64_t watch_id = 0;
+        bool was_empty = false;
+        {
+            std::lock_guard<std::mutex> clk(cancel_mu_);
+            was_empty = cancel_watches_.empty();
+            watch_id = next_cancel_watch_id_++;
+            cancel_watches_.push_back(CancelWatch{watch_id, cancel, std::move(waiter), false});
+        }
+        if (was_empty) {
+            cancel_cv_.notify_one();
+        }
+        return watch_id;
+    }
+
+    void remove_cancel_watch(std::uint64_t watch_id) {
+        std::lock_guard<std::mutex> clk(cancel_mu_);
+        for (std::size_t i = 0; i < cancel_watches_.size(); ++i) {
+            if (cancel_watches_[i].id == watch_id) {
+                cancel_watches_[i] = std::move(cancel_watches_.back());
+                cancel_watches_.pop_back();
+                return;
+            }
+        }
+    }
+
+    void cancel_watcher_loop() {
+        std::vector<std::shared_ptr<std::condition_variable>> tripped;
+        std::unique_lock<std::mutex> clk(cancel_mu_);
+        while (!stop_cancel_watcher_) {
+            if (cancel_watches_.empty()) {
+                cancel_cv_.wait(clk, [&] { return stop_cancel_watcher_ || !cancel_watches_.empty(); });
+                continue;
+            }
+            cancel_cv_.wait_for(clk, std::chrono::milliseconds(2), [&] { return stop_cancel_watcher_; });
+            if (stop_cancel_watcher_) {
+                break;
+            }
+            tripped.clear();
+            for (auto& w : cancel_watches_) {
+                if (!w.notified && w.cancel.cancelled()) {
+                    w.notified = true;
+                    if (w.waiter) {
+                        tripped.push_back(w.waiter);
+                    }
+                }
+            }
+            if (!tripped.empty()) {
+                clk.unlock();
+                {
+                    // Synchronize with wait_for_grant's check-under-mu_ before wait.
+                    MuGuard fence(*this);
+                }
+                for (auto& w : tripped) {
+                    notify_waiter(*w);
+                }
+                clk.lock();
+            }
         }
     }
 
@@ -1496,27 +1646,34 @@ private:
             const Req& r = entry.second;
             return r.admission && !r.admitted_once && !r.done && !r.failure;
         });
+        struct ProgressScope {
+            bool& flag;
+            explicit ProgressScope(bool& f) noexcept : flag(f) { flag = true; }
+            ~ProgressScope() noexcept { flag = false; }
+        } progress_scope{loop_waiting_progress_};
         ScopedMuOwnerDrop drop(*this);
         if (host_waiting) {
             // Host permits outlive finish(): releasing one signals the host's
             // condition variable, not this runtime's generation counter. Also
             // recheck when a queued host ticket is removed without an engine
             // event. Keep the legacy event-only wait for unticketed requests.
-            cv_.wait_for(lock, std::chrono::milliseconds(20), changed);
+            loop_cv_.wait_for(lock, std::chrono::milliseconds(20), changed);
         } else {
-            cv_.wait(lock, changed);
+            loop_cv_.wait(lock, changed);
         }
     }
 
     void loop() {
         std::vector<PendingGrant> local_grants;
+        std::vector<std::shared_ptr<std::condition_variable>> wakeups;
         local_grants.reserve(16);
+        wakeups.reserve(16);
 
         std::unique_lock<std::mutex> lock(mu_);
         MuOwnerScope owner_scope(*this);
         while (!stopping_) {
             if (scheduler_.idle()) {
-                flush_unlocked(lock, local_grants);
+                flush_unlocked(lock, local_grants, wakeups);
                 if (stopping_) {
                     break;
                 }
@@ -1524,7 +1681,7 @@ private:
                     continue;
                 }
                 ScopedMuOwnerDrop drop(*this);
-                cv_.wait(lock, [&] { return stopping_ || !scheduler_.idle(); });
+                loop_cv_.wait(lock, [&] { return stopping_ || !scheduler_.idle(); });
                 continue;
             }
             const sch::TimeUs started = clock_.now();
@@ -1539,10 +1696,9 @@ private:
                     scheduler_.complete_step(plan);
                 }
                 post_step(plan, started);
-                pending_cv_notify_ = true;
                 const std::uint64_t pre_unlock_gen = generation_;
                 const bool state_changed = !plan.preempted.empty() || !plan.admitted.empty() || !plan.failed.empty();
-                flush_unlocked(lock, local_grants);
+                flush_unlocked(lock, local_grants, wakeups);
                 if (stopping_) {
                     break;
                 }
@@ -1554,13 +1710,12 @@ private:
                 wait_for_progress(lock, pre_unlock_gen);
                 continue;
             }
-            pending_cv_notify_ = true;
             const bool anything_runnable = std::any_of(plan.work.begin(), plan.work.end(), [&](const auto& w) {
                 const Req* r = find(w.id);
                 return r == nullptr || !r->lagging;
             });
             const std::uint64_t pre_unlock_gen = generation_;
-            flush_unlocked(lock, local_grants);
+            flush_unlocked(lock, local_grants, wakeups);
             if (stopping_) {
                 break;
             }
@@ -1571,8 +1726,13 @@ private:
             // instead of spinning.
             if (anything_runnable) {
                 const auto deadline = std::chrono::steady_clock::now() + stall_timeout_;
+                struct BarrierScope {
+                    const sch::StepPlan*& slot;
+                    BarrierScope(const sch::StepPlan*& s, const sch::StepPlan& p) noexcept : slot(s) { slot = &p; }
+                    ~BarrierScope() noexcept { slot = nullptr; }
+                } barrier_scope{active_barrier_plan_, plan};
                 ScopedMuOwnerDrop drop(*this);
-                cv_.wait_until(lock, deadline, [&] { return stopping_ || step_consumed(plan); });
+                loop_cv_.wait_until(lock, deadline, [&] { return stopping_ || step_consumed(plan); });
             } else {
                 wait_for_progress(lock, pre_unlock_gen);
             }
@@ -1613,12 +1773,13 @@ private:
                 scheduler_.complete_step(plan, outcome);
             }
             post_step(plan, started);
-            pending_cv_notify_ = true;
-            flush_unlocked(lock, local_grants);
+            flush_unlocked(lock, local_grants, wakeups);
         }
         // Wake sessions blocked in acquire_token().
-        pending_cv_notify_ = true;
-        flush_unlocked(lock, local_grants);
+        for (auto& [_, r] : reqs_) {
+            queue_req_wakeup(r);
+        }
+        flush_unlocked(lock, local_grants, wakeups);
     }
 
     LogicalBranchInfo branch_info_locked(kvc::SequenceId seq_id, std::size_t cow_count) const {
@@ -1636,6 +1797,13 @@ private:
         return info;
     }
 
+    struct CancelWatch {
+        std::uint64_t id = 0;
+        CancellationToken cancel;
+        std::shared_ptr<std::condition_variable> waiter;
+        bool notified = false;
+    };
+
     TelemetryBus& bus_;
     TelemetryContext engine_ctx_;
     SteadyClock clock_;
@@ -1646,13 +1814,15 @@ private:
 
     mutable std::mutex mu_;
     std::mutex emit_mu_;
-    std::condition_variable cv_;
+    std::condition_variable loop_cv_;
     std::map<sch::RequestId, Req> reqs_;
     std::vector<DeferredEvent> deferred_events_;
     std::uint64_t last_queued_event_seq_ = 0;
     std::atomic<std::uint64_t> emitted_event_seq_{0};
     std::vector<PendingGrant> pending_credit_grants_;
-    bool pending_cv_notify_ = false;
+    std::vector<std::shared_ptr<std::condition_variable>> pending_req_wakeups_;
+    const sch::StepPlan* active_barrier_plan_ = nullptr;
+    bool loop_waiting_progress_ = false;
     sch::RequestId next_id_ = 1;
     kvc::SequenceId next_branch_seq_id_ = (std::uint64_t{1} << 62) + 1;
     std::uint64_t generation_ = 0;
@@ -1667,7 +1837,15 @@ private:
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
     mutable std::atomic<std::uint64_t> loop_locked_emits_{0};
     mutable std::atomic<std::uint64_t> loop_locked_notifies_{0};
+    mutable std::atomic<std::uint64_t> unproductive_wait_wakeups_{0};
 #endif
+
+    std::mutex cancel_mu_;
+    std::condition_variable cancel_cv_;
+    std::vector<CancelWatch> cancel_watches_;
+    std::uint64_t next_cancel_watch_id_ = 1;
+    bool stop_cancel_watcher_ = false;
+    std::thread cancel_watcher_thread_;
     std::thread thread_;
 };
 
@@ -1694,6 +1872,13 @@ std::uint64_t test_runtime_locked_notifies(const RequestRuntime& runtime) {
     }
     return 0;
 }
+
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime& runtime) {
+    if (const auto* sr = dynamic_cast<const SchedulingRuntime*>(&runtime)) {
+        return sr->unproductive_wait_wakeups_for_test();
+    }
+    return 0;
+}
 #endif
 
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions& options, TelemetryBus& bus,
@@ -1715,6 +1900,7 @@ namespace sonder::inference::detail {
 std::size_t test_take_pending_kv_copies(RequestRuntime&) { return 0; }
 std::uint64_t test_runtime_locked_emits(const RequestRuntime&) { return 0; }
 std::uint64_t test_runtime_locked_notifies(const RequestRuntime&) { return 0; }
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime&) { return 0; }
 #endif
 
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions&, TelemetryBus&, TelemetryContext,
