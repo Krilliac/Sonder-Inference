@@ -21,6 +21,8 @@
 namespace sonder::inference::detail {
 void test_set_c_api_error_alloc_fail(bool fail_alloc) noexcept;
 std::size_t test_take_pending_kv_copies(RequestRuntime& runtime);
+std::uint64_t test_runtime_locked_emits(const RequestRuntime& runtime);
+std::uint64_t test_runtime_locked_notifies(const RequestRuntime& runtime);
 }  // namespace sonder::inference::detail
 #endif
 
@@ -1420,6 +1422,70 @@ TEST_CASE("top_logprobs selects tied top logits in canonical token id order acro
     }
     CHECK(got_tokens == std::vector<std::string>{"tok_2", "tok_5", "tok_7", "tok_9", "tok_11"});
 }
+#endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS) && defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+TEST_CASE("scheduler loop releases runtime mutex before telemetry emission and condition notifications") {
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::standard;
+    eo.telemetry_sinks.push_back(sink);
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.mode = SchedulerMode::gate;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 32;
+    eo.scheduling.max_running_sequences = 2;
+
+    Engine engine(std::move(eo));
+    MockBackendOptions mo;
+    mo.token_delay = std::chrono::milliseconds(1);
+    mo.default_completion_tokens = 6;
+    REQUIRE(engine.register_backend(make_mock_backend(mo)).ok());
+    auto loaded = engine.load_model(kMockBackendName, {"mock:tiny", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    std::vector<std::thread> workers;
+    std::atomic<int> ok_count{0};
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            SessionOptions so;
+            so.sampling = SamplingConfig::greedy(6);
+            so.priority = i;
+            auto s = engine.create_session(loaded.value(), so);
+            if (!s.ok()) return;
+            auto r = s.value()->generate("alpha bravo charlie delta echo " + std::to_string(i));
+            if (r.ok() && r.value().outcome == RequestOutcome::completed) {
+                ok_count.fetch_add(1);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(ok_count.load() == 4);
+
+    const detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+    CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+
+    engine.telemetry().flush();
+    bool saw_admitted = false;
+    bool saw_batch_formed = false;
+    bool saw_batch_completed = false;
+    for (const auto& line : sink->lines()) {
+        if (line.find("\"scheduler.admitted\"") != std::string::npos) saw_admitted = true;
+        if (line.find("\"scheduler.batch.formed\"") != std::string::npos) saw_batch_formed = true;
+        if (line.find("\"scheduler.batch.completed\"") != std::string::npos) saw_batch_completed = true;
+    }
+    CHECK(saw_admitted);
+    CHECK(saw_batch_formed);
+    CHECK(saw_batch_completed);
+}
+
 #endif
 
 }
