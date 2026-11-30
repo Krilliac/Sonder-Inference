@@ -119,13 +119,11 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Optional MSVC build of the llama.cpp backend (SONDER_WITH_LLAMA_CPP=ON).
-  # Non-blocking for now: failures are reported but do not fail the workflow.
+  # Blocking MSVC build of the llama.cpp backend (SONDER_WITH_LLAMA_CPP=ON).
   # The pinned llama.cpp source tarball is cached and passed to FetchContent.
   llamacpp-windows:
-    name: windows-latest (llama.cpp backend, optional)
+    name: windows-latest (llama.cpp backend)
     runs-on: windows-latest
-    continue-on-error: true
     env:
       # Floor for registered sonder.llamacpp.* tests (3012e5a registers 98).
       LLAMACPP_MIN_TESTS: 98
@@ -193,6 +191,88 @@ jobs:
 
       - name: Test
         run: ctest --preset ci-windows
+
+  # Blocking Linux/GCC CPU build of the llama.cpp backend (SONDER_WITH_LLAMA_CPP=ON).
+  # Reuses cmake/llamacpp-pin.json and the SHA-256-keyed tarball cache.
+  llamacpp-linux:
+    name: ubuntu-latest (llama.cpp backend)
+    runs-on: ubuntu-latest
+    env:
+      # Floor for registered sonder.llamacpp.* tests (3012e5a registers 98).
+      LLAMACPP_MIN_TESTS: 98
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Install Ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      # cmake/llamacpp-pin.json is the single source of the pin; no literals here.
+      - name: Read llama.cpp pin manifest
+        id: pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -I - <<'PY' >> "$GITHUB_OUTPUT"
+          import json, re
+          from pathlib import Path
+          m = json.loads(Path("cmake/llamacpp-pin.json").read_text(encoding="utf-8"))
+          track = m["default_track"]
+          e = m["tracks"][track]
+          sha = e.get("sha256", "")
+          if not e.get("tag") or not e.get("url") or not re.fullmatch(r"[0-9a-f]{64}", sha):
+              raise SystemExit("bad pin manifest entry")
+          print(f"tag={e['tag']}")
+          print(f"url={e['url']}")
+          print(f"sha256={sha}")
+          PY
+
+      - name: Cache llama.cpp tarball
+        id: llamacpp-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ runner.temp }}/llamacpp.tar.gz
+          key: llamacpp-tarball-${{ steps.pin.outputs.sha256 }}
+
+      - name: Download llama.cpp tarball
+        if: steps.llamacpp-cache.outputs.cache-hit != 'true'
+        shell: bash
+        env:
+          LLAMACPP_URL: ${{ steps.pin.outputs.url }}
+          LLAMACPP_SHA256: ${{ steps.pin.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 "$LLAMACPP_URL" -o "$RUNNER_TEMP/llamacpp.tar.gz"
+          echo "${LLAMACPP_SHA256}  $RUNNER_TEMP/llamacpp.tar.gz" | sha256sum -c -
+
+      - name: Configure
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --preset ci-linux \
+            -DSONDER_WITH_LLAMA_CPP=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CUDA=OFF \
+            -DGGML_VULKAN=OFF \
+            -DGGML_HIP=OFF \
+            "-DSONDER_LLAMACPP_URL=$RUNNER_TEMP/llamacpp.tar.gz"
+
+      - name: Build
+        run: cmake --build --preset ci-linux
+
+      # A llama.cpp lane that silently registers no llama.cpp tests would still pass.
+      - name: llama.cpp tests are registered
+        shell: bash
+        run: |
+          set -euo pipefail
+          n=$(ctest --preset ci-linux -N | grep -c 'sonder\.llamacpp\.' || true)
+          echo "sonder.llamacpp.* tests: $n"
+          if [ "$n" -lt "$LLAMACPP_MIN_TESTS" ]; then
+            echo "expected at least $LLAMACPP_MIN_TESTS sonder.llamacpp.* tests, found $n" >&2
+            exit 1
+          fi
+
+      - name: Test
+        run: ctest --preset ci-linux
 
   # SONDER_BUILD_LLAMASERVER=OFF: RET-07 depends on the build staying
   # compilable without the llamaserver backend (docs/ROADMAP_SI_ONLY.md).

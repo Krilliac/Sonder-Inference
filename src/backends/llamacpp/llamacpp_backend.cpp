@@ -3358,6 +3358,9 @@ namespace {
 
 // -1 = use compile-time LinkedLlamaSupportsPrismHadamard(); 0 = force false; 1 = force true.
 std::atomic<int> g_prism_hadamard_override_for_test{-1};
+std::atomic<std::uint32_t> g_smoke_fault_fail_on_call_for_test{0};
+std::atomic<std::int32_t> g_smoke_fault_rc_for_test{-3};
+std::atomic<std::uint32_t> g_smoke_fault_calls_observed_for_test{0};
 
 bool EffectivePrismHadamardSupport() noexcept {
     const int ov = g_prism_hadamard_override_for_test.load(std::memory_order_acquire);
@@ -3460,6 +3463,21 @@ ScopedPrismHadamardSupportOverrideForTest::ScopedPrismHadamardSupportOverrideFor
 
 ScopedPrismHadamardSupportOverrideForTest::~ScopedPrismHadamardSupportOverrideForTest() noexcept {
     g_prism_hadamard_override_for_test.store(previous_, std::memory_order_release);
+}
+
+ScopedSmokeDecodeFaultInjectorForTest::ScopedSmokeDecodeFaultInjectorForTest(
+    std::uint32_t fail_on_call, std::int32_t fault_rc) noexcept {
+    g_smoke_fault_calls_observed_for_test.store(0u, std::memory_order_relaxed);
+    g_smoke_fault_rc_for_test.store(fault_rc, std::memory_order_relaxed);
+    g_smoke_fault_fail_on_call_for_test.store(fail_on_call, std::memory_order_release);
+}
+
+ScopedSmokeDecodeFaultInjectorForTest::~ScopedSmokeDecodeFaultInjectorForTest() noexcept {
+    g_smoke_fault_fail_on_call_for_test.store(0u, std::memory_order_release);
+}
+
+std::uint32_t ScopedSmokeDecodeFaultInjectorForTest::CallsObserved() noexcept {
+    return g_smoke_fault_calls_observed_for_test.load(std::memory_order_acquire);
 }
 
 }  // namespace detail
@@ -3685,10 +3703,31 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             llama_pooling_type(impl_->ctx) == LLAMA_POOLING_TYPE_NONE;
         if (options.startup_smoke_test && smoke_applicable) {
             if (Status s = RunGuarded(ErrorCode::kLoadFailed, "RunStartupSmokeTest", [&] {
-                    return RunStartupSmokeTest(impl_->ctx, impl_->vocab, options.n_batch,
-                                               [this](llama_batch b, Status* err) {
-                                                   return impl_->RunDecode(impl_->ctx, b, err);
-                                               });
+                    return RunStartupSmokeTest(
+                        impl_->ctx, impl_->vocab, options.n_batch,
+                        [this](llama_batch b, Status* err) -> int32_t {
+                            return RunBoundBackendDecode(
+                                impl_->owner.load(std::memory_order_acquire), [&]() -> int32_t {
+                                    const std::uint32_t target =
+                                        g_smoke_fault_fail_on_call_for_test.load(std::memory_order_acquire);
+                                    if (target > 0u) {
+                                        const std::uint32_t cur =
+                                            g_smoke_fault_calls_observed_for_test.fetch_add(
+                                                1u, std::memory_order_acq_rel) +
+                                            1u;
+                                        if (cur == target) {
+                                            const std::int32_t rc =
+                                                g_smoke_fault_rc_for_test.load(std::memory_order_relaxed);
+                                            if (err != nullptr) {
+                                                *err = Status::Error(ErrorCode::kDecodeFailed,
+                                                                     "injected mid-smoke decode fault");
+                                            }
+                                            return rc != 0 ? rc : -3;
+                                        }
+                                    }
+                                    return TryDecode(impl_->ctx, b, err);
+                                });
+                        });
                 });
                 !s.ok()) {
                 impl_->Release();

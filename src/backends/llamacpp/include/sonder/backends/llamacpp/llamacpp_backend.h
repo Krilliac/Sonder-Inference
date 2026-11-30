@@ -379,6 +379,20 @@ private:
     int previous_ = -1;
 };
 
+// RAII test seam for injecting a deterministic decode return code on the N-th
+// 1-based decode batch inside Load()'s RunStartupSmokeTest, exercising mid-decode
+// fault handling and bound device-health transitions without GPU fault hardware.
+class ScopedSmokeDecodeFaultInjectorForTest {
+public:
+    explicit ScopedSmokeDecodeFaultInjectorForTest(std::uint32_t fail_on_call,
+                                                   std::int32_t fault_rc = -3) noexcept;
+    ~ScopedSmokeDecodeFaultInjectorForTest() noexcept;
+    ScopedSmokeDecodeFaultInjectorForTest(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
+    ScopedSmokeDecodeFaultInjectorForTest& operator=(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
+
+    [[nodiscard]] static std::uint32_t CallsObserved() noexcept;
+};
+
 }  // namespace detail
 
 // The llama_model_params values a Load() with given options passes to
