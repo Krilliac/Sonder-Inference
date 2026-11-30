@@ -82,7 +82,8 @@ json::Object build_response_object(const std::string& resp_id, std::int64_t crea
                                    const std::string& model, const std::optional<std::string>& prev_id,
                                    const std::string& reasoning, const std::string& visible_text,
                                    const std::vector<ToolCall>& tool_calls, const GenerationResult* result,
-                                   bool include_logprobs, json::Object sonder_meta) {
+                                   bool include_logprobs, json::Object sonder_meta,
+                                   const std::optional<std::string>& incomplete_reason = std::nullopt) {
     const std::uint64_t input_tokens = result ? result->stats.prompt_tokens : 0u;
     const std::uint64_t output_tokens = result ? result->stats.completion_tokens : 0u;
     json::Object usage{{"input_tokens", input_tokens},
@@ -111,6 +112,9 @@ json::Object build_response_object(const std::string& resp_id, std::int64_t crea
         {"object", "response"},
         {"created_at", created_at},
         {"status", status},
+        {"incomplete_details", incomplete_reason.has_value()
+                                   ? json::Value(json::Object{{"reason", *incomplete_reason}})
+                                   : json::Value(nullptr)},
         {"model", model},
         {"previous_response_id", prev_id},
         {"output", status == "in_progress"
@@ -1280,22 +1284,30 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         history.put(std::move(entry));
     }
 
-    const std::string status_str = r.outcome == RequestOutcome::cancelled ? "incomplete" : "completed";
-    json::Object completed_resp =
+    std::optional<std::string> incomplete_reason;
+    if (r.outcome == RequestOutcome::cancelled) {
+        incomplete_reason = "cancelled";
+    } else if (r.stats.stop_reason == StopReason::max_tokens) {
+        incomplete_reason = "max_output_tokens";
+    }
+    const std::string status_str = incomplete_reason.has_value() ? "incomplete" : "completed";
+    json::Object final_resp =
         build_response_object(response_id, created_at, status_str, model, job.previous_response_id, r.reasoning,
-                              final_visible, final_calls, &r, job.sampling.logprobs, make_meta(&r));
+                              final_visible, final_calls, &r, job.sampling.logprobs, make_meta(&r),
+                              incomplete_reason);
     session->close();
 
     if (!job.stream) {
-        ex.send_json(200, completed_resp);
+        ex.send_json(200, final_resp);
         return;
     }
     if (!ensure_stream_head()) {
         return;
     }
+    const char* terminal_event = (status_str == "incomplete") ? "response.incomplete" : "response.completed";
     (void)send_frame(sse_named_event(
-        "response.completed",
-        json::Object{{"type", "response.completed"}, {"response", std::move(completed_resp)}}));
+        terminal_event,
+        json::Object{{"type", terminal_event}, {"response", std::move(final_resp)}}));
 }
 
 }  // namespace sonder::inference::server::detail

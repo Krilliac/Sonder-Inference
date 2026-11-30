@@ -1133,7 +1133,9 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         CHECK(doc.find("object")->as_string() == "response");
         resp1_id = doc.find("id")->as_string();
         CHECK(resp1_id.rfind("resp_", 0) == 0);
-        CHECK(doc.find("status")->as_string() == "completed");
+        CHECK(doc.find("status")->as_string() == "incomplete");
+        REQUIRE((doc.find("incomplete_details") != nullptr && doc.find("incomplete_details")->is_object()));
+        CHECK(doc.find("incomplete_details")->find("reason")->as_string() == "max_output_tokens");
         CHECK(doc.find("previous_response_id")->is_null());
         CHECK_FALSE(doc.find("output_text")->as_string().empty());
         const auto& out_arr = doc.find("output")->as_array();
@@ -1167,7 +1169,7 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         CHECK(r.status == 404);
     }
 
-    // 4. SSE streaming text events: response.created -> response.output_text.delta -> response.completed
+    // 4. SSE streaming text events: response.created -> response.output_text.delta -> response.incomplete on token cap
     {
         const Reply r = post(f.port, "/v1/responses",
                              R"({"input":"Stream this","max_output_tokens":4,"stream":true})");
@@ -1176,7 +1178,7 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         const auto frames = parse_named_sse(r.body);
         REQUIRE(frames.size() >= 3u);
         CHECK(frames.front().first == "response.created");
-        CHECK(frames.back().first == "response.completed");
+        CHECK(frames.back().first == "response.incomplete");
         bool saw_text_delta = false;
         for (const auto& [ev, data] : frames) {
             if (ev == "response.output_text.delta") {
@@ -2337,7 +2339,7 @@ TEST_CASE("responses parity: timings, logprobs, reasoning_budget, admission tele
             CHECK(lp->as_array()[0].find("top_logprobs")->as_array().size() == 2u);
         }
 
-        // Streaming with logprobs: delta events carry logprobs and response.completed carries timings + logprobs.
+        // Streaming with logprobs: delta events carry logprobs and terminal response.incomplete carries timings + logprobs.
         {
             const Reply r = post(
                 f.port, "/v1/responses",
@@ -2358,7 +2360,7 @@ TEST_CASE("responses parity: timings, logprobs, reasoning_budget, admission tele
                         CHECK(lp->as_array()[0].find("top_logprobs")->as_array().size() == 2u);
                     }
                 }
-                if (ev == "response.completed") {
+                if (ev == "response.incomplete") {
                     const auto* resp = p.value().find("response");
                     REQUIRE(resp != nullptr);
                     const auto* timings = resp->find("timings");
@@ -3348,4 +3350,77 @@ TEST_CASE("/v1/models attaches the effective_execution report only to the model 
         }
     }
     CHECK(seen == 2);
+}
+
+TEST_CASE("responses API: max_output_tokens truncation marks response incomplete while natural stop at limit stays completed") {
+    Fixture f;
+
+    // 1. Truncated non-streaming response sets status="incomplete" and incomplete_details.reason="max_output_tokens".
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"truncate me","max_output_tokens":3})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("status")->as_string() == "incomplete");
+        const auto* details = doc.find("incomplete_details");
+        REQUIRE((details != nullptr && details->is_object()));
+        CHECK(details->find("reason")->as_string() == "max_output_tokens");
+    }
+
+    // 2. Truncated streaming response emits response.incomplete instead of response.completed.
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"truncate stream","max_output_tokens":3,"stream":true})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        REQUIRE(frames.size() >= 3u);
+        CHECK(frames.front().first == "response.created");
+        CHECK(frames.back().first == "response.incomplete");
+        for (const auto& [ev, _] : frames) {
+            CHECK(ev != "response.completed");
+        }
+        auto tail = json::parse(frames.back().second);
+        REQUIRE(tail.ok());
+        CHECK(tail.value().find("type")->as_string() == "response.incomplete");
+        const auto* resp = tail.value().find("response");
+        REQUIRE((resp != nullptr && resp->is_object()));
+        CHECK(resp->find("status")->as_string() == "incomplete");
+        const auto* details = resp->find("incomplete_details");
+        REQUIRE((details != nullptr && details->is_object()));
+        CHECK(details->find("reason")->as_string() == "max_output_tokens");
+    }
+
+    // 3. Natural EOS when max_output_tokens exceeds natural length stays completed with null incomplete_details.
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"finish naturally","max_output_tokens":64})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("status")->as_string() == "completed");
+        REQUIRE(doc.find("incomplete_details") != nullptr);
+        CHECK(doc.find("incomplete_details")->is_null());
+    }
+
+    // 4. Natural EOS at exact max_output_tokens (completion_tokens == max_output_tokens == 3) stays completed.
+    {
+        auto backend = std::make_shared<CapturingBackend>();
+        Fixture cap(capturing_options(backend));
+
+        const Reply r_sync = post(cap.port, "/v1/responses", R"({"input":"exact natural","max_output_tokens":3})");
+        REQUIRE_MESSAGE(r_sync.status == 200, r_sync.body);
+        const auto doc = r_sync.json();
+        CHECK(doc.find("usage")->find("output_tokens")->as_uint() == 3u);
+        CHECK(doc.find("status")->as_string() == "completed");
+        REQUIRE(doc.find("incomplete_details") != nullptr);
+        CHECK(doc.find("incomplete_details")->is_null());
+
+        const Reply r_stream = post(cap.port, "/v1/responses",
+                                    R"({"input":"exact natural stream","max_output_tokens":3,"stream":true})");
+        REQUIRE_MESSAGE(r_stream.status == 200, r_stream.body);
+        const auto frames = parse_named_sse(r_stream.body);
+        REQUIRE(frames.size() >= 2u);
+        CHECK(frames.back().first == "response.completed");
+        auto tail = json::parse(frames.back().second);
+        REQUIRE(tail.ok());
+        CHECK(tail.value().find("type")->as_string() == "response.completed");
+        CHECK(tail.value().find("response")->find("status")->as_string() == "completed");
+        CHECK(tail.value().find("response")->find("incomplete_details")->is_null());
+    }
 }
