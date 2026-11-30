@@ -415,30 +415,54 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
     Conn stalled(f.port, 4096);
     stalled.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port));
     std::string acc;
-    REQUIRE(stalled.read_until(acc, "retry: 2000"));
-    // Something is delivered before the reader stalls.
+    REQUIRE(stalled.read_until(acc, "retry: 2000\n\n"));
+
+    // Anchor both sequence streams (main and samples) BEFORE stalling so both
+    // streams have a deterministic pre-stall baseline already read into `acc`.
+    sonder::inference::TelemetryContext sample_ctx;
+    sample_ctx.session_id = "test-session";
     REQUIRE(post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":1)")).status == 200);
-    REQUIRE(stalled.read_until(acc, "\ndata: "));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.pre.sample", sample_ctx, {}));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.before", sample_ctx, {}));
+    f.server->engine()->telemetry().flush();
+    REQUIRE(stalled.read_until(acc, "\"test.backpressure.pre.sample\""));
+    REQUIRE(stalled.read_until(acc, "\"test.backpressure.before\""));
+    REQUIRE(eventually([&] {
+        const auto p1 = acc.find("\"test.backpressure.pre.sample\"");
+        const auto p2 = acc.find("\"test.backpressure.before\"");
+        if (p1 == std::string::npos || p2 == std::string::npos) return false;
+        const auto tail = std::max(p1, p2);
+        if (acc.find("\n\n", tail) != std::string::npos) return true;
+        std::string extra;
+        (void)stalled.read_until(extra, "\n\n", std::chrono::milliseconds(100));
+        acc += extra;
+        return acc.find("\n\n", tail) != std::string::npos;
+    }));
+
     const auto dropped_so_far = [&] {
         return get(f.port, "/v1/sonder/health").json().find("telemetry")->find("subscriber_dropped_events")->as_int();
     };
-    // Losses that happen from here on fall between delivered events (flush
-    // first: the bus reaches the hub asynchronously).
-    // A samples-stream event (framed `id: <instance>-s<seq>`) lands in the
-    // stalled subscriber's stream before the flood, so the walk below must cope
-    // with it deterministically rather than only when a periodic sample races in.
-    sonder::inference::TelemetryContext sample_ctx;
-    sample_ctx.session_id = "test-session";
-    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.sample", sample_ctx, {}));
-    f.server->engine()->telemetry().flush();
     const std::int64_t baseline = dropped_so_far();
+    bool emitted_stalled_sample = false;
+    int posts_after_sample = 0;
     for (int i = 0; i < 3000; ++i) {
         (void)post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":16)"));
-        if (dropped_so_far() > baseline && i > 5) break;
+        if (dropped_so_far() > baseline && i > 5) {
+            if (!emitted_stalled_sample) {
+                // Also exercise a sample emitted while stalled (which may be
+                // evicted from the 8-event subscriber queue during the flood).
+                REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.stalled.sample", sample_ctx, {}));
+                f.server->engine()->telemetry().flush();
+                emitted_stalled_sample = true;
+            } else if (++posts_after_sample >= 2) {
+                break;
+            }
+        }
     }
     REQUIRE(dropped_so_far() > baseline);
-    // Now read: the per-subscriber loss is reported in-band as a comment,
-    // never as a telemetry.dropped event on the shared stream.
+
+    // Drain the stalled stream: per-subscriber loss is reported in-band as
+    // `: dropped N` comments, never as `telemetry.dropped` on the shared stream.
     const std::size_t mark = acc.size();
     REQUIRE_MESSAGE(eventually([&] {
         std::string more;
@@ -447,48 +471,86 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
         return acc.find(": dropped ", mark) != std::string::npos;
     }, std::chrono::milliseconds(20000)),
                     "stream closed: " << stalled.closed() << ", bytes read: " << acc.size());
-    const std::size_t at = acc.rfind(": dropped ");
-    // Read on until an event after the (last) dropped comment is complete.
+    for (;;) {
+        std::string drain;
+        (void)stalled.read_until(drain, "\n\n\n", std::chrono::milliseconds(150));
+        if (drain.empty()) break;
+        acc += drain;
+    }
+
+    // With the subscriber actively reading again, emit closing anchors on both
+    // streams so any main or sample drops during the flood are closed cleanly.
+    const std::size_t post_mark = acc.size();
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.after", sample_ctx, {}));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.post.sample", sample_ctx, {}));
+    f.server->engine()->telemetry().flush();
     REQUIRE(eventually([&] {
         std::string more;
         (void)stalled.read_until(more, "\n\n", std::chrono::milliseconds(200));
         acc += more;
-        const std::size_t next = acc.find("id: ", at);
-        return next != std::string::npos && acc.find("\n\n", next) != std::string::npos;
+        const auto p1 = acc.find("\"test.backpressure.after\"", post_mark);
+        const auto p2 = acc.find("\"test.backpressure.post.sample\"", post_mark);
+        if (p1 == std::string::npos || p2 == std::string::npos) return false;
+        return acc.find("\n\n", std::max(p1, p2)) != std::string::npos;
     }, std::chrono::milliseconds(10000)));
-    // Walk the stream: every sequence gap is announced by ': dropped N'
-    // comments that add up to exactly the gap, and there are no other gaps.
-    std::uint64_t pending = 0;
-    std::optional<std::uint64_t> last;
-    int announced_gaps = 0;
+
+    const std::size_t frame_end = acc.rfind("\n\n");
+    REQUIRE(frame_end != std::string::npos);
+    const std::string framed = acc.substr(0, frame_end + 2);
+
+    // Walk both streams: `: dropped N` counts evicted events across main and
+    // samples combined; every gap on either stream must be covered by announced
+    // drops and total gaps across both streams must equal total announced drops.
+    std::uint64_t unaccounted_drops = 0;
+    std::uint64_t total_announced_drops = 0;
+    std::uint64_t total_gaps = 0;
+    std::optional<std::uint64_t> last_main;
+    std::optional<std::uint64_t> last_sample;
+    int announced_comments = 0;
     int sample_ids = 0;
     std::size_t pos = 0;
-    while (pos < acc.size()) {
-        const std::size_t eol = acc.find('\n', pos);
+    while (pos < framed.size()) {
+        const std::size_t eol = framed.find('\n', pos);
         if (eol == std::string::npos) break;
-        const std::string line = acc.substr(pos, eol - pos);
+        const std::string line = framed.substr(pos, eol - pos);
         pos = eol + 1;
         if (line.rfind(": dropped ", 0) == 0) {
-            pending += std::stoull(line.substr(10));
+            const std::uint64_t n = std::stoull(line.substr(10));
+            CHECK(n > 0);
+            unaccounted_drops += n;
+            total_announced_drops += n;
+            ++announced_comments;
         } else if (line.rfind("id: ", 0) == 0) {
-            // Main events are `<instance>-<seq>`, samples `<instance>-s<seq>`
-            // (own sequence). The gap check applies to the main stream only.
             const std::string suffix = line.substr(line.rfind('-') + 1);
             if (!suffix.empty() && suffix[0] == 's') {
                 ++sample_ids;
+                const std::uint64_t sseq = std::stoull(suffix.substr(1));
+                if (last_sample) {
+                    REQUIRE(sseq > *last_sample);
+                    const std::uint64_t sgap = sseq - *last_sample - 1;
+                    CHECK(sgap <= unaccounted_drops);
+                    unaccounted_drops -= std::min(sgap, unaccounted_drops);
+                    total_gaps += sgap;
+                }
+                last_sample = sseq;
                 continue;
             }
             const std::uint64_t seq = std::stoull(suffix);
-            if (last) {
-                CHECK(seq - *last - 1 == pending);
-                if (pending > 0) ++announced_gaps;
+            if (last_main) {
+                REQUIRE(seq > *last_main);
+                const std::uint64_t gap = seq - *last_main - 1;
+                CHECK(gap <= unaccounted_drops);
+                unaccounted_drops -= std::min(gap, unaccounted_drops);
+                total_gaps += gap;
             }
-            last = seq;
-            pending = 0;
+            last_main = seq;
         }
     }
-    CHECK(announced_gaps > 0);
-    CHECK(sample_ids > 0);
+    CHECK(announced_comments > 0);
+    CHECK(total_announced_drops > 0);
+    CHECK(total_gaps == total_announced_drops);
+    CHECK(unaccounted_drops == 0);
+    CHECK(sample_ids >= 2);
     CHECK(acc.find("\"telemetry.dropped\"") == std::string::npos);
     stalled.close();
 }
