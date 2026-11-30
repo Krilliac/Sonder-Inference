@@ -1428,3 +1428,100 @@ TEST_CASE("TelemetryBus emit serializes outside mutex with single lock and gap-f
         CHECK(expected_seq[0] + expected_seq[1] == accepted.load() + drop_reports);
     }
 }
+
+TEST_CASE("rerank: TEI texts, Jina/Cohere object documents, and /rerank + /v1/reranking route aliases") {
+    // 1. Parser: TEI `texts` array of strings.
+    {
+        const auto parsed = det::parse_rerank_request(R"({"query":"kv cache","texts":["doc0","doc1"],"top_n":1})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.query == "kv cache");
+        CHECK(job.documents == std::vector<std::string>{"doc0", "doc1"});
+        CHECK(job.top_n == std::optional<std::size_t>(1u));
+    }
+    // 2. Parser: Jina/Cohere structured document objects `{ "text": "..." }` (mixed or uniform, in documents or texts).
+    {
+        const auto parsed = det::parse_rerank_request(
+            R"({"query":"kv cache","documents":[{"text":"first doc","id":"a"},{"text":"second doc"},"third doc"]})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.documents == std::vector<std::string>{"first doc", "second doc", "third doc"});
+    }
+    {
+        const auto parsed = det::parse_rerank_request(
+            R"({"query":"kv cache","texts":[{"text":"tei obj 1"},{"text":"tei obj 2"}]})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.documents == std::vector<std::string>{"tei obj 1", "tei obj 2"});
+    }
+    // 3. Parser rejections: both documents and texts, empty/over-limit texts, malformed object without string `text`, NUL bytes.
+    for (const auto& [bad_body, expected_param] : std::vector<std::pair<std::string, std::string>>{
+             {R"({"query":"q","documents":["a"],"texts":["b"]})", "documents"},
+             {R"({"query":"q","texts":[]})", "texts"},
+             {R"({"query":"q","texts":"not-an-array"})", "texts"},
+             {R"({"query":"q","documents":[{}]})", "documents"},
+             {R"({"query":"q","documents":[{"text":123}]})", "documents"},
+             {R"({"query":"q","documents":[{"text":null}]})", "documents"},
+             {R"({"query":"q","texts":[{"title":"missing text"}]})", "texts"},
+             {std::string("{\"query\":\"q\",\"documents\":[{\"text\":\"a\\u0000b\"}]}"), "documents"},
+             {std::string("{\"query\":\"q\",\"texts\":[\"a\\u0000b\"]}"), "texts"}}) {
+        CAPTURE(bad_body);
+        const auto parsed = det::parse_rerank_request(bad_body);
+        REQUIRE(std::holds_alternative<det::ApiError>(parsed));
+        const auto& err = std::get<det::ApiError>(parsed);
+        CHECK(err.status == 400);
+        CHECK(err.code == "invalid_request");
+        CHECK(err.param == std::optional<std::string>(expected_param));
+    }
+    {
+        std::string too_many = R"({"query":"q","texts":[)";
+        for (std::size_t i = 0; i < det::kMaxRerankDocuments + 1; ++i) {
+            if (i > 0) too_many += ',';
+            too_many += R"({"text":"d"})";
+        }
+        too_many += "]}";
+        const auto parsed = det::parse_rerank_request(too_many);
+        REQUIRE(std::holds_alternative<det::ApiError>(parsed));
+        CHECK(std::get<det::ApiError>(parsed).param == std::optional<std::string>("texts"));
+    }
+
+    // 4. End-to-end HTTP route aliases `/rerank` and `/v1/reranking` match `/v1/rerank`.
+    Fixture f;
+    const Reply base = post(f.port, "/v1/rerank", R"({
+        "query": "sonder kv cache prefix reuse",
+        "documents": ["unrelated banana", "exact sonder kv cache prefix reuse"],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(base.status == 200, base.body);
+    const json::Value base_doc = base.json();
+    const double best_score = base_doc.find("results")->as_array()[0].find("relevance_score")->as_double();
+
+    const Reply tei = post(f.port, "/rerank", R"({
+        "query": "sonder kv cache prefix reuse",
+        "texts": ["unrelated banana", "exact sonder kv cache prefix reuse"],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(tei.status == 200, tei.body);
+    const json::Value tei_doc = tei.json();
+    const auto& tei_res = tei_doc.find("results")->as_array();
+    REQUIRE(tei_res.size() == 2u);
+    CHECK(tei_res[0].find("index")->as_int() == 1);
+    CHECK(tei_res[0].find("relevance_score")->as_double() == doctest::Approx(best_score));
+    CHECK(tei_res[0].find("document")->find("text")->as_string() == "exact sonder kv cache prefix reuse");
+
+    const Reply jina = post(f.port, "/v1/reranking", R"({
+        "query": "sonder kv cache prefix reuse",
+        "documents": [{"text": "unrelated banana"}, {"text": "exact sonder kv cache prefix reuse", "id": 7}],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(jina.status == 200, jina.body);
+    const json::Value jina_doc = jina.json();
+    const auto& jina_res = jina_doc.find("results")->as_array();
+    REQUIRE(jina_res.size() == 2u);
+    CHECK(jina_res[0].find("index")->as_int() == 1);
+    CHECK(jina_res[0].find("relevance_score")->as_double() == doctest::Approx(best_score));
+    CHECK(jina_res[0].find("document")->find("text")->as_string() == "exact sonder kv cache prefix reuse");
+
+    CHECK(get(f.port, "/rerank").status == 405);
+    CHECK(get(f.port, "/v1/reranking").status == 405);
+}

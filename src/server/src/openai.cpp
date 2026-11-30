@@ -745,24 +745,46 @@ std::variant<RerankJob, ApiError> parse_rerank_request(std::string_view body_tex
     job.query = query->as_string();
 
     const json::Value* docs = body.find("documents");
-    if (!present(docs) || !docs->is_array() || docs->as_array().empty()) {
-        return bad("invalid_request", "documents must be a non-empty array of strings", "documents");
+    const json::Value* texts = body.find("texts");
+    if (present(docs) && present(texts)) {
+        return bad("invalid_request", "provide either documents or texts, not both", "documents");
     }
-    const auto& arr = docs->as_array();
+    const bool using_texts = !present(docs) && present(texts);
+    const char* doc_field = using_texts ? "texts" : "documents";
+    const json::Value* items = using_texts ? texts : docs;
+    if (!present(items) || !items->is_array() || items->as_array().empty()) {
+        return bad("invalid_request",
+                   std::string(doc_field) + " must be a non-empty array of strings or {text} objects", doc_field);
+    }
+    const auto& arr = items->as_array();
     if (arr.size() > kMaxRerankDocuments) {
         return bad("invalid_request",
-                   "documents exceeds maximum of " + std::to_string(kMaxRerankDocuments) + " items", "documents");
+                   std::string(doc_field) + " exceeds maximum of " + std::to_string(kMaxRerankDocuments) + " items",
+                   doc_field);
     }
     job.documents.reserve(arr.size());
     for (std::size_t i = 0; i < arr.size(); ++i) {
-        if (!arr[i].is_string()) {
-            return bad("invalid_request", "documents[" + std::to_string(i) + "] must be a string", "documents");
+        const std::string* doc_text = nullptr;
+        if (arr[i].is_string()) {
+            doc_text = &arr[i].as_string();
+        } else if (arr[i].is_object()) {
+            const json::Value* t = arr[i].find("text");
+            if (!present(t) || !t->is_string()) {
+                return bad("invalid_request",
+                           std::string(doc_field) + "[" + std::to_string(i) + "].text must be a string", doc_field);
+            }
+            doc_text = &t->as_string();
+        } else {
+            return bad("invalid_request",
+                       std::string(doc_field) + "[" + std::to_string(i) +
+                           "] must be a string or an object with a string 'text' field",
+                       doc_field);
         }
-        if (arr[i].as_string().find('\0') != std::string::npos) {
-            return bad("invalid_request", "documents[" + std::to_string(i) + "] must not contain NUL bytes",
-                       "documents");
+        if (doc_text->find('\0') != std::string::npos) {
+            return bad("invalid_request",
+                       std::string(doc_field) + "[" + std::to_string(i) + "] must not contain NUL bytes", doc_field);
         }
-        job.documents.push_back(arr[i].as_string());
+        job.documents.push_back(*doc_text);
     }
 
     if (const json::Value* top_n = body.find("top_n"); present(top_n)) {

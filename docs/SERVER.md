@@ -875,6 +875,7 @@ Additional OpenAI-compatible and utility endpoints served alongside `/v1/chat/co
 - `POST /v1/responses`: OpenAI Responses API with stateful `previous_response_id` chaining, `tools`, `text.format`, and SSE events (see [below](#post-v1responses)).
 - `POST /v1/completions`: raw prompt text completions (`prompt`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters).
 - `POST /v1/embeddings`: dense vector embeddings (`model`, `input` as a string, string array, token array or array of token arrays, `encoding_format` `float` or `base64`, optional `dimensions`; see [below](#post-v1embeddings)). Returns 501 `not_implemented` on backends without embedding support.
+- `POST /v1/rerank` (aliases `POST /rerank`, `POST /v1/reranking`): cross-encoder document reranking (`model`, `query`, `documents` or TEI `texts` as strings or Jina/Cohere `{"text": "..."}` objects, optional `top_n` and `return_documents`; see [below](#post-v1rerank)). Returns 501 `not_implemented` on backends without reranking support.
 - `POST /v1/tokenize` and `POST /v1/detokenize`: model vocabulary tokenization (`content` or `text`) and detokenization (`tokens` integer array). Returns 501 `not_implemented` on backends without tokenizer support.
 
 Non-streaming response:
@@ -1235,6 +1236,21 @@ inputs are evaluated exactly as given, with no special tokens added.
 curl -s http://127.0.0.1:11437/v1/embeddings -H 'Content-Type: application/json' \
   -d '{"model":"default","input":["first text","second text"],"encoding_format":"float"}'
 ```
+
+### `POST /v1/rerank` (aliases: `POST /rerank`, `POST /v1/reranking`)
+
+Cross-encoder document reranking compatible with OpenAI/Cohere/Jina (`/v1/rerank`, `/v1/reranking`) and Hugging Face TEI (`/rerank`). Backends without reranking support answer 501 `not_implemented`; causal models without `RANK` pooling answer 400.
+
+Request fields:
+
+| Field | Meaning |
+| --- | --- |
+| `model` | Served model id (default `default`). |
+| `query` | Non-empty query string (no NUL bytes). |
+| `documents` / `texts` | Non-empty array (1 to 256 items) of candidate documents. Specify either `documents` or TEI `texts`, not both. Each item may be a plain string or a Jina/Cohere object carrying a string `"text"` field (additional object properties are ignored; NUL bytes are rejected). |
+| `top_n` | Optional integer from 1 to 256 limiting the number of top-ranked results returned. |
+| `return_documents` | Optional boolean (default `false`); when `true`, each result includes `"document": {"text": "..."}`. |
+| `priority`, `deadline_ms` | As on the other routes. |
 
 ## Live telemetry
 
