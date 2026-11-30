@@ -1525,3 +1525,58 @@ TEST_CASE("rerank: TEI texts, Jina/Cohere object documents, and /rerank + /v1/re
     CHECK(get(f.port, "/rerank").status == 405);
     CHECK(get(f.port, "/v1/reranking").status == 405);
 }
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::server::detail {
+std::uint64_t chat_sse_object_copies_for_test() noexcept;
+std::uint64_t chat_sse_frame_buffer_reuses_for_test() noexcept;
+}  // namespace sonder::inference::server::detail
+#endif
+
+TEST_CASE("chat SSE streaming moves chunk objects and reuses frame buffer without altering wire output") {
+    Fixture f;
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    const auto copies_before = det::chat_sse_object_copies_for_test();
+    const auto reuses_before = det::chat_sse_frame_buffer_reuses_for_test();
+#endif
+
+    // 1. OpenAI chat streaming (`POST /v1/chat/completions`, stream: true, include_usage: true).
+    const Reply chat_sse = post(f.port, "/v1/chat/completions",
+                                chat_body(R"(,"max_tokens":5,"stream":true,"stream_options":{"include_usage":true})"));
+    REQUIRE_MESSAGE(chat_sse.status == 200, chat_sse.body);
+    CHECK(chat_sse.header("content-type") == "text/event-stream; charset=utf-8");
+    const auto chat_events = parse_sse(chat_sse.body);
+    REQUIRE(chat_events.size() >= 4u);
+    CHECK(chat_events.back().data == "[DONE]");
+    for (std::size_t i = 0; i + 1 < chat_events.size(); ++i) {
+        const auto parsed = json::parse(chat_events[i].data);
+        REQUIRE_MESSAGE(parsed.ok(), chat_events[i].data);
+        CHECK(parsed.value().find("object")->as_string() == "chat.completion.chunk");
+    }
+    const auto final_chunk = json::parse(chat_events[chat_events.size() - 2].data);
+    REQUIRE(final_chunk.ok());
+    CHECK(final_chunk.value().find("usage") != nullptr);
+    CHECK(final_chunk.value().find("timings") != nullptr);
+
+    // 2. OpenAI legacy completions streaming (`POST /v1/completions`, stream: true, echo: true).
+    const Reply cmpl_sse = post(f.port, "/v1/completions",
+                                R"({"model":"default","prompt":"hello ","max_tokens":4,"stream":true,"echo":true})");
+    REQUIRE_MESSAGE(cmpl_sse.status == 200, cmpl_sse.body);
+    const auto cmpl_events = parse_sse(cmpl_sse.body);
+    REQUIRE(cmpl_events.size() >= 4u);
+    CHECK(cmpl_events.back().data == "[DONE]");
+
+    // 3. Anthropic streaming (`POST /v1/messages`, stream: true) remains intact.
+    const Reply msg_sse = post(
+        f.port, "/v1/messages",
+        R"({"model":"default","max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hello"}]})");
+    REQUIRE_MESSAGE(msg_sse.status == 200, msg_sse.body);
+    CHECK(msg_sse.body.find("event: message_start") != std::string::npos);
+    CHECK(msg_sse.body.find("event: message_stop") != std::string::npos);
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    CHECK(det::chat_sse_object_copies_for_test() - copies_before == 0u);
+    CHECK(det::chat_sse_frame_buffer_reuses_for_test() - reuses_before >= 6u);
+#endif
+}
