@@ -695,5 +695,4 @@ itself is Observatory's (`protocol/producer-discovery.schema.json`,
 ## Not emitted yet
 
 `inference.prefill.started`, `inference.speculation.*`, `context.*`,
-`kv.moved`, `kv.quantized`, `device.compute.sample`, `device.transfer.*`,
-VRAM samples, and `backend.layer.*` / `backend.operator.*`.
+`kv.moved`, `kv.quantized`, `device.compute.sample`, `device.transfer.*`, and VRAM samples.
