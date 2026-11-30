@@ -93,6 +93,13 @@ add_test(NAME sonder.meta.test_names_have_no_semicolons
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR} -P ${PROJECT_SOURCE_DIR}/cmake/CheckTestNames.cmake)
 set_tests_properties(sonder.meta.test_names_have_no_semicolons PROPERTIES TIMEOUT 60)
 
+# The scan must still catch a ';' name in a file with unbalanced '[' (fixture).
+add_test(NAME sonder.meta.test_names_scan_selftest
+    COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${PROJECT_SOURCE_DIR}
+            -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/test_names_selftest
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/check_test_names_selftest.cmake)
+set_tests_properties(sonder.meta.test_names_scan_selftest PROPERTIES TIMEOUT 60)
+
 # Verifies CUDA build matrix presets, configure-time CUDA / CUB-10445 / arch
 # guards, llamacpp CMake wiring, and cuobjdump SASS verification mode (MAIN-03).
 add_test(NAME sonder.meta.cuda_build_matrix

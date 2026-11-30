@@ -352,7 +352,7 @@ TEST_CASE("embeddings response: float and base64 data, ordered index, usage coun
 
 // ============================================================== HTTP, fake engine
 
-TEST_CASE("http /v1/embeddings: forwards text inputs and options to the engine; usage comes from the engine") {
+TEST_CASE("http /v1/embeddings: forwards text inputs and options to the engine, usage comes from the engine") {
     auto fake = std::make_shared<FakeEmbedEngine>();
     Fixture f(fake_engine_options(fake));
     const Reply r = post(f.port, "/v1/embeddings",
