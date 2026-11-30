@@ -1889,6 +1889,172 @@ TEST_CASE("KV-blocked queued request is admitted after release_checkpoint_retent
     CHECK(admitted.ok());
     CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
 }
+
+TEST_CASE("scheduler telemetry ordering is strictly causal across grant, passthrough, preemption, and failure") {
+    auto index_of = [](const std::vector<std::string>& lines, std::string_view event_type,
+                       std::size_t from = 0) -> std::size_t {
+        const std::string needle = std::string("\"event_type\":\"") + std::string(event_type) + "\"";
+        for (std::size_t i = from; i < lines.size(); ++i) {
+            if (lines[i].find(needle) != std::string::npos) {
+                return i;
+            }
+        }
+        return lines.size();
+    };
+
+    SUBCASE("lifecycle grant, passthrough completion, and finish emit causal telemetry before visibility") {
+        for (int iter = 0; iter < 8; ++iter) {
+            auto sink = std::make_shared<MemoryTelemetrySink>();
+            EngineOptions eo;
+            eo.telemetry.level = TelemetryLevel::standard;
+            eo.telemetry_sinks.push_back(sink);
+            eo.sample_devices_on_start = false;
+            eo.sample_gpu_devices = false;
+            eo.device_sample_interval = std::chrono::milliseconds(0);
+            eo.scheduling.enabled = true;
+            eo.scheduling.mode = SchedulerMode::gate;
+            eo.scheduling.kv_block_size_tokens = 4;
+            eo.scheduling.kv_num_blocks = 16;
+
+            Engine engine(std::move(eo));
+            detail::RequestRuntime* rt = engine.request_runtime();
+            REQUIRE(rt != nullptr);
+
+            detail::RuntimeRequestSpec spec;
+            spec.prompt_tokens = {1, 2, 3, 4};
+            spec.max_new_tokens = 1;
+            spec.gated = true;
+            spec.fingerprint = 0xCA050000ULL + static_cast<std::uint64_t>(iter);
+            auto sub = rt->submit(std::move(spec));
+            REQUIRE(sub.ok());
+            const std::uint64_t id = sub.value().id;
+            JoinOnExit finish_guard{[&] { (void)rt->finish(id, RequestOutcome::completed); }};
+
+            REQUIRE(rt->acquire_token(id, CancellationToken{},
+                                      std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                        .ok());
+            engine.telemetry().emit("test.grant_observed", TelemetryContext{}, json::Object{}, TelemetryLevel::metrics);
+
+            // Produce the single scheduled token; the next acquire_token returns
+            // immediately only after post_step publishes passthrough = true.
+            rt->token_produced(id, 42);
+            REQUIRE(rt->acquire_token(id, CancellationToken{},
+                                      std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                        .ok());
+            engine.telemetry().emit("test.passthrough_observed", TelemetryContext{}, json::Object{},
+                                    TelemetryLevel::metrics);
+
+            (void)rt->finish(id, RequestOutcome::completed);
+            engine.telemetry().emit("test.finish_observed", TelemetryContext{}, json::Object{},
+                                    TelemetryLevel::metrics);
+
+            engine.telemetry().flush();
+            const auto lines = sink->lines();
+            const std::size_t i_enq = index_of(lines, "scheduler.enqueued");
+            const std::size_t i_adm = index_of(lines, "scheduler.admitted");
+            const std::size_t i_pre = index_of(lines, "scheduler.prefill.completed");
+            const std::size_t i_bf = index_of(lines, "scheduler.batch.formed");
+            const std::size_t i_grant = index_of(lines, "test.grant_observed");
+            const std::size_t i_bc = index_of(lines, "scheduler.batch.completed");
+            const std::size_t i_pass = index_of(lines, "test.passthrough_observed");
+            const std::size_t i_freed = index_of(lines, "kv.freed");
+            const std::size_t i_fin = index_of(lines, "test.finish_observed");
+
+            REQUIRE(i_enq < lines.size());
+            REQUIRE(i_adm < lines.size());
+            REQUIRE(i_pre < lines.size());
+            REQUIRE(i_bf < lines.size());
+            REQUIRE(i_grant < lines.size());
+            REQUIRE(i_bc < lines.size());
+            REQUIRE(i_pass < lines.size());
+            REQUIRE(i_freed < lines.size());
+            REQUIRE(i_fin < lines.size());
+
+            CHECK(i_enq < i_adm);
+            CHECK(i_adm < i_pre);
+            CHECK(i_pre < i_bf);
+            CHECK(i_bf < i_grant);
+            CHECK(i_grant < i_bc);
+            CHECK(i_bc < i_pass);
+            CHECK(i_freed < i_fin);
+            CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+            CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+        }
+    }
+
+    SUBCASE("preemption failure emits kv.freed and scheduler.preempted before failure is visible") {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::standard;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        eo.scheduling.enabled = true;
+        eo.scheduling.mode = SchedulerMode::gate;
+        eo.scheduling.kv_block_size_tokens = 4;
+        eo.scheduling.kv_num_blocks = 4;
+        eo.scheduling.admission_watermark_blocks = 0;
+        eo.scheduling.max_running_sequences = 2;
+        eo.scheduling.max_requeue_count = 0;
+        eo.scheduling.enable_priority_preemption = true;
+        eo.scheduling.step_stall_timeout_ms = 20;
+
+        Engine engine(std::move(eo));
+        detail::RequestRuntime* rt = engine.request_runtime();
+        REQUIRE(rt != nullptr);
+
+        // Low-priority request takes 3 of 4 blocks and holds its token.
+        detail::RuntimeRequestSpec low;
+        low.prompt_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        low.max_new_tokens = 4;
+        low.gated = true;
+        low.priority = -5;
+        low.fingerprint = 0xCA051001ULL;
+        auto low_sub = rt->submit(std::move(low));
+        REQUIRE(low_sub.ok());
+        const std::uint64_t low_id = low_sub.value().id;
+        JoinOnExit finish_low{[&] { (void)rt->finish(low_id, RequestOutcome::cancelled); }};
+
+        REQUIRE(rt->acquire_token(low_id, CancellationToken{},
+                                  std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                    .ok());
+
+        // High-priority request needs 3 blocks and preempts the low-priority one,
+        // which fails immediately because max_requeue_count == 0.
+        detail::RuntimeRequestSpec high;
+        high.prompt_tokens = {21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+        high.max_new_tokens = 1;
+        high.gated = true;
+        high.priority = 10;
+        high.fingerprint = 0xCA051002ULL;
+        auto high_sub = rt->submit(std::move(high));
+        REQUIRE(high_sub.ok());
+        const std::uint64_t high_id = high_sub.value().id;
+        JoinOnExit finish_high{[&] { (void)rt->finish(high_id, RequestOutcome::completed); }};
+
+        // Produce token 1 on low so the step completes and the next plan_step preempts low.
+        rt->token_produced(low_id, 99);
+        const Status low_next = rt->acquire_token(low_id, CancellationToken{},
+                                                  std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        CHECK(low_next.code() == ErrorCode::unavailable);
+        engine.telemetry().emit("test.failure_observed", TelemetryContext{}, json::Object{}, TelemetryLevel::metrics);
+
+        engine.telemetry().flush();
+        const auto lines = sink->lines();
+        const std::size_t i_freed = index_of(lines, "kv.freed");
+        const std::size_t i_preempt = index_of(lines, "scheduler.preempted");
+        const std::size_t i_obs = index_of(lines, "test.failure_observed");
+
+        REQUIRE(i_freed < lines.size());
+        REQUIRE(i_preempt < lines.size());
+        REQUIRE(i_obs < lines.size());
+        CHECK(i_freed < i_obs);
+        CHECK(i_preempt < i_obs);
+        CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+        CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+    }
+}
 #endif
 
 }

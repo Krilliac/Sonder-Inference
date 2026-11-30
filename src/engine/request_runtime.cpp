@@ -171,12 +171,14 @@ struct Req {
     sch::TimeUs submitted_at = 0;
     std::uint32_t credits = 0;  // grants not yet acquired by the session
     std::uint32_t pending = 0;  // grants not yet produced
-    bool done = false;          // session finished; no more tokens will come
-    bool passthrough = false;   // scheduler completed it; later tokens are not gated
+    bool done = false;                 // session finished; no more tokens will come
+    bool passthrough = false;          // scheduler completed it; later tokens are not gated
+    bool passthrough_pending = false;  // loop-internal completion awaiting causal telemetry drain
     // Missed a step deadline with a grant outstanding (pending > 0). Left out
     // of the step barrier, and not granted again, until it produces that token.
     bool lagging = false;
     std::optional<Status> failure;
+    bool failed_internal = false;  // loop-internal failure awaiting causal telemetry drain
     bool in_cache = false;
     std::size_t cached_tokens = 0;
     std::uint64_t admission_reused = 0;
@@ -309,9 +311,14 @@ struct DeferredEvent {
     DeferredPayload payload;
 };
 
-struct PendingGrant {
+struct PendingPublication {
+    enum class Kind { grant, passthrough, failure, preempted, clear_preempted };
+    Kind kind = Kind::grant;
     sch::RequestId id = 0;
     bool gated = true;
+    Status status = Status::success();
+    sch::PreemptionMode preemption_mode = sch::PreemptionMode::Recompute;
+    const char* preemption_reason = nullptr;
 };
 
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
@@ -345,21 +352,7 @@ public:
                 free_cache(*r, release_reason_);
             }
         });
-        cancel_watcher_thread_ = std::thread([this] { cancel_watcher_loop(); });
-        try {
-            thread_ = std::thread([this] { loop(); });
-        } catch (...) {
-            // The destructor does not run for a throwing constructor, and a
-            // joinable std::thread member would call std::terminate when it is
-            // destroyed: stop and join the watcher before propagating.
-            {
-                std::lock_guard<std::mutex> clk(cancel_mu_);
-                stop_cancel_watcher_ = true;
-            }
-            cancel_cv_.notify_all();
-            cancel_watcher_thread_.join();
-            throw;
-        }
+        thread_ = std::thread([this] { loop(); });
     }
 
     ~SchedulingRuntime() override {
@@ -380,14 +373,6 @@ public:
         }
         if (thread_.joinable()) {
             thread_.join();
-        }
-        {
-            std::lock_guard<std::mutex> clk(cancel_mu_);
-            stop_cancel_watcher_ = true;
-        }
-        cancel_cv_.notify_all();
-        if (cancel_watcher_thread_.joinable()) {
-            cancel_watcher_thread_.join();
         }
         std::uint64_t final_seq = 0;
         {
@@ -603,15 +588,10 @@ public:
     // cancel through the session's token, preserving partial-result semantics.
     Status wait_for_grant(std::uint64_t id, const CancellationToken& cancel,
                           std::optional<std::chrono::steady_clock::time_point> deadline, bool consume) {
-        struct CancelWatchScope {
-            SchedulingRuntime& self;
-            std::uint64_t watch_id = 0;
-            ~CancelWatchScope() {
-                if (watch_id != 0) {
-                    self.remove_cancel_watch(watch_id);
-                }
-            }
-        } watch_scope{*this};
+        // Declared before `lock` so reverse destruction unlocks `mu_` before
+        // `~CancellationRegistration()` waits on any in-flight cancel callback.
+        CancellationRegistration cancel_reg;
+        bool cancel_registered = false;
         std::unique_lock<std::mutex> lock(mu_);
         MuOwnerScope owner_scope(*this);
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
@@ -633,9 +613,16 @@ public:
             }
             if (stopping_) return Status(ErrorCode::unavailable, "engine is shutting down");
             auto waiter = r.waiter;
-            if (watch_scope.watch_id == 0 && cancel.can_be_cancelled()) {
+            if (!cancel_registered && cancel.can_be_cancelled()) {
+                cancel_registered = true;
                 ScopedMuUnlocked unlock(*this, lock);
-                watch_scope.watch_id = add_cancel_watch(cancel, waiter);
+                cancel_reg = cancel.on_cancel([this, waiter]() {
+                    {
+                        // Synchronize with wait_for_grant's check-under-mu_ before wait.
+                        MuGuard fence(*this);
+                    }
+                    notify_waiter(*waiter);
+                });
                 continue;
             }
 #if defined(SONDER_INFERENCE_TEST_HOOKS)
@@ -833,64 +820,92 @@ public:
         std::uint64_t existing_seq_id, std::span<const TokenId> tokens, std::uint64_t fingerprint,
         ModelArchitecture architecture, std::int32_t priority,
         std::span<const std::uint8_t> recurrent_checkpoint_blob) override {
-        MuGuard lock(*this);
-        kvc::SequenceId seq_id = existing_seq_id;
-        if (seq_id != 0 && cache_.has_sequence(seq_id)) {
-            if (cache_.num_tokens(seq_id) == tokens.size()) {
-                return branch_info_locked(seq_id, 0);
-            }
-            (void)cache_.free_sequence(seq_id);
-        }
-        seq_id = next_branch_seq_id_++;
-        kvc::SequenceOptions so;
-        so.fingerprint = kvc::CacheFingerprint{fingerprint};
-        so.priority = static_cast<kvc::Priority>(std::clamp(priority, 0, 255));
-        so.architecture = architecture;
-        if (Status st = cache_.add_sequence(seq_id, so); !st.ok()) {
-            return st;
-        }
-        kvc::AppendResult ar;
-        if (!tokens.empty()) {
-            const Status st = cache_.append_tokens(seq_id, tokens, &ar);
-            (void)cache_.take_pending_copies();
-            if (!st.ok()) {
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            kvc::SequenceId seq_id = existing_seq_id;
+            if (seq_id != 0 && cache_.has_sequence(seq_id)) {
+                if (cache_.num_tokens(seq_id) == tokens.size()) {
+                    return branch_info_locked(seq_id, 0);
+                }
                 (void)cache_.free_sequence(seq_id);
-                return st;
             }
-            if (architecture != ModelArchitecture::attention_only && !recurrent_checkpoint_blob.empty()) {
-                (void)cache_.save_checkpoint(seq_id, tokens.size(),
-                                             static_cast<std::uint64_t>(recurrent_checkpoint_blob.size()));
+            seq_id = next_branch_seq_id_++;
+            kvc::SequenceOptions so;
+            so.fingerprint = kvc::CacheFingerprint{fingerprint};
+            so.priority = static_cast<kvc::Priority>(std::clamp(priority, 0, 255));
+            so.architecture = architecture;
+            if (Status st = cache_.add_sequence(seq_id, so); !st.ok()) {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = st;
+            } else {
+                kvc::AppendResult ar;
+                Status append_status = Status::success();
+                if (!tokens.empty()) {
+                    append_status = cache_.append_tokens(seq_id, tokens, &ar);
+                    (void)cache_.take_pending_copies();
+                    if (!append_status.ok()) {
+                        (void)cache_.free_sequence(seq_id);
+                    } else if (architecture != ModelArchitecture::attention_only && !recurrent_checkpoint_blob.empty()) {
+                        (void)cache_.save_checkpoint(seq_id, tokens.size(),
+                                                     static_cast<std::uint64_t>(recurrent_checkpoint_blob.size()));
+                    }
+                }
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = append_status.ok() ? Result<LogicalBranchInfo>(branch_info_locked(seq_id, ar.copy_on_write))
+                                         : Result<LogicalBranchInfo>(append_status);
             }
         }
-        return branch_info_locked(seq_id, ar.copy_on_write);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     Result<LogicalBranchInfo> fork_logical_sequence(
         std::uint64_t parent_seq_id, std::optional<std::size_t> rewind_to_tokens,
         std::optional<std::int32_t> child_priority) override {
-        MuGuard lock(*this);
-        if (parent_seq_id == 0 || !cache_.has_sequence(parent_seq_id)) {
-            return Status(ErrorCode::not_found, "parent logical KV sequence not found");
-        }
-        const kvc::SequenceId child_id = next_branch_seq_id_++;
-        std::optional<kvc::Priority> prio;
-        if (child_priority) {
-            prio = static_cast<kvc::Priority>(std::clamp(*child_priority, 0, 255));
-        }
-        if (Status st = cache_.fork_sequence(parent_seq_id, child_id, prio); !st.ok()) {
-            return st;
-        }
-        if (rewind_to_tokens.has_value()) {
-            if (Status st = cache_.truncate(child_id, *rewind_to_tokens); !st.ok()) {
-                (void)cache_.free_sequence(child_id);
-                return st;
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            if (parent_seq_id == 0 || !cache_.has_sequence(parent_seq_id)) {
+                return Status(ErrorCode::not_found, "parent logical KV sequence not found");
+            }
+            const kvc::SequenceId child_id = next_branch_seq_id_++;
+            std::optional<kvc::Priority> prio;
+            if (child_priority) {
+                prio = static_cast<kvc::Priority>(std::clamp(*child_priority, 0, 255));
+            }
+            if (Status st = cache_.fork_sequence(parent_seq_id, child_id, prio); !st.ok()) {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = st;
+            } else if (rewind_to_tokens.has_value()) {
+                if (Status trunc_st = cache_.truncate(child_id, *rewind_to_tokens); !trunc_st.ok()) {
+                    (void)cache_.free_sequence(child_id);
+                    flush_cache_events(engine_ctx_, 0);
+                    target_seq = last_queued_event_seq_;
+                    out = trunc_st;
+                } else {
+                    flush_cache_events(engine_ctx_, 0);
+                    target_seq = last_queued_event_seq_;
+                    out = branch_info_locked(child_id, 0);
+                }
+            } else {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = branch_info_locked(child_id, 0);
             }
         }
-        return branch_info_locked(child_id, 0);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     Result<LogicalBranchInfo> truncate_logical_sequence(std::uint64_t seq_id, std::size_t new_length) override {
         LogicalBranchInfo info;
+        std::uint64_t target_seq = 0;
         {
             MuGuard lock(*this);
             if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
@@ -899,46 +914,60 @@ public:
             if (Status st = cache_.truncate(seq_id, new_length); !st.ok()) {
                 return st;
             }
+            flush_cache_events(engine_ctx_, 0);
             ++generation_;
+            target_seq = last_queued_event_seq_;
             info = branch_info_locked(seq_id, 0);
         }
         notify_loop_one();
+        drain_events_unlocked(target_seq);
         return info;
     }
 
     Result<LogicalBranchInfo> append_logical_sequence(std::uint64_t seq_id,
                                                       std::span<const TokenId> suffix_tokens) override {
-        MuGuard lock(*this);
-        if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
-            return Status(ErrorCode::not_found, "logical KV sequence not found");
-        }
-        kvc::AppendResult ar;
-        if (!suffix_tokens.empty()) {
-            const Status st = cache_.append_tokens(seq_id, suffix_tokens, &ar);
-            (void)cache_.take_pending_copies();
-            if (!st.ok()) {
-                return st;
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
+                return Status(ErrorCode::not_found, "logical KV sequence not found");
             }
+            kvc::AppendResult ar;
+            Status st = Status::success();
+            if (!suffix_tokens.empty()) {
+                st = cache_.append_tokens(seq_id, suffix_tokens, &ar);
+                (void)cache_.take_pending_copies();
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+            }
+            out = st.ok() ? Result<LogicalBranchInfo>(branch_info_locked(seq_id, ar.copy_on_write))
+                          : Result<LogicalBranchInfo>(st);
         }
-        return branch_info_locked(seq_id, ar.copy_on_write);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     void release_logical_sequence(std::uint64_t seq_id) override {
         if (seq_id == 0) {
             return;
         }
+        std::uint64_t target_seq = 0;
         bool wake_loop = false;
         {
             MuGuard lock(*this);
             if (cache_.has_sequence(seq_id)) {
                 (void)cache_.free_sequence(seq_id);
+                flush_cache_events(engine_ctx_, 0);
                 ++generation_;
+                target_seq = last_queued_event_seq_;
                 wake_loop = true;
             }
         }
         if (wake_loop) {
             notify_loop_one();
         }
+        drain_events_unlocked(target_seq);
     }
 
     std::optional<LogicalBranchInfo> inspect_logical_sequence(std::uint64_t seq_id) const override {
@@ -1335,101 +1364,71 @@ private:
         }
     }
 
-    void flush_unlocked(std::unique_lock<std::mutex>& lock, std::vector<PendingGrant>& local_grants,
+    void flush_unlocked(std::unique_lock<std::mutex>& lock, std::vector<PendingPublication>& local_pubs,
                         std::vector<std::shared_ptr<std::condition_variable>>& wakeups) {
         const std::uint64_t target_seq = last_queued_event_seq_;
-        local_grants.clear();
+        local_pubs.clear();
         wakeups.clear();
-        local_grants.swap(pending_credit_grants_);
+        local_pubs.swap(pending_publications_);
         wakeups.swap(pending_req_wakeups_);
         const bool need_emit = target_seq > 0 && emitted_event_seq_.load(std::memory_order_acquire) < target_seq;
-        if (!need_emit && local_grants.empty() && wakeups.empty()) {
+        if (!need_emit && local_pubs.empty() && wakeups.empty()) {
             return;
         }
         if (need_emit) {
             ScopedMuUnlocked unlock(*this, lock);
             drain_events_unlocked(target_seq);
         }
-        for (const PendingGrant& pg : local_grants) {
-            if (Req* r = find(pg.id)) {
-                r->grant_queued = false;
-                if (!r->done && !r->failure) {
-                    ++r->credits;
-                    if (pg.gated) {
-                        ++r->pending;
+        for (const PendingPublication& pub : local_pubs) {
+            Req* r = find(pub.id);
+            if (r == nullptr) {
+                continue;
+            }
+            switch (pub.kind) {
+                case PendingPublication::Kind::grant:
+                    r->grant_queued = false;
+                    if (!r->done && !r->failure && !r->failed_internal) {
+                        ++r->credits;
+                        if (pub.gated) {
+                            ++r->pending;
+                        }
+                        if (r->waiter) {
+                            wakeups.push_back(r->waiter);
+                        }
+                    }
+                    break;
+                case PendingPublication::Kind::passthrough:
+                    r->passthrough = true;
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
+                    break;
+                case PendingPublication::Kind::failure:
+                    if (!r->failure) {
+                        r->failure = pub.status;
                     }
                     if (r->waiter) {
                         wakeups.push_back(r->waiter);
                     }
-                }
+                    break;
+                case PendingPublication::Kind::preempted:
+                    r->preempted_pending = true;
+                    r->last_preemption_mode = pub.preemption_mode;
+                    r->last_preemption_reason = pub.preemption_reason;
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
+                    break;
+                case PendingPublication::Kind::clear_preempted:
+                    r->preempted_pending = false;
+                    r->last_preemption_reason = nullptr;
+                    break;
             }
         }
         if (!wakeups.empty()) {
             ScopedMuUnlocked unlock(*this, lock);
             for (auto& w : wakeups) {
                 notify_waiter(*w);
-            }
-        }
-    }
-
-    std::uint64_t add_cancel_watch(const CancellationToken& cancel,
-                                   std::shared_ptr<std::condition_variable> waiter) {
-        std::uint64_t watch_id = 0;
-        bool was_empty = false;
-        {
-            std::lock_guard<std::mutex> clk(cancel_mu_);
-            was_empty = cancel_watches_.empty();
-            watch_id = next_cancel_watch_id_++;
-            cancel_watches_.push_back(CancelWatch{watch_id, cancel, std::move(waiter), false});
-        }
-        if (was_empty) {
-            cancel_cv_.notify_one();
-        }
-        return watch_id;
-    }
-
-    void remove_cancel_watch(std::uint64_t watch_id) {
-        std::lock_guard<std::mutex> clk(cancel_mu_);
-        for (std::size_t i = 0; i < cancel_watches_.size(); ++i) {
-            if (cancel_watches_[i].id == watch_id) {
-                cancel_watches_[i] = std::move(cancel_watches_.back());
-                cancel_watches_.pop_back();
-                return;
-            }
-        }
-    }
-
-    void cancel_watcher_loop() {
-        std::vector<std::shared_ptr<std::condition_variable>> tripped;
-        std::unique_lock<std::mutex> clk(cancel_mu_);
-        while (!stop_cancel_watcher_) {
-            if (cancel_watches_.empty()) {
-                cancel_cv_.wait(clk, [&] { return stop_cancel_watcher_ || !cancel_watches_.empty(); });
-                continue;
-            }
-            cancel_cv_.wait_for(clk, std::chrono::milliseconds(2), [&] { return stop_cancel_watcher_; });
-            if (stop_cancel_watcher_) {
-                break;
-            }
-            tripped.clear();
-            for (auto& w : cancel_watches_) {
-                if (!w.notified && w.cancel.cancelled()) {
-                    w.notified = true;
-                    if (w.waiter) {
-                        tripped.push_back(w.waiter);
-                    }
-                }
-            }
-            if (!tripped.empty()) {
-                clk.unlock();
-                {
-                    // Synchronize with wait_for_grant's check-under-mu_ before wait.
-                    MuGuard fence(*this);
-                }
-                for (auto& w : tripped) {
-                    notify_waiter(*w);
-                }
-                clk.lock();
             }
         }
     }
@@ -1469,11 +1468,15 @@ private:
     }
 
     void fail(Req& r, Status status) {
-        if (!r.failure) {
-            r.failure = std::move(status);
+        if (!r.failed_internal && !r.failure) {
+            r.failed_internal = true;
+            PendingPublication pub;
+            pub.kind = PendingPublication::Kind::failure;
+            pub.id = r.id;
+            pub.status = std::move(status);
+            pending_publications_.push_back(std::move(pub));
         }
         free_cache(r, "failed");
-        queue_req_wakeup(r);
     }
 
     // Appends tokens [offset, offset + n) of the request to its cache sequence.
@@ -1520,12 +1523,16 @@ private:
     // step's telemetry events so lifecycle ordering (e.g. prefill.completed
     // before decode.started) holds without holding mu_ across TelemetryBus.
     void grant(Req& r) {
-        if (r.pending > 0 || r.grant_queued) {
+        if (r.pending > 0 || r.grant_queued || r.failed_internal || r.passthrough_pending) {
             r.lagging = true;
             return;
         }
         r.grant_queued = true;
-        pending_credit_grants_.push_back(PendingGrant{r.id, true});
+        PendingPublication pub;
+        pub.kind = PendingPublication::Kind::grant;
+        pub.id = r.id;
+        pub.gated = true;
+        pending_publications_.push_back(std::move(pub));
     }
 
     // Returns the ids of planned requests that were lagging when the plan was
@@ -1540,15 +1547,19 @@ private:
                 continue;
             }
             ++r->summary.preemptions;
-            r->preempted_pending = true;
             r->grant_queued = false;
-            r->last_preemption_mode = ev.mode;
-            r->last_preemption_reason =
-                ev.reason == sch::PreemptionReason::KvPressure ? "kv_pressure" : "priority_admission";
             r->restored_checkpoint.reset();
+            const char* reason =
+                ev.reason == sch::PreemptionReason::KvPressure ? "kv_pressure" : "priority_admission";
             free_cache(*r, "preempted");
             queue_event(r->ctx, TelemetryLevel::metrics,
                         EvPreempted{ev, r->summary.preemptions, r->summary.queue_ms});
+            PendingPublication pub;
+            pub.kind = PendingPublication::Kind::preempted;
+            pub.id = ev.id;
+            pub.preemption_mode = ev.mode;
+            pub.preemption_reason = reason;
+            pending_publications_.push_back(std::move(pub));
             if (ev.failed) {
                 fail(*r, Status(ErrorCode::unavailable,
                                 "request preempted more than max_requeue_count times under KV pressure"));
@@ -1559,8 +1570,10 @@ private:
             if (r == nullptr) {
                 continue;
             }
-            r->preempted_pending = false;
-            r->last_preemption_reason = nullptr;
+            PendingPublication clear_pub;
+            clear_pub.kind = PendingPublication::Kind::clear_preempted;
+            clear_pub.id = id;
+            pending_publications_.push_back(std::move(clear_pub));
             const double queue_ms = ms_since(r->submitted_at, now);
             if (!r->admitted_once) {
                 r->admitted_once = true;
@@ -1573,7 +1586,7 @@ private:
         }
         for (const sch::ScheduledWork& w : plan.work) {
             Req* r = find(w.id);
-            if (r == nullptr || r->done || r->failure) {
+            if (r == nullptr || r->done || r->failure || r->failed_internal) {
                 continue;
             }
             if (r->lagging) {
@@ -1614,7 +1627,11 @@ private:
                         // Admission grant only: nothing is owed back, so the
                         // step barrier never waits on an ungated request.
                         r->grant_queued = true;
-                        pending_credit_grants_.push_back(PendingGrant{r->id, false});
+                        PendingPublication pub;
+                        pub.kind = PendingPublication::Kind::grant;
+                        pub.id = r->id;
+                        pub.gated = false;
+                        pending_publications_.push_back(std::move(pub));
                     }
                 }
             } else {
@@ -1635,7 +1652,8 @@ private:
     bool step_consumed(const sch::StepPlan& plan) {
         for (const sch::ScheduledWork& w : plan.work) {
             const Req* r = find(w.id);
-            if (r == nullptr || r->done || r->failure || r->passthrough || r->lagging) {
+            if (r == nullptr || r->done || r->failure || r->failed_internal || r->passthrough ||
+                r->passthrough_pending || r->lagging) {
                 continue;
             }
             if (r->pending > 0) {
@@ -1658,10 +1676,15 @@ private:
                 return;
             }
             if (state == sch::RequestState::Completed) {
-                r.passthrough = true;
-                queue_req_wakeup(r);
+                if (!r.passthrough && !r.passthrough_pending) {
+                    r.passthrough_pending = true;
+                    PendingPublication pub;
+                    pub.kind = PendingPublication::Kind::passthrough;
+                    pub.id = id;
+                    pending_publications_.push_back(std::move(pub));
+                }
                 ++finished;
-            } else if (state == sch::RequestState::Failed && !r.failure) {
+            } else if (state == sch::RequestState::Failed && !r.failure && !r.failed_internal) {
                 fail(r, Status(ErrorCode::unavailable, "request failed in the scheduler"));
             }
             if (r.done) {
@@ -1685,7 +1708,7 @@ private:
         }
         const bool host_waiting = std::any_of(reqs_.begin(), reqs_.end(), [](const auto& entry) {
             const Req& r = entry.second;
-            return r.admission && !r.admitted_once && !r.done && !r.failure;
+            return r.admission && !r.admitted_once && !r.done && !r.failure && !r.failed_internal;
         });
         struct ProgressScope {
             bool& flag;
@@ -1705,16 +1728,16 @@ private:
     }
 
     void loop() {
-        std::vector<PendingGrant> local_grants;
+        std::vector<PendingPublication> local_pubs;
         std::vector<std::shared_ptr<std::condition_variable>> wakeups;
-        local_grants.reserve(16);
+        local_pubs.reserve(16);
         wakeups.reserve(16);
 
         std::unique_lock<std::mutex> lock(mu_);
         MuOwnerScope owner_scope(*this);
         while (!stopping_) {
             if (scheduler_.idle()) {
-                flush_unlocked(lock, local_grants, wakeups);
+                flush_unlocked(lock, local_pubs, wakeups);
                 if (stopping_) {
                     break;
                 }
@@ -1739,7 +1762,7 @@ private:
                 post_step(plan, started);
                 const std::uint64_t pre_unlock_gen = generation_;
                 const bool state_changed = !plan.preempted.empty() || !plan.admitted.empty() || !plan.failed.empty();
-                flush_unlocked(lock, local_grants, wakeups);
+                flush_unlocked(lock, local_pubs, wakeups);
                 if (stopping_) {
                     break;
                 }
@@ -1756,7 +1779,7 @@ private:
                 return r == nullptr || !r->lagging;
             });
             const std::uint64_t pre_unlock_gen = generation_;
-            flush_unlocked(lock, local_grants, wakeups);
+            flush_unlocked(lock, local_pubs, wakeups);
             if (stopping_) {
                 break;
             }
@@ -1787,7 +1810,7 @@ private:
                     outcome.finished_early.push_back(w.id);
                     continue;
                 }
-                if (r->failure || r->passthrough) {
+                if (r->failure || r->failed_internal || r->passthrough || r->passthrough_pending) {
                     continue;
                 }
                 const bool was_lagging = std::find(lagging.begin(), lagging.end(), w.id) != lagging.end();
@@ -1814,13 +1837,13 @@ private:
                 scheduler_.complete_step(plan, outcome);
             }
             post_step(plan, started);
-            flush_unlocked(lock, local_grants, wakeups);
+            flush_unlocked(lock, local_pubs, wakeups);
         }
         // Wake sessions blocked in acquire_token().
         for (auto& [_, r] : reqs_) {
             queue_req_wakeup(r);
         }
-        flush_unlocked(lock, local_grants, wakeups);
+        flush_unlocked(lock, local_pubs, wakeups);
     }
 
     LogicalBranchInfo branch_info_locked(kvc::SequenceId seq_id, std::size_t cow_count) const {
@@ -1838,13 +1861,6 @@ private:
         return info;
     }
 
-    struct CancelWatch {
-        std::uint64_t id = 0;
-        CancellationToken cancel;
-        std::shared_ptr<std::condition_variable> waiter;
-        bool notified = false;
-    };
-
     TelemetryBus& bus_;
     TelemetryContext engine_ctx_;
     SteadyClock clock_;
@@ -1860,7 +1876,7 @@ private:
     std::vector<DeferredEvent> deferred_events_;
     std::uint64_t last_queued_event_seq_ = 0;
     std::atomic<std::uint64_t> emitted_event_seq_{0};
-    std::vector<PendingGrant> pending_credit_grants_;
+    std::vector<PendingPublication> pending_publications_;
     std::vector<std::shared_ptr<std::condition_variable>> pending_req_wakeups_;
     const sch::StepPlan* active_barrier_plan_ = nullptr;
     bool loop_waiting_progress_ = false;
@@ -1881,12 +1897,6 @@ private:
     mutable std::atomic<std::uint64_t> unproductive_wait_wakeups_{0};
 #endif
 
-    std::mutex cancel_mu_;
-    std::condition_variable cancel_cv_;
-    std::vector<CancelWatch> cancel_watches_;
-    std::uint64_t next_cancel_watch_id_ = 1;
-    bool stop_cancel_watcher_ = false;
-    std::thread cancel_watcher_thread_;
     std::thread thread_;
 };
 
