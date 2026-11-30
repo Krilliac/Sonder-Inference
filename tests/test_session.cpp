@@ -3,6 +3,12 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <set>
 #include <thread>
@@ -1039,6 +1045,125 @@ TEST_CASE("session request lifecycle at TelemetryLevel::metrics carries model, r
         }
     }
     CHECK(non_gen_completed == 3);
+}
+
+TEST_CASE("periodic sampler survives backend runtime_status exceptions and keeps sampling") {
+    struct TerminateGuard {
+        std::terminate_handler prev;
+        TerminateGuard()
+            : prev(std::set_terminate([] {
+                  std::fprintf(stderr, "TERMINATE_CALLED_FROM_SAMPLER_THREAD\n");
+                  std::fflush(stderr);
+                  std::_Exit(3);
+              })) {}
+        ~TerminateGuard() { std::set_terminate(prev); }
+    } terminate_guard;
+
+    struct ThrowingRuntimeBackend final : public Backend {
+        mutable std::atomic<int> calls{0};
+        std::string name() const override { return "throwing-runtime"; }
+        std::string description() const override { return "throws from runtime_status"; }
+        BackendCapabilities capabilities() const override { return {}; }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return Status(ErrorCode::unsupported, "no models");
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            const int n = calls.fetch_add(1) + 1;
+            if (n == 1) {
+                throw std::runtime_error("CANARY_SAMPLER_RUNTIME_EXCEPTION");
+            }
+            if (n == 2) {
+                throw std::bad_alloc();
+            }
+            if (n == 3) {
+                throw 42;
+            }
+            BackendRuntimeStatus st;
+            if (n == 4) {
+                st.take_events = []() -> std::vector<std::pair<std::string, json::Object>> {
+                    throw std::runtime_error("CANARY_TAKE_EVENTS_EXCEPTION");
+                };
+                return st;
+            }
+            st.gpu_memory.probe = "mock";
+            st.gpu_memory.status = "ok";
+            st.gpu_memory.samples = static_cast<std::uint64_t>(n);
+            return st;
+        }
+    };
+
+    struct HealthyRuntimeBackend final : public Backend {
+        mutable std::atomic<std::uint64_t> samples{0};
+        std::string name() const override { return "healthy-runtime"; }
+        std::string description() const override { return "healthy runtime_status"; }
+        BackendCapabilities capabilities() const override { return {}; }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return Status(ErrorCode::unsupported, "no models");
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            BackendRuntimeStatus st;
+            st.gpu_memory.probe = "mock";
+            st.gpu_memory.status = "ok";
+            st.gpu_memory.samples = samples.fetch_add(1) + 1;
+            return st;
+        }
+    };
+
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    auto throwing_be = std::make_shared<ThrowingRuntimeBackend>();
+    auto healthy_be = std::make_shared<HealthyRuntimeBackend>();
+    {
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(5);
+        eo.scheduling.enabled = false;
+        Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(throwing_be).ok());
+        REQUIRE(engine.register_backend(healthy_be).ok());
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool saw_throwing_sample = false;
+        bool saw_healthy_sample = false;
+        bool saw_device_sample = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            engine.telemetry().flush();
+            for (const auto& line : sink->lines()) {
+                auto parsed = json::parse(line);
+                if (!parsed.ok()) continue;
+                const std::string type = parsed.value().find("event_type")->as_string();
+                if (type == "device.memory.sample") {
+                    saw_device_sample = true;
+                } else if (type == "backend.gpu_memory.sample") {
+                    const auto* attrs = parsed.value().find("attributes");
+                    if (attrs && attrs->find("backend")) {
+                        const std::string bname = attrs->find("backend")->as_string();
+                        if (bname == "throwing-runtime") saw_throwing_sample = true;
+                        if (bname == "healthy-runtime") saw_healthy_sample = true;
+                    }
+                }
+            }
+            if (throwing_be->calls.load() >= 6 && saw_throwing_sample && saw_healthy_sample && saw_device_sample) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(throwing_be->calls.load() >= 6);
+        CHECK(saw_throwing_sample);
+        CHECK(saw_healthy_sample);
+        CHECK(saw_device_sample);
+    }
+
+    for (const auto& line : sink->lines()) {
+        CHECK(line.find("CANARY_SAMPLER_RUNTIME_EXCEPTION") == std::string::npos);
+        CHECK(line.find("CANARY_TAKE_EVENTS_EXCEPTION") == std::string::npos);
+    }
 }
 
 }

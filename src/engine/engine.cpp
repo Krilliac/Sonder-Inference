@@ -4,6 +4,7 @@
 #include <chrono>
 #include <limits>
 
+#include "common/diag_log.hpp"
 #include "engine/request_runtime.hpp"
 #include "sonder/inference/backends.hpp"
 
@@ -312,84 +313,121 @@ void Engine::sample_backend_runtime() {
         }
     }
     for (const auto& backend : backends) {
-        const auto status = backend->runtime_status();  // cheap snapshot
-        if (!status) {
-            continue;
-        }
-        const std::string name = backend->name();
-        if (status->take_events) {
-            for (auto& [type, attrs] : status->take_events()) {
-                attrs.set("backend", name);
-                // Native physical KV events (`kv.*`) are standard-level; the other
-                // backend observations stay at metrics.
-                const TelemetryLevel level = type.rfind("kv.", 0) == 0 ? TelemetryLevel::standard : TelemetryLevel::metrics;
-                telemetry_->emit(std::move(type), engine_context(), std::move(attrs), level);
-            }
-        }
-        if (status->warmup) {
-            const auto& warmup = *status->warmup;
-            auto& [generation, slots] = runtime_warmups_seen_[name];
-            if (generation != warmup.generation) {
-                generation = warmup.generation;
-                slots.clear();
-            }
-            for (const auto& slot : warmup.slots) {
-                if (slot.status != "complete" && slot.status != "error" && slot.status != "cancelled") continue;
-                if (std::find(slots.begin(), slots.end(), slot.id_slot) != slots.end() || slots.size() >= 1024) continue;
-                slots.push_back(slot.id_slot);
-                auto attrs = to_json(slot);
-                attrs.set("backend", name);
-                attrs.set("generation", generation);
-                telemetry_->emit("backend.warmup", engine_context(), std::move(attrs), TelemetryLevel::metrics);
-            }
-        }
-        const auto& gpu = status->gpu_memory;
-        auto& seen = runtime_samples_seen_[name];
-        if (gpu.status == "ok" && gpu.samples != seen) {
-            seen = gpu.samples;
-            json::Object attrs = to_json(gpu);
-            attrs.set("backend", name);
-            attrs.set("fitted_ctx", json::Value(status->context.fitted_ctx));  // null when unknown
-            attrs.set("fit_outcome", status->context.outcome);
-            telemetry_->emit("backend.gpu_memory.sample", engine_context(), std::move(attrs), TelemetryLevel::metrics);
-        }
-        auto& emitted = runtime_warnings_seen_[name];
-        for (const auto& w : status->warnings) {
-            // These observations are queued per episode/poll, independently
-            // of the slower engine sampler and health snapshot frequency.
-            if (status->take_events && (w.code == "backend_stalled" || w.code == "diagnostics_blind" ||
-                                       w.code == "metrics_unavailable" || w.code == "metrics_scrape_failed"))
-                continue;
-            std::string key = w.code + '\n' + w.source + '\n' + w.message;
-            if (std::find(emitted.begin(), emitted.end(), key) != emitted.end()) {
+        try {
+            const auto status = backend->runtime_status();  // cheap snapshot
+            if (!status) {
                 continue;
             }
-            if (emitted.size() >= 256) {
-                break;  // bounded: a backend cannot grow this without limit
+            const std::string name = backend->name();
+            if (status->take_events) {
+                try {
+                    for (auto& [type, attrs] : status->take_events()) {
+                        attrs.set("backend", name);
+                        // Native physical KV events (`kv.*`) are standard-level; the other
+                        // backend observations stay at metrics.
+                        const TelemetryLevel level =
+                            type.rfind("kv.", 0) == 0 ? TelemetryLevel::standard : TelemetryLevel::metrics;
+                        telemetry_->emit(std::move(type), engine_context(), std::move(attrs), level);
+                    }
+                } catch (...) {
+                    throw;
+                }
             }
-            emitted.push_back(std::move(key));
-            json::Object attrs = to_json(w);
-            attrs.set("backend", name);
-            telemetry_->emit("backend.warning", engine_context(), std::move(attrs), TelemetryLevel::metrics);
+            if (status->warmup) {
+                const auto& warmup = *status->warmup;
+                auto& [generation, slots] = runtime_warmups_seen_[name];
+                if (generation != warmup.generation) {
+                    generation = warmup.generation;
+                    slots.clear();
+                }
+                for (const auto& slot : warmup.slots) {
+                    if (slot.status != "complete" && slot.status != "error" && slot.status != "cancelled") continue;
+                    if (std::find(slots.begin(), slots.end(), slot.id_slot) != slots.end() || slots.size() >= 1024)
+                        continue;
+                    slots.push_back(slot.id_slot);
+                    auto attrs = to_json(slot);
+                    attrs.set("backend", name);
+                    attrs.set("generation", generation);
+                    telemetry_->emit("backend.warmup", engine_context(), std::move(attrs), TelemetryLevel::metrics);
+                }
+            }
+            const auto& gpu = status->gpu_memory;
+            auto& seen = runtime_samples_seen_[name];
+            if (gpu.status == "ok" && gpu.samples != seen) {
+                seen = gpu.samples;
+                json::Object attrs = to_json(gpu);
+                attrs.set("backend", name);
+                attrs.set("fitted_ctx", json::Value(status->context.fitted_ctx));  // null when unknown
+                attrs.set("fit_outcome", status->context.outcome);
+                telemetry_->emit("backend.gpu_memory.sample", engine_context(), std::move(attrs),
+                                 TelemetryLevel::metrics);
+            }
+            auto& emitted = runtime_warnings_seen_[name];
+            for (const auto& w : status->warnings) {
+                // These observations are queued per episode/poll, independently
+                // of the slower engine sampler and health snapshot frequency.
+                if (status->take_events && (w.code == "backend_stalled" || w.code == "diagnostics_blind" ||
+                                           w.code == "metrics_unavailable" || w.code == "metrics_scrape_failed"))
+                    continue;
+                std::string key = w.code + '\n' + w.source + '\n' + w.message;
+                if (std::find(emitted.begin(), emitted.end(), key) != emitted.end()) {
+                    continue;
+                }
+                if (emitted.size() >= 256) {
+                    break;  // bounded: a backend cannot grow this without limit
+                }
+                emitted.push_back(std::move(key));
+                json::Object attrs = to_json(w);
+                attrs.set("backend", name);
+                telemetry_->emit("backend.warning", engine_context(), std::move(attrs), TelemetryLevel::metrics);
+            }
+        } catch (...) {
+            // Isolate per-backend sampling failures so remaining backends and future ticks continue.
         }
     }
 }
 
 void Engine::device_sampler_loop() {
-    std::unique_lock<std::mutex> lock(sampler_mutex_);
-    while (!sampler_cv_.wait_for(lock, options_.device_sample_interval, [this] { return sampler_stop_; })) {
-        lock.unlock();
-        sample_devices(enumerate_devices());  // re-reads available memory
-        if (options_.sample_gpu_devices) {
-            auto gpus = enumerate_gpu_devices();
-            {
-                std::lock_guard<std::mutex> gpu_lock(gpu_devices_mutex_);
-                gpu_devices_ = gpus;
-            }
-            sample_gpu_devices(gpus);
+    bool logged_error = false;
+    const auto note_error = [&]() noexcept {
+        if (!logged_error) {
+            logged_error = true;
+            (void)diag::log("warning: periodic device sampler caught an exception and continued\n");
         }
-        sample_backend_runtime();
-        lock.lock();
+    };
+    try {
+        std::unique_lock<std::mutex> lock(sampler_mutex_);
+        while (!sampler_cv_.wait_for(lock, options_.device_sample_interval, [this] { return sampler_stop_; })) {
+            lock.unlock();
+            struct RelockGuard {
+                std::unique_lock<std::mutex>& lk;
+                ~RelockGuard() { lk.lock(); }
+            } relock{lock};
+            try {
+                sample_devices(enumerate_devices());  // re-reads available memory
+            } catch (...) {
+                note_error();
+            }
+            if (options_.sample_gpu_devices) {
+                try {
+                    auto gpus = enumerate_gpu_devices();
+                    {
+                        std::lock_guard<std::mutex> gpu_lock(gpu_devices_mutex_);
+                        gpu_devices_ = gpus;
+                    }
+                    sample_gpu_devices(gpus);
+                } catch (...) {
+                    note_error();
+                }
+            }
+            try {
+                sample_backend_runtime();
+            } catch (...) {
+                note_error();
+            }
+        }
+    } catch (...) {
+        note_error();
     }
 }
 
