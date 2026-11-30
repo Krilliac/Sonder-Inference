@@ -201,7 +201,7 @@ TEST_CASE("chat plan: engine decision table (5.3)") {
     CHECK(ld::DecideChatEngine(ld::ChatTemplateEngine::kLegacy, &failed).status.ok());
 }
 
-TEST_CASE("chat plan: route table (5.3 tool format; native_tools off keeps the default)") {
+TEST_CASE("chat plan: route table (5.3 tool format, native_tools off keeps the default)") {
     const si::ChatRequest plain = UserRequest();
     si::ChatRequest with_tools = UserRequest();
     with_tools.tools = SiTools();
@@ -535,7 +535,7 @@ TEST_CASE("chat plan: Hermes adapter turns <tool_call> JSON into tool deltas") {
 
 #if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
 
-TEST_CASE("chat plan: template stream adapter splits reasoning from content; logprobs ride on content only") {
+TEST_CASE("chat plan: template stream adapter splits reasoning from content, logprobs ride on content only") {
     lc::LlamaCppBackend be;
     std::string src;
     const std::string err = chat_format_test::LoadCase(TemplateNamed("sonder-reasoning-standin"), be, src);

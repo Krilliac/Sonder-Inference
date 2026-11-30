@@ -670,7 +670,7 @@ const sonder::inference::CapabilityStatus* FindStatus(const std::vector<sonder::
 
 }  // namespace
 
-TEST_CASE("llamacpp chat options: defaults keep the pre-PR3 behaviour; bad values are rejected") {
+TEST_CASE("llamacpp chat options: defaults keep the pre-PR3 behaviour, bad values are rejected") {
     namespace si = sonder::inference;
     ScopedEnv engine_env("SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE", nullptr);
     ScopedEnv tools_env("SONDER_LLAMACPP_NATIVE_TOOLS", nullptr);
