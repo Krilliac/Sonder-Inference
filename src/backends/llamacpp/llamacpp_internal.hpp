@@ -17,6 +17,8 @@
 #include <variant>
 #include <vector>
 
+#include "chat_plan.hpp"
+#include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include "sonder/inference/backend.hpp"
 #include "sonder/inference/backends/llamacpp.hpp"
@@ -542,6 +544,125 @@ struct DirectChatPromptPlan {
     std::vector<sonder::backends::llamacpp::GenerateRequest::MediaPromptPart> media_prompt_parts;
 };
 
+// Media attachments of one request, each replaced in the message text by a unique sentinel tag
+// (`<prefix>_<blob index>_END`). Shared by the legacy and the template-native render: both keep
+// message text in parse_special=false segments, where BuildChatMediaPromptParts finds the tags.
+struct ChatMediaSentinels {
+    std::vector<std::vector<std::uint8_t>> blobs;
+    std::vector<std::pair<std::string, std::size_t>> tags;  // (sentinel text, index into blobs)
+};
+
+// A sentinel prefix that occurs in no role, text, id, name or tool-call field of `messages`
+// (deterministic: the same messages always get the same prefix).
+inline std::string ChooseChatMediaSentinelPrefix(const std::vector<ChatMessage>& messages) {
+    std::uint64_t media_nonce = 0x51a7c9e2f03b8d11ULL;
+    auto next_media_prefix = [&]() {
+        char buf[36];
+        std::snprintf(buf, sizeof(buf), "SNDRMM%016llxM", static_cast<unsigned long long>(media_nonce));
+        media_nonce = media_nonce * 6364136223846793005ULL + 1442695040888963407ULL;
+        return std::string(buf);
+    };
+    std::string sentinel_prefix = next_media_prefix();
+    auto prefix_collides = [&](std::string_view pfx) {
+        for (const auto& m : messages) {
+            if (m.content.find(pfx) != std::string::npos || m.role.find(pfx) != std::string::npos) return true;
+            if (m.tool_call_id && m.tool_call_id->find(pfx) != std::string::npos) return true;
+            if (m.name && m.name->find(pfx) != std::string::npos) return true;
+            for (const auto& part : m.parts) {
+                if (const auto* tp = std::get_if<TextContentPart>(&part)) {
+                    if (tp->text.find(pfx) != std::string::npos) return true;
+                }
+            }
+            for (const auto& tc : m.tool_calls) {
+                if (tc.id.find(pfx) != std::string::npos || tc.name.find(pfx) != std::string::npos ||
+                    tc.arguments_json.find(pfx) != std::string::npos) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    };
+    while (prefix_collides(sentinel_prefix)) {
+        sentinel_prefix = next_media_prefix();
+    }
+    return sentinel_prefix;
+}
+
+// Rewrites `m.content` with its media inline: ordered `parts` become their text with each image
+// replaced by its sentinel; otherwise legacy `media` sentinels are prepended to the current
+// content. A message with neither is left as it is.
+inline void InlineChatMessageMedia(ChatMessage& m, std::string_view sentinel_prefix, ChatMediaSentinels& media) {
+    if (!m.parts.empty()) {
+        std::string combined;
+        for (const auto& part : m.parts) {
+            if (const auto* tp = std::get_if<TextContentPart>(&part)) {
+                combined += tp->text;
+            } else if (const auto* ip = std::get_if<ImageContentPart>(&part)) {
+                const std::size_t blob_idx = media.blobs.size();
+                media.blobs.push_back(ip->media.bytes);
+                std::string tag = std::string(sentinel_prefix) + "_" + std::to_string(blob_idx) + "_END";
+                media.tags.emplace_back(tag, blob_idx);
+                combined += tag;
+            }
+        }
+        m.content = std::move(combined);
+    } else if (!m.media.empty()) {
+        std::string markers;
+        for (const auto& blob : m.media) {
+            const std::size_t blob_idx = media.blobs.size();
+            media.blobs.push_back(blob.bytes);
+            std::string tag = std::string(sentinel_prefix) + "_" + std::to_string(blob_idx) + "_END";
+            media.tags.emplace_back(tag, blob_idx);
+            markers += tag;
+        }
+        m.content = markers + m.content;
+    }
+}
+
+// Structured multimodal prompt parts from rendered segments, preserving each segment's
+// parse_special boundary: template text stays parse_special=true, message text stays
+// parse_special=false, and sentinel tags (searched for in parse_special=false segments only)
+// become explicit bitmap parts, so no marker string is ever parsed out of untrusted text.
+inline std::vector<sonder::backends::llamacpp::GenerateRequest::MediaPromptPart> BuildChatMediaPromptParts(
+    const std::vector<ChatPromptSegment>& segments, const std::vector<std::pair<std::string, std::size_t>>& tags) {
+    namespace lc = sonder::backends::llamacpp;
+    std::vector<lc::GenerateRequest::MediaPromptPart> parts;
+    for (const auto& seg : segments) {
+        if (seg.parse_special) {
+            if (!seg.text.empty()) {
+                parts.push_back(lc::GenerateRequest::MediaPromptPart{seg.text, /*parse_special=*/true, std::nullopt});
+            }
+            continue;
+        }
+        std::size_t cursor = 0;
+        while (cursor < seg.text.size()) {
+            std::size_t best_pos = std::string::npos;
+            std::size_t best_len = 0;
+            std::size_t best_blob = 0;
+            for (const auto& [tag, bidx] : tags) {
+                const std::size_t p = seg.text.find(tag, cursor);
+                if (p != std::string::npos && p < best_pos) {
+                    best_pos = p;
+                    best_len = tag.size();
+                    best_blob = bidx;
+                }
+            }
+            if (best_pos == std::string::npos) {
+                parts.push_back(
+                    lc::GenerateRequest::MediaPromptPart{seg.text.substr(cursor), /*parse_special=*/false, std::nullopt});
+                break;
+            }
+            if (best_pos > cursor) {
+                parts.push_back(lc::GenerateRequest::MediaPromptPart{seg.text.substr(cursor, best_pos - cursor),
+                                                                     /*parse_special=*/false, std::nullopt});
+            }
+            parts.push_back(lc::GenerateRequest::MediaPromptPart{{}, /*parse_special=*/false, best_blob});
+            cursor = best_pos + best_len;
+        }
+    }
+    return parts;
+}
+
 // Normalizes chat messages (ordered `parts`, legacy `media`, assistant `tool_calls`,
 // and `tool` result correlation metadata), renders template segments with G0028
 // `parse_special` boundaries (with automatic fallback coercing `role == "tool"` onto
@@ -559,7 +680,7 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
         return plan;
     }
 
-    std::vector<std::pair<std::string, std::size_t>> media_sentinels;
+    ChatMediaSentinels media;
     bool has_tool_messages = false;
     bool needs_normalized = false;
     for (const auto& m : request.messages) {
@@ -573,42 +694,12 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
 
     auto prepare_messages = [&](bool coerce_tool_role_to_user,
                                 std::vector<ChatMessage>& normalized_out) -> const std::vector<ChatMessage>* {
-        plan.media_blobs.clear();
-        media_sentinels.clear();
+        media = ChatMediaSentinels{};
         if (!needs_normalized && !coerce_tool_role_to_user) {
             return &request.messages;
         }
         normalized_out = request.messages;
-        std::uint64_t media_nonce = 0x51a7c9e2f03b8d11ULL;
-        auto next_media_prefix = [&]() {
-            char buf[36];
-            std::snprintf(buf, sizeof(buf), "SNDRMM%016llxM", static_cast<unsigned long long>(media_nonce));
-            media_nonce = media_nonce * 6364136223846793005ULL + 1442695040888963407ULL;
-            return std::string(buf);
-        };
-        std::string sentinel_prefix = next_media_prefix();
-        auto prefix_collides = [&](std::string_view pfx) {
-            for (const auto& m : normalized_out) {
-                if (m.content.find(pfx) != std::string::npos || m.role.find(pfx) != std::string::npos) return true;
-                if (m.tool_call_id && m.tool_call_id->find(pfx) != std::string::npos) return true;
-                if (m.name && m.name->find(pfx) != std::string::npos) return true;
-                for (const auto& part : m.parts) {
-                    if (const auto* tp = std::get_if<TextContentPart>(&part)) {
-                        if (tp->text.find(pfx) != std::string::npos) return true;
-                    }
-                }
-                for (const auto& tc : m.tool_calls) {
-                    if (tc.id.find(pfx) != std::string::npos || tc.name.find(pfx) != std::string::npos ||
-                        tc.arguments_json.find(pfx) != std::string::npos) {
-                        return true;
-                    }
-                }
-            }
-            return false;
-        };
-        while (prefix_collides(sentinel_prefix)) {
-            sentinel_prefix = next_media_prefix();
-        }
+        const std::string sentinel_prefix = ChooseChatMediaSentinelPrefix(normalized_out);
         for (auto& m : normalized_out) {
             if (m.role == "tool") {
                 m.content = FormatLlamaCppToolResultContent(m, coerce_tool_role_to_user);
@@ -616,31 +707,7 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
                     m.role = "user";
                 }
             }
-            if (!m.parts.empty()) {
-                std::string combined;
-                for (const auto& part : m.parts) {
-                    if (const auto* tp = std::get_if<TextContentPart>(&part)) {
-                        combined += tp->text;
-                    } else if (const auto* ip = std::get_if<ImageContentPart>(&part)) {
-                        const std::size_t blob_idx = plan.media_blobs.size();
-                        plan.media_blobs.push_back(ip->media.bytes);
-                        std::string tag = sentinel_prefix + "_" + std::to_string(blob_idx) + "_END";
-                        media_sentinels.emplace_back(tag, blob_idx);
-                        combined += tag;
-                    }
-                }
-                m.content = std::move(combined);
-            } else if (!m.media.empty()) {
-                std::string markers;
-                for (const auto& blob : m.media) {
-                    const std::size_t blob_idx = plan.media_blobs.size();
-                    plan.media_blobs.push_back(blob.bytes);
-                    std::string tag = sentinel_prefix + "_" + std::to_string(blob_idx) + "_END";
-                    media_sentinels.emplace_back(tag, blob_idx);
-                    markers += tag;
-                }
-                m.content = markers + m.content;
-            }
+            InlineChatMessageMedia(m, sentinel_prefix, media);
             if (m.role == "assistant" && !m.tool_calls.empty()) {
                 std::string tool_text;
                 for (const auto& tc : m.tool_calls) {
@@ -678,6 +745,7 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
         template_messages = prepare_messages(/*coerce_tool_role_to_user=*/true, normalized_messages);
         segments = build_chat_template_segments(*template_messages, render_cb);
     }
+    plan.media_blobs = std::move(media.blobs);
     if (!segments.ok()) {
         plan.status = segments.status();
         return plan;
@@ -693,43 +761,114 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
     // parse_special=true, untrusted message text stays parse_special=false,
     // and media sentinels become explicit bitmap parts (zero marker parsing).
     if (!plan.media_blobs.empty()) {
-        for (const auto& seg : plan.segments) {
-            if (seg.parse_special) {
-                if (!seg.text.empty()) {
-                    plan.media_prompt_parts.push_back(
-                        lc::GenerateRequest::MediaPromptPart{seg.text, /*parse_special=*/true, std::nullopt});
-                }
-                continue;
-            }
-            std::size_t cursor = 0;
-            while (cursor < seg.text.size()) {
-                std::size_t best_pos = std::string::npos;
-                std::size_t best_len = 0;
-                std::size_t best_blob = 0;
-                for (const auto& [tag, bidx] : media_sentinels) {
-                    const std::size_t p = seg.text.find(tag, cursor);
-                    if (p != std::string::npos && p < best_pos) {
-                        best_pos = p;
-                        best_len = tag.size();
-                        best_blob = bidx;
-                    }
-                }
-                if (best_pos == std::string::npos) {
-                    plan.media_prompt_parts.push_back(lc::GenerateRequest::MediaPromptPart{
-                        seg.text.substr(cursor), /*parse_special=*/false, std::nullopt});
-                    break;
-                }
-                if (best_pos > cursor) {
-                    plan.media_prompt_parts.push_back(lc::GenerateRequest::MediaPromptPart{
-                        seg.text.substr(cursor, best_pos - cursor), /*parse_special=*/false, std::nullopt});
-                }
-                plan.media_prompt_parts.push_back(
-                    lc::GenerateRequest::MediaPromptPart{{}, /*parse_special=*/false, best_blob});
-                cursor = best_pos + best_len;
-            }
-        }
+        plan.media_prompt_parts = BuildChatMediaPromptParts(plan.segments, media.tags);
     }
     return plan;
+}
+
+// The template-native render (design 5.3, jinja path): media inlined as sentinels, the request
+// mapped onto the seam with its structure kept (MapChatRequest), PlanChat, and for a named
+// function the second, forced plan (SelectNamedPromptParts). The prompt segments come from the
+// plan's parts (template text parse_special=true, input parse_special=false), multimodal parts
+// from those segments exactly as on the legacy path.
+struct JinjaChatPrompt {
+    Status status = Status::success();
+    // PlanChat itself failed (status says why): the caller may fall back to another route. False
+    // for a malformed request or for media markers the template did not keep in message text.
+    bool plan_failed = false;
+    sonder::backends::llamacpp::ChatFmtPlan plan;  // the forced plan for a named function
+    std::vector<ChatPromptSegment> segments;
+    std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream> stream;
+    std::vector<std::vector<std::uint8_t>> media_blobs;
+    std::vector<sonder::backends::llamacpp::GenerateRequest::MediaPromptPart> media_prompt_parts;
+};
+
+using PlanChatFn = std::function<sonder::backends::llamacpp::Status(
+    const sonder::backends::llamacpp::ChatFmtRequest&, sonder::backends::llamacpp::ChatFmtPlan&,
+    std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream>&)>;
+
+// `tools` are rendered when non-empty (see MapChatRequest). The caller validated the messages.
+inline JinjaChatPrompt BuildJinjaChatPrompt(const ChatRequest& request, const std::vector<ToolDefinition>& tools,
+                                            ToolGrammarMode grammar_mode, const PlanChatFn& plan_chat) {
+    namespace lc = sonder::backends::llamacpp;
+    JinjaChatPrompt out;
+    ChatMediaSentinels media;
+    std::vector<std::string> contents;
+    const bool has_media = has_chat_media(request.messages);
+    if (has_media) {
+        const std::string prefix = ChooseChatMediaSentinelPrefix(request.messages);
+        contents.reserve(request.messages.size());
+        for (const ChatMessage& m : request.messages) {
+            ChatMessage copy = m;
+            if (copy.parts.empty() && copy.media.empty()) {
+                contents.push_back(message_text_content(copy));
+                continue;
+            }
+            InlineChatMessageMedia(copy, prefix, media);
+            contents.push_back(std::move(copy.content));
+        }
+    }
+    auto mapped = MapChatRequest(request, has_media ? &contents : nullptr, tools, grammar_mode);
+    if (!mapped.ok()) {
+        out.status = mapped.status();
+        return out;
+    }
+    if (!plan_chat) {
+        out.status = Status(ErrorCode::invalid_state, "chat: template planner is not available");
+        out.plan_failed = true;
+        return out;
+    }
+    const auto to_status = [](const lc::Status& s) {
+        ErrorCode code = ErrorCode::backend_error;
+        switch (s.code) {
+            case lc::ErrorCode::kInvalidArgument: code = ErrorCode::invalid_argument; break;
+            case lc::ErrorCode::kUnsupported: code = ErrorCode::unsupported; break;
+            case lc::ErrorCode::kNotLoaded: code = ErrorCode::invalid_state; break;
+            default: break;
+        }
+        return Status(code, s.message);
+    };
+    ChatFmtRequestSet& set = mapped.value();
+    lc::ChatFmtPlan primary;
+    std::unique_ptr<lc::ChatFmtStream> primary_stream;
+    if (const lc::Status s = plan_chat(set.primary, primary, primary_stream); !s.ok()) {
+        out.status = to_status(s);
+        out.plan_failed = true;
+        return out;
+    }
+    if (set.forced.has_value()) {
+        lc::ChatFmtPlan forced;
+        std::unique_ptr<lc::ChatFmtStream> forced_stream;
+        if (const lc::Status s = plan_chat(*set.forced, forced, forced_stream); !s.ok()) {
+            out.status = to_status(s);
+            out.plan_failed = true;
+            return out;
+        }
+        out.segments = SegmentsFromPlanParts(SelectNamedPromptParts(primary, forced));
+        out.plan = std::move(forced);
+        out.stream = std::move(forced_stream);
+    } else {
+        out.segments = SegmentsFromPlanParts(primary.parts);
+        out.plan = std::move(primary);
+        out.stream = std::move(primary_stream);
+    }
+    if (!media.blobs.empty()) {
+        out.media_prompt_parts = BuildChatMediaPromptParts(out.segments, media.tags);
+        // Every sentinel must come back exactly once from message text: a template that dropped,
+        // duplicated or moved one into template text would desynchronise images and markers.
+        std::vector<std::size_t> seen(media.blobs.size(), 0);
+        for (const auto& part : out.media_prompt_parts) {
+            if (part.media_index.has_value() && *part.media_index < seen.size()) ++seen[*part.media_index];
+        }
+        if (std::any_of(seen.begin(), seen.end(), [](std::size_t n) { return n != 1; })) {
+            out.status = Status(ErrorCode::invalid_argument,
+                                "multimodal chat: the chat template did not keep each image in the message text");
+            out.media_prompt_parts.clear();
+            return out;
+        }
+        out.media_blobs = std::move(media.blobs);
+    }
+    return out;
 }
 
 // Deterministic test factory allowing unit tests to inject a fake per-process

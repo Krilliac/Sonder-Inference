@@ -708,6 +708,7 @@ endif()
 # core library, which links the wrapper.
 sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/llamacpp_core_backend.cpp)
 sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/tool_grammar_preflight.cpp)
+sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/chat_plan.cpp)
 sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/json_schema_normalize.cpp)
 sonder_module_include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 sonder_module_define(SONDER_HAS_LLAMACPP_BACKEND)
