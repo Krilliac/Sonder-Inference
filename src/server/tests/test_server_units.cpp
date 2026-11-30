@@ -2976,3 +2976,160 @@ TEST_CASE("identity: effective chat template override updates template_digest or
         CHECK_FALSE(doc.find("reason")->as_string().empty());
     }
 }
+
+namespace {
+
+std::vector<std::pair<std::string, std::string>> parse_unit_sse(const std::string& body) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t end = body.find("\n\n", pos);
+        const std::string block =
+            end == std::string::npos ? body.substr(pos) : body.substr(pos, end - pos);
+        pos = end == std::string::npos ? body.size() : end + 2;
+        if (block.empty()) continue;
+        std::string ev;
+        std::string data;
+        std::size_t line_pos = 0;
+        while (line_pos < block.size()) {
+            const std::size_t nl = block.find('\n', line_pos);
+            std::string line =
+                nl == std::string::npos ? block.substr(line_pos) : block.substr(line_pos, nl - line_pos);
+            line_pos = nl == std::string::npos ? block.size() : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("event: ", 0) == 0) {
+                ev = line.substr(7);
+            } else if (line.rfind("data: ", 0) == 0) {
+                if (!data.empty()) data.push_back('\n');
+                data += line.substr(6);
+            }
+        }
+        if (!data.empty()) out.emplace_back(std::move(ev), std::move(data));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("responses_handler streaming: emits reasoning summary SSE item and delta events before visible text") {
+    struct ReasoningStreamBackend final : Backend {
+        struct ModelImpl final : BackendModel {
+            ModelDescriptor desc;
+            ModelImpl() {
+                desc.name = "reason:test";
+                desc.backend = "reason-test";
+                desc.context_length = 4096;
+            }
+            const ModelDescriptor& descriptor() const override { return desc; }
+            bool has_native_chat() const override { return true; }
+            Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                           const TokenCallback&) override {
+                return Status(ErrorCode::unsupported, "unused");
+            }
+            Result<GenerateStats> chat(const ChatRequest&, const CancellationToken&,
+                                       const TokenCallback& on_chunk) override {
+                if (on_chunk) {
+                    TokenChunk c0;
+                    c0.index = 0;
+                    c0.reasoning = "step one ";
+                    (void)on_chunk(c0);
+                    TokenChunk c1;
+                    c1.index = 1;
+                    c1.reasoning = "step two";
+                    (void)on_chunk(c1);
+                    TokenChunk c2{"final answer", 2};
+                    (void)on_chunk(c2);
+                }
+                GenerateStats st;
+                st.prompt_tokens = 5;
+                st.completion_tokens = 3;
+                st.chunks = 3;
+                st.token_counts_from_backend = true;
+                st.stop_reason = StopReason::end_of_sequence;
+                return st;
+            }
+        };
+        std::shared_ptr<ModelImpl> model = std::make_shared<ModelImpl>();
+        std::string name() const override { return "reason-test"; }
+        std::string description() const override { return "reasoning stream backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        Result<std::string> probe() override { return std::string("reason-1"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    auto be = std::make_shared<ReasoningStreamBackend>();
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"reason:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    const server_test::Reply r =
+        server_test::post(f.port, "/v1/responses", R"({"model":"reason:test","input":"solve","stream":true})");
+    REQUIRE_MESSAGE(r.status == 200, r.body);
+    const auto frames = parse_unit_sse(r.body);
+
+    int item_added_pos = -1;
+    int part_added_pos = -1;
+    int first_delta_pos = -1;
+    int text_done_pos = -1;
+    int part_done_pos = -1;
+    int item_done_pos = -1;
+    int visible_delta_pos = -1;
+    std::string streamed_reasoning;
+    std::string streamed_rs_id;
+    std::int64_t streamed_rs_idx = -1;
+    json::Array final_output;
+
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const auto& [ev, data] = frames[i];
+        auto p = json::parse(data);
+        REQUIRE(p.ok());
+        const int pos = static_cast<int>(i);
+        if (ev == "response.output_item.added" &&
+            p.value().find("item")->find("type")->as_string() == "reasoning") {
+            item_added_pos = pos;
+            streamed_rs_id = p.value().find("item")->find("id")->as_string();
+            streamed_rs_idx = p.value().find("output_index")->as_int();
+        } else if (ev == "response.reasoning_summary_part.added") {
+            part_added_pos = pos;
+        } else if (ev == "response.reasoning_summary_text.delta") {
+            if (first_delta_pos < 0) first_delta_pos = pos;
+            streamed_reasoning += p.value().find("delta")->as_string();
+            CHECK(p.value().find("item_id")->as_string() == streamed_rs_id);
+            CHECK(p.value().find("output_index")->as_int() == streamed_rs_idx);
+        } else if (ev == "response.reasoning_summary_text.done") {
+            text_done_pos = pos;
+            CHECK(p.value().find("text")->as_string() == "step one step two");
+        } else if (ev == "response.reasoning_summary_part.done") {
+            part_done_pos = pos;
+        } else if (ev == "response.output_item.done" &&
+                   p.value().find("item")->find("type")->as_string() == "reasoning") {
+            item_done_pos = pos;
+        } else if (ev == "response.output_text.delta") {
+            if (visible_delta_pos < 0) visible_delta_pos = pos;
+        } else if (ev == "response.completed") {
+            final_output = p.value().find("response")->find("output")->as_array();
+        }
+    }
+
+    CHECK(item_added_pos > 0);
+    CHECK(part_added_pos > item_added_pos);
+    CHECK(first_delta_pos > part_added_pos);
+    CHECK(streamed_reasoning == "step one step two");
+    CHECK(text_done_pos > first_delta_pos);
+    CHECK(part_done_pos > text_done_pos);
+    CHECK(item_done_pos > part_done_pos);
+    CHECK(visible_delta_pos > item_done_pos);
+    REQUIRE(final_output.size() >= 2u);
+    CHECK(streamed_rs_idx == 0);
+    CHECK(final_output[0].find("id")->as_string() == streamed_rs_id);
+    CHECK(final_output[0].find("type")->as_string() == "reasoning");
+}

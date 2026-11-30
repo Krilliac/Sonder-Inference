@@ -1148,8 +1148,81 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         });
     };
 
+    std::string streamed_reasoning;
+    bool reasoning_item_opened = false;
+    bool reasoning_item_closed = false;
+
+    const auto close_reasoning_item = [&]() -> bool {
+        if (!reasoning_item_opened || reasoning_item_closed) {
+            return true;
+        }
+        reasoning_item_closed = true;
+        const std::int64_t r_idx = *reasoning_slot_index;
+        const std::string rs_id = "rs_" + response_id;
+        return ensure_stream_head() &&
+               send_frame(sse_named_event(
+                   "response.reasoning_summary_text.done",
+                   json::Object{{"type", "response.reasoning_summary_text.done"},
+                                {"item_id", rs_id},
+                                {"output_index", r_idx},
+                                {"summary_index", 0},
+                                {"text", streamed_reasoning}})) &&
+               send_frame(sse_named_event(
+                   "response.reasoning_summary_part.done",
+                   json::Object{{"type", "response.reasoning_summary_part.done"},
+                                {"item_id", rs_id},
+                                {"output_index", r_idx},
+                                {"summary_index", 0},
+                                {"part", json::Object{{"type", "summary_text"}, {"text", streamed_reasoning}}}})) &&
+               send_frame(sse_named_event(
+                   "response.output_item.done",
+                   json::Object{{"type", "response.output_item.done"},
+                                {"output_index", r_idx},
+                                {"item", make_reasoning_output_item(rs_id, streamed_reasoning, "completed")}}));
+    };
+
+    const auto emit_reasoning_delta = [&](std::string_view delta) -> bool {
+        if (delta.empty() || reasoning_item_closed) {
+            return true;
+        }
+        const std::int64_t r_idx = ensure_reasoning_slot();
+        const std::string rs_id = "rs_" + response_id;
+        if (!ensure_stream_head()) {
+            return false;
+        }
+        if (!reasoning_item_opened) {
+            reasoning_item_opened = true;
+            if (!send_frame(sse_named_event(
+                    "response.output_item.added",
+                    json::Object{{"type", "response.output_item.added"},
+                                 {"output_index", r_idx},
+                                 {"item", json::Object{{"id", rs_id},
+                                                       {"type", "reasoning"},
+                                                       {"status", "in_progress"},
+                                                       {"summary", json::Array{}}}}})) ||
+                !send_frame(sse_named_event(
+                    "response.reasoning_summary_part.added",
+                    json::Object{{"type", "response.reasoning_summary_part.added"},
+                                 {"item_id", rs_id},
+                                 {"output_index", r_idx},
+                                 {"summary_index", 0},
+                                 {"part", json::Object{{"type", "summary_text"}, {"text", ""}}}}))) {
+                return false;
+            }
+        }
+        streamed_reasoning.append(delta.data(), delta.size());
+        return send_frame(sse_named_event(
+            "response.reasoning_summary_text.delta",
+            json::Object{{"type", "response.reasoning_summary_text.delta"},
+                         {"item_id", rs_id},
+                         {"output_index", r_idx},
+                         {"summary_index", 0},
+                         {"delta", std::string(delta)}}));
+    };
+
     const auto emit_text_delta = [&](std::string_view delta, const TokenLogprob* token_lp = nullptr) -> bool {
         if (delta.empty()) return true;
+        if (!close_reasoning_item()) return false;
         const std::int64_t out_idx = ensure_message_slot();
         streamed_visible_text.append(delta.data(), delta.size());
         json::Object payload{{"type", "response.output_text.delta"},
@@ -1168,6 +1241,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     };
     const auto emit_fn_delta = [&](bool parsed, std::size_t tool_idx, const std::string& call_id,
                                    const std::string& name, std::string_view args_delta) -> bool {
+        if (!close_reasoning_item()) return false;
         const StreamOutputSlot& slot = ensure_fn_slot(parsed, tool_idx);
         const std::int64_t out_idx = fn_slot_output_index(parsed, tool_idx);
         return ensure_stream_head() &&
@@ -1184,7 +1258,10 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     if (job.stream) {
         on_chunk = [&](const TokenChunk& chunk) -> bool {
             if (!chunk.reasoning.empty()) {
-                (void)ensure_reasoning_slot();
+                if (!emit_reasoning_delta(chunk.reasoning)) {
+                    session->cancel();
+                    return false;
+                }
             }
             if (grammar_matcher && !chunk.text.empty()) {
                 (void)grammar_matcher->accept_chunk(chunk.text);
@@ -1317,7 +1394,9 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                 (void)emit_fn_delta(true, p_idx, ev.id, ev.name, ev.arguments_json);
             }
         }
+        (void)close_reasoning_item();
         final_visible = streamed_visible_text;
+        const std::string& final_reasoning = !r.reasoning.empty() ? r.reasoning : streamed_reasoning;
         for (const auto& slot : stream_slots) {
             if (slot.kind == StreamSlotKind::native_function_call) {
                 const ToolCall& tc = streamed_native_tool_calls[slot.tool_index];
@@ -1331,7 +1410,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                 }
             }
         }
-        if (!r.reasoning.empty() && !reasoning_slot_index.has_value()) {
+        if (!final_reasoning.empty() && !reasoning_slot_index.has_value()) {
             (void)ensure_reasoning_slot();
         }
         if ((!final_visible.empty() || fn_slot_indices.empty()) && !message_slot_index.has_value()) {
@@ -1342,7 +1421,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         for (const auto& slot : stream_slots) {
             switch (slot.kind) {
                 case StreamSlotKind::reasoning:
-                    ordered_output.emplace_back(make_reasoning_output_item(slot.item_id, r.reasoning));
+                    ordered_output.emplace_back(make_reasoning_output_item(slot.item_id, final_reasoning));
                     break;
                 case StreamSlotKind::message:
                     ordered_output.emplace_back(
