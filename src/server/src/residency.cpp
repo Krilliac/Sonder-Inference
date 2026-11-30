@@ -220,6 +220,27 @@ std::optional<std::size_t> ModelResidency::find_locked(const std::string& id_or_
             return i;
         }
     }
+    if (id_or_alias.empty() || id_or_alias == "default") {
+        return std::nullopt;
+    }
+    static constexpr std::string_view kLatestSuffix = ":latest";
+    if (id_or_alias.size() > kLatestSuffix.size() &&
+        std::string_view(id_or_alias).substr(id_or_alias.size() - kLatestSuffix.size()) == kLatestSuffix) {
+        const std::string_view base =
+            std::string_view(id_or_alias).substr(0, id_or_alias.size() - kLatestSuffix.size());
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == base) {
+                return i;
+            }
+        }
+    } else if (id_or_alias.find(':') == std::string::npos) {
+        const std::string tagged = id_or_alias + ":latest";
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            if (entries_[i].id == tagged) {
+                return i;
+            }
+        }
+    }
     return std::nullopt;
 }
 

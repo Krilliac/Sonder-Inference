@@ -22,6 +22,7 @@
 #include "server_test_support.hpp"
 #include "src/json_schema_gbnf.hpp"
 #include "src/openai.hpp"
+#include "src/residency.hpp"
 
 #if defined(SONDER_HAS_LLAMASERVER_BACKEND)
 #  include "backends/llamaserver/llamaserver_protocol.hpp"
@@ -3422,5 +3423,62 @@ TEST_CASE("responses API: max_output_tokens truncation marks response incomplete
         CHECK(tail.value().find("type")->as_string() == "response.completed");
         CHECK(tail.value().find("response")->find("status")->as_string() == "completed");
         CHECK(tail.value().find("response")->find("incomplete_details")->is_null());
+    }
+}
+
+TEST_CASE("residency and embeddings: latest tag alias resolves to canonical served model id") {
+    // 1. Unit: ModelResidency::resolve strips :latest when bare id is served, and matches :latest when :latest is served.
+    {
+        auto r = std::make_shared<det::ModelResidency>(
+            det::ResidencyConfig{},
+            [](const std::string&) -> si::Result<std::shared_ptr<si::Model>> {
+                return si::Status(si::ErrorCode::unsupported, "unused");
+            },
+            [](det::Eviction&) {});
+        REQUIRE(r->add("nomic-embed-text", "mock", true));
+        REQUIRE(r->add("bge-m3:latest", "mock", false));
+        REQUIRE(r->add("dual-model", "mock", false));
+        REQUIRE(r->add("dual-model:latest", "mock", false));
+
+        CHECK(r->resolve("nomic-embed-text") == std::optional<std::string>("nomic-embed-text"));
+        CHECK(r->resolve("nomic-embed-text:latest") == std::optional<std::string>("nomic-embed-text"));
+        CHECK(r->resolve("bge-m3") == std::optional<std::string>("bge-m3:latest"));
+        CHECK(r->resolve("bge-m3:latest") == std::optional<std::string>("bge-m3:latest"));
+        // Exact match wins when both bare and :latest are registered.
+        CHECK(r->resolve("dual-model") == std::optional<std::string>("dual-model"));
+        CHECK(r->resolve("dual-model:latest") == std::optional<std::string>("dual-model:latest"));
+        // Unrelated tags and bare ":latest" still fail closed.
+        CHECK_FALSE(r->resolve("nomic-embed-text:v2").has_value());
+        CHECK_FALSE(r->resolve(":latest").has_value());
+    }
+
+    // 2. End-to-end HTTP /v1/embeddings with nomic-embed-text:latest against served nomic-embed-text.
+    {
+        struct AnyNameEmbedBackend final : si::Backend {
+            std::shared_ptr<si::Backend> inner = si::make_mock_backend();
+            std::string name() const override { return inner->name(); }
+            std::string description() const override { return "any-name embed mock"; }
+            si::BackendCapabilities capabilities() const override { return inner->capabilities(); }
+            si::Result<std::string> probe() override { return inner->probe(); }
+            si::Result<std::vector<si::ModelDescriptor>> list_models() override { return inner->list_models(); }
+            si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& options) override {
+                si::ModelLoadOptions mapped = options;
+                mapped.model = "mock:tiny";
+                return inner->load_model(mapped);
+            }
+        };
+
+        auto opts = Fixture::defaults();
+        opts.models = {"nomic-embed-text"};
+        opts.backend.backend.clear();
+        opts.backend_instance = std::make_shared<AnyNameEmbedBackend>();
+        Fixture f(opts);
+
+        const Reply r = post(f.port, "/v1/embeddings",
+                             R"({"model":"nomic-embed-text:latest","input":"hello embeddings"})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("model")->as_string() == "nomic-embed-text");
+        CHECK_FALSE(doc.find("data")->as_array().empty());
     }
 }
