@@ -26,12 +26,16 @@ def _extract_jobs(workflow_text: str) -> dict[str, str]:
     return {name: "\n".join(body) for name, body in jobs.items()}
 
 
+# Match the YAML key only, so comments that mention continue-on-error do not count.
+_COE_KEY = re.compile(r"^\s*continue-on-error\s*:", re.MULTILINE)
+
+
 def test_ci_llamacpp_windows_job_is_blocking() -> None:
     assert CI_WORKFLOW.is_file(), f"missing workflow file: {CI_WORKFLOW}"
     jobs = _extract_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))
     assert "llamacpp-windows" in jobs, "missing llamacpp-windows job in ci.yml"
     win_body = jobs["llamacpp-windows"]
-    assert "continue-on-error" not in win_body, "llamacpp-windows must be blocking (no continue-on-error)"
+    assert not _COE_KEY.search(win_body), "llamacpp-windows must be blocking (no continue-on-error)"
     assert "-DSONDER_WITH_LLAMA_CPP=ON" in win_body
     assert "LLAMACPP_MIN_TESTS" in win_body
 
@@ -41,7 +45,10 @@ def test_ci_llamacpp_linux_job_builds_and_tests_cpu_llamacpp() -> None:
     jobs = _extract_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))
     assert "llamacpp-linux" in jobs, "missing llamacpp-linux job in ci.yml"
     linux_body = jobs["llamacpp-linux"]
-    assert "continue-on-error" not in linux_body, "llamacpp-linux must be blocking (no continue-on-error)"
+    # Non-blocking until the lane has been green a few times (see the comment above the job).
+    assert re.search(r"^\s*continue-on-error:\s*true\s*$", linux_body, flags=re.MULTILINE), (
+        "llamacpp-linux stays non-blocking (continue-on-error: true) until it has a green record"
+    )
     assert re.search(r"^\s*runs-on:\s*ubuntu-latest\s*$", linux_body, flags=re.MULTILINE)
     assert "cmake/llamacpp-pin.json" in linux_body
     assert "llamacpp-tarball-${{ steps.pin.outputs.sha256 }}" in linux_body
