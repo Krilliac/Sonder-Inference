@@ -1406,15 +1406,36 @@ Result<GenerateStats> run_sonder_sampling(
                     chunk.logprob = sampled.probability > 0.0f ? std::log(sampled.probability) : -1e9f;
                 }
                 if (config.top_logprobs > 0 && !raw.empty()) {
-                    const std::size_t k =
-                        std::min<std::size_t>(static_cast<std::size_t>(config.top_logprobs), raw.size());
-                    std::vector<std::size_t> order(raw.size());
-                    std::iota(order.begin(), order.end(), 0);
-                    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
-                                      [&](std::size_t a, std::size_t b) { return raw[a] > raw[b]; });
-                    chunk.top_logprobs.reserve(k);
-                    for (std::size_t j = 0; j < k; ++j) {
-                        const TokenId tid = static_cast<TokenId>(order[j]);
+                    const std::size_t max_k = static_cast<std::size_t>(
+                        std::clamp<std::int32_t>(config.top_logprobs, 0, SamplingConfig::kMaxTopLogprobs));
+                    const std::size_t k = std::min<std::size_t>(max_k, raw.size());
+                    std::array<std::size_t, static_cast<std::size_t>(SamplingConfig::kMaxTopLogprobs)> top{};
+                    std::size_t top_count = 0;
+                    const auto effective_logit = [](float v) noexcept -> float {
+                        return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v;
+                    };
+                    const auto better = [&](float lhs_val, std::size_t lhs_id, std::size_t rhs_id) noexcept -> bool {
+                        const float rhs_val = effective_logit(raw[rhs_id]);
+                        return lhs_val != rhs_val ? (lhs_val > rhs_val) : (lhs_id < rhs_id);
+                    };
+                    for (std::size_t idx = 0; idx < raw.size(); ++idx) {
+                        const float val = effective_logit(raw[idx]);
+                        if (top_count == k) {
+                            if (!(val > effective_logit(raw[top[k - 1]]))) {
+                                continue;
+                            }
+                        }
+                        std::size_t pos = top_count < k ? top_count++ : (k - 1);
+                        while (pos > 0 && better(val, idx, top[pos - 1])) {
+                            top[pos] = top[pos - 1];
+                            --pos;
+                        }
+                        top[pos] = idx;
+                    }
+                    chunk.top_logprobs.reserve(top_count);
+                    for (std::size_t j = 0; j < top_count; ++j) {
+                        const std::size_t chosen = top[j];
+                        const TokenId tid = static_cast<TokenId>(chosen);
                         std::string tok_str;
                         if (tid == sampled.token) {
                             tok_str = piece;
@@ -1423,8 +1444,8 @@ Result<GenerateStats> run_sonder_sampling(
                         } else {
                             tok_str = std::to_string(tid);
                         }
-                        const float tlp = std::isfinite(raw[order[j]])
-                                              ? static_cast<float>(static_cast<double>(raw[order[j]]) - lse)
+                        const float tlp = std::isfinite(raw[chosen])
+                                              ? static_cast<float>(static_cast<double>(raw[chosen]) - lse)
                                               : -1e9f;
                         chunk.top_logprobs.push_back(TopLogprob{std::move(tok_str), tlp});
                     }

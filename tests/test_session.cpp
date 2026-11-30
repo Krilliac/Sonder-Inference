@@ -1335,4 +1335,91 @@ TEST_CASE("C ABI exception guard survives bad_alloc and error string allocation 
 }
 #endif
 
+#if defined(SONDER_HAS_SAMPLER_CHAIN)
+TEST_CASE("top_logprobs selects tied top logits in canonical token id order across large vocabulary") {
+    struct TiedLogitsStream final : public TokenStream {
+        std::vector<TokenId> prompt{1, 2};
+        std::vector<float> logits;
+        TiedLogitsStream() : logits(4096, -2.0f) {
+            logits[0] = std::numeric_limits<float>::quiet_NaN();
+            for (std::size_t id : {2u, 5u, 7u, 9u, 11u, 15u}) {
+                logits[id] = 4.0f;
+            }
+            logits[20] = 3.0f;
+        }
+        std::size_t vocab_size() const override { return logits.size(); }
+        const std::vector<TokenId>& prompt_tokens() const override { return prompt; }
+        Result<std::span<const float>> next_logits(const CancellationToken&) override {
+            return std::span<const float>(logits);
+        }
+        Status accept(TokenId token, std::string& piece) override {
+            piece = "tok_" + std::to_string(token);
+            return Status::success();
+        }
+        bool is_end_of_generation(TokenId) const override { return false; }
+    };
+
+    struct TiedLogitsModel final : public BackendModel {
+        ModelDescriptor desc{"tied:model", "tied-logits", "mock", "mock", "0", "none", 0, 4096, true};
+        const ModelDescriptor& descriptor() const override { return desc; }
+        Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                       const TokenCallback&) override {
+            return Status(ErrorCode::unsupported, "use token_logits");
+        }
+        Result<std::vector<TokenId>> tokenize(std::string_view) override { return std::vector<TokenId>{1, 2}; }
+        Result<std::string> detokenize(std::span<const TokenId> tokens) override {
+            if (tokens.empty()) return std::string{};
+            return "tok_" + std::to_string(tokens[0]);
+        }
+        Result<std::unique_ptr<TokenStream>> open_token_stream(const GenerateRequest&) override {
+            return std::unique_ptr<TokenStream>(std::make_unique<TiedLogitsStream>());
+        }
+    };
+
+    struct TiedLogitsBackend final : public Backend {
+        std::shared_ptr<TiedLogitsModel> model = std::make_shared<TiedLogitsModel>();
+        std::string name() const override { return "tied-logits"; }
+        std::string description() const override { return "tied logits test backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::tokenization).add(Capability::token_logits).add(Capability::logprobs);
+        }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{model->descriptor()}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = false;
+    Engine engine(std::move(eo));
+    REQUIRE(engine.register_backend(std::make_shared<TiedLogitsBackend>()).ok());
+    auto loaded = engine.load_model("tied-logits", {"tied:model", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    SamplingConfig sc = SamplingConfig::greedy(1);
+    sc.repeat_penalty = 1.0f;
+    sc.logprobs = true;
+    sc.top_logprobs = 5;
+    auto sess = engine.create_session(loaded.value(), SessionOptions{.sampling = sc});
+    REQUIRE(sess.ok());
+
+    auto res = sess.value()->generate("ties");
+    REQUIRE(res.ok());
+    CHECK(res.value().text == "tok_2");
+    REQUIRE(res.value().logprobs.size() == 1u);
+    const auto& top = res.value().logprobs[0].top_logprobs;
+    REQUIRE(top.size() == 5u);
+    std::vector<std::string> got_tokens;
+    for (const auto& entry : top) {
+        got_tokens.push_back(entry.token);
+        CHECK(std::isfinite(entry.logprob));
+    }
+    CHECK(got_tokens == std::vector<std::string>{"tok_2", "tok_5", "tok_7", "tok_9", "tok_11"});
+}
+#endif
+
 }
