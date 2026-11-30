@@ -2,11 +2,15 @@
 // admission bounds, and pre-admission cancellation pruning.
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include "device_health.hpp"
@@ -185,4 +189,208 @@ TEST_CASE("llamacpp backend: fault injected mid smoke-decode fails Load and mark
 
     be.Unload();
     UnbindBackendDeviceHealth(&be);
+}
+
+TEST_CASE("llamacpp backend: pending request queue enforces count and prompt byte bounds") {
+    const std::string gguf_path = WriteTinyVariedLlamaGguf("pending_queue_bounds.gguf");
+    const ScopedFileRemove cleanup{gguf_path};
+
+    // 1. Out-of-range queue limits fail fast in Load() with kInvalidArgument.
+    {
+        LlamaCppBackend bad_be;
+        LoadOptions bad_opts;
+        bad_opts.model_path = gguf_path;
+        bad_opts.max_pending_requests = kMaxPendingRequests + 1u;
+        CHECK(bad_be.Load(bad_opts).code == ErrorCode::kInvalidArgument);
+
+        bad_opts.max_pending_requests = 0;
+        bad_opts.max_pending_prompt_bytes = kMaxPendingPromptBytes + 1u;
+        CHECK(bad_be.Load(bad_opts).code == ErrorCode::kInvalidArgument);
+    }
+
+    // 2. Multi-slot (n_slots=2) count limit rejects excess submitters immediately without enqueueing.
+    {
+        LlamaCppBackend be;
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_ctx = 256;
+        opts.n_batch = 32;
+        opts.n_slots = 2;
+        opts.prefix_coalesce = false;
+        opts.max_pending_requests = 2;
+        REQUIRE(be.Load(opts).ok());
+
+        const QueueStats init_stats = be.GetQueueStats();
+        CHECK(init_stats.max_pending_requests == 2u);
+        CHECK(init_stats.max_pending_prompt_bytes == kDefaultMaxPendingPromptBytes);
+        CHECK(init_stats.pending_requests == 0u);
+        CHECK(init_stats.rejected_requests == 0u);
+
+        std::vector<Token> prompt;
+        REQUIRE(be.Tokenize("The", /*add_special=*/true, prompt).ok());
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool holder_blocked = false;
+        bool release_holder = false;
+        std::atomic<bool> cancel_all{false};
+
+        auto holder = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = prompt;
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(
+                req,
+                [&](const TokenEvent& ev) {
+                    if (ev.index == 0) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        holder_blocked = true;
+                        cv.notify_all();
+                        cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_holder; });
+                    }
+                    return !cancel_all.load(std::memory_order_acquire);
+                },
+                [&] { return cancel_all.load(std::memory_order_acquire); });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return holder_blocked; }));
+        }
+
+        // Enqueue 2 waiters (filling max_pending_requests == 2 while worker is held inside on_token).
+        auto submit_waiter = [&] {
+            return std::async(std::launch::async, [&] {
+                GenerateRequest req;
+                req.prompt = prompt;
+                req.max_new_tokens = 2;
+                req.sampling.temperature = 0.0f;
+                return be.Generate(
+                    req, [](const TokenEvent&) { return true; },
+                    [&] { return cancel_all.load(std::memory_order_acquire); });
+            });
+        };
+        auto w1 = submit_waiter();
+        auto w2 = submit_waiter();
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 2u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(be.GetQueueStats().pending_requests == 2u);
+
+        // Excess submitters fail synchronously without blocking or growing pending_queue.
+        GenerateRequest over_req;
+        over_req.prompt = prompt;
+        over_req.max_new_tokens = 2;
+        over_req.sampling.temperature = 0.0f;
+        const GenerateResult over1 = be.Generate(over_req, {});
+        const GenerateResult over2 = be.Generate(over_req, {});
+
+        CHECK_FALSE(over1.status.ok());
+        CHECK(over1.status.code == ErrorCode::kDecodeFailed);
+        CHECK(over1.stop_reason == StopReason::kError);
+        CHECK(over1.queue_overloaded);
+        CHECK_FALSE(over2.status.ok());
+        CHECK(over2.queue_overloaded);
+
+        const QueueStats mid_stats = be.GetQueueStats();
+        CHECK(mid_stats.pending_requests == 2u);
+        CHECK(mid_stats.rejected_requests == 2u);
+
+        cancel_all.store(true, std::memory_order_release);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_holder = true;
+        }
+        cv.notify_all();
+
+        (void)w1.get();
+        (void)w2.get();
+        (void)holder.get();
+        CHECK(be.GetQueueStats().pending_requests == 0u);
+        CHECK(be.GetQueueStats().pending_prompt_bytes == 0u);
+        CHECK(be.GetQueueStats().rejected_requests == 2u);
+        be.Unload();
+    }
+
+    // 3. Single-slot (n_slots=1) prompt-byte budget rejects oversized queued payloads immediately.
+    {
+        LlamaCppBackend be;
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_ctx = 128;
+        opts.n_batch = 32;
+        opts.n_slots = 1;
+        opts.max_pending_requests = 4;
+        opts.max_pending_prompt_bytes = 32;  // room for 8 int32_t tokens total across queued waiters
+        REQUIRE(be.Load(opts).ok());
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool holder_blocked = false;
+        bool release_holder = false;
+
+        auto holder = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3, 4};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, [&](const TokenEvent& ev) {
+                if (ev.index == 0) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    holder_blocked = true;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_holder; });
+                }
+                return true;
+            });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return holder_blocked; }));
+        }
+
+        // First queued request holds 4 tokens = 16 bytes (<= 32).
+        auto w1 = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {1, 2, 3, 4};
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, {});
+        });
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 1u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(be.GetQueueStats().pending_requests == 1u);
+        CHECK(be.GetQueueStats().pending_prompt_bytes == 4u * sizeof(Token));
+
+        // Second queued request wants 6 tokens = 24 bytes (16 + 24 = 40 > 32) -> rejected immediately.
+        GenerateRequest over_bytes_req;
+        over_bytes_req.prompt = {1, 2, 3, 4, 5, 6};
+        over_bytes_req.max_new_tokens = 2;
+        over_bytes_req.sampling.temperature = 0.0f;
+        const GenerateResult over_bytes = be.Generate(over_bytes_req, {});
+        CHECK_FALSE(over_bytes.status.ok());
+        CHECK(over_bytes.status.code == ErrorCode::kDecodeFailed);
+        CHECK(over_bytes.stop_reason == StopReason::kError);
+        CHECK(over_bytes.queue_overloaded);
+        CHECK(be.GetQueueStats().pending_requests == 1u);
+        CHECK(be.GetQueueStats().pending_prompt_bytes == 4u * sizeof(Token));
+        CHECK(be.GetQueueStats().rejected_requests == 1u);
+
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_holder = true;
+        }
+        cv.notify_all();
+
+        const GenerateResult w1_res = w1.get();
+        const GenerateResult h_res = holder.get();
+        CHECK(h_res.status.ok());
+        CHECK(w1_res.status.ok());
+        CHECK(be.GetQueueStats().pending_requests == 0u);
+        CHECK(be.GetQueueStats().pending_prompt_bytes == 0u);
+        be.Unload();
+    }
 }

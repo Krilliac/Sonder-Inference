@@ -1122,17 +1122,19 @@ struct LlamaCppBackend::Impl {
     std::vector<TokenLogprobInfo> accepted_logprobs_scratch;
     std::vector<Token> ngram_history;
 
-    // Single-owner continuous batching worker thread state (active when n_slots > 1).
+    // Single-owner continuous batching / pending-queue state.
     struct PendingRequest {
         const GenerateRequest* req = nullptr;
         const TokenCallback* on_token = nullptr;
         const CancelPredicate* should_cancel = nullptr;
         bool exclusive = false;
+        std::size_t queued_bytes = 0;
         std::int64_t enqueue_time_us = 0;
 
         std::mutex done_mu;
         std::condition_variable done_cv;
         bool done = false;
+        bool granted_single_slot = false;
         GenerateResult result{};
     };
 
@@ -1148,12 +1150,87 @@ struct LlamaCppBackend::Impl {
     std::atomic<LlamaCppBackend*> owner{nullptr};
     std::mutex queue_mu;
     std::condition_variable worker_cv;
+    std::condition_variable single_slot_idle_cv;
     std::deque<PendingRequest*> pending_queue;
+    std::size_t queued_prompt_bytes_locked = 0;
+    bool single_slot_active = false;
     std::atomic<std::size_t> pending_count{0};
     std::atomic<std::size_t> pending_exclusive_count{0};
+    std::atomic<std::size_t> pending_prompt_bytes{0};
+    std::atomic<std::size_t> effective_max_pending_requests{4};
+    std::atomic<std::size_t> effective_max_pending_prompt_bytes{kDefaultMaxPendingPromptBytes};
+    std::atomic<std::uint64_t> stat_queue_rejected{0};
+    std::atomic<std::uint64_t> stat_queue_cancelled{0};
     std::atomic<bool> worker_stop{false};
     std::atomic<bool> batch_worker_running{false};
     std::thread batch_worker;
+
+    PendingRequest* PopPendingAtLocked(std::size_t idx) noexcept {
+        PendingRequest* picked = pending_queue[idx];
+        pending_queue.erase(pending_queue.begin() + static_cast<std::ptrdiff_t>(idx));
+        queued_prompt_bytes_locked =
+            (queued_prompt_bytes_locked >= picked->queued_bytes) ? (queued_prompt_bytes_locked - picked->queued_bytes)
+                                                                 : 0u;
+        pending_prompt_bytes.store(queued_prompt_bytes_locked, std::memory_order_release);
+        pending_count.fetch_sub(1, std::memory_order_release);
+        if (picked->exclusive) {
+            pending_exclusive_count.fetch_sub(1, std::memory_order_release);
+        }
+        return picked;
+    }
+
+    void HandOffOrReleaseSingleSlot() noexcept {
+        PendingRequest* next = nullptr;
+        {
+            std::lock_guard<std::mutex> qlock(queue_mu);
+            if (!worker_stop.load(std::memory_order_acquire) && !pending_queue.empty()) {
+                std::vector<PendingQueueSlotView> views;
+                views.reserve(pending_queue.size());
+                for (const PendingRequest* p : pending_queue) {
+                    PendingQueueSlotView pv;
+                    pv.priority = p->req->priority;
+                    pv.enqueue_time_us = p->enqueue_time_us;
+                    pv.target_ttft_ms = p->req->target_ttft_ms;
+                    pv.exclusive = false;
+                    views.push_back(pv);
+                }
+                const auto pick = SelectNextPendingRequest(views, /*any_active=*/false, NowUs(), batch_planner_config);
+                next = PopPendingAtLocked(pick.value_or(0u));
+            } else {
+                single_slot_active = false;
+                single_slot_idle_cv.notify_all();
+            }
+        }
+        if (next != nullptr) {
+            std::lock_guard<std::mutex> dlock(next->done_mu);
+            next->granted_single_slot = true;
+            next->done_cv.notify_one();
+        }
+    }
+
+    void StopSingleSlotQueue() noexcept {
+        std::deque<PendingRequest*> leftover;
+        {
+            std::unique_lock<std::mutex> qlock(queue_mu);
+            worker_stop.store(true, std::memory_order_release);
+            leftover.swap(pending_queue);
+            queued_prompt_bytes_locked = 0;
+            pending_prompt_bytes.store(0, std::memory_order_release);
+            pending_count.store(0, std::memory_order_release);
+            pending_exclusive_count.store(0, std::memory_order_release);
+            single_slot_idle_cv.wait(qlock, [&] { return !single_slot_active; });
+            worker_stop.store(false, std::memory_order_relaxed);
+        }
+        for (PendingRequest* task : leftover) {
+            GenerateResult res;
+            res.status = Status::Error(ErrorCode::kNotLoaded, "backend unloaded before request started");
+            res.stop_reason = StopReason::kError;
+            std::lock_guard<std::mutex> dlock(task->done_mu);
+            task->result = std::move(res);
+            task->done = true;
+            task->done_cv.notify_one();
+        }
+    }
 
 #if defined(SONDER_LLAMACPP_HAS_MTP)
     // Native PrismML / mainline NextN (MTP) draft context state.
@@ -1391,6 +1468,11 @@ struct LlamaCppBackend::Impl {
             life.lock();
         }
         StopBatchWorker();
+        StopSingleSlotQueue();
+        stat_queue_rejected.store(0, std::memory_order_relaxed);
+        stat_queue_cancelled.store(0, std::memory_order_relaxed);
+        effective_max_pending_requests.store(4, std::memory_order_relaxed);
+        effective_max_pending_prompt_bytes.store(kDefaultMaxPendingPromptBytes, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(chat_templates_mu);
             chat_templates.reset();
@@ -3573,6 +3655,16 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     if (!options.vocab_only && options.n_batch == 0) {
         return Status::Error(ErrorCode::kInvalidArgument, "n_batch must be > 0");
     }
+    if (options.max_pending_requests > kMaxPendingRequests) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "max_pending_requests exceeds kMaxPendingRequests (" +
+                                 std::to_string(kMaxPendingRequests) + ")");
+    }
+    if (options.max_pending_prompt_bytes > kMaxPendingPromptBytes) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "max_pending_prompt_bytes exceeds kMaxPendingPromptBytes (" +
+                                 std::to_string(kMaxPendingPromptBytes) + ")");
+    }
 
     // Pure metadata check, run before Unload() so a refused load keeps the
     // model that is already loaded.
@@ -3930,6 +4022,18 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->batch_planner_config.max_mixed_prefill_tokens =
             static_cast<std::int32_t>(options.prefill_budget_busy);
 
+        const std::size_t resolved_max_pending =
+            options.max_pending_requests > 0
+                ? options.max_pending_requests
+                : std::min<std::size_t>(kMaxPendingRequests,
+                                        std::max<std::size_t>(4u, static_cast<std::size_t>(n_slots) * 4u));
+        const std::size_t resolved_max_pending_bytes =
+            options.max_pending_prompt_bytes > 0 ? options.max_pending_prompt_bytes : kDefaultMaxPendingPromptBytes;
+        impl_->effective_max_pending_requests.store(resolved_max_pending, std::memory_order_release);
+        impl_->effective_max_pending_prompt_bytes.store(resolved_max_pending_bytes, std::memory_order_release);
+        impl_->stat_queue_rejected.store(0, std::memory_order_relaxed);
+        impl_->stat_queue_cancelled.store(0, std::memory_order_relaxed);
+
         if (n_slots > 1) {
             impl_->StartBatchWorker();
         }
@@ -4282,6 +4386,18 @@ PrefixCheckpointCounters LlamaCppBackend::GetPrefixCheckpointStats() const noexc
     out.host_rejected = impl_->stat_ckpt_host_rejected.load(std::memory_order_relaxed);
     out.host_bytes = impl_->stat_ckpt_host_bytes.load(std::memory_order_relaxed);
     out.host_entries = impl_->stat_ckpt_host_entries.load(std::memory_order_relaxed);
+    return out;
+}
+
+QueueStats LlamaCppBackend::GetQueueStats() const noexcept {
+    QueueStats out;
+    if (!impl_) return out;
+    out.pending_requests = impl_->pending_count.load(std::memory_order_acquire);
+    out.pending_prompt_bytes = impl_->pending_prompt_bytes.load(std::memory_order_acquire);
+    out.max_pending_requests = impl_->effective_max_pending_requests.load(std::memory_order_acquire);
+    out.max_pending_prompt_bytes = impl_->effective_max_pending_prompt_bytes.load(std::memory_order_acquire);
+    out.rejected_requests = impl_->stat_queue_rejected.load(std::memory_order_relaxed);
+    out.cancelled_pending_requests = impl_->stat_queue_cancelled.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -5102,12 +5218,39 @@ void LlamaCppBackend::Impl::StartBatchWorker() {
     batch_worker = std::thread([this] { BatchWorkerLoop(); });
 }
 
+namespace {
+
+std::size_t EstimateQueuedPromptBytes(const GenerateRequest& req) noexcept {
+    auto sat_add = [](std::size_t a, std::size_t b) noexcept -> std::size_t {
+        return (b > std::numeric_limits<std::size_t>::max() - a) ? std::numeric_limits<std::size_t>::max() : (a + b);
+    };
+    std::size_t total = req.prompt.size() * sizeof(Token);
+    total = sat_add(total, req.restore_state.size());
+    total = sat_add(total, req.media_prompt_text.size());
+    for (const auto& blob : req.media_blobs) {
+        total = sat_add(total, blob.size());
+    }
+    for (const auto& part : req.media_prompt_parts) {
+        total = sat_add(total, part.text.size());
+    }
+    return total;
+}
+
+}  // namespace
+
 GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const TokenCallback& on_token,
                                          const CancelPredicate& should_cancel) {
     GenerateResult result;
     auto fail = [&](ErrorCode code, std::string msg) {
         result.status = Status::Error(code, std::move(msg));
         result.stop_reason = StopReason::kError;
+        return result;
+    };
+    auto reject_overload = [&](std::string msg) {
+        impl_->stat_queue_rejected.fetch_add(1, std::memory_order_relaxed);
+        result.status = Status::Error(ErrorCode::kDecodeFailed, std::move(msg));
+        result.stop_reason = StopReason::kError;
+        result.queue_overloaded = true;
         return result;
     };
 
@@ -5142,6 +5285,8 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         return fail(ErrorCode::kDecodeFailed, dh.FormatMessage());
     }
 
+    const std::size_t queued_bytes = EstimateQueuedPromptBytes(request);
+
     // When n_slots > 1, dispatch through the single-owner continuous-batching
     // worker loop so concurrent callers share the llama_context in lockstep.
     if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
@@ -5156,13 +5301,26 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         task.on_token = &on_token;
         task.should_cancel = &should_cancel;
         task.exclusive = exclusive;
+        task.queued_bytes = queued_bytes;
         task.enqueue_time_us = impl_->NowUs();
         {
             std::lock_guard<std::mutex> lock(impl_->queue_mu);
             if (impl_->worker_stop.load(std::memory_order_acquire)) {
                 return fail(ErrorCode::kNotLoaded, "backend is unloading");
             }
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            const std::size_t max_bytes = impl_->effective_max_pending_prompt_bytes.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return reject_overload("pending request queue full (max_pending_requests=" +
+                                       std::to_string(max_reqs) + ")");
+            }
+            if (queued_bytes > max_bytes || impl_->queued_prompt_bytes_locked > max_bytes - queued_bytes) {
+                return reject_overload("pending request queue byte budget exceeded (max_pending_prompt_bytes=" +
+                                       std::to_string(max_bytes) + ")");
+            }
             impl_->pending_queue.push_back(&task);
+            impl_->queued_prompt_bytes_locked += queued_bytes;
+            impl_->pending_prompt_bytes.store(impl_->queued_prompt_bytes_locked, std::memory_order_release);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
             if (exclusive) {
                 impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
@@ -5174,6 +5332,59 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         task.done_cv.wait(dlock, [&] { return task.done; });
         return std::move(task.result);
     }
+
+    // Single-slot execution (n_slots == 1): run uncontended requests directly on
+    // the caller thread, while serializing concurrent callers through the same
+    // bounded pending queue.
+    {
+        Impl::PendingRequest task;
+        task.req = &request;
+        task.on_token = &on_token;
+        task.should_cancel = &should_cancel;
+        task.exclusive = false;
+        task.queued_bytes = queued_bytes;
+        task.enqueue_time_us = impl_->NowUs();
+
+        bool run_immediately = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->queue_mu);
+            if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                return fail(ErrorCode::kNotLoaded, "backend is unloading");
+            }
+            if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+                impl_->single_slot_active = true;
+                run_immediately = true;
+            } else {
+                const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                const std::size_t max_bytes = impl_->effective_max_pending_prompt_bytes.load(std::memory_order_relaxed);
+                if (impl_->pending_queue.size() >= max_reqs) {
+                    return reject_overload("pending request queue full (max_pending_requests=" +
+                                           std::to_string(max_reqs) + ")");
+                }
+                if (queued_bytes > max_bytes || impl_->queued_prompt_bytes_locked > max_bytes - queued_bytes) {
+                    return reject_overload("pending request queue byte budget exceeded (max_pending_prompt_bytes=" +
+                                           std::to_string(max_bytes) + ")");
+                }
+                impl_->pending_queue.push_back(&task);
+                impl_->queued_prompt_bytes_locked += queued_bytes;
+                impl_->pending_prompt_bytes.store(impl_->queued_prompt_bytes_locked, std::memory_order_release);
+                impl_->pending_count.fetch_add(1, std::memory_order_release);
+            }
+        }
+
+        if (!run_immediately) {
+            std::unique_lock<std::mutex> dlock(task.done_mu);
+            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+            if (task.done) {
+                return std::move(task.result);
+            }
+        }
+    }
+
+    struct SingleSlotReleaseGuard {
+        Impl* impl;
+        ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+    } slot_guard{impl_.get()};
 
     return impl_->GenerateSingleLocked(request, on_token, should_cancel);
 }
@@ -7583,17 +7794,12 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     if (!pick.has_value()) break;
                     PendingRequest* picked = pending_queue[*pick];
                     if (picked->exclusive) {
-                        pending_queue.erase(pending_queue.begin() + static_cast<std::ptrdiff_t>(*pick));
-                        pending_count.fetch_sub(1, std::memory_order_release);
-                        pending_exclusive_count.fetch_sub(1, std::memory_order_release);
-                        exclusive_task = picked;
+                        exclusive_task = PopPendingAtLocked(*pick);
                     } else {
                         const auto chosen = SelectAvailablePrefixSlot(slots, slot_busy, picked->req->prompt,
                                                                       picked->req->session_key);
                         if (!chosen.has_value()) break;  // all n_slots busy
-                        pending_queue.erase(pending_queue.begin() + static_cast<std::ptrdiff_t>(*pick));
-                        pending_count.fetch_sub(1, std::memory_order_release);
-                        admitted_task = picked;
+                        admitted_task = PopPendingAtLocked(*pick);
                         sel = *chosen;
                         slot_busy[sel.slot_index] = 1u;
                     }
@@ -9490,6 +9696,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         std::lock_guard<std::mutex> qlock(queue_mu);
         worker_stop.store(true, std::memory_order_release);
         leftover.swap(pending_queue);
+        queued_prompt_bytes_locked = 0;
+        pending_prompt_bytes.store(0, std::memory_order_release);
         pending_count.store(0, std::memory_order_relaxed);
         pending_exclusive_count.store(0, std::memory_order_relaxed);
     }
