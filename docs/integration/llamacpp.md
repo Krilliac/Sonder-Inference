@@ -93,26 +93,27 @@ handling stays on the legacy path unless opted in via options or environment ove
   `llama` and `Threads` publicly, upstream's `vendor::hash` and `vendor::nlohmann` privately (so
   llama.cpp's `vendor/` include root does not reach other backend TUs). A pin bump that drops a
   listed file fails at configure time.
-- Seam: `include/sonder/backends/llamacpp/chat_format.h` (SI types only, no upstream header) and
-  `chat_format.cpp`, the only SI file that includes upstream `chat.h`. `common/` is a private
-  include directory of `sonder_llama_chat`; `chat_format.cpp` alone sees it (and the `vendor/` root for
-  `hash/hash.h`), as external
-  includes (`/external:I` + `/external:W0` on MSVC, `-isystem` elsewhere), so SI's warning flags
-  stay on for the seam itself. Upstream's `common_log` is silenced (threshold -1, so no log thread
-  is started) unless `SONDER_LLAMACPP_COMMON_LOG=0..5` is set in the environment.
-- Backend API (`llamacpp_backend.h`): `InitChatTemplates(override = {})`,
-  `GetChatTemplateInfo()`, `PlanChat(request, plan, stream)`, `TokenToPiece(token, out,
-  special = false)`, and `GenerateRequest::render_special_tokens` (sorted ids whose text is
-  emitted in `TokenEvent::text` instead of being dropped). The template set is held by
-  `shared_ptr<const>` under a mutex and released on `Unload()`. Every upstream call in the seam
-  runs inside the NAT-02 guard (`RunGuarded`); see docs/design/NAT-02-abort-barrier.md, "Common
-  chat seam".
+- Seam: `src/backends/llamacpp/include/sonder/backends/llamacpp/chat_format.h` (SI types only, no
+  upstream header) and `src/backends/llamacpp/chat_format.cpp`, the only SI file that includes
+  upstream `chat.h`. `common/` is a private include directory of `sonder_llama_chat`;
+  `src/backends/llamacpp/chat_format.cpp` alone sees it (and the `vendor/` root for `hash/hash.h`),
+  as external includes (`/external:I` + `/external:W0` on MSVC, `-isystem` elsewhere), so SI's
+  warning flags stay on for the seam itself. Upstream's `common_log` is silenced (threshold -1, so
+  no log thread is started) unless `SONDER_LLAMACPP_COMMON_LOG=0..5` is set in the environment.
+- Backend API (`src/backends/llamacpp/include/sonder/backends/llamacpp/llamacpp_backend.h`):
+  `InitChatTemplates(override = {})`, `GetChatTemplateInfo()`, `PlanChat(request, plan, stream)`,
+  `TokenToPiece(token, out, special = false)`, and `GenerateRequest::render_special_tokens` (sorted
+  ids whose text is emitted in `TokenEvent::text` instead of being dropped). The template set is
+  held by `shared_ptr<const>` under a mutex and released on `Unload()`. Every upstream call in the
+  seam runs inside the NAT-02 guard (`RunGuarded`); see docs/design/NAT-02-abort-barrier.md,
+  "Common chat seam".
 - Tests (`src/backends/llamacpp/tests`, no weights, no network): `test_chat_format_golden.cpp`
   renders 7 conversations through 16 templates (pinned `models/templates/*.jinja`, one
   Apache-2.0 GGUF-extracted template and SI's own `sonder-reasoning-standin.jinja` in
-  `tests/golden/chat_format/templates/`) against the bundled vocab-only GGUFs (8 of the 16
-  templates use a stand-in vocabulary: 8 templates across 3 vocab files, qwen2, llama-bpe and
-  llama-spm, marked "(stand-in)" in their golden headers) and compares with `tests/golden/chat_format/*.golden`; regenerate only with
+  `src/backends/llamacpp/tests/golden/chat_format/templates/`) against the bundled vocab-only GGUFs
+  (8 of the 16 templates use a stand-in vocabulary: 8 templates across 3 vocab files, qwen2,
+  llama-bpe and llama-spm, marked "(stand-in)" in their golden headers) and compares with
+  `src/backends/llamacpp/tests/golden/chat_format/*.golden`; regenerate only with
   `SONDER_UPDATE_GOLDEN=1`. `test_chat_format_stream.cpp` round-trips assistant output through
   `ChatFmtStream` under four chunkings (whole, per byte, per UTF-8 character, 200 seeded random
   cuts). Built with the option OFF these tests assert `kUnsupported` /
