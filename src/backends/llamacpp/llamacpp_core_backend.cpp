@@ -3,10 +3,15 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -435,6 +440,20 @@ struct RuntimeState {
     bool configured_mmproj = false;
     bool configured_lora = false;
     bool configured_layer_telemetry = false;
+    bool configured_native_tools = false;
+    std::string configured_chat_engine = "legacy";
+
+    // Template-aware chat evidence (design 5.3): the engine the latest load chose, and counters of
+    // the fallbacks the request path took. Reported through capability_statuses() notes.
+    bool chat_latest_jinja = false;
+    bool chat_latest_template_tools = false;
+    std::string chat_latest_handler;
+    std::uint64_t chat_jinja_requests = 0;
+    std::uint64_t chat_template_fallbacks = 0;  // PlanChat failed: retried as sonder-hermes or legacy
+    std::uint64_t chat_parse_fallbacks = 0;     // complete parse failed: raw tail delivered as content
+    std::uint64_t chat_stream_losses = 0;       // complete parse diverged from the delivered deltas
+    std::uint64_t chat_relaxed_tool_schemas = 0;
+    std::uint64_t chat_budget_dropped = 0;      // reasoning budget not enforceable on the plan's syntax
 
     bool has_sampled = false;
     bool probe_in_flight = false;
@@ -467,6 +486,8 @@ struct RuntimeState {
           configured_mmproj(!opts.mmproj_path.empty()),
           configured_lora(!opts.lora_aliases.empty()),
           configured_layer_telemetry(lc::ShouldInstallGraphCallback(opts.telemetry_level)),
+          configured_native_tools(opts.native_tools),
+          configured_chat_engine(opts.chat_template_engine),
           device_health(std::make_shared<lc::DeviceHealthTracker>(kLlamaCppBackendName)) {
         gpu_memory.probe = "none";
         gpu_memory.status = "not_sampled";
@@ -529,6 +550,34 @@ struct RuntimeState {
     void RecordGraphTelemetryObserved() {
         std::lock_guard<std::mutex> lock(mutex);
         observed_layer_telemetry = true;
+    }
+
+    void RecordChatEngine(bool use_jinja, std::string handler, bool template_tools) {
+        std::lock_guard<std::mutex> lock(mutex);
+        chat_latest_jinja = use_jinja;
+        chat_latest_handler = std::move(handler);
+        chat_latest_template_tools = template_tools;
+    }
+
+    enum class ChatEvent { kJinjaRequest, kTemplateFallback, kParseFallback, kStreamLoss, kRelaxedSchema, kBudgetDropped };
+    void CountChatEvent(ChatEvent ev, std::uint64_t n = 1) {
+        std::lock_guard<std::mutex> lock(mutex);
+        switch (ev) {
+            case ChatEvent::kJinjaRequest: chat_jinja_requests += n; break;
+            case ChatEvent::kTemplateFallback: chat_template_fallbacks += n; break;
+            case ChatEvent::kParseFallback: chat_parse_fallbacks += n; break;
+            case ChatEvent::kStreamLoss: chat_stream_losses += n; break;
+            case ChatEvent::kRelaxedSchema: chat_relaxed_tool_schemas += n; break;
+            case ChatEvent::kBudgetDropped: chat_budget_dropped += n; break;
+        }
+    }
+
+    std::string ChatCountersNoteLocked() const {
+        return "template_fallbacks=" + std::to_string(chat_template_fallbacks) +
+               " parse_fallbacks=" + std::to_string(chat_parse_fallbacks) +
+               " stream_losses=" + std::to_string(chat_stream_losses) +
+               " relaxed_tool_schemas=" + std::to_string(chat_relaxed_tool_schemas) +
+               " budget_dropped=" + std::to_string(chat_budget_dropped);
     }
 
     std::vector<CapabilityStatusEntry> BuildCapabilityStatusesLocked() const {
@@ -658,7 +707,7 @@ struct RuntimeState {
             s.qualified_beneficial = CapabilityState::unknown;
             out.emplace_back(cap_name, std::move(s));
         }
-        {
+        if (!configured_native_tools) {
             CapabilityStatus s;
             s.adapter_supports = CapabilityState::no;
             s.build_supports = CapabilityState::no;
@@ -667,6 +716,31 @@ struct RuntimeState {
             s.qualified_beneficial = CapabilityState::unknown;
             s.note = "server_prompt_injected_tools";
             out.emplace_back("tool_calling", std::move(s));
+        } else {
+            CapabilityStatus s;
+            s.adapter_supports = CapabilityState::yes;
+            s.build_supports = CapabilityState::yes;
+            s.configured = CapabilityState::yes;
+            s.observed_active = CapabilityState::unknown;
+            s.qualified_beneficial = CapabilityState::unknown;
+            s.note = std::string(chat_latest_jinja && chat_latest_template_tools ? "template_native"
+                                                                                  : "sonder_hermes_fallback") +
+                     " " + ChatCountersNoteLocked();
+            out.emplace_back("tool_calling", std::move(s));
+        }
+        if (configured_chat_engine != "legacy") {
+            CapabilityStatus s;
+            s.adapter_supports = CapabilityState::yes;
+            s.build_supports = lc::HasChatTemplateBuildSupport() ? CapabilityState::yes : CapabilityState::no;
+            s.configured = CapabilityState::yes;
+            s.observed_active = chat_jinja_requests > 0 ? CapabilityState::yes
+                                : active_models.empty() ? CapabilityState::unknown
+                                                        : (chat_latest_jinja ? CapabilityState::unknown : CapabilityState::no);
+            s.qualified_beneficial = CapabilityState::unknown;
+            s.note = "engine=" + std::string(chat_latest_jinja ? "jinja" : "legacy") +
+                     (chat_latest_handler.empty() ? std::string() : " handler=" + chat_latest_handler) +
+                     " jinja_requests=" + std::to_string(chat_jinja_requests) + " " + ChatCountersNoteLocked();
+            out.emplace_back("chat_templates", std::move(s));
         }
         return out;
     }
@@ -870,6 +944,23 @@ struct RuntimeState {
 // Copies the context and placement options into `lo` and validates them with
 // the wrapper's pure validators (the same checks Load() runs).
 Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo) {
+    {
+        llamacpp_detail::ChatTemplateEngine engine{};
+        if (!llamacpp_detail::ParseChatTemplateEngine(o.chat_template_engine, engine)) {
+            return Status(ErrorCode::invalid_argument, "unknown chat_template_engine '" + o.chat_template_engine +
+                                                           "' (expected auto, jinja or legacy)");
+        }
+        llamacpp_detail::ToolCallFormat format{};
+        if (!llamacpp_detail::ParseToolCallFormat(o.tool_call_format, format)) {
+            return Status(ErrorCode::invalid_argument,
+                          "unknown tool_call_format '" + o.tool_call_format + "' (expected auto or hermes)");
+        }
+        llamacpp_detail::ToolGrammarMode grammar{};
+        if (!llamacpp_detail::ParseToolGrammarMode(o.tool_grammar, grammar)) {
+            return Status(ErrorCode::invalid_argument,
+                          "unknown tool_grammar '" + o.tool_grammar + "' (expected lazy, forced or off)");
+        }
+    }
     lo.n_ctx = o.context_length;
     lo.n_batch = o.batch_size;
     lo.n_ubatch = o.ubatch_size;
@@ -977,24 +1068,70 @@ bool IsGguf(const fs::path& p) {
     return ext == ".gguf";
 }
 
+// Chat-template configuration of one loaded model, decided once in load_model (design 5.3).
+// Immutable after construction of the model; read without a lock.
+struct ChatTemplateConfig {
+    llamacpp_detail::ChatTemplateEngine engine = llamacpp_detail::ChatTemplateEngine::kLegacy;
+    bool use_jinja = false;     // DecideChatEngine for this model
+    bool native_tools = false;  // LlamaCppBackendOptions::native_tools
+    llamacpp_detail::ToolCallFormat tool_call_format = llamacpp_detail::ToolCallFormat::kAuto;
+    llamacpp_detail::ToolGrammarMode tool_grammar = llamacpp_detail::ToolGrammarMode::kLazy;
+    lc::ChatTemplateInfo info;    // filled when templates were initialised
+    std::string override_source;  // chat_template_file contents ("" = the GGUF template)
+};
+
+// Template-plan extras for one generation (design 5.3 steps 6-7): the plan's grammar laziness,
+// triggers, preserved tokens and prefill, the token ids rendered as special text, and the plan's
+// stops. `output_transformed`: chunks pass through an adapter that may hold text back, so the
+// backend's per-token telemetry stride must stay 1 (as for the reasoning splitter).
+struct ChatGenerationPlan {
+    bool grammar_lazy = false;
+    std::vector<std::string> trigger_patterns;
+    std::vector<lc::Token> trigger_tokens;
+    std::vector<std::string> preserved_tokens;
+    std::vector<lc::Token> grammar_prefill;
+    std::vector<lc::Token> render_special_tokens;
+    std::vector<std::string> additional_stops;
+    bool output_transformed = false;
+};
+
+// The id that keys tool-grammar preflight results (design 5.4): SHA-256 of the engine, the tool
+// format and the effective template source's digest, so two formats never share a cached result.
+std::string ChatFormatId(std::string_view engine, std::string_view format, std::string_view source_sha256) {
+    std::string payload;
+    payload.reserve(engine.size() + format.size() + source_sha256.size() + 2u);
+    payload.append(engine);
+    payload.push_back('\n');
+    payload.append(format);
+    payload.push_back('\n');
+    payload.append(source_sha256);
+    return detail::sha256_hex(payload);
+}
+
 class LlamaCppModel final : public BackendModel {
 public:
     LlamaCppModel(ModelDescriptor desc, lc::LlamaCppBackend runtime, double load_ms, std::uint32_t slots,
                   std::shared_ptr<RuntimeState> runtime_state = nullptr, std::uint64_t runtime_model_id = 0,
                   std::vector<std::string> gpu_devices = {},
                   std::shared_ptr<lc::SpecController> spec_controller = nullptr,
-                  lc::SpecModelCaps spec_caps = {})
+                  lc::SpecModelCaps spec_caps = {}, ChatTemplateConfig chat_cfg = {})
         : desc_(std::move(desc)),
           runtime_(std::move(runtime)),
           load_ns_(MsToNs(load_ms)),
           slots_(std::max<std::uint32_t>(1u, slots)),
           runtime_state_(std::move(runtime_state)),
           runtime_model_id_(runtime_model_id),
-          chat_template_id_(detail::sha256_hex(runtime_.ChatTemplate())),
+          chat_cfg_(std::move(chat_cfg)),
           tool_grammar_preflight_(llamacpp_detail::MakeLlamaCppToolGrammarCompiler(runtime_)),
+          template_tool_preflight_(llamacpp_detail::MakeLlamaCppTemplateToolGrammarCompiler(runtime_)),
           gpu_devices_(std::move(gpu_devices)),
           spec_controller_(std::move(spec_controller)),
           spec_caps_(spec_caps) {
+        const std::string legacy_source =
+            chat_cfg_.override_source.empty() ? runtime_.ChatTemplate() : chat_cfg_.override_source;
+        chat_template_id_ = ChatFormatId(llamacpp_detail::ToString(chat_cfg_.engine), "sonder-hermes",
+                                         detail::sha256_hex(legacy_source));
+        template_tools_id_ = ChatFormatId("jinja", chat_cfg_.info.handler, chat_cfg_.info.source_sha256);
         if (runtime_state_ && !gpu_devices_.empty()) {
             if (auto dh = runtime_state_->DeviceHealth()) {
                 lc::BindBackendDeviceHealth(&runtime_, std::move(dh), gpu_devices_);
@@ -1010,7 +1147,7 @@ public:
         // The chat template is fixed once the model is loaded, so decide here
         // rather than under mutex_, which is held for a whole generation.
         std::string ignored;
-        native_chat_ = runtime_.ApplyChatTemplate({lc::ChatTurn{"user", "x"}}, true, ignored).ok();
+        native_chat_ = apply_legacy_template({lc::ChatTurn{"user", "x"}}, true, ignored).ok() || chat_cfg_.use_jinja;
     }
 
     ~LlamaCppModel() override {
@@ -1251,11 +1388,13 @@ public:
                           /*budget_start_in_thinking=*/false, request.requeue_count);
     }
 
-    // Chat through the GGUF chat template (llama_chat_apply_template). Models
-    // without a template, or with one llama.cpp does not recognise, use the
-    // generic BackendModel::chat() prompt format instead. Template scaffolding
-    // is tokenized with parse_special=true while untrusted message content is
-    // strictly tokenized with parse_special=false (G0028).
+    // Chat (design wf/si-design-chat-templates-2026-11-29.md 5.3). The route is chosen per request
+    // (llamacpp_detail::SelectChatRoute): the legacy llama_chat_apply_template render, the model's
+    // own Jinja template through the seam, or the legacy render with SI's Hermes tool format
+    // handled in the backend. Template scaffolding is tokenized with parse_special=true while
+    // untrusted message content is strictly tokenized with parse_special=false (G0028) on every
+    // route. With the default options (engine legacy, native_tools off) every request takes the
+    // legacy route, unchanged.
     Result<GenerateStats> chat(const ChatRequest& request, const CancellationToken& cancel,
                                const TokenCallback& on_chunk) override {
         if (Status dh = check_device_health(); !dh.ok()) return dh;
@@ -1268,7 +1407,220 @@ public:
                               " exceeds the loaded llama.cpp context (" + std::to_string(desc_.context_length) +
                               "); reload with a larger context_length");
         }
-        if (!request.tools.empty() &&
+        llamacpp_detail::ChatRouteInputs in;
+        in.native_tools = chat_cfg_.native_tools;
+        in.use_jinja = chat_cfg_.use_jinja;
+        in.tool_call_format = chat_cfg_.tool_call_format;
+        in.template_supports_tools = chat_cfg_.info.supports_tools;
+        switch (llamacpp_detail::SelectChatRoute(in, request)) {
+            case llamacpp_detail::ChatRoute::kJinja: return chat_jinja(request, cancel, on_chunk);
+            case llamacpp_detail::ChatRoute::kHermes: return chat_hermes(request, cancel, on_chunk);
+            case llamacpp_detail::ChatRoute::kLegacy: break;
+        }
+        return chat_legacy(request, cancel, on_chunk, /*run_preflight=*/true);
+    }
+
+private:
+    // The legacy render: the effective template (chat_template_file when set, else the GGUF's)
+    // through llama.cpp's built-in matcher.
+    lc::Status apply_legacy_template(const std::vector<lc::ChatTurn>& turns, bool add_assistant,
+                                     std::string& out) const {
+        if (!chat_cfg_.override_source.empty()) {
+            return lc::LlamaCppBackend::FormatChat(chat_cfg_.override_source, turns, add_assistant, out);
+        }
+        return runtime_.ApplyChatTemplate(turns, add_assistant, out);
+    }
+
+    void count_chat(RuntimeState::ChatEvent ev, std::uint64_t n = 1) const {
+        if (runtime_state_ && n > 0) runtime_state_->CountChatEvent(ev, n);
+    }
+
+    // Native tools only: preflight with the strict-schema rule (design 5.4). Fills `tools` with the
+    // tools to render (offending non-strict schemas relaxed).
+    Status preflight_native_tools(const ChatRequest& request, llamacpp_detail::ToolGrammarPreflight& preflight,
+                                  const std::string& format_id, std::vector<ToolDefinition>& tools) {
+        tools = request.tools;
+        if (!llamacpp_detail::ToolsActive(request)) return Status::success();
+        const auto result = preflight.Preflight(format_id, request.tools);
+        llamacpp_detail::NativeToolPolicyResult policy =
+            llamacpp_detail::ApplyNativeToolSchemaPolicy(request.tools, result);
+        if (!policy.status.ok()) return policy.status;
+        count_chat(RuntimeState::ChatEvent::kRelaxedSchema, policy.relaxed);
+        tools = std::move(policy.tools);
+        return Status::success();
+    }
+
+    // Native tools in SI's Hermes format ("sonder-hermes", design 5.3): the prompt the HTTP
+    // handlers used to inject (byte-identical), SI's forced GBNF for tool_choice required / named
+    // unless the caller supplied a grammar, the legacy render, and ToolCallStreamParser on the
+    // visible output (the legacy ThinkingStreamSplitter still splits reasoning first).
+    Result<GenerateStats> chat_hermes(const ChatRequest& request, const CancellationToken& cancel,
+                                      const TokenCallback& on_chunk) {
+        std::vector<ToolDefinition> tools;
+        if (Status s = preflight_native_tools(request, tool_grammar_preflight_, chat_template_id_, tools); !s.ok()) {
+            return s;
+        }
+        ChatRequest hermes = request;
+        hermes.messages = llamacpp_detail::InjectHermesToolPrompt(request.messages, tools, request.tool_choice,
+                                                                  request.parallel_tool_calls);
+        hermes.tools = tools;
+        if (hermes.grammar.empty() && request.tool_choice.has_value() &&
+            (request.tool_choice->mode == ToolChoiceMode::required ||
+             request.tool_choice->mode == ToolChoiceMode::function)) {
+            auto gbnf = server::detail::build_tool_call_gbnf(tools, *request.tool_choice);
+            if (!gbnf.ok()) return gbnf.status();
+            hermes.grammar = std::move(gbnf).value();
+        }
+        llamacpp_detail::HermesChunkAdapter adapter(request.request_id, request.parallel_tool_calls.value_or(true),
+                                                    on_chunk);
+        const TokenCallback wrapped = [&adapter](const TokenChunk& chunk) { return adapter.OnChunk(chunk); };
+        auto result = chat_legacy(hermes, cancel, wrapped, /*run_preflight=*/false);
+        if (!result.ok()) return result;
+        GenerateStats stats = std::move(result.value());
+        if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
+            !adapter.stopped()) {
+            if (!adapter.Flush()) stats.stop_reason = StopReason::callback;
+        }
+        stats.chunks = adapter.chunks();
+        if (adapter.saw_tool_call() && (stats.stop_reason == StopReason::end_of_sequence ||
+                                        stats.stop_reason == StopReason::stop_sequence)) {
+            stats.stop_reason = StopReason::tool_calls;
+        }
+        return stats;
+    }
+
+    // The model's own template through the seam (design 5.3 jinja path). A PlanChat failure falls
+    // back to sonder-hermes (active tools) or to the legacy render (no active tools), counted.
+    Result<GenerateStats> chat_jinja(const ChatRequest& request, const CancellationToken& cancel,
+                                     const TokenCallback& on_chunk) {
+        const bool tools_active = llamacpp_detail::ToolsActive(request);
+        std::vector<ToolDefinition> tools;
+        if (chat_cfg_.native_tools) {
+            if (Status s = preflight_native_tools(request, template_tool_preflight_, template_tools_id_, tools);
+                !s.ok()) {
+                return s;
+            }
+        }
+        std::string llg_schema;
+        if (lc::LlguidanceAvailable()) {
+            auto llg = llamacpp_detail::LlguidanceSchemaForResponseFormat(request.response_format_type,
+                                                                          request.response_format_schema);
+            if (!llg.ok()) return llg.status();
+            llg_schema = std::move(llg.value());
+        }
+        const bool concurrent_batch = (slots_ > 1u);
+        std::shared_lock<std::shared_mutex> shared_guard;
+        std::unique_lock<std::shared_mutex> exclusive_guard;
+        if (concurrent_batch) {
+            shared_guard = std::shared_lock<std::shared_mutex>(mutex_);
+        } else {
+            exclusive_guard = std::unique_lock<std::shared_mutex>(mutex_);
+        }
+        llamacpp_detail::JinjaChatPrompt prompt = llamacpp_detail::BuildJinjaChatPrompt(
+            request, tools, chat_cfg_.tool_grammar,
+            [this](const lc::ChatFmtRequest& fmt, lc::ChatFmtPlan& plan, std::unique_ptr<lc::ChatFmtStream>& stream) {
+                return runtime_.PlanChat(fmt, plan, stream);
+            });
+        if (!prompt.status.ok()) {
+            if (!prompt.plan_failed) return prompt.status;
+            count_chat(RuntimeState::ChatEvent::kTemplateFallback);
+            if (shared_guard.owns_lock()) shared_guard.unlock();
+            if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
+            if (tools_active && chat_cfg_.native_tools) return chat_hermes(request, cancel, on_chunk);
+            return chat_legacy(request, cancel, on_chunk, /*run_preflight=*/!chat_cfg_.native_tools);
+        }
+        count_chat(RuntimeState::ChatEvent::kJinjaRequest);
+
+        // Reasoning budget: the existing controller, fed a prompt that really ends inside <think>
+        // when the template opened it. Dropped (counted) where it cannot be enforced: multimodal
+        // prompts (as on the legacy path), a plan whose reasoning syntax is not <think>/</think>,
+        // and a forced (non-lazy) template grammar, whose prefill and structure would not survive
+        // the resume after the budget closes the block.
+        std::optional<llamacpp_detail::ResolvedReasoningBudget> reasoning_budget =
+            llamacpp_detail::ResolveReasoningBudget(request);
+        if (!prompt.media_blobs.empty() || !prompt.media_prompt_parts.empty()) reasoning_budget.reset();
+        const llamacpp_detail::ChatGrammarChoice grammar_choice =
+            llamacpp_detail::ChooseChatGrammar(request, prompt.plan);
+        const bool plan_grammar_used = grammar_choice.use_plan_grammar;
+        if (reasoning_budget && (!llamacpp_detail::PlanSupportsThinkBudget(prompt.plan) ||
+                                 (plan_grammar_used && !prompt.plan.grammar_lazy))) {
+            reasoning_budget.reset();
+            count_chat(RuntimeState::ChatEvent::kBudgetDropped);
+        }
+        if (reasoning_budget && llamacpp_detail::BudgetMessageContainsCloseTag(reasoning_budget->message)) {
+            return Status(ErrorCode::invalid_argument, "reasoning_budget_message must not contain </think>");
+        }
+        if (reasoning_budget && reasoning_budget->tokens == 0) {
+            llamacpp_detail::ApplyBudgetZeroClose(prompt.segments, reasoning_budget->message);
+        }
+        const bool prompt_in_thinking = llamacpp_detail::PromptEndsInsideThink(prompt.segments);
+        std::vector<lc::Token> prompt_tokens;
+        const Status tok_status = tokenize_chat_segments(
+            prompt.segments,
+            [&](std::string_view piece, bool add_special, bool parse_special, std::vector<TokenId>& out) -> Status {
+                return ToStatus(runtime_.Tokenize(piece, add_special, out, parse_special));
+            },
+            prompt_tokens);
+        if (!tok_status.ok()) return tok_status;
+
+        // Grammar ownership (design 5.4, ChooseChatGrammar).
+        ChatGenerationPlan gen;
+        std::string grammar = request.grammar;
+        if (plan_grammar_used) {
+            grammar = prompt.plan.grammar;
+            gen.grammar_lazy = prompt.plan.grammar_lazy;
+            gen.trigger_patterns = prompt.plan.trigger_patterns;
+            gen.trigger_tokens = prompt.plan.trigger_tokens;
+            gen.preserved_tokens = prompt.plan.preserved_tokens;
+            gen.grammar_prefill = prompt.plan.grammar_prefill;
+        }
+        if (grammar_choice.clear_llguidance_schema) llg_schema.clear();
+        gen.render_special_tokens = prompt.plan.preserved_token_ids;
+        gen.additional_stops = prompt.plan.additional_stops;
+
+        // Output: the template parser when tool calls must be parsed or reasoning split; a caller
+        // that asked for neither gets the raw text, as on the legacy path.
+        const bool parse_output = tools_active || request.separate_reasoning;
+        std::optional<llamacpp_detail::ChatStreamChunkAdapter> adapter;
+        TokenCallback deliver_to = on_chunk;
+        if (parse_output && prompt.stream) {
+            gen.output_transformed = true;
+            adapter.emplace(std::move(prompt.stream), request.request_id, on_chunk);
+            deliver_to = [&adapter](const TokenChunk& chunk) { return adapter->OnChunk(chunk); };
+        }
+        auto result = run_tokens(std::move(prompt_tokens), request.sampling, cancel, deliver_to, request.session_key,
+                                 grammar, /*separate_reasoning=*/false, /*checkpoint=*/nullptr,
+                                 std::move(prompt.media_blobs), {}, std::move(prompt.media_prompt_parts),
+                                 request.priority_class, request.target_ttft_ms, request.target_itl_ms,
+                                 request.enable_stage_profiling, {}, nullptr, nullptr, request.priority_rank,
+                                 // Chat has no resume path yet: never spill.
+                                 /*allow_preempt_spill=*/false, /*start_in_thinking=*/false, std::move(llg_schema),
+                                 lc::ClassifyChatRequest(request), request.telemetry_top_k,
+                                 request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
+                                 request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
+                                 prompt_in_thinking, request.requeue_count, &gen);
+        if (!result.ok() || !adapter) return result;
+        GenerateStats stats = std::move(result.value());
+        if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
+            !adapter->stopped()) {
+            if (!adapter->Finish()) stats.stop_reason = StopReason::callback;
+            if (adapter->parse_fallback()) count_chat(RuntimeState::ChatEvent::kParseFallback);
+            if (adapter->stream_loss()) count_chat(RuntimeState::ChatEvent::kStreamLoss);
+        }
+        stats.chunks = adapter->chunks();
+        if (adapter->saw_tool_call() && (stats.stop_reason == StopReason::end_of_sequence ||
+                                         stats.stop_reason == StopReason::stop_sequence)) {
+            stats.stop_reason = StopReason::tool_calls;
+        }
+        return stats;
+    }
+
+    // The pre-template chat path, unchanged: llama_chat_apply_template, or the generic
+    // BackendModel::chat() prompt for a model without a usable template. `run_preflight` runs the
+    // Hermes tool-grammar preflight for active tools (callers that already preflighted pass false).
+    Result<GenerateStats> chat_legacy(const ChatRequest& request, const CancellationToken& cancel,
+                                      const TokenCallback& on_chunk, bool run_preflight) {
+        if (run_preflight && !request.tools.empty() &&
             !(request.tool_choice.has_value() && request.tool_choice->mode == ToolChoiceMode::none)) {
             const auto preflight = tool_grammar_preflight_.Preflight(chat_template_id_, request.tools);
             if (!preflight.ok) {
@@ -1297,7 +1649,7 @@ public:
             request,
             [&](const std::vector<lc::ChatTurn>& turns, bool add_assistant) -> Result<std::string> {
                 std::string rendered;
-                const lc::Status s = runtime_.ApplyChatTemplate(turns, add_assistant, rendered);
+                const lc::Status s = apply_legacy_template(turns, add_assistant, rendered);
                 if (!s.ok()) return ToStatus(s);
                 return rendered;
             });
@@ -1372,6 +1724,7 @@ public:
                           prompt_in_thinking, request.requeue_count);
     }
 
+public:
     [[nodiscard]] bool has_native_chat() const override { return native_chat_; }
 
     Result<RecurrentStateSnapshot> capture_recurrent_state(std::uint64_t token_position) override {
@@ -1458,7 +1811,8 @@ private:
                                      bool telemetry_capture_text = false,
                                      const llamacpp_detail::ResolvedReasoningBudget* reasoning_budget = nullptr,
                                      bool budget_start_in_thinking = false,
-                                     std::uint32_t requeue_count = 0) {
+                                     std::uint32_t requeue_count = 0,
+                                     const ChatGenerationPlan* chat_gen = nullptr) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -1484,7 +1838,8 @@ private:
         const bool budget_active = reasoning_budget != nullptr && checkpoint == nullptr &&
                                    execution_resume == nullptr && !on_safe_point && media_blobs.empty() &&
                                    media_prompt_parts.empty() && media_prompt_text.empty();
-        if (sampling.stop.empty() && !separate_reasoning && !budget_active) {
+        const bool output_transformed = chat_gen != nullptr && chat_gen->output_transformed;
+        if (sampling.stop.empty() && !separate_reasoning && !budget_active && !output_transformed) {
             req.sampling.telemetry_candidates_stride = std::max<std::uint32_t>(1u, telemetry_candidates_stride);
             req.sampling.telemetry_candidates_max_events = telemetry_candidates_max_events;
         } else {
@@ -1493,6 +1848,18 @@ private:
         }
         req.sampling.grammar = std::string(grammar);
         req.sampling.llguidance_json_schema = std::move(llguidance_json_schema);
+        if (chat_gen != nullptr) {
+            // Template plan (design 5.3 steps 6-7). The grammar extras only mean something with
+            // the plan's grammar, which chat_jinja passed as `grammar`.
+            if (!req.sampling.grammar.empty()) {
+                req.sampling.grammar_lazy = chat_gen->grammar_lazy;
+                req.sampling.trigger_patterns = chat_gen->trigger_patterns;
+                req.sampling.trigger_tokens = chat_gen->trigger_tokens;
+                req.sampling.preserved_tokens = chat_gen->preserved_tokens;
+                req.sampling.grammar_prefill = chat_gen->grammar_prefill;
+            }
+            req.render_special_tokens = chat_gen->render_special_tokens;
+        }
         req.session_key = std::string(session_key);
         req.media_blobs = std::move(media_blobs);
         req.media_prompt_text = std::move(media_prompt_text);
@@ -1563,7 +1930,9 @@ private:
         GenerateStats stats;
         stats.load_ns = load_ns_;
         stats.token_counts_from_backend = true;
-        StopSequenceFilter stop(sampling.stop);
+        StopSequenceFilter stop(chat_gen != nullptr && !chat_gen->additional_stops.empty()
+                                    ? llamacpp_detail::MergeStopSequences(sampling.stop, chat_gen->additional_stops)
+                                    : sampling.stop);
         if (execution_resume != nullptr && !execution_resume->stop_filter_pending.empty()) {
             stop.RestoreState(execution_resume->stop_filter_pending, execution_resume->stop_filter_stopped);
         }
@@ -1741,13 +2110,22 @@ private:
                             const TokenCallback& shifted) {
                 SamplingConfig continued_sampling = sampling;
                 continued_sampling.max_tokens = max_tokens;
+                // A template plan carries on into the resumed run (its grammar, stops and special
+                // rendering); a prefill would not match the resumed prompt, so it is dropped. (chat_jinja
+                // never enables a budget with a prefilled, non-lazy grammar.)
+                std::optional<ChatGenerationPlan> resumed_gen;
+                if (chat_gen != nullptr) {
+                    resumed_gen.emplace(*chat_gen);
+                    resumed_gen->grammar_prefill.clear();
+                }
                 return run_tokens(std::move(next_prompt), continued_sampling, cancel, shifted, session_key, grammar,
                                   separate_reasoning, nullptr, {}, {}, {}, priority_class, target_ttft_ms,
                                   target_itl_ms, enable_stage_profiling, {}, nullptr, nullptr, priority_rank,
                                   allow_preempt_spill, /*start_in_thinking=*/false,
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
                                   telemetry_capture_text, /*reasoning_budget=*/nullptr,
-                                  /*budget_start_in_thinking=*/false, requeue_count);
+                                  /*budget_start_in_thinking=*/false, requeue_count,
+                                  resumed_gen ? &*resumed_gen : nullptr);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
@@ -1831,8 +2209,11 @@ private:
     std::uint32_t slots_ = 1;
     std::shared_ptr<RuntimeState> runtime_state_;
     std::uint64_t runtime_model_id_ = 0;
-    std::string chat_template_id_;
+    ChatTemplateConfig chat_cfg_;
+    std::string chat_template_id_;   // preflight key for the sonder-hermes format
+    std::string template_tools_id_;  // preflight key for the template-native format
     llamacpp_detail::ToolGrammarPreflight tool_grammar_preflight_;
+    llamacpp_detail::ToolGrammarPreflight template_tool_preflight_;
     std::vector<std::string> gpu_devices_;
     std::shared_ptr<lc::SpecController> spec_controller_;
     lc::SpecModelCaps spec_caps_;
@@ -1840,6 +2221,61 @@ private:
     bool native_chat_ = false;  // set in the constructor, read-only afterwards
     mutable std::shared_mutex mutex_;
 };
+
+// Live-check switches for the template-aware chat options until the server flags exist (design
+// PR4): SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE=auto|jinja|legacy and SONDER_LLAMACPP_NATIVE_TOOLS=
+// 1|0 (also true/false, on/off). Each applies only while its option still has its default value,
+// so an explicit host setting always wins. An unrecognised value is ignored with one diagnostic
+// line. Read once, when the backend is created.
+LlamaCppBackendOptions ApplyChatEnvOverrides(LlamaCppBackendOptions o) {
+    if (const char* engine = std::getenv("SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE");
+        engine != nullptr && *engine != '\0' && o.chat_template_engine == "legacy") {
+        llamacpp_detail::ChatTemplateEngine parsed{};
+        if (llamacpp_detail::ParseChatTemplateEngine(engine, parsed)) {
+            o.chat_template_engine = std::string(llamacpp_detail::ToString(parsed));
+        } else {
+            (void)diag::log("sonder llamacpp: ignoring SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE (expected auto, jinja or "
+                            "legacy)\n");
+        }
+    }
+    if (const char* native = std::getenv("SONDER_LLAMACPP_NATIVE_TOOLS");
+        native != nullptr && *native != '\0' && !o.native_tools) {
+        const std::string v = llamacpp_detail::LowerAscii(native);
+        if (v == "1" || v == "true" || v == "on") {
+            o.native_tools = true;
+        } else if (v != "0" && v != "false" && v != "off") {
+            (void)diag::log("sonder llamacpp: ignoring SONDER_LLAMACPP_NATIVE_TOOLS (expected 1 or 0)\n");
+        }
+    }
+    return o;
+}
+
+// Reads chat_template_file (design 5.8): at most 256 KiB, valid UTF-8, no NUL byte. Errors never
+// quote the file's contents.
+Status ReadChatTemplateFile(const std::string& path, std::string& out) {
+    out.clear();
+    std::error_code ec;
+    const fs::path p = PathFromUtf8(path);
+    const auto size = fs::file_size(p, ec);
+    if (ec) return Status(ErrorCode::not_found, "chat_template_file cannot be read: " + path);
+    if (size > lc::kMaxChatTemplateSourceBytes) {
+        return Status(ErrorCode::invalid_argument, "chat_template_file exceeds 256 KiB: " + path);
+    }
+    std::ifstream in(p, std::ios::binary);
+    if (!in) return Status(ErrorCode::not_found, "chat_template_file cannot be read: " + path);
+    out.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    if (out.size() > lc::kMaxChatTemplateSourceBytes) {
+        return Status(ErrorCode::invalid_argument, "chat_template_file exceeds 256 KiB: " + path);
+    }
+    if (out.empty()) return Status(ErrorCode::invalid_argument, "chat_template_file is empty: " + path);
+    if (out.find('\0') != std::string::npos) {
+        return Status(ErrorCode::invalid_argument, "chat_template_file contains a NUL byte: " + path);
+    }
+    if (!llamacpp_detail::IsValidUtf8(out)) {
+        return Status(ErrorCode::invalid_argument, "chat_template_file is not valid UTF-8: " + path);
+    }
+    return Status::success();
+}
 
 std::shared_ptr<lc::DecodeAwareAuxGate> MakeSharedAuxGate(const LlamaCppBackendOptions& o) {
     lc::AuxGateConfig cfg;
@@ -1861,7 +2297,7 @@ public:
                                  std::chrono::milliseconds sample_interval = std::chrono::milliseconds{1000},
                                  bool force_uma_mode = false,
                                  std::optional<bool> force_gpu_offload = std::nullopt)
-        : options_(std::move(options)),
+        : options_(ApplyChatEnvOverrides(std::move(options))),
           runtime_state_(std::make_shared<RuntimeState>(
               probe ? std::move(probe) : MakeDefaultGpuMemoryProbe(options_.devices), sample_interval, options_,
               force_uma_mode, force_gpu_offload)),
@@ -1909,6 +2345,11 @@ public:
             .add(Capability::lora);
         if (options_.slots > 1u) {
             caps.add(Capability::continuous_batch_decode);
+        }
+        if (options_.native_tools) {
+            // native_tools (design 5.3): the backend renders tools itself (template-native or
+            // SI's Hermes format) and streams tool-call deltas.
+            caps.add(Capability::tool_calling);
         }
         if (!options_.mmproj_path.empty()) {
             caps.add(Capability::multimodal);
@@ -2068,6 +2509,30 @@ public:
                 return ToStatus(ls);
             }
         }
+        // Chat engine for this model, decided once (design 5.3). The option strings were checked
+        // by ApplyBackendOptions above.
+        ChatTemplateConfig chat_cfg;
+        (void)llamacpp_detail::ParseChatTemplateEngine(options_.chat_template_engine, chat_cfg.engine);
+        (void)llamacpp_detail::ParseToolCallFormat(options_.tool_call_format, chat_cfg.tool_call_format);
+        (void)llamacpp_detail::ParseToolGrammarMode(options_.tool_grammar, chat_cfg.tool_grammar);
+        chat_cfg.native_tools = options_.native_tools;
+        if (!options_.chat_template_file.empty()) {
+            if (Status s = ReadChatTemplateFile(options_.chat_template_file, chat_cfg.override_source); !s.ok()) {
+                return s;
+            }
+        }
+        if (chat_cfg.engine != llamacpp_detail::ChatTemplateEngine::kLegacy) {
+            // A failed init is not fatal here: GetChatTemplateInfo reports it and DecideChatEngine
+            // turns it into a legacy fallback (auto) or a load error (jinja).
+            (void)runtime.InitChatTemplates(chat_cfg.override_source);
+            chat_cfg.info = runtime.GetChatTemplateInfo();
+            const llamacpp_detail::ChatEngineDecision decision =
+                llamacpp_detail::DecideChatEngine(chat_cfg.engine, &chat_cfg.info);
+            if (!decision.status.ok()) return decision.status;
+            chat_cfg.use_jinja = decision.use_jinja;
+        }
+        runtime_state_->RecordChatEngine(chat_cfg.use_jinja, chat_cfg.use_jinja ? chat_cfg.info.handler : std::string(),
+                                         chat_cfg.use_jinja && chat_cfg.info.supports_tools);
         if (lc::ShouldInstallGraphCallback(options_.telemetry_level)) {
             TelemetryContext gctx = options_.telemetry_context;
             if (gctx.session_id.empty()) {
@@ -2132,7 +2597,7 @@ public:
         spec_caps.ctx_outputs_max_per_seq = spec_info.ctx_outputs_max_per_seq;
         return std::shared_ptr<BackendModel>(std::make_shared<LlamaCppModel>(
             std::move(d), std::move(runtime), load_ms, loaded_slots, runtime_state_, model_id,
-            std::move(active_gpu_devices), spec_controller_, spec_caps));
+            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg)));
     }
 
     Status RecoverDevice(std::string_view device) {

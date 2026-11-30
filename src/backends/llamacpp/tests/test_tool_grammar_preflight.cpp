@@ -5,12 +5,14 @@
 #include <atomic>
 #include <cstddef>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 #include <unordered_set>
 #include <vector>
 
+#include "chat_format_test_util.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include "tool_grammar_preflight.hpp"
 
@@ -529,3 +531,161 @@ TEST_CASE("tool grammar preflight: native llama.cpp compiler validates real tool
     be.Unload();
 }
 #endif
+
+// ---------------------------------------------------------------------------------------------
+// Native tools (design 5.4): the strict-schema rule applied to a preflight result, and the
+// template-native compiler (the model's own template and its handler's grammar).
+// ---------------------------------------------------------------------------------------------
+namespace {
+
+ToolGrammarPreflightResult CompileFailed(std::vector<OffendingTool> offenders, bool truncated = false) {
+    ToolGrammarPreflightResult r;
+    r.ok = false;
+    r.error.kind = ToolGrammarPreflightErrorKind::compile_failed;
+    r.error.status_code = ErrorCode::invalid_argument;
+    r.error.offending_tools = std::move(offenders);
+    r.error.truncated = truncated;
+    r.error.message = "tool grammar compilation failed";
+    return r;
+}
+
+}  // namespace
+
+TEST_CASE("tool grammar preflight: native tool schema policy (strict fails, non-strict relaxes)") {
+    const std::vector<ToolDefinition> tools = {
+        MakeTool("good", R"({"type":"object","properties":{"x":{"type":"string"}}})", true),
+        MakeTool("loose", R"({"type":"object","properties":{"s":{"type":"string","pattern":"^*a$"}}})", false),
+        MakeTool("unset", R"({"type":"object","properties":{"s":{"type":"string","pattern":"^*a$"}}})", std::nullopt),
+    };
+
+    // ok: unchanged.
+    ToolGrammarPreflightResult ok;
+    NativeToolPolicyResult r = ApplyNativeToolSchemaPolicy(tools, ok);
+    CHECK(r.status.ok());
+    CHECK(r.relaxed == 0u);
+    REQUIRE(r.tools.size() == 3u);
+    CHECK(r.tools[1].parameters_json == tools[1].parameters_json);
+
+    // Non-strict offenders (strict false or unset) get the unconstrained object for this request.
+    r = ApplyNativeToolSchemaPolicy(tools, CompileFailed({{"loose", 1, "Invalid pattern"}, {"unset", 2, "Invalid pattern"}}));
+    CHECK(r.status.ok());
+    CHECK(r.relaxed == 2u);
+    REQUIRE(r.tools.size() == 3u);
+    CHECK(r.tools[0].parameters_json == tools[0].parameters_json);
+    CHECK(r.tools[1].parameters_json == R"({"type":"object"})");
+    CHECK(r.tools[2].parameters_json == R"({"type":"object"})");
+    CHECK(r.tools[1].name == "loose");
+
+    // A strict offender fails the request, naming the tool.
+    const std::vector<ToolDefinition> strict_bad = {
+        tools[0], MakeTool("strict_bad", R"({"type":"object","properties":{"s":{"type":"string","pattern":"^*a$"}}})", true)};
+    r = ApplyNativeToolSchemaPolicy(strict_bad, CompileFailed({{"strict_bad", 1, "Invalid pattern"}}));
+    CHECK(r.status.code() == ErrorCode::invalid_argument);
+    CHECK(r.status.message().find("strict_bad") != std::string::npos);
+    CHECK(r.status.message().find("strict: true") != std::string::npos);
+
+    // Truncated bisection: unknown further offenders, so nothing is relaxed; the preflight's error.
+    r = ApplyNativeToolSchemaPolicy(tools, CompileFailed({{"loose", 1, "Invalid pattern"}}, /*truncated=*/true));
+    CHECK_FALSE(r.status.ok());
+    CHECK(r.relaxed == 0u);
+
+    // Interaction failure (no single tool to blame): the preflight's error.
+    ToolGrammarPreflightResult interaction;
+    interaction.ok = false;
+    interaction.error.kind = ToolGrammarPreflightErrorKind::interaction_failure;
+    interaction.error.status_code = ErrorCode::invalid_argument;
+    interaction.error.message = "combined toolset grammar exceeds rule limit";
+    r = ApplyNativeToolSchemaPolicy(tools, interaction);
+    CHECK(r.status.code() == ErrorCode::invalid_argument);
+    CHECK(r.relaxed == 0u);
+
+    // Non-schema error: passed through.
+    ToolGrammarPreflightResult unsupported;
+    unsupported.ok = false;
+    unsupported.error.kind = ToolGrammarPreflightErrorKind::unsupported;
+    unsupported.error.message = "chat templates not initialised";
+    r = ApplyNativeToolSchemaPolicy(tools, unsupported);
+    CHECK(r.status.code() == ErrorCode::unsupported);
+}
+
+TEST_CASE("tool grammar preflight: bisection reports truncation at the offender cap") {
+    std::unordered_set<std::string> all_bad;
+    for (int i = 0; i < 8; ++i) all_bad.insert("tool_" + std::to_string(i));
+    ToolGrammarPreflightOptions cap_opts;
+    cap_opts.max_offending_tools = 3;
+    ToolGrammarPreflight capped(std::make_shared<FakeToolGrammarCompiler>(all_bad), cap_opts);
+    const auto capped_res = capped.Preflight("chatml", MakeToolset(8));
+    CHECK(capped_res.error.kind == ToolGrammarPreflightErrorKind::compile_failed);
+    CHECK(capped_res.error.truncated);
+
+    ToolGrammarPreflight exact(std::make_shared<FakeToolGrammarCompiler>(std::unordered_set<std::string>{"tool_0", "tool_3", "tool_7"}),
+                               cap_opts);
+    const auto exact_res = exact.Preflight("chatml", MakeToolset(8));
+    CHECK(exact_res.error.kind == ToolGrammarPreflightErrorKind::compile_failed);
+    CHECK_FALSE(exact_res.error.truncated);
+}
+
+#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+TEST_CASE("tool grammar preflight: template-native compiler uses the model's template grammar (vocab-only)") {
+    namespace lc = sonder::backends::llamacpp;
+    // Llama 3.1's handler constrains the whole arguments object with the tool's JSON schema, so a
+    // schema the converter rejects ("nothing to repeat" in a pattern) fails compilation.
+    const chat_format_test::TemplateCase* llama31 = nullptr;
+    for (const chat_format_test::TemplateCase& tc : chat_format_test::Templates()) {
+        if (std::string(tc.name) == "llama-3.1-8b") llama31 = &tc;
+    }
+    REQUIRE(llama31 != nullptr);
+
+    // Templates not initialised: unsupported, not a schema error, not cached.
+    {
+        lc::LlamaCppBackend bare;
+        lc::LoadOptions opts;
+        opts.model_path = chat_format_test::VocabPath(*llama31);
+        opts.vocab_only = true;
+        REQUIRE(bare.Load(opts).ok());
+        ToolGrammarPreflight pre(MakeLlamaCppTemplateToolGrammarCompiler(bare));
+        const auto res = pre.Preflight("jinja-test", MakeToolset(2));
+        CHECK_FALSE(res.ok);
+        CHECK(res.error.kind == ToolGrammarPreflightErrorKind::unsupported);
+        CHECK(res.error.offending_tools.empty());
+        CHECK(pre.Stats().entries == 0u);
+        bare.Unload();
+    }
+
+    lc::LlamaCppBackend be;
+    std::string src;
+    const std::string err = chat_format_test::LoadCase(*llama31, be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ToolGrammarPreflight preflight(MakeLlamaCppTemplateToolGrammarCompiler(be));
+
+    const std::vector<ToolDefinition> valid_tools = {
+        MakeTool("get_weather",
+                 R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"],"additionalProperties":false})",
+                 true),
+        MakeTool("get_time", R"({"type":"object","properties":{"tz":{"type":"string"}},"required":["tz"]})", true),
+    };
+    const auto ok_res = preflight.Preflight("jinja-test", valid_tools);
+    CHECK_MESSAGE(ok_res.ok, ok_res.error.message);
+
+    const std::vector<ToolDefinition> mixed_tools = {
+        valid_tools[0],
+        MakeTool("bad_pattern_tool", R"({"type":"object","properties":{"code":{"type":"string","pattern":"^*a$"}}})", false),
+        valid_tools[1],
+    };
+    const auto fail_res = preflight.Preflight("jinja-test", mixed_tools);
+    CHECK_FALSE(fail_res.ok);
+    CHECK(fail_res.error.kind == ToolGrammarPreflightErrorKind::compile_failed);
+    REQUIRE(fail_res.error.offending_tools.size() == 1u);
+    CHECK(fail_res.error.offending_tools[0].name == "bad_pattern_tool");
+    CHECK(fail_res.error.offending_tools[0].index == 1u);
+    CHECK_FALSE(fail_res.error.truncated);
+
+    // The policy relaxes the non-strict offender, and the relaxed toolset then compiles.
+    const NativeToolPolicyResult relaxed = ApplyNativeToolSchemaPolicy(mixed_tools, fail_res);
+    REQUIRE_MESSAGE(relaxed.status.ok(), relaxed.status.message());
+    CHECK(relaxed.relaxed == 1u);
+    const auto relaxed_res = preflight.Preflight("jinja-test", relaxed.tools);
+    CHECK_MESSAGE(relaxed_res.ok, relaxed_res.error.message);
+    be.Unload();
+}
+#endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

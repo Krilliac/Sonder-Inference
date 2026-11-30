@@ -4,12 +4,14 @@
 #include "tool_grammar_preflight.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
 
-#include "common/sha256.hpp"
 #include "chat/tool_format_hermes.hpp"
+#include "common/sha256.hpp"
+#include "sonder/backends/llamacpp/chat_format.h"
 
 namespace sonder::inference::llamacpp_detail {
 
@@ -103,6 +105,47 @@ private:
     const lc::LlamaCppBackend& runtime_;
 };
 
+// Template-native tool grammar (design 5.4): the grammar the model's own template handler builds
+// for tool_choice required, compiled against the vocabulary.
+class LlamaCppTemplateToolGrammarCompiler final : public ToolGrammarCompiler {
+public:
+    explicit LlamaCppTemplateToolGrammarCompiler(const lc::LlamaCppBackend& runtime) noexcept : runtime_(runtime) {}
+
+    Status Compile(std::string_view chat_template_id, std::span<const ToolDefinition> tools) const override {
+        (void)chat_template_id;
+        if (tools.empty()) {
+            return Status::success();
+        }
+        lc::ChatFmtRequest req;
+        req.messages.push_back(lc::ChatFmtMessage{"user", "x", "", {}, "", ""});
+        req.tools.reserve(tools.size());
+        for (const ToolDefinition& t : tools) {
+            req.tools.push_back(lc::ChatFmtTool{t.name, t.description, t.parameters_json});
+        }
+        req.tool_choice = lc::ChatFmtToolChoice::kRequired;
+        req.grammar_mode = lc::ChatFmtGrammarMode::kLazy;
+        lc::ChatFmtPlan plan;
+        std::unique_ptr<lc::ChatFmtStream> stream;
+        if (const lc::Status s = runtime_.PlanChat(req, plan, stream); !s.ok()) {
+            return MapLlamaCppStatus(s);
+        }
+        if (plan.grammar.empty()) {
+            return Status::success();  // the handler constrains nothing for this toolset
+        }
+        lc::SamplingParams params;
+        params.grammar = std::move(plan.grammar);
+        params.grammar_lazy = plan.grammar_lazy;
+        params.trigger_patterns = std::move(plan.trigger_patterns);
+        params.trigger_tokens = std::move(plan.trigger_tokens);
+        params.preserved_tokens = std::move(plan.preserved_tokens);
+        std::vector<std::uint8_t> allowed;
+        return MapLlamaCppStatus(runtime_.ProbeGrammarMask(params, {}, allowed));
+    }
+
+private:
+    const lc::LlamaCppBackend& runtime_;
+};
+
 }  // namespace
 
 std::string_view ToString(ToolGrammarPreflightErrorKind kind) noexcept {
@@ -135,6 +178,43 @@ Status ToolGrammarPreflightError::to_status() const {
 
 std::shared_ptr<ToolGrammarCompiler> MakeLlamaCppToolGrammarCompiler(const lc::LlamaCppBackend& runtime) {
     return std::make_shared<LlamaCppToolGrammarCompiler>(runtime);
+}
+
+std::shared_ptr<ToolGrammarCompiler> MakeLlamaCppTemplateToolGrammarCompiler(const lc::LlamaCppBackend& runtime) {
+    return std::make_shared<LlamaCppTemplateToolGrammarCompiler>(runtime);
+}
+
+NativeToolPolicyResult ApplyNativeToolSchemaPolicy(std::span<const ToolDefinition> tools,
+                                                   const ToolGrammarPreflightResult& preflight) {
+    NativeToolPolicyResult out;
+    out.tools.assign(tools.begin(), tools.end());
+    if (preflight.ok) return out;
+    const ToolGrammarPreflightError& err = preflight.error;
+    if (err.kind != ToolGrammarPreflightErrorKind::compile_failed || err.truncated || err.offending_tools.empty()) {
+        out.status = preflight.to_status();
+        return out;
+    }
+    for (const OffendingTool& o : err.offending_tools) {
+        if (o.index >= out.tools.size()) {
+            out.status = preflight.to_status();
+            return out;
+        }
+        if (out.tools[o.index].strict.value_or(false)) {
+            out.status = Status(ErrorCode::invalid_argument,
+                                "tool '" + (o.name.empty() ? std::string("<unnamed#") + std::to_string(o.index) + ">"
+                                                           : o.name) +
+                                    "' has strict: true but its parameters schema cannot be enforced: " + o.reason);
+            return out;
+        }
+    }
+    for (const OffendingTool& o : err.offending_tools) {
+        ToolDefinition& t = out.tools[o.index];
+        if (t.parameters_json != R"({"type":"object"})") {
+            t.parameters_json = R"({"type":"object"})";
+            ++out.relaxed;
+        }
+    }
+    return out;
 }
 
 json::Value CanonicalizeJsonValue(const json::Value& value) {
@@ -281,6 +361,7 @@ ToolGrammarPreflightResult ToolGrammarPreflight::Preflight(std::string_view chat
             should_cache = false;
         } else if (!out.error.offending_tools.empty()) {
             out.error.kind = ToolGrammarPreflightErrorKind::compile_failed;
+            out.error.truncated = truncated;
             out.error.message = FormatOffendingMessage(out.error.offending_tools, truncated);
             should_cache = true;
         } else {

@@ -45,6 +45,8 @@ struct ToolGrammarPreflightError {
     ToolGrammarPreflightErrorKind kind = ToolGrammarPreflightErrorKind::none;
     ErrorCode status_code = ErrorCode::ok;
     std::vector<OffendingTool> offending_tools;
+    // Bisection stopped at max_offending_tools: more tools may be offending than are listed.
+    bool truncated = false;
     std::string message;
     std::string compiler_error;
 
@@ -98,8 +100,36 @@ public:
 // Returns a compiler backed by the native llama.cpp tool-call grammar path
 // (JSON Schema -> GBNF tool-call grammar -> LlamaCppBackend::ProbeGrammarMask).
 // The referenced `runtime` must outlive the returned compiler.
+// This is the sonder-hermes format's grammar (SI's `<tool_call>{json}</tool_call>`).
 [[nodiscard]] std::shared_ptr<ToolGrammarCompiler> MakeLlamaCppToolGrammarCompiler(
     const sonder::backends::llamacpp::LlamaCppBackend& runtime);
+
+// Returns a compiler for the template-native tool format (design 5.4): renders a one-turn
+// conversation with `tools` and tool_choice required through LlamaCppBackend::PlanChat (the
+// model's own template and its handler's grammar), then compiles the plan's grammar with
+// ProbeGrammarMask. A schema the template path cannot express (a PlanChat or grammar
+// kInvalidArgument) is a schema error and is bisected; kUnsupported (templates not initialised,
+// or a build without the chat subset) is not. `runtime` must outlive the compiler, and its
+// templates must be initialised (InitChatTemplates) before Compile is called.
+[[nodiscard]] std::shared_ptr<ToolGrammarCompiler> MakeLlamaCppTemplateToolGrammarCompiler(
+    const sonder::backends::llamacpp::LlamaCppBackend& runtime);
+
+// The strict-schema rule for native tools (design 5.4; the HTTP layer's
+// validate_strict_tool_schemas does not run for a native-tools backend):
+//   - preflight ok: `tools` unchanged;
+//   - offending tools found (compile_failed, not truncated): an offending tool with
+//     strict == true fails the request with invalid_argument naming it; every offending
+//     non-strict tool gets parameters_json {"type":"object"} for this request (`relaxed` counts
+//     them);
+//   - anything else (interaction failure, truncated bisection, non-schema error): the
+//     preflight's own status.
+struct NativeToolPolicyResult {
+    Status status = Status::success();
+    std::vector<ToolDefinition> tools;
+    std::size_t relaxed = 0;
+};
+[[nodiscard]] NativeToolPolicyResult ApplyNativeToolSchemaPolicy(std::span<const ToolDefinition> tools,
+                                                                 const ToolGrammarPreflightResult& preflight);
 
 // Recursively sorts all JSON object keys lexicographically while preserving array order.
 [[nodiscard]] json::Value CanonicalizeJsonValue(const json::Value& value);
