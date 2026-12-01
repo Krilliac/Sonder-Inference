@@ -9,6 +9,7 @@
 #include <mutex>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -23,6 +24,21 @@
 #endif
 
 namespace sonder::inference::server::detail {
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace {
+std::atomic<std::uint64_t> g_sse_object_copies{0};
+std::atomic<std::uint64_t> g_sse_frame_buffer_reuses{0};
+}  // namespace
+
+std::uint64_t chat_sse_object_copies_for_test() noexcept {
+    return g_sse_object_copies.load(std::memory_order_relaxed);
+}
+
+std::uint64_t chat_sse_frame_buffer_reuses_for_test() noexcept {
+    return g_sse_frame_buffer_reuses.load(std::memory_order_relaxed);
+}
+#endif
 
 namespace {
 
@@ -411,18 +427,41 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
                             {"model", model},
                             {"choices", json::Array{std::move(choice)}}};
     };
+    std::string sse_frame;
+    if (job.stream) {
+        sse_frame.reserve(512);
+    }
     const auto send_frame = [&](std::string_view frame) { return sse.write_frame(frame); };
-    const auto send_event = [&](const json::Object& obj) {
-        return sse.write_frame("data: " + json::Value(obj).dump() + "\n\n");
+    const auto send_event = [&]<class Obj>(Obj&& obj) {
+        static_assert(std::is_same_v<std::remove_cvref_t<Obj>, json::Object>);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if constexpr (!std::is_rvalue_reference_v<Obj&&>) {
+            g_sse_object_copies.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool preallocated = sse_frame.capacity() >= 512;
+        const char* const before_data = sse_frame.data();
+#endif
+        sse_frame.assign("data: ", 6);
+        json::Value(std::forward<Obj>(obj)).dump_to(sse_frame);
+        sse_frame.append("\n\n", 2);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (preallocated && sse_frame.data() == before_data) {
+            g_sse_frame_buffer_reuses.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        return sse.write_frame(sse_frame);
     };
     const auto ensure_stream_head = [&]() {
         return sse.ensure_started([&]() -> std::string {
             if (anthropic) {
                 return messages_stream.start();
             }
-            return "data: " +
-                   json::Value(chunk_object(json::Object{{"role", "assistant"}, {"content", ""}}, nullptr)).dump() +
-                   "\n\n";
+            std::string preamble;
+            preamble.reserve(256);
+            preamble.assign("data: ", 6);
+            json::Value(chunk_object(json::Object{{"role", "assistant"}, {"content", ""}}, nullptr)).dump_to(preamble);
+            preamble.append("\n\n", 2);
+            return preamble;
         });
     };
 
@@ -747,7 +786,7 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
     }
     last.set("timings", timings_json(r));
     last.set("sonder", std::move(meta));
-    if (send_event(last)) {
+    if (send_event(std::move(last))) {
         (void)send_frame("data: [DONE]\n\n");
     }
 }
@@ -907,14 +946,39 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
                                                                  {"logprobs", std::move(logprobs_val)},
                                                                  {"finish_reason", std::move(finish)}}}}};
     };
+    std::string sse_frame;
+    if (job.stream) {
+        sse_frame.reserve(512);
+    }
     const auto send_frame = [&](std::string_view frame) { return sse.write_frame(frame); };
-    const auto send_event = [&](const json::Object& obj) {
-        return sse.write_frame("data: " + json::Value(obj).dump() + "\n\n");
+    const auto send_event = [&]<class Obj>(Obj&& obj) {
+        static_assert(std::is_same_v<std::remove_cvref_t<Obj>, json::Object>);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if constexpr (!std::is_rvalue_reference_v<Obj&&>) {
+            g_sse_object_copies.fetch_add(1, std::memory_order_relaxed);
+        }
+        const bool preallocated = sse_frame.capacity() >= 512;
+        const char* const before_data = sse_frame.data();
+#endif
+        sse_frame.assign("data: ", 6);
+        json::Value(std::forward<Obj>(obj)).dump_to(sse_frame);
+        sse_frame.append("\n\n", 2);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (preallocated && sse_frame.data() == before_data) {
+            g_sse_frame_buffer_reuses.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        return sse.write_frame(sse_frame);
     };
     const auto ensure_stream_head = [&]() {
         return sse.ensure_started([&]() -> std::string {
             if (job.echo) {
-                return "data: " + json::Value(chunk_object(job.prompt, nullptr)).dump() + "\n\n";
+                std::string preamble;
+                preamble.reserve(256 + job.prompt.size());
+                preamble.assign("data: ", 6);
+                json::Value(chunk_object(job.prompt, nullptr)).dump_to(preamble);
+                preamble.append("\n\n", 2);
+                return preamble;
             }
             return {};
         });
@@ -1016,7 +1080,7 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
     }
     last.set("timings", timings_json(r));
     last.set("sonder", std::move(meta));
-    if (send_event(last)) {
+    if (send_event(std::move(last))) {
         (void)send_frame("data: [DONE]\n\n");
     }
 }

@@ -11,9 +11,14 @@ side), 6.1 and 7.1 of the Sonder ecosystem integration contract v1
 under [Deviations from the contract text](#deviations-from-the-contract-text)).
 
 The server is written in-house over POSIX sockets and Winsock, in the spirit
-of ADR-013: no third-party code, HTTP/1.1 only, `Connection: close` on every
-response, one thread per connection, and no TLS on the listening side (TLS to
-an upstream is an optional build feature, see [TLS to an upstream](#tls-to-an-upstream)).
+of ADR-013: no third-party code, one thread per connection, bounded HTTP/1.1
+keep-alive by default (`ServerOptions::keep_alive = true`,
+`keep_alive_timeout = 15000` ms, `max_keep_alive_requests = 256`; `Connection:
+close` is sent on SSE and NDJSON streams, pre-dispatch and framing/transport
+errors, unread input, HTTP/1.0 or client `Connection: close`, shutdown,
+`--no-keep-alive`, and when `max_keep_alive_requests` is reached), and no TLS
+on the listening side (TLS to an upstream is an optional build feature, see
+[TLS to an upstream](#tls-to-an-upstream)).
 It never emulates the Ollama API and never presents itself as Ollama.
 
 Setup (installing, running as a service, putting a TLS-terminating reverse
@@ -352,7 +357,11 @@ reverse proxy (also [SETUP.md](SETUP.md)).
 ## Common behaviour
 
 Every response carries `X-Sonder-Inference-Api: 1`, `Cache-Control: no-store`,
-`Connection: close` and `X-Sonder-Request-Id`. For an allowed `Origin`:
+`X-Sonder-Request-Id`, and either `Connection: keep-alive` (plus `Keep-Alive:
+timeout=…, max=…` on eligible HTTP/1.1 exchanges) or `Connection: close` (on
+streams, pre-dispatch and framing/transport errors, HTTP/1.0, client
+`Connection: close`, shutdown, `--no-keep-alive`, or at
+`max_keep_alive_requests`). For an allowed `Origin`:
 `Access-Control-Allow-Origin: <origin>`, `Vary: Origin` and
 `Access-Control-Expose-Headers: X-Sonder-Inference-Api, X-Sonder-Request-Id,
 Retry-After`. Normal JSON response bodies carry `"sonder": {"api_version":
@@ -875,6 +884,7 @@ Additional OpenAI-compatible and utility endpoints served alongside `/v1/chat/co
 - `POST /v1/responses`: OpenAI Responses API with stateful `previous_response_id` chaining, `tools`, `text.format`, and SSE events (see [below](#post-v1responses)).
 - `POST /v1/completions`: raw prompt text completions (`prompt`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters).
 - `POST /v1/embeddings`: dense vector embeddings (`model`, `input` as a string, string array, token array or array of token arrays, `encoding_format` `float` or `base64`, optional `dimensions`; see [below](#post-v1embeddings)). Returns 501 `not_implemented` on backends without embedding support.
+- `POST /v1/rerank` (aliases `POST /rerank`, `POST /v1/reranking`): cross-encoder document reranking (`model`, `query`, `documents` or TEI `texts` as strings or Jina/Cohere `{"text": "..."}` objects, optional `top_n` and `return_documents`; see [below](#post-v1rerank)). Returns 501 `not_implemented` on backends without reranking support.
 - `POST /v1/tokenize` and `POST /v1/detokenize`: model vocabulary tokenization (`content` or `text`) and detokenization (`tokens` integer array). Returns 501 `not_implemented` on backends without tokenizer support.
 
 Non-streaming response:
@@ -1068,7 +1078,7 @@ Accepted request fields:
   backed by a bounded in-memory LRU chain (up to 256 stored responses) that
   replays prior turn history and maps directly onto the backend `session_key`
   so consecutive turns reuse cached KV prefixes automatically. Unknown or
-  evicted response IDs return 400 `invalid_request`.
+  evicted response IDs return 404 `not_found`.
 - `tools`, `tool_choice`, `text.format` (`{"type":"text"}`,
   `{"type":"json_object"}`, or `{"type":"json_schema", ...}`),
   `max_output_tokens`, `temperature`, `top_p`, `stream`, and `reasoning`.
@@ -1235,6 +1245,21 @@ inputs are evaluated exactly as given, with no special tokens added.
 curl -s http://127.0.0.1:11437/v1/embeddings -H 'Content-Type: application/json' \
   -d '{"model":"default","input":["first text","second text"],"encoding_format":"float"}'
 ```
+
+### `POST /v1/rerank` (aliases: `POST /rerank`, `POST /v1/reranking`)
+
+Cross-encoder document reranking compatible with OpenAI/Cohere/Jina (`/v1/rerank`, `/v1/reranking`) and Hugging Face TEI (`/rerank`). Backends without reranking support answer 501 `not_implemented`; causal models without `RANK` pooling answer 400.
+
+Request fields:
+
+| Field | Meaning |
+| --- | --- |
+| `model` | Served model id (default `default`). |
+| `query` | Non-empty query string (no NUL bytes). |
+| `documents` / `texts` | Non-empty array (1 to 256 items) of candidate documents. Specify either `documents` or TEI `texts`, not both. Each item may be a plain string or a Jina/Cohere object carrying a string `"text"` field (additional object properties are ignored; NUL bytes are rejected). |
+| `top_n` | Optional integer from 1 to 256 limiting the number of top-ranked results returned. |
+| `return_documents` | Optional boolean (default `false`); when `true`, each result includes `"document": {"text": "..."}`. |
+| `priority`, `deadline_ms` | As on the other routes. |
 
 ## Live telemetry
 

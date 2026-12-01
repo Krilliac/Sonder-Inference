@@ -106,7 +106,13 @@ is recursively queued, and the envelope schema and C ABI are unchanged.
 The C++ getter `TelemetryBus::failed_sinks()` counts distinct objects retired
 after an exception, once per object registered before emission. This counter is
 separate from `dropped_events()`, which retains its queue-pressure meaning.
-The existing queue capacity and drop-report rules remain in effect. Sink I/O
+`TelemetryBus::enabled()` checks an atomic active-sink flag without locking the
+bus mutex, and `TelemetryBus::emit()` builds and serializes envelopes outside
+the mutex before taking a single lock to check `queue_capacity`, assign the
+per-stream sequence number, and enqueue. Under contention or slow sinks,
+drop-on-full applies: when `queue.size() >= queue_capacity`, the arriving event
+is dropped immediately without consuming a sequence number, `dropped_events()`
+is incremented, and cumulative loss is surfaced via `telemetry.dropped`. Sink I/O
 and retirement stay on the writer; the final failed-sink reference is released
 outside the bus mutex so a destructor cannot hold up the emitting thread while
 holding that mutex.
@@ -689,5 +695,4 @@ itself is Observatory's (`protocol/producer-discovery.schema.json`,
 ## Not emitted yet
 
 `inference.prefill.started`, `inference.speculation.*`, `context.*`,
-`kv.moved`, `kv.quantized`, `device.compute.sample`, `device.transfer.*`,
-VRAM samples, and `backend.layer.*` / `backend.operator.*`.
+`kv.moved`, `kv.quantized`, `device.compute.sample`, `device.transfer.*`, and VRAM samples.

@@ -4,6 +4,9 @@
 // requests keep completing.
 #include <doctest/doctest.h>
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <thread>
@@ -412,30 +415,54 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
     Conn stalled(f.port, 4096);
     stalled.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port));
     std::string acc;
-    REQUIRE(stalled.read_until(acc, "retry: 2000"));
-    // Something is delivered before the reader stalls.
+    REQUIRE(stalled.read_until(acc, "retry: 2000\n\n"));
+
+    // Anchor both sequence streams (main and samples) BEFORE stalling so both
+    // streams have a deterministic pre-stall baseline already read into `acc`.
+    sonder::inference::TelemetryContext sample_ctx;
+    sample_ctx.session_id = "test-session";
     REQUIRE(post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":1)")).status == 200);
-    REQUIRE(stalled.read_until(acc, "\ndata: "));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.pre.sample", sample_ctx, {}));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.before", sample_ctx, {}));
+    f.server->engine()->telemetry().flush();
+    REQUIRE(stalled.read_until(acc, "\"test.backpressure.pre.sample\""));
+    REQUIRE(stalled.read_until(acc, "\"test.backpressure.before\""));
+    REQUIRE(eventually([&] {
+        const auto p1 = acc.find("\"test.backpressure.pre.sample\"");
+        const auto p2 = acc.find("\"test.backpressure.before\"");
+        if (p1 == std::string::npos || p2 == std::string::npos) return false;
+        const auto tail = std::max(p1, p2);
+        if (acc.find("\n\n", tail) != std::string::npos) return true;
+        std::string extra;
+        (void)stalled.read_until(extra, "\n\n", std::chrono::milliseconds(100));
+        acc += extra;
+        return acc.find("\n\n", tail) != std::string::npos;
+    }));
+
     const auto dropped_so_far = [&] {
         return get(f.port, "/v1/sonder/health").json().find("telemetry")->find("subscriber_dropped_events")->as_int();
     };
-    // Losses that happen from here on fall between delivered events (flush
-    // first: the bus reaches the hub asynchronously).
-    // A samples-stream event (framed `id: <instance>-s<seq>`) lands in the
-    // stalled subscriber's stream before the flood, so the walk below must cope
-    // with it deterministically rather than only when a periodic sample races in.
-    sonder::inference::TelemetryContext sample_ctx;
-    sample_ctx.session_id = "test-session";
-    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.sample", sample_ctx, {}));
-    f.server->engine()->telemetry().flush();
     const std::int64_t baseline = dropped_so_far();
+    bool emitted_stalled_sample = false;
+    int posts_after_sample = 0;
     for (int i = 0; i < 3000; ++i) {
         (void)post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":16)"));
-        if (dropped_so_far() > baseline && i > 5) break;
+        if (dropped_so_far() > baseline && i > 5) {
+            if (!emitted_stalled_sample) {
+                // Also exercise a sample emitted while stalled (which may be
+                // evicted from the 8-event subscriber queue during the flood).
+                REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.stalled.sample", sample_ctx, {}));
+                f.server->engine()->telemetry().flush();
+                emitted_stalled_sample = true;
+            } else if (++posts_after_sample >= 2) {
+                break;
+            }
+        }
     }
     REQUIRE(dropped_so_far() > baseline);
-    // Now read: the per-subscriber loss is reported in-band as a comment,
-    // never as a telemetry.dropped event on the shared stream.
+
+    // Drain the stalled stream: per-subscriber loss is reported in-band as
+    // `: dropped N` comments, never as `telemetry.dropped` on the shared stream.
     const std::size_t mark = acc.size();
     REQUIRE_MESSAGE(eventually([&] {
         std::string more;
@@ -444,48 +471,86 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
         return acc.find(": dropped ", mark) != std::string::npos;
     }, std::chrono::milliseconds(20000)),
                     "stream closed: " << stalled.closed() << ", bytes read: " << acc.size());
-    const std::size_t at = acc.rfind(": dropped ");
-    // Read on until an event after the (last) dropped comment is complete.
+    for (;;) {
+        std::string drain;
+        (void)stalled.read_until(drain, "\n\n\n", std::chrono::milliseconds(150));
+        if (drain.empty()) break;
+        acc += drain;
+    }
+
+    // With the subscriber actively reading again, emit closing anchors on both
+    // streams so any main or sample drops during the flood are closed cleanly.
+    const std::size_t post_mark = acc.size();
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.after", sample_ctx, {}));
+    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.post.sample", sample_ctx, {}));
+    f.server->engine()->telemetry().flush();
     REQUIRE(eventually([&] {
         std::string more;
         (void)stalled.read_until(more, "\n\n", std::chrono::milliseconds(200));
         acc += more;
-        const std::size_t next = acc.find("id: ", at);
-        return next != std::string::npos && acc.find("\n\n", next) != std::string::npos;
+        const auto p1 = acc.find("\"test.backpressure.after\"", post_mark);
+        const auto p2 = acc.find("\"test.backpressure.post.sample\"", post_mark);
+        if (p1 == std::string::npos || p2 == std::string::npos) return false;
+        return acc.find("\n\n", std::max(p1, p2)) != std::string::npos;
     }, std::chrono::milliseconds(10000)));
-    // Walk the stream: every sequence gap is announced by ': dropped N'
-    // comments that add up to exactly the gap, and there are no other gaps.
-    std::uint64_t pending = 0;
-    std::optional<std::uint64_t> last;
-    int announced_gaps = 0;
+
+    const std::size_t frame_end = acc.rfind("\n\n");
+    REQUIRE(frame_end != std::string::npos);
+    const std::string framed = acc.substr(0, frame_end + 2);
+
+    // Walk both streams: `: dropped N` counts evicted events across main and
+    // samples combined; every gap on either stream must be covered by announced
+    // drops and total gaps across both streams must equal total announced drops.
+    std::uint64_t unaccounted_drops = 0;
+    std::uint64_t total_announced_drops = 0;
+    std::uint64_t total_gaps = 0;
+    std::optional<std::uint64_t> last_main;
+    std::optional<std::uint64_t> last_sample;
+    int announced_comments = 0;
     int sample_ids = 0;
     std::size_t pos = 0;
-    while (pos < acc.size()) {
-        const std::size_t eol = acc.find('\n', pos);
+    while (pos < framed.size()) {
+        const std::size_t eol = framed.find('\n', pos);
         if (eol == std::string::npos) break;
-        const std::string line = acc.substr(pos, eol - pos);
+        const std::string line = framed.substr(pos, eol - pos);
         pos = eol + 1;
         if (line.rfind(": dropped ", 0) == 0) {
-            pending += std::stoull(line.substr(10));
+            const std::uint64_t n = std::stoull(line.substr(10));
+            CHECK(n > 0);
+            unaccounted_drops += n;
+            total_announced_drops += n;
+            ++announced_comments;
         } else if (line.rfind("id: ", 0) == 0) {
-            // Main events are `<instance>-<seq>`, samples `<instance>-s<seq>`
-            // (own sequence). The gap check applies to the main stream only.
             const std::string suffix = line.substr(line.rfind('-') + 1);
             if (!suffix.empty() && suffix[0] == 's') {
                 ++sample_ids;
+                const std::uint64_t sseq = std::stoull(suffix.substr(1));
+                if (last_sample) {
+                    REQUIRE(sseq > *last_sample);
+                    const std::uint64_t sgap = sseq - *last_sample - 1;
+                    CHECK(sgap <= unaccounted_drops);
+                    unaccounted_drops -= std::min(sgap, unaccounted_drops);
+                    total_gaps += sgap;
+                }
+                last_sample = sseq;
                 continue;
             }
             const std::uint64_t seq = std::stoull(suffix);
-            if (last) {
-                CHECK(seq - *last - 1 == pending);
-                if (pending > 0) ++announced_gaps;
+            if (last_main) {
+                REQUIRE(seq > *last_main);
+                const std::uint64_t gap = seq - *last_main - 1;
+                CHECK(gap <= unaccounted_drops);
+                unaccounted_drops -= std::min(gap, unaccounted_drops);
+                total_gaps += gap;
             }
-            last = seq;
-            pending = 0;
+            last_main = seq;
         }
     }
-    CHECK(announced_gaps > 0);
-    CHECK(sample_ids > 0);
+    CHECK(announced_comments > 0);
+    CHECK(total_announced_drops > 0);
+    CHECK(total_gaps == total_announced_drops);
+    CHECK(unaccounted_drops == 0);
+    CHECK(sample_ids >= 2);
     CHECK(acc.find("\"telemetry.dropped\"") == std::string::npos);
     stalled.close();
 }
@@ -1157,3 +1222,361 @@ TEST_CASE("serve telemetry level standard/metrics/off keeps llamacpp layer telem
     }
 }
 #endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::detail {
+std::uint64_t telemetry_bus_lock_acquisitions_on_this_thread() noexcept;
+bool take_telemetry_serialized_under_bus_lock_on_this_thread() noexcept;
+}  // namespace sonder::inference::detail
+#endif
+
+namespace {
+class BlockingTelemetrySink final : public si::TelemetrySink {
+public:
+    void write_stream_event(si::TelemetryStream stream, std::uint64_t sequence, std::string_view line) override {
+        std::unique_lock<std::mutex> lock(mu_);
+        entered_ = true;
+        cv_.notify_all();
+        cv_.wait(lock, [this] { return open_; });
+        seen_.push_back({stream, sequence, std::string(line)});
+    }
+    void write(std::string_view) override {}
+
+    bool wait_entered() {
+        std::unique_lock<std::mutex> lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(5), [this] { return entered_; });
+    }
+
+    void open() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            open_ = true;
+        }
+        cv_.notify_all();
+    }
+
+    struct Entry {
+        si::TelemetryStream stream;
+        std::uint64_t sequence;
+        std::string line;
+    };
+
+    std::vector<Entry> entries() const {
+        std::lock_guard<std::mutex> lock(mu_);
+        return seen_;
+    }
+
+private:
+    mutable std::mutex mu_;
+    std::condition_variable cv_;
+    bool entered_ = false;
+    bool open_ = false;
+    std::vector<Entry> seen_;
+};
+}  // namespace
+
+TEST_CASE("TelemetryBus emit serializes outside mutex with single lock and gap-free contention ordering") {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    {
+        auto gate = std::make_shared<BlockingTelemetrySink>();
+        si::TelemetryOptions opts;
+        opts.level = si::TelemetryLevel::deep;
+        opts.queue_capacity = 2;
+        opts.drop_report_interval = std::chrono::hours(1);
+        opts.synthetic = false;
+        si::TelemetryBus bus(opts);
+
+        // Before any sink is attached, enabled() is lock-free and false.
+        const auto before_no_sink = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK_FALSE(bus.enabled(si::TelemetryLevel::metrics));
+        CHECK(si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_no_sink == 0);
+
+        bus.add_sink(gate);
+
+        // With an active sink, enabled() must not acquire the bus mutex.
+        const auto before_enabled = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK(bus.enabled(si::TelemetryLevel::standard));
+        CHECK(si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_enabled == 0);
+
+        si::TelemetryContext ctx;
+        ctx.session_id = "sess-lock-check";
+        ctx.run_id = "run-lock-1";
+        ctx.request_id = "req-lock-1";
+        ctx.agent_id = "agent-1";
+        ctx.task_id = "task-1";
+        ctx.model_instance_id = "inst-1";
+        ctx.device_id = "gpu-0";
+        ctx.synthetic_work = true;
+
+        (void)si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        const auto before_emit = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        REQUIRE(bus.emit("inference.token.generated", ctx,
+                         json::Object{{"index", 0}, {"text", "hello \"world\"\n\xF0\x9F\x9A\x80"}},
+                         si::TelemetryLevel::standard));
+        const auto emit_locks = si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_emit;
+        const bool serialized_under_lock = si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        CHECK(emit_locks == 1);
+        CHECK_FALSE(serialized_under_lock);
+
+        // Wait until writer pops event 0 and blocks inside the sink, then fill queue_capacity (2).
+        REQUIRE(gate->wait_entered());
+        REQUIRE(bus.emit("device.memory.sample", ctx, json::Object{{"vram", 1234}}, si::TelemetryLevel::metrics));
+        REQUIRE(bus.emit("inference.token.generated", ctx, json::Object{{"index", 1}}, si::TelemetryLevel::standard));
+
+        // Queue is now full: drop-on-full takes at most 1 lock and skips envelope serialization.
+        (void)si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread();
+        const auto before_drop = si::detail::telemetry_bus_lock_acquisitions_on_this_thread();
+        CHECK_FALSE(bus.emit("inference.token.generated", ctx, json::Object{{"index", 2}},
+                             si::TelemetryLevel::standard));
+        const auto drop_locks = si::detail::telemetry_bus_lock_acquisitions_on_this_thread() - before_drop;
+        CHECK(drop_locks <= 1);
+        CHECK_FALSE(si::detail::take_telemetry_serialized_under_bus_lock_on_this_thread());
+        CHECK(bus.dropped_events() == 1);
+
+        gate->open();
+        REQUIRE(bus.shutdown());
+
+        // Verify exact envelope structure parity against make_envelope on both streams.
+        const auto entries = gate->entries();
+        REQUIRE(entries.size() == 4);  // 2 main + 1 sample + 1 final telemetry.dropped
+        auto first_parsed = json::parse(entries[0].line);
+        REQUIRE(first_parsed.ok());
+        const auto expected_env = json::Value(bus.make_envelope(
+            "inference.token.generated", ctx,
+            json::Object{{"index", 0}, {"text", "hello \"world\"\n\xF0\x9F\x9A\x80"}}, 0,
+            si::TelemetryLevel::standard));
+        CHECK(first_parsed.value().find("schema")->as_string() == expected_env.find("schema")->as_string());
+        CHECK(first_parsed.value().find("event_id")->as_string() == expected_env.find("event_id")->as_string());
+        CHECK(first_parsed.value().find("sequence")->as_uint() == 0u);
+        CHECK(first_parsed.value().find("event_type")->as_string() == "inference.token.generated");
+        CHECK(first_parsed.value().find("session_id")->as_string() == "sess-lock-check");
+        CHECK(first_parsed.value().find("run_id")->as_string() == "run-lock-1");
+        CHECK(first_parsed.value().find("request_id")->as_string() == "req-lock-1");
+        CHECK(first_parsed.value().find("agent_id")->as_string() == "agent-1");
+        CHECK(first_parsed.value().find("task_id")->as_string() == "task-1");
+        CHECK(first_parsed.value().find("model_instance_id")->as_string() == "inst-1");
+        CHECK(first_parsed.value().find("device_id")->as_string() == "gpu-0");
+        CHECK(first_parsed.value().find("producer")->dump() == expected_env.find("producer")->dump());
+        CHECK(first_parsed.value().find("sampling")->dump() == expected_env.find("sampling")->dump());
+        CHECK(first_parsed.value().find("attributes")->dump() == expected_env.find("attributes")->dump());
+    }
+#endif
+
+    // Contention check (unpressured and drop-on-full): 8 concurrent producers across both streams
+    // must deliver strictly ordered, gap-free per-stream sequence numbers.
+    for (const std::size_t cap : {std::size_t{4096}, std::size_t{16}}) {
+        CAPTURE(cap);
+        auto sink = std::make_shared<BlockingTelemetrySink>();
+        sink->open();
+        si::TelemetryOptions opts;
+        opts.level = si::TelemetryLevel::standard;
+        opts.queue_capacity = cap;
+        opts.drop_report_interval = std::chrono::hours(1);
+        opts.synthetic = true;
+        si::TelemetryBus bus(opts);
+        bus.add_sink(sink);
+
+        constexpr unsigned kProducers = 8;
+        constexpr unsigned kPerProducer = 200;
+        std::atomic<std::uint64_t> accepted{0};
+        std::vector<std::thread> producers;
+        producers.reserve(kProducers);
+        for (unsigned p = 0; p < kProducers; ++p) {
+            producers.emplace_back([&, p] {
+                si::TelemetryContext ctx;
+                ctx.session_id = "sess-p-" + std::to_string(p);
+                for (unsigned i = 0; i < kPerProducer; ++i) {
+                    const char* type = (i % 4 == 0) ? "device.memory.sample" : "inference.token.generated";
+                    if (bus.emit(type, ctx, json::Object{{"p", p}, {"i", i}}, si::TelemetryLevel::standard)) {
+                        accepted.fetch_add(1, std::memory_order_relaxed);
+                    }
+                }
+            });
+        }
+        for (auto& t : producers) t.join();
+        REQUIRE(bus.shutdown());
+
+        const std::uint64_t total_attempts = static_cast<std::uint64_t>(kProducers) * kPerProducer;
+        CHECK(accepted.load() == bus.emitted_events());
+        CHECK(accepted.load() + bus.dropped_events() == total_attempts);
+        if (cap >= total_attempts) {
+            CHECK(bus.dropped_events() == 0);
+        }
+
+        std::uint64_t expected_seq[2] = {0, 0};
+        std::uint64_t drop_reports = 0;
+        const auto entries = sink->entries();
+        for (const auto& entry : entries) {
+            const std::size_t sidx = entry.stream == si::TelemetryStream::samples ? 1u : 0u;
+            CHECK(entry.sequence == expected_seq[sidx]);
+            auto parsed = json::parse(entry.line);
+            REQUIRE(parsed.ok());
+            CHECK(parsed.value().find("sequence")->as_uint() == expected_seq[sidx]);
+            const std::string want_id =
+                bus.instance_id() + (sidx == 1u ? "-s" : "-") + std::to_string(expected_seq[sidx]);
+            CHECK(parsed.value().find("event_id")->as_string() == want_id);
+            if (parsed.value().find("event_type")->as_string() == "telemetry.dropped") {
+                ++drop_reports;
+            }
+            ++expected_seq[sidx];
+        }
+        if (bus.dropped_events() > 0) {
+            CHECK(drop_reports >= 1u);
+        } else {
+            CHECK(drop_reports == 0u);
+        }
+        CHECK(expected_seq[0] + expected_seq[1] == accepted.load() + drop_reports);
+    }
+}
+
+TEST_CASE("rerank: TEI texts, Jina/Cohere object documents, and /rerank + /v1/reranking route aliases") {
+    // 1. Parser: TEI `texts` array of strings.
+    {
+        const auto parsed = det::parse_rerank_request(R"({"query":"kv cache","texts":["doc0","doc1"],"top_n":1})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.query == "kv cache");
+        CHECK(job.documents == std::vector<std::string>{"doc0", "doc1"});
+        CHECK(job.top_n == std::optional<std::size_t>(1u));
+    }
+    // 2. Parser: Jina/Cohere structured document objects `{ "text": "..." }` (mixed or uniform, in documents or texts).
+    {
+        const auto parsed = det::parse_rerank_request(
+            R"({"query":"kv cache","documents":[{"text":"first doc","id":"a"},{"text":"second doc"},"third doc"]})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.documents == std::vector<std::string>{"first doc", "second doc", "third doc"});
+    }
+    {
+        const auto parsed = det::parse_rerank_request(
+            R"({"query":"kv cache","texts":[{"text":"tei obj 1"},{"text":"tei obj 2"}]})");
+        REQUIRE(std::holds_alternative<det::RerankJob>(parsed));
+        const auto& job = std::get<det::RerankJob>(parsed);
+        CHECK(job.documents == std::vector<std::string>{"tei obj 1", "tei obj 2"});
+    }
+    // 3. Parser rejections: both documents and texts, empty/over-limit texts, malformed object without string `text`, NUL bytes.
+    for (const auto& [bad_body, expected_param] : std::vector<std::pair<std::string, std::string>>{
+             {R"({"query":"q","documents":["a"],"texts":["b"]})", "documents"},
+             {R"({"query":"q","texts":[]})", "texts"},
+             {R"({"query":"q","texts":"not-an-array"})", "texts"},
+             {R"({"query":"q","documents":[{}]})", "documents"},
+             {R"({"query":"q","documents":[{"text":123}]})", "documents"},
+             {R"({"query":"q","documents":[{"text":null}]})", "documents"},
+             {R"({"query":"q","texts":[{"title":"missing text"}]})", "texts"},
+             {std::string("{\"query\":\"q\",\"documents\":[{\"text\":\"a\\u0000b\"}]}"), "documents"},
+             {std::string("{\"query\":\"q\",\"texts\":[\"a\\u0000b\"]}"), "texts"}}) {
+        CAPTURE(bad_body);
+        const auto parsed = det::parse_rerank_request(bad_body);
+        REQUIRE(std::holds_alternative<det::ApiError>(parsed));
+        const auto& err = std::get<det::ApiError>(parsed);
+        CHECK(err.status == 400);
+        CHECK(err.code == "invalid_request");
+        CHECK(err.param == std::optional<std::string>(expected_param));
+    }
+    {
+        std::string too_many = R"({"query":"q","texts":[)";
+        for (std::size_t i = 0; i < det::kMaxRerankDocuments + 1; ++i) {
+            if (i > 0) too_many += ',';
+            too_many += R"({"text":"d"})";
+        }
+        too_many += "]}";
+        const auto parsed = det::parse_rerank_request(too_many);
+        REQUIRE(std::holds_alternative<det::ApiError>(parsed));
+        CHECK(std::get<det::ApiError>(parsed).param == std::optional<std::string>("texts"));
+    }
+
+    // 4. End-to-end HTTP route aliases `/rerank` and `/v1/reranking` match `/v1/rerank`.
+    Fixture f;
+    const Reply base = post(f.port, "/v1/rerank", R"({
+        "query": "sonder kv cache prefix reuse",
+        "documents": ["unrelated banana", "exact sonder kv cache prefix reuse"],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(base.status == 200, base.body);
+    const json::Value base_doc = base.json();
+    const double best_score = base_doc.find("results")->as_array()[0].find("relevance_score")->as_double();
+
+    const Reply tei = post(f.port, "/rerank", R"({
+        "query": "sonder kv cache prefix reuse",
+        "texts": ["unrelated banana", "exact sonder kv cache prefix reuse"],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(tei.status == 200, tei.body);
+    const json::Value tei_doc = tei.json();
+    const auto& tei_res = tei_doc.find("results")->as_array();
+    REQUIRE(tei_res.size() == 2u);
+    CHECK(tei_res[0].find("index")->as_int() == 1);
+    CHECK(tei_res[0].find("relevance_score")->as_double() == doctest::Approx(best_score));
+    CHECK(tei_res[0].find("document")->find("text")->as_string() == "exact sonder kv cache prefix reuse");
+
+    const Reply jina = post(f.port, "/v1/reranking", R"({
+        "query": "sonder kv cache prefix reuse",
+        "documents": [{"text": "unrelated banana"}, {"text": "exact sonder kv cache prefix reuse", "id": 7}],
+        "return_documents": true
+    })");
+    REQUIRE_MESSAGE(jina.status == 200, jina.body);
+    const json::Value jina_doc = jina.json();
+    const auto& jina_res = jina_doc.find("results")->as_array();
+    REQUIRE(jina_res.size() == 2u);
+    CHECK(jina_res[0].find("index")->as_int() == 1);
+    CHECK(jina_res[0].find("relevance_score")->as_double() == doctest::Approx(best_score));
+    CHECK(jina_res[0].find("document")->find("text")->as_string() == "exact sonder kv cache prefix reuse");
+
+    CHECK(get(f.port, "/rerank").status == 405);
+    CHECK(get(f.port, "/v1/reranking").status == 405);
+}
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::server::detail {
+std::uint64_t chat_sse_object_copies_for_test() noexcept;
+std::uint64_t chat_sse_frame_buffer_reuses_for_test() noexcept;
+}  // namespace sonder::inference::server::detail
+#endif
+
+TEST_CASE("chat SSE streaming moves chunk objects and reuses frame buffer without altering wire output") {
+    Fixture f;
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    const auto copies_before = det::chat_sse_object_copies_for_test();
+    const auto reuses_before = det::chat_sse_frame_buffer_reuses_for_test();
+#endif
+
+    // 1. OpenAI chat streaming (`POST /v1/chat/completions`, stream: true, include_usage: true).
+    const Reply chat_sse = post(f.port, "/v1/chat/completions",
+                                chat_body(R"(,"max_tokens":5,"stream":true,"stream_options":{"include_usage":true})"));
+    REQUIRE_MESSAGE(chat_sse.status == 200, chat_sse.body);
+    CHECK(chat_sse.header("content-type") == "text/event-stream; charset=utf-8");
+    const auto chat_events = parse_sse(chat_sse.body);
+    REQUIRE(chat_events.size() >= 4u);
+    CHECK(chat_events.back().data == "[DONE]");
+    for (std::size_t i = 0; i + 1 < chat_events.size(); ++i) {
+        const auto parsed = json::parse(chat_events[i].data);
+        REQUIRE_MESSAGE(parsed.ok(), chat_events[i].data);
+        CHECK(parsed.value().find("object")->as_string() == "chat.completion.chunk");
+    }
+    const auto final_chunk = json::parse(chat_events[chat_events.size() - 2].data);
+    REQUIRE(final_chunk.ok());
+    CHECK(final_chunk.value().find("usage") != nullptr);
+    CHECK(final_chunk.value().find("timings") != nullptr);
+
+    // 2. OpenAI legacy completions streaming (`POST /v1/completions`, stream: true, echo: true).
+    const Reply cmpl_sse = post(f.port, "/v1/completions",
+                                R"({"model":"default","prompt":"hello ","max_tokens":4,"stream":true,"echo":true})");
+    REQUIRE_MESSAGE(cmpl_sse.status == 200, cmpl_sse.body);
+    const auto cmpl_events = parse_sse(cmpl_sse.body);
+    REQUIRE(cmpl_events.size() >= 4u);
+    CHECK(cmpl_events.back().data == "[DONE]");
+
+    // 3. Anthropic streaming (`POST /v1/messages`, stream: true) remains intact.
+    const Reply msg_sse = post(
+        f.port, "/v1/messages",
+        R"({"model":"default","max_tokens":4,"stream":true,"messages":[{"role":"user","content":"hello"}]})");
+    REQUIRE_MESSAGE(msg_sse.status == 200, msg_sse.body);
+    CHECK(msg_sse.body.find("event: message_start") != std::string::npos);
+    CHECK(msg_sse.body.find("event: message_stop") != std::string::npos);
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    CHECK(det::chat_sse_object_copies_for_test() - copies_before == 0u);
+    CHECK(det::chat_sse_frame_buffer_reuses_for_test() - reuses_before >= 6u);
+#endif
+}
