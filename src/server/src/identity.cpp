@@ -106,6 +106,96 @@ bool is_hex_sha256(std::string_view value) noexcept {
     return true;
 }
 
+constexpr std::size_t kMaxChatTemplateOverrideBytes = 256u * 1024u;
+
+bool is_valid_utf8_text(std::string_view text) noexcept {
+    std::size_t i = 0;
+    const std::size_t n = text.size();
+    while (i < n) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0x80) {
+            ++i;
+            continue;
+        }
+        std::size_t len = 0;
+        std::uint32_t cp = 0;
+        std::uint32_t min_cp = 0;
+        if ((c & 0xE0u) == 0xC0u) {
+            len = 2;
+            cp = c & 0x1Fu;
+            min_cp = 0x80u;
+        } else if ((c & 0xF0u) == 0xE0u) {
+            len = 3;
+            cp = c & 0x0Fu;
+            min_cp = 0x800u;
+        } else if ((c & 0xF8u) == 0xF0u) {
+            len = 4;
+            cp = c & 0x07u;
+            min_cp = 0x10000u;
+        } else {
+            return false;
+        }
+        if (n - i < len) return false;
+        for (std::size_t k = 1; k < len; ++k) {
+            const auto cc = static_cast<unsigned char>(text[i + k]);
+            if ((cc & 0xC0u) != 0x80u) return false;
+            cp = (cp << 6) | (cc & 0x3Fu);
+        }
+        if (cp < min_cp || cp > 0x10FFFFu || (cp >= 0xD800u && cp <= 0xDFFFu)) return false;
+        i += len;
+    }
+    return true;
+}
+
+bool digest_chat_template_file(const std::string& path, std::string& out_hex, std::string& error) {
+    out_hex.clear();
+    error.clear();
+    std::error_code ec;
+    const std::filesystem::path p = path_from_utf8(path);
+    const std::filesystem::file_status st = std::filesystem::status(p, ec);
+    if (ec || !std::filesystem::is_regular_file(st)) {
+        error = "chat_template_file cannot be read";
+        return false;
+    }
+    const auto size = std::filesystem::file_size(p, ec);
+    if (ec) {
+        error = "chat_template_file cannot be read";
+        return false;
+    }
+    if (size > kMaxChatTemplateOverrideBytes) {
+        error = "chat_template_file exceeds 256 KiB";
+        return false;
+    }
+    std::ifstream in(p, std::ios::binary);
+    if (!in) {
+        error = "chat_template_file cannot be read";
+        return false;
+    }
+    const std::string content((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    if (in.bad()) {
+        error = "chat_template_file read error";
+        return false;
+    }
+    if (content.size() > kMaxChatTemplateOverrideBytes) {
+        error = "chat_template_file exceeds 256 KiB";
+        return false;
+    }
+    if (content.empty()) {
+        error = "chat_template_file is empty";
+        return false;
+    }
+    if (content.find('\0') != std::string::npos) {
+        error = "chat_template_file contains a NUL byte";
+        return false;
+    }
+    if (!is_valid_utf8_text(content)) {
+        error = "chat_template_file is not valid UTF-8";
+        return false;
+    }
+    out_hex = sha256_hex(content);
+    return true;
+}
+
 struct GgufIdentityCacheEntry {
     std::string path;
     std::uint64_t file_size = 0;
@@ -208,10 +298,12 @@ bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std
     return true;
 }
 
-IdentityResult gguf_backend_identity(const std::string& backend, const std::string& model_id,
-                                     const std::string& gguf_path, std::uint64_t context_tokens,
-                                     const std::optional<std::string>& backend_version,
-                                     const std::vector<GpuDeviceInfo>* gpus) {
+IdentityResult gguf_backend_identity_with_template(const std::string& backend, const std::string& model_id,
+                                                   const std::string& gguf_path, std::uint64_t context_tokens,
+                                                   const std::optional<std::string>& backend_version,
+                                                   const std::vector<GpuDeviceInfo>* gpus,
+                                                   const std::string& chat_template_file,
+                                                   const std::optional<BackendRuntimeStatus>& runtime_status) {
     IdentityResult out;
     if (backend.empty()) {
         out.reason = "backend name is empty";
@@ -262,10 +354,6 @@ IdentityResult gguf_backend_identity(const std::string& backend, const std::stri
             out.reason = backend + ": tokenizer metadata missing in GGUF, so tokenizer_digest cannot be measured";
             return out;
         }
-        if (info.template_digest.empty()) {
-            out.reason = backend + ": tokenizer.chat_template missing in GGUF, so template_digest cannot be measured";
-            return out;
-        }
         if (info.quantization.empty()) {
             out.reason = backend + ": quantization cannot be measured from GGUF (general.file_type and tensors missing)";
             return out;
@@ -300,13 +388,48 @@ IdentityResult gguf_backend_identity(const std::string& backend, const std::stri
         gguf_identity_cache().store(facts);
     }
 
+    bool runtime_overridden = false;
+    std::string runtime_source_sha256;
+    if (runtime_status.has_value() && runtime_status->diagnostics.has_value()) {
+        if (const json::Value* tpl = runtime_status->diagnostics->find("chat_template");
+            tpl != nullptr && tpl->is_object()) {
+            if (const json::Value* ov = tpl->find("overridden"); ov != nullptr && ov->is_bool() && ov->as_bool()) {
+                runtime_overridden = true;
+            }
+            if (const json::Value* sha = tpl->find("source_sha256");
+                sha != nullptr && sha->is_string() && is_hex_sha256(sha->as_string())) {
+                runtime_source_sha256 = sha->as_string();
+            }
+        }
+    }
+
+    std::string effective_template_digest;
+    if (runtime_overridden && !runtime_source_sha256.empty()) {
+        effective_template_digest = runtime_source_sha256;
+    } else if (!chat_template_file.empty()) {
+        std::string tpl_err;
+        if (!digest_chat_template_file(chat_template_file, effective_template_digest, tpl_err)) {
+            out.reason = backend + ": chat_template_file override cannot be measured (" + tpl_err + ")";
+            return out;
+        }
+    } else if (runtime_overridden) {
+        out.reason = backend + ": chat template override is active, so effective template_digest cannot be measured";
+        return out;
+    } else {
+        if (facts.template_digest.empty()) {
+            out.reason = backend + ": tokenizer.chat_template missing in GGUF, so template_digest cannot be measured";
+            return out;
+        }
+        effective_template_digest = facts.template_digest;
+    }
+
     const std::uint64_t effective_context = context_tokens > 0 ? context_tokens : facts.training_context_length;
     if (effective_context == 0) {
         out.reason = backend + ": context_tokens cannot be measured (no runtime context or GGUF context_length)";
         return out;
     }
     if (!is_hex_sha256(facts.model_digest) || !is_hex_sha256(facts.tokenizer_digest) ||
-        !is_hex_sha256(facts.template_digest)) {
+        !is_hex_sha256(effective_template_digest)) {
         out.reason = backend + ": GGUF identity digests are incomplete";
         return out;
     }
@@ -333,11 +456,19 @@ IdentityResult gguf_backend_identity(const std::string& backend, const std::stri
         {"quantization", facts.quantization},
         {"backend_version", *backend_version},
         {"tokenizer_digest", facts.tokenizer_digest},
-        {"template_digest", facts.template_digest},
+        {"template_digest", effective_template_digest},
         {"context_tokens", effective_context},
         {"hardware", hw},
     };
     return out;
+}
+
+IdentityResult gguf_backend_identity(const std::string& backend, const std::string& model_id,
+                                     const std::string& gguf_path, std::uint64_t context_tokens,
+                                     const std::optional<std::string>& backend_version,
+                                     const std::vector<GpuDeviceInfo>* gpus) {
+    return gguf_backend_identity_with_template(backend, model_id, gguf_path, context_tokens, backend_version, gpus, {},
+                                               std::nullopt);
 }
 
 IdentityResult backend_identity(const Model& model, const std::optional<std::string>& backend_version) {

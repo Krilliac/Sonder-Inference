@@ -2754,3 +2754,382 @@ TEST_CASE("NAT-07 make_model_load_options: a profile devices list reaches ModelL
     CHECK(unmapped_lo.devices.empty());
     CHECK(unmapped_lo.device_id == "cpu:0");
 }
+
+TEST_CASE("responses_handler: oversized history entry refusal surfaces warning in sonder metadata") {
+    // 1. Direct ResponseHistoryStore::put result checks.
+    {
+        ResponseHistoryStore store;
+        ResponseHistoryStore::Entry ok_entry;
+        ok_entry.id = "resp_ok";
+        ok_entry.caller_scope = "scope_a";
+        ok_entry.messages.push_back(ChatMessage{"user", "hello"});
+        CHECK(store.put(ok_entry) == ResponseHistoryStore::PutResult::stored);
+
+        ResponseHistoryStore::Entry conflict_entry = ok_entry;
+        conflict_entry.caller_scope = "scope_b";
+        CHECK(store.put(conflict_entry) == ResponseHistoryStore::PutResult::scope_conflict);
+
+        ResponseHistoryStore::Entry huge_entry;
+        huge_entry.id = "resp_huge";
+        huge_entry.messages.push_back(ChatMessage{"assistant", std::string(ResponseHistoryStore::kMaxEntryBytes + 512u, 'x')});
+        CHECK(store.put(huge_entry) == ResponseHistoryStore::PutResult::entry_too_large);
+
+        ResponseHistoryStore::Entry many_msgs;
+        many_msgs.id = "resp_many";
+        many_msgs.messages.assign(ResponseHistoryStore::kMaxMessagesPerEntry + 1u, ChatMessage{"user", "m"});
+        CHECK(store.put(many_msgs) == ResponseHistoryStore::PutResult::too_many_messages);
+
+        ResponseHistoryStore disabled_store(16, 65536, std::chrono::milliseconds(0));
+        CHECK(disabled_store.put(ok_entry) == ResponseHistoryStore::PutResult::disabled);
+    }
+
+    // 2. End-to-end HTTP /v1/responses surfaces warning in sonder.warnings when entry exceeds 4 MiB.
+    struct OversizedReplyBackend final : Backend {
+        struct ModelImpl final : BackendModel {
+            ModelDescriptor desc;
+            std::string reply_text;
+            explicit ModelImpl(std::string text) : reply_text(std::move(text)) {
+                desc.name = "big:test";
+                desc.backend = "big-test";
+                desc.context_length = 4096;
+            }
+            const ModelDescriptor& descriptor() const override { return desc; }
+            bool has_native_chat() const override { return true; }
+            Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                           const TokenCallback&) override {
+                return Status(ErrorCode::unsupported, "unused");
+            }
+            Result<GenerateStats> chat(const ChatRequest&, const CancellationToken&,
+                                       const TokenCallback& on_chunk) override {
+                if (on_chunk) (void)on_chunk(TokenChunk{reply_text, 0});
+                GenerateStats st;
+                st.prompt_tokens = 4;
+                st.completion_tokens = 1;
+                st.chunks = 1;
+                st.token_counts_from_backend = true;
+                st.stop_reason = StopReason::end_of_sequence;
+                return st;
+            }
+        };
+        std::shared_ptr<ModelImpl> model;
+        explicit OversizedReplyBackend(std::size_t bytes)
+            : model(std::make_shared<ModelImpl>(std::string(bytes, 'z'))) {}
+        std::string name() const override { return "big-test"; }
+        std::string description() const override { return "oversized reply backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        Result<std::string> probe() override { return std::string("big-1"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    auto be = std::make_shared<OversizedReplyBackend>(ResponseHistoryStore::kMaxEntryBytes + 1024u);
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"big:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    const server_test::Reply r1 =
+        server_test::post(f.port, "/v1/responses", R"({"model":"big:test","input":"make huge","store":true})");
+    REQUIRE_MESSAGE(r1.status == 200, r1.body);
+    const auto doc = r1.json();
+    const std::string resp_id = doc.find("id")->as_string();
+    const auto* warnings = doc.find("sonder")->find("warnings");
+    REQUIRE((warnings != nullptr && warnings->is_array() && !warnings->as_array().empty()));
+    bool saw_storage_warning = false;
+    for (const auto& w : warnings->as_array()) {
+        if (w.is_string() && w.as_string().find("history") != std::string::npos) {
+            saw_storage_warning = true;
+        }
+    }
+    CHECK(saw_storage_warning);
+
+    const server_test::Reply r2 = server_test::post(
+        f.port, "/v1/responses",
+        R"({"model":"big:test","previous_response_id":")" + resp_id + R"(","input":"follow up"})");
+    CHECK(r2.status == 404);
+}
+
+namespace sonder::inference::server::detail {
+IdentityResult gguf_backend_identity_with_template(const std::string& backend, const std::string& model_id,
+                                                   const std::string& gguf_path, std::uint64_t context_tokens,
+                                                   const std::optional<std::string>& backend_version,
+                                                   const std::vector<GpuDeviceInfo>* gpus,
+                                                   const std::string& chat_template_file,
+                                                   const std::optional<BackendRuntimeStatus>& runtime_status);
+}  // namespace sonder::inference::server::detail
+
+TEST_CASE("identity: effective chat template override updates template_digest or reports incomplete identity") {
+    struct FakeLlamaCppTemplateBackend final : Backend {
+        ModelDescriptor desc;
+        mutable std::mutex mu;
+        std::optional<json::Object> diagnostics;
+
+        FakeLlamaCppTemplateBackend() {
+            desc.name = "tpl-model.gguf";
+            desc.backend = "llamacpp";
+            desc.format = "gguf";
+            desc.context_length = 4096;
+        }
+        std::string name() const override { return "llamacpp"; }
+        std::string description() const override { return "fake llamacpp template backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            std::lock_guard<std::mutex> lock(mu);
+            BackendRuntimeStatus st;
+            st.diagnostics = diagnostics;
+            return st;
+        }
+        Result<std::string> probe() override { return std::string("llama.cpp test"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{desc};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(std::make_shared<StubLlamaCppBackendModel>(desc));
+        }
+    };
+
+    TempGgufDir dir;
+    const std::string gguf_tpl = "{% for m in messages %}GGUF:{{ m.content }}{% endfor %}";
+    const std::string override_tpl = "{% for m in messages %}OVERRIDE:{{ m.content }}{% endfor %}";
+    const std::string file_tpl = "{% for m in messages %}FILE:{{ m.content }}{% endfor %}";
+    const std::string gguf_bytes =
+        build_complete_synthetic_gguf({"<s>", "a", "b", "</s>"}, gguf_tpl, "tpl-override-payload");
+    const std::string gguf_path = dir.write_file("tpl-model.gguf", gguf_bytes);
+    const std::string tpl_file_path = dir.write_file("custom.jinja", file_tpl);
+    const std::string bad_nul_path = dir.write_file("bad_nul.jinja", std::string("abc\0def", 7));
+
+    // Direct unit checks on gguf_backend_identity_with_template (default, file override, invalid file override).
+    {
+        const std::vector<GpuDeviceInfo> no_gpus;
+        const auto def_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, {}, std::nullopt);
+        REQUIRE(def_id.backend_identity.is_object());
+        CHECK(def_id.backend_identity.find("template_digest")->as_string() == sha256_hex(gguf_tpl));
+
+        const auto file_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, tpl_file_path,
+            std::nullopt);
+        REQUIRE(file_id.backend_identity.is_object());
+        CHECK(file_id.backend_identity.find("template_digest")->as_string() == sha256_hex(file_tpl));
+
+        const auto bad_id = gguf_backend_identity_with_template(
+            "llamacpp", "tpl-model.gguf", gguf_path, 4096, std::string("llama.cpp 1.0"), &no_gpus, bad_nul_path,
+            std::nullopt);
+        CHECK(bad_id.backend_identity.is_null());
+        REQUIRE(bad_id.reason.has_value());
+        CHECK_FALSE(bad_id.reason->empty());
+    }
+
+    auto be = std::make_shared<FakeLlamaCppTemplateBackend>();
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"tpl-model.gguf"};
+    opts.backend.backend = "llamacpp";
+    opts.backend.model_dirs = {dir.dir_string()};
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    // 1. No override configured -> reports GGUF tokenizer.chat_template digest.
+    {
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        REQUIRE(doc.find("backend_identity")->is_object());
+        CHECK(doc.find("backend_identity")->find("template_digest")->as_string() == sha256_hex(gguf_tpl));
+    }
+
+    // 2. Override active with measured source_sha256 -> reports effective override digest.
+    {
+        {
+            std::lock_guard<std::mutex> lock(be->mu);
+            be->diagnostics = json::Object{
+                {"chat_template",
+                 json::Object{{"overridden", true}, {"source_sha256", sha256_hex(override_tpl)}}}};
+        }
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        REQUIRE_MESSAGE(doc.find("backend_identity")->is_object(), r.body);
+        CHECK(doc.find("backend_identity")->find("template_digest")->as_string() == sha256_hex(override_tpl));
+    }
+
+    // 3. Override active without a measurable source_sha256 -> returns null identity with reason.
+    {
+        {
+            std::lock_guard<std::mutex> lock(be->mu);
+            be->diagnostics = json::Object{{"chat_template", json::Object{{"overridden", true}}}};
+        }
+        const auto r = server_test::get(f.port, "/v1/sonder/identity");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("backend_identity")->is_null());
+        REQUIRE(doc.find("reason") != nullptr);
+        CHECK(doc.find("reason")->is_string());
+        CHECK_FALSE(doc.find("reason")->as_string().empty());
+    }
+}
+
+namespace {
+
+std::vector<std::pair<std::string, std::string>> parse_unit_sse(const std::string& body) {
+    std::vector<std::pair<std::string, std::string>> out;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t end = body.find("\n\n", pos);
+        const std::string block =
+            end == std::string::npos ? body.substr(pos) : body.substr(pos, end - pos);
+        pos = end == std::string::npos ? body.size() : end + 2;
+        if (block.empty()) continue;
+        std::string ev;
+        std::string data;
+        std::size_t line_pos = 0;
+        while (line_pos < block.size()) {
+            const std::size_t nl = block.find('\n', line_pos);
+            std::string line =
+                nl == std::string::npos ? block.substr(line_pos) : block.substr(line_pos, nl - line_pos);
+            line_pos = nl == std::string::npos ? block.size() : nl + 1;
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            if (line.rfind("event: ", 0) == 0) {
+                ev = line.substr(7);
+            } else if (line.rfind("data: ", 0) == 0) {
+                if (!data.empty()) data.push_back('\n');
+                data += line.substr(6);
+            }
+        }
+        if (!data.empty()) out.emplace_back(std::move(ev), std::move(data));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("responses_handler streaming: emits reasoning summary SSE item and delta events before visible text") {
+    struct ReasoningStreamBackend final : Backend {
+        struct ModelImpl final : BackendModel {
+            ModelDescriptor desc;
+            ModelImpl() {
+                desc.name = "reason:test";
+                desc.backend = "reason-test";
+                desc.context_length = 4096;
+            }
+            const ModelDescriptor& descriptor() const override { return desc; }
+            bool has_native_chat() const override { return true; }
+            Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                           const TokenCallback&) override {
+                return Status(ErrorCode::unsupported, "unused");
+            }
+            Result<GenerateStats> chat(const ChatRequest&, const CancellationToken&,
+                                       const TokenCallback& on_chunk) override {
+                if (on_chunk) {
+                    TokenChunk c0;
+                    c0.index = 0;
+                    c0.reasoning = "step one ";
+                    (void)on_chunk(c0);
+                    TokenChunk c1;
+                    c1.index = 1;
+                    c1.reasoning = "step two";
+                    (void)on_chunk(c1);
+                    TokenChunk c2{"final answer", 2};
+                    (void)on_chunk(c2);
+                }
+                GenerateStats st;
+                st.prompt_tokens = 5;
+                st.completion_tokens = 3;
+                st.chunks = 3;
+                st.token_counts_from_backend = true;
+                st.stop_reason = StopReason::end_of_sequence;
+                return st;
+            }
+        };
+        std::shared_ptr<ModelImpl> model = std::make_shared<ModelImpl>();
+        std::string name() const override { return "reason-test"; }
+        std::string description() const override { return "reasoning stream backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        Result<std::string> probe() override { return std::string("reason-1"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    auto be = std::make_shared<ReasoningStreamBackend>();
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"reason:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    server_test::Fixture f(opts);
+
+    const server_test::Reply r =
+        server_test::post(f.port, "/v1/responses", R"({"model":"reason:test","input":"solve","stream":true})");
+    REQUIRE_MESSAGE(r.status == 200, r.body);
+    const auto frames = parse_unit_sse(r.body);
+
+    int item_added_pos = -1;
+    int part_added_pos = -1;
+    int first_delta_pos = -1;
+    int text_done_pos = -1;
+    int part_done_pos = -1;
+    int item_done_pos = -1;
+    int visible_delta_pos = -1;
+    std::string streamed_reasoning;
+    std::string streamed_rs_id;
+    std::int64_t streamed_rs_idx = -1;
+    json::Array final_output;
+
+    for (std::size_t i = 0; i < frames.size(); ++i) {
+        const auto& [ev, data] = frames[i];
+        auto p = json::parse(data);
+        REQUIRE(p.ok());
+        const int pos = static_cast<int>(i);
+        if (ev == "response.output_item.added" &&
+            p.value().find("item")->find("type")->as_string() == "reasoning") {
+            item_added_pos = pos;
+            streamed_rs_id = p.value().find("item")->find("id")->as_string();
+            streamed_rs_idx = p.value().find("output_index")->as_int();
+        } else if (ev == "response.reasoning_summary_part.added") {
+            part_added_pos = pos;
+        } else if (ev == "response.reasoning_summary_text.delta") {
+            if (first_delta_pos < 0) first_delta_pos = pos;
+            streamed_reasoning += p.value().find("delta")->as_string();
+            CHECK(p.value().find("item_id")->as_string() == streamed_rs_id);
+            CHECK(p.value().find("output_index")->as_int() == streamed_rs_idx);
+        } else if (ev == "response.reasoning_summary_text.done") {
+            text_done_pos = pos;
+            CHECK(p.value().find("text")->as_string() == "step one step two");
+        } else if (ev == "response.reasoning_summary_part.done") {
+            part_done_pos = pos;
+        } else if (ev == "response.output_item.done" &&
+                   p.value().find("item")->find("type")->as_string() == "reasoning") {
+            item_done_pos = pos;
+        } else if (ev == "response.output_text.delta") {
+            if (visible_delta_pos < 0) visible_delta_pos = pos;
+        } else if (ev == "response.completed") {
+            final_output = p.value().find("response")->find("output")->as_array();
+        }
+    }
+
+    CHECK(item_added_pos > 0);
+    CHECK(part_added_pos > item_added_pos);
+    CHECK(first_delta_pos > part_added_pos);
+    CHECK(streamed_reasoning == "step one step two");
+    CHECK(text_done_pos > first_delta_pos);
+    CHECK(part_done_pos > text_done_pos);
+    CHECK(item_done_pos > part_done_pos);
+    CHECK(visible_delta_pos > item_done_pos);
+    REQUIRE(final_output.size() >= 2u);
+    CHECK(streamed_rs_idx == 0);
+    CHECK(final_output[0].find("id")->as_string() == streamed_rs_id);
+    CHECK(final_output[0].find("type")->as_string() == "reasoning");
+}
