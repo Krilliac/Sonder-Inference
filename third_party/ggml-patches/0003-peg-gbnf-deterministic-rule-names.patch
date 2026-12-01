@@ -1,0 +1,56 @@
+diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
+--- a/common/peg-parser.cpp
++++ b/common/peg-parser.cpp
+@@ -1642,6 +1642,21 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+         }
+     };
+ 
++    // until-/ac- rule names are numbered in the order this walk first reaches each parser, not by
++    // arena id: arena ids follow construction order, and the builders create parsers inside
++    // operands of overloaded + and |, whose evaluation order is unspecified (GCC goes right to
++    // left, MSVC left to right), so arena ids, and the grammar text, differed between compilers.
++    std::map<common_peg_parser_id, std::string> gbnf_names;
++    size_t gbnf_until_count = 0;
++    size_t gbnf_ac_count = 0;
++    auto gbnf_name = [&](common_peg_parser_id id, const char * kind, size_t & count) -> std::string {
++        auto it = gbnf_names.find(id);
++        if (it == gbnf_names.end()) {
++            it = gbnf_names.emplace(id, std::string(kind) + "-" + std::to_string(count++)).first;
++        }
++        return it->second;
++    };
++
+     // Generate GBNF for a parser
+     std::function<std::string(common_peg_parser_id)> to_gbnf = [&](common_peg_parser_id id) -> std::string {
+         const auto & parser = parsers_.at(id);
+@@ -1749,7 +1764,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+                 if (p.delimiters.empty()) {
+                     return ".*";
+                 }
+-                return gbnf_excluding_grammar(builder, "until-" + std::to_string(id), p.delimiters);
++                return gbnf_excluding_grammar(builder, gbnf_name(id, "until", gbnf_until_count), p.delimiters);
+             } else if constexpr (std::is_same_v<T, common_peg_schema_parser>) {
+                 if (schema_delegates(p)) {
+                     return to_gbnf(p.child);
+@@ -1767,7 +1782,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+             } else if constexpr (std::is_same_v<T, common_peg_gbnf_parser>) {
+                 return p.grammar;
+             } else if constexpr (std::is_same_v<T, common_peg_ac_parser>) {
+-                return gbnf_including_grammar(builder, "ac-" + std::to_string(id), p.delimiters);
++                return gbnf_including_grammar(builder, gbnf_name(id, "ac", gbnf_ac_count), p.delimiters);
+             } else {
+                 static_assert(is_always_false_v<T>);
+             }
+@@ -1795,8 +1810,10 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+         reachable_rules = collect_reachable_rules(*this, root_);
+     }
+ 
+-    // Create GBNF rules for all reachable rules
+-    for (const auto & [name, rule_id] : rules_) {
++    // Create GBNF rules for all reachable rules, in name order so the walk (and the numbering
++    // above) does not depend on unordered_map iteration order
++    const std::map<std::string, common_peg_parser_id> sorted_rules(rules_.begin(), rules_.end());
++    for (const auto & [name, rule_id] : sorted_rules) {
+         if (reachable_rules.find(name) == reachable_rules.end()) {
+             continue;
+         }

@@ -209,7 +209,7 @@ T|?: number,\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|messag
 U|What's the weather in Paris, and find news about it.
 T|<|end|><|start|>assistant
 generation_prompt: <|start|>assistant
-grammar: bytes=2665 fnv1a64=fb2fdf782d299001 lazy=0
+grammar: bytes=2665 fnv1a64=c4c87c0dc3e262d7 lazy=0
 trigger_patterns: [^\\s+to$, ^<\\|channel\\|>(?:commentary|analysis)\\s+to=functions$, <\\|start\\|>assistant(\\s+to), <\\|start\\|>assistant(<\\|channel\\|>(?:commentary|analysis)\\s+to)]
 trigger_tokens: []
 preserved_tokens: [] ids=[]
