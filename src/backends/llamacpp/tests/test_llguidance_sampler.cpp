@@ -37,11 +37,14 @@ bool LoadVocab(LlamaCppBackend& be) {
     return be.Load(opts).ok();
 }
 
+#ifdef SONDER_LLAMACPP_HAS_LLGUIDANCE
+// Only the llguidance-enabled tests count mask entries.
 std::size_t CountAllowed(const std::vector<std::uint8_t>& allowed) {
     std::size_t n = 0;
     for (const std::uint8_t a : allowed) n += a != 0 ? 1U : 0U;
     return n;
 }
+#endif
 
 }  // namespace
 

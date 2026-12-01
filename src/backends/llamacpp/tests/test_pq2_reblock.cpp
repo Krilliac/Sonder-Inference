@@ -505,7 +505,7 @@ TEST_CASE("pq2_reblock: hostile and unsupported GGUFs fail closed without partia
     }
 
     // 2. Unsupported private Prism types: PTQ1_0 (143), PQ1_0 (144), PQ2_0M (145).
-    for (const std::pair<std::uint32_t, std::size_t> priv :
+    for (const auto& priv :
          {std::pair{kGgmlTypePtq1_0, std::size_t{28}}, std::pair{kGgmlTypePq1_0, std::size_t{10}},
           std::pair{kGgmlTypePq2_0m, std::size_t{36}}}) {
         CAPTURE(priv.first);
