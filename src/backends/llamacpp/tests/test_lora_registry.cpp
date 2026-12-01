@@ -36,10 +36,6 @@ std::string PathToUtf8(const fs::path& p) {
     return std::string(u.begin(), u.end());
 }
 
-fs::path PathFromUtf8(std::string_view s) {
-    return fs::path(std::u8string(s.begin(), s.end()));
-}
-
 class TempDir {
 public:
     TempDir() {

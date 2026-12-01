@@ -507,7 +507,7 @@ void RunTemplate(const TemplateCase& tc) {
             std::vector<Token>& dst = injected.parts[i].is_input ? input_tokens : template_tokens;
             dst.insert(dst.end(), toks.begin(), toks.end());
         }
-        const TrustedMarkers& markers = MarkersFor(tc.name);
+        const TrustedMarkers markers = MarkersFor(tc.name);  // by value: GCC -Wdangling-reference
         const std::string template_text = TemplateParts(injected);
         os << "== g template-owned markers (special = one control token in this vocab)\n";
         const char* const marker_list[] = {markers.role, markers.turn};
