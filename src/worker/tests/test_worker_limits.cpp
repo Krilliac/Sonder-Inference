@@ -42,7 +42,7 @@ si::GenerateRequest request(int count = 2) {
 }
 
 void retired(wk::RemoteBackend &backend) {
-    CHECK(server_test::eventually([&] { return backend.worker_pid() == 0 && backend.circuit_open(); }, 60000ms));
+    CHECK(server_test::eventually([&] { return backend.worker_pid() == 0 && backend.circuit_open(); }, 12000ms));
 }
 
 void credited_cancel_case(const std::string &mode, std::uint64_t expected_callbacks, bool healthy, int max_tokens = 4) {
@@ -56,11 +56,14 @@ void credited_cancel_case(const std::string &mode, std::uint64_t expected_callba
         }
     } cleanup{marker};
     auto config = options(mode + "|" + marker.string());
-    // The mock worker blocks on reads (no wall-clock token timing), so these
-    // deadlines are hang guards only; short ones fail spuriously under CI load.
-    config.inactivity_timeout = 60s;
-    config.request_timeout = 120s;
-    config.cancel_grace = 30s;
+    // The mock worker's token flow is driven by frames, not wall-clock timing, and
+    // its idle read timeout (300 s) far exceeds every guard here, so it cannot exit
+    // by itself and fake a retirement. These deadlines are hang guards: generous
+    // against CI load (flakes were seconds) yet short enough that a regression
+    // fails a CHECK well inside ctest's 120 s TIMEOUT.
+    config.inactivity_timeout = 15s;
+    config.request_timeout = 30s;
+    config.cancel_grace = 10s;
     config.max_restarts_per_hour = healthy ? 2 : 0;
     wk::RemoteBackend backend(config);
     const auto model = backend.load_model({"mock:tiny"});
@@ -70,7 +73,7 @@ void credited_cancel_case(const std::string &mode, std::uint64_t expected_callba
     si::CancellationSource cancellation;
     std::atomic<bool> saw_credit{false};
     std::jthread canceller([&](std::stop_token stop) {
-        const auto until = Clock::now() + 60s; // hang guard only
+        const auto until = Clock::now() + 15s; // hang guard only
         while (!stop.stop_requested() && Clock::now() < until) {
             std::error_code error;
             if (std::filesystem::exists(marker, error)) {
