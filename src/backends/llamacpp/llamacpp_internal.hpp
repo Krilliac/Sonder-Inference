@@ -38,6 +38,10 @@ inline std::string PathToUtf8(const std::filesystem::path& p) {
     return std::string(u.begin(), u.end());
 }
 
+// Maps the llama.cpp wrapper's error code onto the core error code. kOverloaded (pending-queue
+// admission bound) is the retryable `unavailable`, not a backend fault.
+ErrorCode MapLlamaCppErrorCode(sonder::backends::llamacpp::ErrorCode code);
+
 // Maps SamplingConfig onto the wrapper's sampler parameters.
 inline sonder::backends::llamacpp::SamplingParams ToLlamaSampling(const SamplingConfig& c) {
     namespace lc = sonder::backends::llamacpp;
@@ -823,6 +827,7 @@ inline JinjaChatPrompt BuildJinjaChatPrompt(const ChatRequest& request, const st
         switch (s.code) {
             case lc::ErrorCode::kInvalidArgument: code = ErrorCode::invalid_argument; break;
             case lc::ErrorCode::kUnsupported: code = ErrorCode::unsupported; break;
+            case lc::ErrorCode::kOverloaded: code = ErrorCode::unavailable; break;
             case lc::ErrorCode::kNotLoaded: code = ErrorCode::invalid_state; break;
             default: break;
         }
