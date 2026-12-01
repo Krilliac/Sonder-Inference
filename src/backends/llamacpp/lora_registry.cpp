@@ -83,6 +83,8 @@ std::string PathToUtf8(const fs::path& p) {
     }
 }
 
+#if defined(_WIN32)
+// Only Windows paths compare case-insensitively.
 std::string LowerAscii(std::string_view s) {
     std::string out;
     out.reserve(s.size());
@@ -95,6 +97,7 @@ std::string LowerAscii(std::string_view s) {
     }
     return out;
 }
+#endif
 
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
     if (a.size() != b.size()) return false;
