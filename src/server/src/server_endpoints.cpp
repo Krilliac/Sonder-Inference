@@ -1,6 +1,7 @@
 #include "server_endpoints.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -619,15 +620,13 @@ std::string format_prom_double(double value) {
     if (value == 0.0) {
         return "0";
     }
+    // Shortest round-trip representation; locale independent. Integral values
+    // below 1e15 print without exponent so they stay integral.
     char buf[64];
-    std::snprintf(buf, sizeof(buf), "%.6g", value);
-    std::string out(buf);
-    for (char& c : out) {
-        if (c == ',') {
-            c = '.';
-        }
-    }
-    return out;
+    const bool integral = std::fabs(value) < 1e15 && value == std::trunc(value);
+    const auto res = integral ? std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::fixed)
+                              : std::to_chars(buf, buf + sizeof(buf), value);
+    return std::string(buf, res.ptr);
 }
 
 class PromWriter {
@@ -720,6 +719,13 @@ std::string build_metrics_body(const HealthSnapshot& s) {
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_2xx, {{"status_class", "2xx"}});
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_4xx, {{"status_class", "4xx"}});
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_5xx, {{"status_class", "5xx"}});
+    {
+        // 1xx/3xx and anything else not counted in the classes above. The
+        // counters are read independently, so clamp against a torn read.
+        const std::uint64_t classified = s.http.requests_2xx + s.http.requests_4xx + s.http.requests_5xx;
+        const std::uint64_t other = s.http.requests_total > classified ? s.http.requests_total - classified : 0;
+        w.sample_u64("sonder_inference_http_requests_total", other, {{"status_class", "other"}});
+    }
 
     w.header("sonder_inference_admission_queued_requests", "gauge",
              "Requests waiting in priority admission queues by priority class.");

@@ -549,8 +549,9 @@ are totals over all models.
 
 ### `GET /metrics`
 
-Prometheus / OpenMetrics text exposition endpoint (`Content-Type: text/plain;
-version=0.0.4; charset=utf-8`). Returns HTTP 200 in every server lifecycle
+Prometheus text exposition format 0.0.4 endpoint (`Content-Type: text/plain;
+version=0.0.4; charset=utf-8`). OpenMetrics (`application/openmetrics-text`)
+is not served. Returns HTTP 200 in every server lifecycle
 state (`starting`, `ready`, `draining`) so scrapers continue receiving
 readiness and drain counters without dropping the scrape; subject to the exact
 same loopback `Host`, read-only CORS, `OPTIONS` preflight, and `--token-file`
@@ -565,7 +566,8 @@ Every metric family emits `# HELP` and `# TYPE` lines (`counter` or `gauge`):
   `sonder_inference_uptime_seconds`, `sonder_inference_backend_available`,
   `sonder_inference_http_active_connections`,
   `sonder_inference_inflight_requests`,
-  `sonder_inference_http_requests_total{status_class="2xx|4xx|5xx"}`.
+  `sonder_inference_http_requests_total{status_class="2xx|4xx|5xx|other"}` (`other` is 1xx/3xx and
+  anything not in the three classes).
 - **Admission & residency**:
   `sonder_inference_admission_queued_requests{priority_class="interactive|subagent|background"}`,
   `sonder_inference_residency_models{state="registered|resident|loading|unloading"}`,

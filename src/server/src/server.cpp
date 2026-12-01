@@ -458,7 +458,9 @@ struct Server::Impl {
         return std::nullopt;
     }
 
-    HealthSnapshot collect_health_snapshot() {
+    // include_inflight is true only for /metrics; /v1/sonder/health never reads
+    // HttpMetricsSnapshot::inflight_requests, so it skips taking inflight_mu.
+    HealthSnapshot collect_health_snapshot(bool include_inflight) {
         const State s = state.load();
         bool available = false;
         std::string version;
@@ -491,7 +493,7 @@ struct Server::Impl {
             }
         }
         std::uint64_t inflight_count = 0;
-        {
+        if (include_inflight) {
             std::lock_guard<std::mutex> lock(inflight_mu);
             inflight_count = static_cast<std::uint64_t>(inflight.size());
         }
@@ -509,12 +511,12 @@ struct Server::Impl {
     }
 
     void handle_health(Exchange& ex) {
-        const HealthSnapshot snapshot = collect_health_snapshot();
+        const HealthSnapshot snapshot = collect_health_snapshot(false);
         write_json(ex, snapshot.state == State::ready ? 200 : 503, build_health_body(snapshot));
     }
 
     void handle_metrics(Exchange& ex) {
-        const HealthSnapshot snapshot = collect_health_snapshot();
+        const HealthSnapshot snapshot = collect_health_snapshot(true);
         write_text(ex, 200, "text/plain; version=0.0.4; charset=utf-8", build_metrics_body(snapshot));
     }
 

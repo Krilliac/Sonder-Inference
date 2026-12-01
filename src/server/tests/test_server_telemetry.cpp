@@ -1645,7 +1645,7 @@ ParsedMetrics parse_prometheus_text(const std::string& body) {
 
 }  // namespace
 
-TEST_CASE("metrics: GET /metrics renders Prometheus/OpenMetrics text with live server telemetry") {
+TEST_CASE("metrics: GET /metrics renders Prometheus text exposition format 0.0.4 with live server telemetry") {
     Fixture f;
     // Complete one chat request before the first metrics scrape so scheduler
     // token counters and HTTP request counters are non-zero on the fresh snapshot.
@@ -1869,7 +1869,7 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
     det::HttpMetricsSnapshot http;
     http.active_connections = 5;
     http.inflight_requests = 2;
-    http.requests_total = 35;
+    http.requests_total = 38;
     http.requests_2xx = 30;
     http.requests_4xx = 4;
     http.requests_5xx = 1;
@@ -1889,7 +1889,9 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
                                    log_stats,
                                    instance_id,
                                    node_id,
-                                   std::chrono::steady_clock::now(),
+                                   std::chrono::steady_clock::now() -
+                                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                           std::chrono::duration<double>(1234567.25)),
                                    true,
                                    grammar_stats,
                                    sched,
@@ -1897,6 +1899,12 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
 
     const std::string text = det::build_metrics_body(snap);
     const ParsedMetrics m = parse_prometheus_text(text);
+
+    // Full precision: "%.6g" would have rendered 1.23457e+06.
+    CHECK(text.find("sonder_inference_uptime_seconds 1234567.") != std::string::npos);
+    CHECK(m.samples.at("sonder_inference_uptime_seconds") >= 1234567.25);
+    CHECK(m.samples.at("sonder_inference_uptime_seconds") < 1234568.25);
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="other"})") == doctest::Approx(3.0));
 
     CHECK(m.samples.at("sonder_inference_ready") == doctest::Approx(0.0));
     CHECK(m.samples.at("sonder_inference_backend_available") == doctest::Approx(0.0));
