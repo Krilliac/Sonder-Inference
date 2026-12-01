@@ -49,7 +49,10 @@ sonder_add_module_tests(llamacpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
-    target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)
+    # sonder_backend_llamacpp calls sonder_inference code (src/common/pq2_reblock.cpp) but cannot
+    # link it (sonder_inference links the backend, and may be shared). Name sonder_inference again
+    # after the backend so single-pass GNU ld sees it after the archive that needs it.
+    target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp sonder::inference)
     target_link_libraries(sonder_llamacpp_tests PRIVATE llama ggml)
     target_include_directories(sonder_llamacpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
