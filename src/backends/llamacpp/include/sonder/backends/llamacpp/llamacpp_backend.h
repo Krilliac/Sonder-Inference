@@ -765,10 +765,10 @@ struct DeviceInfo {
     DeviceKind kind = DeviceKind::kOther;
     std::uint64_t memory_free_bytes = 0;
     std::uint64_t memory_total_bytes = 0;
-    std::optional<sonder::inference::GgmlDeviceTelemetry> telemetry;
+    std::optional<sonder::inference::GgmlDeviceTelemetry> telemetry{};
     // Lower-case PCI bus id ("0000:c1:00.0") when the ggml backend reports one;
     // empty when unknown. Equal non-empty ids are the same physical device.
-    std::string device_id;
+    std::string device_id{};
 };
 
 [[nodiscard]] std::string_view ToString(DeviceKind kind) noexcept;
