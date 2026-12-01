@@ -63,8 +63,22 @@ Linux). The default CI presets stay unchanged and never fetch llama.cpp.
 
 ### 2a. Template-native chat formatting seam (`SONDER_LLAMACPP_CHAT_TEMPLATES`)
 
-Design: `wf/si-design-chat-templates-2026-11-29.md` (PR1 of that plan). Nothing calls the seam
-yet, so default request handling is unchanged.
+Design: `wf/si-design-chat-templates-2026-11-29.md`. The core adapter (`llamacpp_core_backend.cpp`)
+initialises templates on load when `chat_template_engine` is `auto` or `jinja`, and routes Jinja
+chat turns, template-native / `sonder-hermes` tool plans (`chat_plan.cpp`), and tool-grammar
+preflight (`tool_grammar_preflight.cpp`) through `PlanChat`. `LlamaCppBackendOptions` keeps
+`chat_template_engine = "legacy"` and `native_tools = false` by default, so default request
+handling stays on the legacy path unless opted in via options or environment overrides:
+
+- `SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE`: exact lowercase `auto`, `jinja`, or `legacy`
+  (`ParseChatTemplateEngine`). Read once when the backend is created (`ApplyChatEnvOverrides`);
+  applies only while `LlamaCppBackendOptions::chat_template_engine` still has its `"legacy"`
+  default, so an explicit host option always wins. Unrecognised values log one diagnostic line and
+  are ignored.
+- `SONDER_LLAMACPP_NATIVE_TOOLS`: ASCII case-insensitive `1` / `true` / `on` (enables
+  `native_tools = true`) or `0` / `false` / `off` (leaves it `false`). Read once when the backend
+  is created; applies only while `LlamaCppBackendOptions::native_tools` is still at its `false`
+  default. Unrecognised values log one diagnostic line and are ignored.
 
 - Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default ON since the licence record in
   docs/LICENSE_REVIEW.md was approved on 2026-11-29; only read when
@@ -79,26 +93,27 @@ yet, so default request handling is unchanged.
   `llama` and `Threads` publicly, upstream's `vendor::hash` and `vendor::nlohmann` privately (so
   llama.cpp's `vendor/` include root does not reach other backend TUs). A pin bump that drops a
   listed file fails at configure time.
-- Seam: `include/sonder/backends/llamacpp/chat_format.h` (SI types only, no upstream header) and
-  `chat_format.cpp`, the only SI file that includes upstream `chat.h`. `common/` is a private
-  include directory of `sonder_llama_chat`; `chat_format.cpp` alone sees it (and the `vendor/` root for
-  `hash/hash.h`), as external
-  includes (`/external:I` + `/external:W0` on MSVC, `-isystem` elsewhere), so SI's warning flags
-  stay on for the seam itself. Upstream's `common_log` is silenced (threshold -1, so no log thread
-  is started) unless `SONDER_LLAMACPP_COMMON_LOG=0..5` is set in the environment.
-- Backend API (`llamacpp_backend.h`): `InitChatTemplates(override = {})`,
-  `GetChatTemplateInfo()`, `PlanChat(request, plan, stream)`, `TokenToPiece(token, out,
-  special = false)`, and `GenerateRequest::render_special_tokens` (sorted ids whose text is
-  emitted in `TokenEvent::text` instead of being dropped). The template set is held by
-  `shared_ptr<const>` under a mutex and released on `Unload()`. Every upstream call in the seam
-  runs inside the NAT-02 guard (`RunGuarded`); see docs/design/NAT-02-abort-barrier.md, "Common
-  chat seam".
+- Seam: `src/backends/llamacpp/include/sonder/backends/llamacpp/chat_format.h` (SI types only, no
+  upstream header) and `src/backends/llamacpp/chat_format.cpp`, the only SI file that includes
+  upstream `chat.h`. `common/` is a private include directory of `sonder_llama_chat`;
+  `src/backends/llamacpp/chat_format.cpp` alone sees it (and the `vendor/` root for `hash/hash.h`),
+  as external includes (`/external:I` + `/external:W0` on MSVC, `-isystem` elsewhere), so SI's
+  warning flags stay on for the seam itself. Upstream's `common_log` is silenced (threshold -1, so
+  no log thread is started) unless `SONDER_LLAMACPP_COMMON_LOG=0..5` is set in the environment.
+- Backend API (`src/backends/llamacpp/include/sonder/backends/llamacpp/llamacpp_backend.h`):
+  `InitChatTemplates(override = {})`, `GetChatTemplateInfo()`, `PlanChat(request, plan, stream)`,
+  `TokenToPiece(token, out, special = false)`, and `GenerateRequest::render_special_tokens` (sorted
+  ids whose text is emitted in `TokenEvent::text` instead of being dropped). The template set is
+  held by `shared_ptr<const>` under a mutex and released on `Unload()`. Every upstream call in the
+  seam runs inside the NAT-02 guard (`RunGuarded`); see docs/design/NAT-02-abort-barrier.md,
+  "Common chat seam".
 - Tests (`src/backends/llamacpp/tests`, no weights, no network): `test_chat_format_golden.cpp`
   renders 7 conversations through 16 templates (pinned `models/templates/*.jinja`, one
   Apache-2.0 GGUF-extracted template and SI's own `sonder-reasoning-standin.jinja` in
-  `tests/golden/chat_format/templates/`) against the bundled vocab-only GGUFs (8 of the 16
-  templates use a stand-in vocabulary: 8 templates across 3 vocab files, qwen2, llama-bpe and
-  llama-spm, marked "(stand-in)" in their golden headers) and compares with `tests/golden/chat_format/*.golden`; regenerate only with
+  `src/backends/llamacpp/tests/golden/chat_format/templates/`) against the bundled vocab-only GGUFs
+  (8 of the 16 templates use a stand-in vocabulary: 8 templates across 3 vocab files, qwen2,
+  llama-bpe and llama-spm, marked "(stand-in)" in their golden headers) and compares with
+  `src/backends/llamacpp/tests/golden/chat_format/*.golden`; regenerate only with
   `SONDER_UPDATE_GOLDEN=1`. `test_chat_format_stream.cpp` round-trips assistant output through
   `ChatFmtStream` under four chunkings (whole, per byte, per UTF-8 character, 200 seeded random
   cuts). Built with the option OFF these tests assert `kUnsupported` /
@@ -152,6 +167,8 @@ the OFF build does not fetch llama.cpp. Not verified on MSVC in this slice.
 Known noise: when a request is cancelled mid-`llama_decode`, llama.cpp logs
 `llama_decode: failed to decode, ret = 2` at error level. That is the expected
 abort path. Set `SONDER_LLAMACPP_VERBOSE=1` to see llama.cpp's info logs.
+KV rotation policy also honours upstream's `LLAMA_ATTN_ROT_DISABLE` (`std::atoi != 0` marks Hadamard
+K-rotation unsupported and refuses `q4_0` K-cache loads; see [KV_CACHE.md](../KV_CACHE.md#llama_attn_rot_disable-and-q4_0-k-cache-rotation-policy-llamacpp)).
 
 Offline builds: `-DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.0.0.tar.gz` (a local copy of the
 pinned archive; FetchContent still verifies the manifest SHA-256 and applies all SI patches).

@@ -39,6 +39,7 @@ enum class ErrorCode {
     kContextOverflow,
     kDecodeFailed,
     kUnsupported,
+    kOverloaded,  // pending-request queue admission bound hit; retryable
 };
 
 struct Status {
@@ -139,6 +140,11 @@ inline constexpr std::int32_t kMaxTopLogprobs = 20;
 // Strict multimodal media payload limits (max 8 images, max 16 MiB each).
 inline constexpr std::size_t kMaxMediaImages = 8;
 inline constexpr std::size_t kMaxMediaBlobBytes = std::size_t{16} << 20;
+
+// Native Generate() pending-request queue defaults and upper bounds.
+inline constexpr std::size_t kDefaultMaxPendingPromptBytes = std::size_t{64} << 20;
+inline constexpr std::size_t kMaxPendingRequests = 1024;
+inline constexpr std::size_t kMaxPendingPromptBytes = std::size_t{1024} << 20;
 
 [[nodiscard]] std::string_view ToString(KvCacheType type) noexcept;
 [[nodiscard]] std::string_view ToString(FlashAttention mode) noexcept;
@@ -309,6 +315,13 @@ struct LoadOptions {
     bool graph_telemetry_enabled = false;
     std::uint32_t graph_telemetry_sample_every = 1;
     bool graph_telemetry_timings = true;
+    // Maximum requests allowed to wait in `pending_queue` while execution slots
+    // are busy (0 = auto: max(4, n_slots * 4), max kMaxPendingRequests).
+    std::size_t max_pending_requests = 0;
+    // Maximum aggregate prompt + restore-state + media payload bytes held across
+    // waiting requests in `pending_queue` (0 = kDefaultMaxPendingPromptBytes,
+    // max kMaxPendingPromptBytes).
+    std::size_t max_pending_prompt_bytes = 0;
 };
 
 // Checks placement options (main_gpu >= 0, split_mode, tensor_split finite /
@@ -377,6 +390,20 @@ public:
 
 private:
     int previous_ = -1;
+};
+
+// RAII test seam for injecting a deterministic decode return code on the N-th
+// 1-based decode batch inside Load()'s RunStartupSmokeTest, exercising mid-decode
+// fault handling and bound device-health transitions without GPU fault hardware.
+class ScopedSmokeDecodeFaultInjectorForTest {
+public:
+    explicit ScopedSmokeDecodeFaultInjectorForTest(std::uint32_t fail_on_call,
+                                                   std::int32_t fault_rc = -3) noexcept;
+    ~ScopedSmokeDecodeFaultInjectorForTest() noexcept;
+    ScopedSmokeDecodeFaultInjectorForTest(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
+    ScopedSmokeDecodeFaultInjectorForTest& operator=(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
+
+    [[nodiscard]] static std::uint32_t CallsObserved() noexcept;
 };
 
 }  // namespace detail
@@ -668,6 +695,9 @@ struct GenerateResult {
     // True when llama.cpp backend sampling (`llama_set_sampler`) was bound for
     // this request's target sampler chain.
     bool backend_sampling_active = false;
+    // True when Generate() rejected this request prior to queueing because
+    // `max_pending_requests` or `max_pending_prompt_bytes` was exceeded.
+    bool queue_overloaded = false;
 
     [[nodiscard]] double decode_tokens_per_second() const noexcept;
     [[nodiscard]] double prefill_tokens_per_second() const noexcept;
@@ -833,6 +863,16 @@ struct PrefixCheckpointCounters {
     std::uint64_t host_rejected = 0;
     std::uint64_t host_bytes = 0;
     std::uint64_t host_entries = 0;
+};
+
+// Runtime counters and active limits for the native Generate() pending queue.
+struct QueueStats {
+    std::size_t pending_requests = 0;
+    std::size_t pending_prompt_bytes = 0;
+    std::size_t max_pending_requests = 0;
+    std::size_t max_pending_prompt_bytes = 0;
+    std::uint64_t rejected_requests = 0;
+    std::uint64_t cancelled_pending_requests = 0;
 };
 
 // One chat message for chat-template formatting (role: system, user,
@@ -1039,6 +1079,7 @@ public:
     [[nodiscard]] std::shared_ptr<DecodeAwareAuxGate> GetAuxGate() const noexcept;
     [[nodiscard]] std::string GetAuxExecutionDomain() const;
     [[nodiscard]] PrefixCheckpointCounters GetPrefixCheckpointStats() const noexcept;
+    [[nodiscard]] QueueStats GetQueueStats() const noexcept;
 
 private:
     struct Impl;

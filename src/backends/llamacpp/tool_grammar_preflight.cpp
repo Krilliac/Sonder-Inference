@@ -32,6 +32,8 @@ Status MapLlamaCppStatus(const lc::Status& st) {
             return Status(ErrorCode::invalid_state, st.message);
         case lc::ErrorCode::kUnsupported:
             return Status(ErrorCode::unsupported, st.message);
+        case lc::ErrorCode::kOverloaded:
+            return Status(ErrorCode::unavailable, st.message);
         case lc::ErrorCode::kLoadFailed:
         case lc::ErrorCode::kTokenizeFailed:
         case lc::ErrorCode::kDecodeFailed:
