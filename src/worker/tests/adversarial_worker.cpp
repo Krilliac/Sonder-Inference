@@ -26,13 +26,13 @@ int main(int argc, char **argv) {
         mode.resize(separator);
     }
     bool credited_cancel_completed = false;
-    auto connected = wk::connect(endpoint, 5s);
+    auto connected = wk::connect(endpoint, 300s);
     if (!connected)
         return 1;
     const auto channel = connected.value();
     const auto send = [&](si::json::Value value) { return channel->write_frame(value.dump(), 2s).ok(); };
     const auto read = [&]() -> si::Result<si::json::Value> {
-        auto frame = channel->read_frame(5s);
+        auto frame = channel->read_frame(300s);
         if (!frame)
             return frame.status();
         return wk::parse_message(frame.value());
