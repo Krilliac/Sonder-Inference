@@ -26,6 +26,7 @@ wk::RemoteBackendOptions options(const std::string &mode = {}) {
     wk::RemoteBackendOptions out;
     out.executable = mode.empty() ? SONDER_WORKER_EXECUTABLE : SONDER_WORKER_ADVERSARY;
     out.test_worker_mode = mode;
+    out.startup_timeout = 60000ms; // hang guard; slow runners start workers late
     out.max_restarts_per_hour = 0; // retirement is observable without another child
     out.inactivity_timeout = 1000ms;
     out.request_timeout = 5000ms;

@@ -48,6 +48,7 @@ wk::RemoteBackendOptions worker_options(std::chrono::milliseconds delay = 0ms) {
     wk::RemoteBackendOptions options;
     options.executable = SONDER_WORKER_EXECUTABLE;
     options.token_delay = delay;
+    options.startup_timeout = 60000ms; // hang guard; slow runners start workers late
     options.restart_initial_backoff = 20ms;
     options.restart_max_backoff = 100ms;
     return options;
