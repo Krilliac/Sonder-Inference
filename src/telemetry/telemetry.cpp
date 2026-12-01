@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <limits>
 #include <random>
 
@@ -631,7 +632,7 @@ bool TelemetryBus::emit(std::string_view event_type, const TelemetryContext& con
     buffer += "\",\"mono_ns\":";
     {
         char mono_buf[24];
-        const auto res = std::to_chars(mono_buf, mono_buf + sizeof(mono_buf), mono);
+        const auto res = std::to_chars(mono_buf, std::end(mono_buf), mono);
         buffer.append(mono_buf, static_cast<std::size_t>(res.ptr - mono_buf));
     }
     buffer += ",\"session_id\":";
@@ -672,7 +673,7 @@ bool TelemetryBus::emit(std::string_view event_type, const TelemetryContext& con
     }
     const std::uint64_t seq = s.next_sequence[static_cast<std::size_t>(stream)]++;
     char seq_buf[Shared::kMaxSeqDigits];
-    const auto seq_res = std::to_chars(seq_buf, seq_buf + sizeof(seq_buf), seq);
+    const auto seq_res = std::to_chars(seq_buf, std::end(seq_buf), seq);
     const std::size_t seq_len = static_cast<std::size_t>(seq_res.ptr - seq_buf);
     const std::string_view dash =
         stream == TelemetryStream::samples ? std::string_view("-s") : std::string_view("-");
