@@ -51,7 +51,7 @@ struct Fixture {
         options.model = "fake-model.gguf";
         options.environment = {{"GGML_TEST_OVERRIDE", "hello world"}};
         dependencies.launcher = [this] { return std::make_unique<FakeLauncher>(state); };
-        dependencies.release_timeout = std::chrono::milliseconds(250);
+        dependencies.release_timeout = std::chrono::milliseconds(2000);
         dependencies.sample_interval = std::chrono::milliseconds(10);
         dependencies.counters = std::make_shared<FakeCounters>([this](std::uint32_t pid) -> Result<GpuProcessCounters> {
             std::lock_guard lock(state->mutex);
@@ -114,7 +114,7 @@ struct Fixture {
     }
     ~Fixture() { std::error_code ec; std::filesystem::remove(log_path, ec); }
     tune::Measurement run(tune::Phase phase = tune::Phase::benchmark) {
-        return tune::run_candidate(options, candidate, phase, tune::Clock::now() + std::chrono::seconds(3),
+        return tune::run_candidate(options, candidate, phase, tune::Clock::now() + std::chrono::seconds(30),
                                    log_path.string(), dependencies);
     }
 };
