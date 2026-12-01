@@ -55,7 +55,11 @@ void credited_cancel_case(const std::string &mode, std::uint64_t expected_callba
         }
     } cleanup{marker};
     auto config = options(mode + "|" + marker.string());
-    config.cancel_grace = 1000ms;
+    // The mock worker blocks on reads (no wall-clock token timing), so these
+    // deadlines are hang guards only; short ones fail spuriously under CI load.
+    config.inactivity_timeout = 60s;
+    config.request_timeout = 120s;
+    config.cancel_grace = 30s;
     config.max_restarts_per_hour = healthy ? 2 : 0;
     wk::RemoteBackend backend(config);
     const auto model = backend.load_model({"mock:tiny"});
@@ -65,7 +69,7 @@ void credited_cancel_case(const std::string &mode, std::uint64_t expected_callba
     si::CancellationSource cancellation;
     std::atomic<bool> saw_credit{false};
     std::jthread canceller([&](std::stop_token stop) {
-        const auto until = Clock::now() + 5s;
+        const auto until = Clock::now() + 60s; // hang guard only
         while (!stop.stop_requested() && Clock::now() < until) {
             std::error_code error;
             if (std::filesystem::exists(marker, error)) {
