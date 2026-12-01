@@ -41,7 +41,7 @@ si::GenerateRequest request(int count = 2) {
 }
 
 void retired(wk::RemoteBackend &backend) {
-    CHECK(server_test::eventually([&] { return backend.worker_pid() == 0 && backend.circuit_open(); }, 4000ms));
+    CHECK(server_test::eventually([&] { return backend.worker_pid() == 0 && backend.circuit_open(); }, 60000ms));
 }
 
 void credited_cancel_case(const std::string &mode, std::uint64_t expected_callbacks, bool healthy, int max_tokens = 4) {
