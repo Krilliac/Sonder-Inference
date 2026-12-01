@@ -22,6 +22,7 @@
 #include "server_test_support.hpp"
 #include "src/json_schema_gbnf.hpp"
 #include "src/openai.hpp"
+#include "src/residency.hpp"
 
 #if defined(SONDER_HAS_LLAMASERVER_BACKEND)
 #  include "backends/llamaserver/llamaserver_protocol.hpp"
@@ -1133,7 +1134,9 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         CHECK(doc.find("object")->as_string() == "response");
         resp1_id = doc.find("id")->as_string();
         CHECK(resp1_id.rfind("resp_", 0) == 0);
-        CHECK(doc.find("status")->as_string() == "completed");
+        CHECK(doc.find("status")->as_string() == "incomplete");
+        REQUIRE((doc.find("incomplete_details") != nullptr && doc.find("incomplete_details")->is_object()));
+        CHECK(doc.find("incomplete_details")->find("reason")->as_string() == "max_output_tokens");
         CHECK(doc.find("previous_response_id")->is_null());
         CHECK_FALSE(doc.find("output_text")->as_string().empty());
         const auto& out_arr = doc.find("output")->as_array();
@@ -1167,7 +1170,7 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         CHECK(r.status == 404);
     }
 
-    // 4. SSE streaming text events: response.created -> response.output_text.delta -> response.completed
+    // 4. SSE streaming text events: response.created -> response.output_text.delta -> response.incomplete on token cap
     {
         const Reply r = post(f.port, "/v1/responses",
                              R"({"input":"Stream this","max_output_tokens":4,"stream":true})");
@@ -1176,7 +1179,7 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
         const auto frames = parse_named_sse(r.body);
         REQUIRE(frames.size() >= 3u);
         CHECK(frames.front().first == "response.created");
-        CHECK(frames.back().first == "response.completed");
+        CHECK(frames.back().first == "response.incomplete");
         bool saw_text_delta = false;
         for (const auto& [ev, data] : frames) {
             if (ev == "response.output_text.delta") {
@@ -2337,7 +2340,7 @@ TEST_CASE("responses parity: timings, logprobs, reasoning_budget, admission tele
             CHECK(lp->as_array()[0].find("top_logprobs")->as_array().size() == 2u);
         }
 
-        // Streaming with logprobs: delta events carry logprobs and response.completed carries timings + logprobs.
+        // Streaming with logprobs: delta events carry logprobs and terminal response.incomplete carries timings + logprobs.
         {
             const Reply r = post(
                 f.port, "/v1/responses",
@@ -2358,7 +2361,7 @@ TEST_CASE("responses parity: timings, logprobs, reasoning_budget, admission tele
                         CHECK(lp->as_array()[0].find("top_logprobs")->as_array().size() == 2u);
                     }
                 }
-                if (ev == "response.completed") {
+                if (ev == "response.incomplete") {
                     const auto* resp = p.value().find("response");
                     REQUIRE(resp != nullptr);
                     const auto* timings = resp->find("timings");
@@ -3348,4 +3351,357 @@ TEST_CASE("/v1/models attaches the effective_execution report only to the model 
         }
     }
     CHECK(seen == 2);
+}
+
+TEST_CASE("responses API: max_output_tokens truncation marks response incomplete while natural stop at limit stays completed") {
+    Fixture f;
+
+    // 1. Truncated non-streaming response sets status="incomplete" and incomplete_details.reason="max_output_tokens".
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"truncate me","max_output_tokens":3})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("status")->as_string() == "incomplete");
+        const auto* details = doc.find("incomplete_details");
+        REQUIRE((details != nullptr && details->is_object()));
+        CHECK(details->find("reason")->as_string() == "max_output_tokens");
+    }
+
+    // 2. Truncated streaming response emits response.incomplete instead of response.completed.
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"truncate stream","max_output_tokens":3,"stream":true})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        REQUIRE(frames.size() >= 3u);
+        CHECK(frames.front().first == "response.created");
+        CHECK(frames.back().first == "response.incomplete");
+        for (const auto& [ev, _] : frames) {
+            CHECK(ev != "response.completed");
+        }
+        auto tail = json::parse(frames.back().second);
+        REQUIRE(tail.ok());
+        CHECK(tail.value().find("type")->as_string() == "response.incomplete");
+        const auto* resp = tail.value().find("response");
+        REQUIRE((resp != nullptr && resp->is_object()));
+        CHECK(resp->find("status")->as_string() == "incomplete");
+        const auto* details = resp->find("incomplete_details");
+        REQUIRE((details != nullptr && details->is_object()));
+        CHECK(details->find("reason")->as_string() == "max_output_tokens");
+    }
+
+    // 3. Natural EOS when max_output_tokens exceeds natural length stays completed with null incomplete_details.
+    {
+        const Reply r = post(f.port, "/v1/responses", R"({"input":"finish naturally","max_output_tokens":64})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("status")->as_string() == "completed");
+        REQUIRE(doc.find("incomplete_details") != nullptr);
+        CHECK(doc.find("incomplete_details")->is_null());
+    }
+
+    // 4. Natural EOS at exact max_output_tokens (completion_tokens == max_output_tokens == 3) stays completed.
+    {
+        auto backend = std::make_shared<CapturingBackend>();
+        Fixture cap(capturing_options(backend));
+
+        const Reply r_sync = post(cap.port, "/v1/responses", R"({"input":"exact natural","max_output_tokens":3})");
+        REQUIRE_MESSAGE(r_sync.status == 200, r_sync.body);
+        const auto doc = r_sync.json();
+        CHECK(doc.find("usage")->find("output_tokens")->as_uint() == 3u);
+        CHECK(doc.find("status")->as_string() == "completed");
+        REQUIRE(doc.find("incomplete_details") != nullptr);
+        CHECK(doc.find("incomplete_details")->is_null());
+
+        const Reply r_stream = post(cap.port, "/v1/responses",
+                                    R"({"input":"exact natural stream","max_output_tokens":3,"stream":true})");
+        REQUIRE_MESSAGE(r_stream.status == 200, r_stream.body);
+        const auto frames = parse_named_sse(r_stream.body);
+        REQUIRE(frames.size() >= 2u);
+        CHECK(frames.back().first == "response.completed");
+        auto tail = json::parse(frames.back().second);
+        REQUIRE(tail.ok());
+        CHECK(tail.value().find("type")->as_string() == "response.completed");
+        CHECK(tail.value().find("response")->find("status")->as_string() == "completed");
+        CHECK(tail.value().find("response")->find("incomplete_details")->is_null());
+    }
+}
+
+TEST_CASE("residency and embeddings: latest tag alias resolves to canonical served model id") {
+    // 1. Unit: ModelResidency::resolve strips :latest when bare id is served, and matches :latest when :latest is served.
+    {
+        auto r = std::make_shared<det::ModelResidency>(
+            det::ResidencyConfig{},
+            [](const std::string&) -> si::Result<std::shared_ptr<si::Model>> {
+                return si::Status(si::ErrorCode::unsupported, "unused");
+            },
+            [](det::Eviction&) {});
+        REQUIRE(r->add("nomic-embed-text", "mock", true));
+        REQUIRE(r->add("bge-m3:latest", "mock", false));
+        REQUIRE(r->add("dual-model", "mock", false));
+        REQUIRE(r->add("dual-model:latest", "mock", false));
+
+        CHECK(r->resolve("nomic-embed-text") == std::optional<std::string>("nomic-embed-text"));
+        CHECK(r->resolve("nomic-embed-text:latest") == std::optional<std::string>("nomic-embed-text"));
+        CHECK(r->resolve("bge-m3") == std::optional<std::string>("bge-m3:latest"));
+        CHECK(r->resolve("bge-m3:latest") == std::optional<std::string>("bge-m3:latest"));
+        // Exact match wins when both bare and :latest are registered.
+        CHECK(r->resolve("dual-model") == std::optional<std::string>("dual-model"));
+        CHECK(r->resolve("dual-model:latest") == std::optional<std::string>("dual-model:latest"));
+        // Unrelated tags and bare ":latest" still fail closed.
+        CHECK_FALSE(r->resolve("nomic-embed-text:v2").has_value());
+        CHECK_FALSE(r->resolve(":latest").has_value());
+    }
+
+    // 2. End-to-end HTTP /v1/embeddings with nomic-embed-text:latest against served nomic-embed-text.
+    {
+        struct AnyNameEmbedBackend final : si::Backend {
+            std::shared_ptr<si::Backend> inner = si::make_mock_backend();
+            std::string name() const override { return inner->name(); }
+            std::string description() const override { return "any-name embed mock"; }
+            si::BackendCapabilities capabilities() const override { return inner->capabilities(); }
+            si::Result<std::string> probe() override { return inner->probe(); }
+            si::Result<std::vector<si::ModelDescriptor>> list_models() override { return inner->list_models(); }
+            si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& options) override {
+                si::ModelLoadOptions mapped = options;
+                mapped.model = "mock:tiny";
+                return inner->load_model(mapped);
+            }
+        };
+
+        auto opts = Fixture::defaults();
+        opts.models = {"nomic-embed-text"};
+        opts.backend.backend.clear();
+        opts.backend_instance = std::make_shared<AnyNameEmbedBackend>();
+        Fixture f(opts);
+
+        const Reply r = post(f.port, "/v1/embeddings",
+                             R"({"model":"nomic-embed-text:latest","input":"hello embeddings"})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto doc = r.json();
+        CHECK(doc.find("model")->as_string() == "nomic-embed-text");
+        CHECK_FALSE(doc.find("data")->as_array().empty());
+    }
+}
+
+TEST_CASE("residency lazy acquire: request deadline and client disconnect abort wait without cancelling peer load") {
+    // 0. Direct ModelResidency::acquire unit checks: pre-expired deadline and cancelled predicate refuse cold loads.
+    {
+        std::atomic<int> unit_loads{0};
+        auto r = std::make_shared<det::ModelResidency>(
+            det::ResidencyConfig{},
+            [&](const std::string&) -> si::Result<std::shared_ptr<si::Model>> {
+                unit_loads.fetch_add(1);
+                return si::Status(si::ErrorCode::unsupported, "should not load");
+            },
+            [](det::Eviction&) {});
+        REQUIRE(r->add("mock:cold", "mock", true));
+
+        const auto exp = r->acquire("mock:cold", det::ModelResidency::Clock::now() - std::chrono::milliseconds(5));
+        CHECK_FALSE(exp.ok());
+        CHECK(exp.status().code() == si::ErrorCode::timeout);
+        CHECK(unit_loads.load() == 0);
+        CHECK(r->snapshot()[0].pins == 0u);
+
+        const auto canc = r->acquire("mock:cold", std::nullopt, [] { return true; });
+        CHECK_FALSE(canc.ok());
+        CHECK(canc.status().code() == si::ErrorCode::cancelled);
+        CHECK(unit_loads.load() == 0);
+        CHECK(r->snapshot()[0].pins == 0u);
+    }
+
+    struct GatedLazyBackend final : si::Backend {
+        std::shared_ptr<si::Backend> inner = si::make_mock_backend();
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hold_load = true;
+        int entered = 0;
+        std::atomic<int> load_calls{0};
+
+        std::string name() const override { return inner->name(); }
+        std::string description() const override { return "gated lazy mock"; }
+        si::BackendCapabilities capabilities() const override { return inner->capabilities(); }
+        si::Result<std::string> probe() override { return inner->probe(); }
+        si::Result<std::vector<si::ModelDescriptor>> list_models() override { return inner->list_models(); }
+        si::Result<std::shared_ptr<si::BackendModel>> load_model(const si::ModelLoadOptions& options) override {
+            load_calls.fetch_add(1);
+            {
+                std::unique_lock<std::mutex> lock(mu);
+                ++entered;
+                cv.notify_all();
+                cv.wait(lock, [this] { return !hold_load; });
+            }
+            return inner->load_model(options);
+        }
+        bool wait_entered(std::chrono::milliseconds timeout = std::chrono::milliseconds(5000)) {
+            std::unique_lock<std::mutex> lock(mu);
+            return cv.wait_for(lock, timeout, [this] { return entered > 0; });
+        }
+        void release_loads() {
+            {
+                std::lock_guard<std::mutex> lock(mu);
+                hold_load = false;
+            }
+            cv.notify_all();
+        }
+    };
+
+    auto be = std::make_shared<GatedLazyBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"mock:lazy_alpha"};
+    opts.lazy_models = true;
+    opts.backend.backend.clear();
+    opts.backend_instance = be;
+    Fixture f(opts);
+
+    // 1. Start primary request triggering cold load of mock:lazy_alpha.
+    Reply r_primary;
+    std::thread t_primary([&] {
+        r_primary = post(f.port, "/v1/chat/completions",
+                         R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"first"}],"max_tokens":2})");
+    });
+    REQUIRE(be->wait_entered());
+
+    // 2. Joined request with short deadline_ms times out with 504 BEFORE load finishes, releasing its own pin only.
+    {
+        Conn c_exp(f.port);
+        c_exp.send(build_request(
+            "POST", "/v1/chat/completions", f.port, {},
+            R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"impatient"}],"max_tokens":2,"deadline_ms":60})"));
+        const std::string raw = c_exp.read_all(std::chrono::milliseconds(1500));
+        const Reply r_exp = parse_reply(raw);
+        CHECK(r_exp.status == 504);
+        if (!r_exp.body.empty()) {
+            CHECK(r_exp.json().find("error")->find("code")->as_string() == "deadline_exceeded");
+        }
+    }
+
+    // 3. Joined request whose client disconnects while waiting abandons its pin while primary load continues.
+    {
+        Conn c_disc(f.port);
+        c_disc.send(build_request(
+            "POST", "/v1/chat/completions", f.port, {},
+            R"({"model":"mock:lazy_alpha","messages":[{"role":"user","content":"gone"}],"max_tokens":2})"));
+        REQUIRE(eventually([&] {
+            const auto h = get(f.port, "/v1/sonder/health").json();
+            return h.find("models")->as_array()[0].find("in_flight")->as_uint() >= 2u;
+        }));
+        c_disc.close();
+        CHECK(eventually([&] {
+            const auto h = get(f.port, "/v1/sonder/health").json();
+            return h.find("models")->as_array()[0].find("in_flight")->as_uint() == 1u;
+        }, std::chrono::milliseconds(1500)));
+    }
+
+    // 4. Release the single backend load: primary request still succeeds cleanly with 1 total load.
+    be->release_loads();
+    t_primary.join();
+    CHECK(r_primary.status == 200);
+    CHECK(be->load_calls.load() == 1);
+}
+
+TEST_CASE("responses API streaming: output_index is allocated once and matches final response output items") {
+    auto backend = std::make_shared<ScriptedToolBackend>();
+    auto opts = Fixture::defaults();
+    opts.models = {"tool:test"};
+    opts.backend.backend.clear();
+    opts.backend_instance = backend;
+    Fixture f(opts);
+
+    // 1. Reasoning + text + sparse function call: output_index 0 (reasoning), 1 (message), 2 (function_call).
+    {
+        std::lock_guard<std::mutex> lock(backend->model->mu);
+        backend->model->stop_reason = si::StopReason::tool_calls;
+        si::TokenChunk c0;
+        c0.reasoning = "think first";
+        si::TokenChunk c1;
+        c1.text = "Calling weather";
+        si::TokenChunk c2;
+        c2.tool_call_deltas.push_back(si::ToolCallDelta{2, "call_w", "get_weather", R"({"city":"NYC"})"});
+        backend->model->chunks = {c0, c1, c2};
+    }
+    {
+        const Reply r = post(
+            f.port, "/v1/responses",
+            R"({"input":"go","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        std::optional<std::int64_t> text_idx;
+        std::string text_item_id;
+        std::optional<std::int64_t> fn_idx;
+        std::string fn_item_id;
+        json::Array final_output;
+        for (const auto& [ev, data] : frames) {
+            auto p = json::parse(data);
+            REQUIRE(p.ok());
+            if (ev == "response.output_text.delta") {
+                text_idx = p.value().find("output_index")->as_int();
+                text_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.function_call_arguments.delta") {
+                fn_idx = p.value().find("output_index")->as_int();
+                fn_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.completed") {
+                final_output = p.value().find("response")->find("output")->as_array();
+            }
+        }
+        REQUIRE(text_idx.has_value());
+        REQUIRE(fn_idx.has_value());
+        REQUIRE(final_output.size() == 3u);
+        CHECK(final_output[0].find("type")->as_string() == "reasoning");
+        CHECK(*text_idx == 1);
+        REQUIRE(static_cast<std::size_t>(*text_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("id")->as_string() == text_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("type")->as_string() == "message");
+        CHECK(*fn_idx == 2);
+        REQUIRE(static_cast<std::size_t>(*fn_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(*fn_idx)].find("id")->as_string() == fn_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*fn_idx)].find("type")->as_string() == "function_call");
+    }
+
+    // 2. Function call delta arrives BEFORE text, followed by another delta for the same function call:
+    //    indices stay stable across chunks and match final response.completed output order.
+    {
+        std::lock_guard<std::mutex> lock(backend->model->mu);
+        backend->model->stop_reason = si::StopReason::tool_calls;
+        si::TokenChunk c0;
+        c0.tool_call_deltas.push_back(si::ToolCallDelta{0, "call_first", "get_weather", R"({"city":)"});
+        si::TokenChunk c1;
+        c1.text = "Note";
+        si::TokenChunk c2;
+        c2.tool_call_deltas.push_back(si::ToolCallDelta{0, "", "", R"("LA"})"});
+        backend->model->chunks = {c0, c1, c2};
+    }
+    {
+        const Reply r = post(
+            f.port, "/v1/responses",
+            R"({"input":"interleaved","stream":true,"tools":[{"type":"function","name":"get_weather","parameters":{"type":"object"}}]})");
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto frames = parse_named_sse(r.body);
+        std::vector<std::int64_t> fn_indices;
+        std::string fn_item_id;
+        std::optional<std::int64_t> text_idx;
+        std::string text_item_id;
+        json::Array final_output;
+        for (const auto& [ev, data] : frames) {
+            auto p = json::parse(data);
+            REQUIRE(p.ok());
+            if (ev == "response.function_call_arguments.delta") {
+                fn_indices.push_back(p.value().find("output_index")->as_int());
+                fn_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.output_text.delta") {
+                text_idx = p.value().find("output_index")->as_int();
+                text_item_id = p.value().find("item_id")->as_string();
+            } else if (ev == "response.completed") {
+                final_output = p.value().find("response")->find("output")->as_array();
+            }
+        }
+        REQUIRE(fn_indices.size() == 2u);
+        CHECK(fn_indices[0] == fn_indices[1]);
+        REQUIRE(text_idx.has_value());
+        CHECK(fn_indices[0] != *text_idx);
+        REQUIRE(final_output.size() == 2u);
+        REQUIRE(static_cast<std::size_t>(fn_indices[0]) < final_output.size());
+        REQUIRE(static_cast<std::size_t>(*text_idx) < final_output.size());
+        CHECK(final_output[static_cast<std::size_t>(fn_indices[0])].find("id")->as_string() == fn_item_id);
+        CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("id")->as_string() == text_item_id);
+    }
 }
