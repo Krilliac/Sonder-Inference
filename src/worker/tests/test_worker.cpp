@@ -270,13 +270,16 @@ TEST_CASE("worker: real serve CLI creates the mock worker through its backend fa
     auto child = wk::spawn_process(SONDER_WORKER_EXECUTABLE,
         {"serve", "--backend", "remote-mock", "--model", "mock:tiny", "--port", "0", "--ready-file", ready.string()});
     REQUIRE_MESSAGE(child.ok(), child.status().to_string());
-    // The file can exist before the writer has flushed it: wait for complete JSON.
+    // The writer publishes via tmp file + rename (serve_main.cpp), so the file is never
+    // partial. An open can still fail transiently just after the rename, leaving empty
+    // text, hence retry until the JSON parses. A crashed child fails immediately.
     std::string text;
     REQUIRE(eventually([&] {
         std::ifstream input(ready, std::ios::binary);
         text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-        return !text.empty() && si::json::parse(text).ok();
+        return (!text.empty() && si::json::parse(text).ok()) || !child.value()->running();
     }));
+    REQUIRE_MESSAGE(child.value()->running(), "serve exited before writing the ready file");
     const auto parsed = si::json::parse(text);
     REQUIRE_MESSAGE(parsed.ok(), text);
     const auto* url = parsed->find("url");
@@ -667,11 +670,11 @@ TEST_CASE("worker: zero oversized and truncated length prefixes fail closed") {
         auto listener = wk::make_listener();
         REQUIRE(listener.ok());
         RawPeer peer(listener.value()->endpoint());
-        auto receiver = listener.value()->accept(60000ms);
+        auto receiver = listener.value()->accept(15000ms);
         REQUIRE(receiver.ok());
         peer.write(prefix);
         if (prefix.size() != 4) peer.close();
-        const auto result = receiver.value()->read_frame(60000ms);
+        const auto result = receiver.value()->read_frame(15000ms);
         CHECK_FALSE(result.ok());
         CHECK(result.status().code() != si::ErrorCode::timeout);
         CHECK_FALSE(receiver.value()->write_frame("must not continue", 100ms).ok());
@@ -730,7 +733,7 @@ TEST_CASE("worker: malformed handshake terminates the actual worker connection")
         auto process = wk::spawn_process(SONDER_WORKER_EXECUTABLE,
             {"worker", "--endpoint", listener.value()->endpoint(), "--engine", "mock"});
         REQUIRE_MESSAGE(process.ok(), process.status().to_string());
-        auto channel = listener.value()->accept(60000ms);
+        auto channel = listener.value()->accept(15000ms);
         REQUIRE(channel.ok());
         auto hello_frame = channel.value()->read_frame(60000ms);
         REQUIRE(hello_frame.ok());
@@ -738,10 +741,10 @@ TEST_CASE("worker: malformed handshake terminates the actual worker connection")
         REQUIRE(hello.ok());
         REQUIRE(hello->find("type")->as_string() == "hello");
         REQUIRE(channel.value()->write_frame(payload, 60000ms).ok());
-        const auto closed = channel.value()->read_frame(60000ms);
+        const auto closed = channel.value()->read_frame(15000ms);
         CHECK_FALSE(closed.ok());
         CHECK(closed.status().code() != si::ErrorCode::timeout);
-        CHECK(eventually([&] { return !process.value()->running(); }));
+        CHECK(eventually([&] { return !process.value()->running(); }, 15000ms));
         process.value()->stop(0ms);
     }
 }
