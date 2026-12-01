@@ -675,3 +675,23 @@ TEST_CASE("overflow: stats byte gauges saturate instead of wrapping") {
     CHECK_EQ(s2.cached_bytes, std::numeric_limits<std::uint64_t>::max());
     CHECK(m.validate());
 }
+
+TEST_CASE("fork: draining take_pending_copies after each fork-and-append bounds pending records") {
+    KvCacheManager m(cfg(16, 8));
+    REQUIRE(m.add_sequence(1, {kFp, 0}).ok());
+    REQUIRE(m.append_tokens(1, toks(0, 5)).ok());
+    CHECK(m.take_pending_copies().empty());
+
+    for (SequenceId child = 2; child < 50; ++child) {
+        REQUIRE(m.fork_sequence(1, child).ok());
+        AppendResult ar;
+        REQUIRE(m.append_tokens(child, toks(500, 1), &ar).ok());
+        CHECK(ar.copy_on_write == 1);
+        const auto drained = m.take_pending_copies();
+        CHECK(drained.size() == 1);
+        CHECK(m.take_pending_copies().empty());
+        REQUIRE(m.free_sequence(child).ok());
+    }
+    CHECK(m.stats().copy_on_write == 48);
+    CHECK(m.validate());
+}

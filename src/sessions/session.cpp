@@ -1406,15 +1406,36 @@ Result<GenerateStats> run_sonder_sampling(
                     chunk.logprob = sampled.probability > 0.0f ? std::log(sampled.probability) : -1e9f;
                 }
                 if (config.top_logprobs > 0 && !raw.empty()) {
-                    const std::size_t k =
-                        std::min<std::size_t>(static_cast<std::size_t>(config.top_logprobs), raw.size());
-                    std::vector<std::size_t> order(raw.size());
-                    std::iota(order.begin(), order.end(), 0);
-                    std::partial_sort(order.begin(), order.begin() + static_cast<std::ptrdiff_t>(k), order.end(),
-                                      [&](std::size_t a, std::size_t b) { return raw[a] > raw[b]; });
-                    chunk.top_logprobs.reserve(k);
-                    for (std::size_t j = 0; j < k; ++j) {
-                        const TokenId tid = static_cast<TokenId>(order[j]);
+                    const std::size_t max_k = static_cast<std::size_t>(
+                        std::clamp<std::int32_t>(config.top_logprobs, 0, SamplingConfig::kMaxTopLogprobs));
+                    const std::size_t k = std::min<std::size_t>(max_k, raw.size());
+                    std::array<std::size_t, static_cast<std::size_t>(SamplingConfig::kMaxTopLogprobs)> top{};
+                    std::size_t top_count = 0;
+                    const auto effective_logit = [](float v) noexcept -> float {
+                        return std::isnan(v) ? -std::numeric_limits<float>::infinity() : v;
+                    };
+                    const auto better = [&](float lhs_val, std::size_t lhs_id, std::size_t rhs_id) noexcept -> bool {
+                        const float rhs_val = effective_logit(raw[rhs_id]);
+                        return lhs_val != rhs_val ? (lhs_val > rhs_val) : (lhs_id < rhs_id);
+                    };
+                    for (std::size_t idx = 0; idx < raw.size(); ++idx) {
+                        const float val = effective_logit(raw[idx]);
+                        if (top_count == k) {
+                            if (!(val > effective_logit(raw[top[k - 1]]))) {
+                                continue;
+                            }
+                        }
+                        std::size_t pos = top_count < k ? top_count++ : (k - 1);
+                        while (pos > 0 && better(val, idx, top[pos - 1])) {
+                            top[pos] = top[pos - 1];
+                            --pos;
+                        }
+                        top[pos] = idx;
+                    }
+                    chunk.top_logprobs.reserve(top_count);
+                    for (std::size_t j = 0; j < top_count; ++j) {
+                        const std::size_t chosen = top[j];
+                        const TokenId tid = static_cast<TokenId>(chosen);
                         std::string tok_str;
                         if (tid == sampled.token) {
                             tok_str = piece;
@@ -1423,8 +1444,8 @@ Result<GenerateStats> run_sonder_sampling(
                         } else {
                             tok_str = std::to_string(tid);
                         }
-                        const float tlp = std::isfinite(raw[order[j]])
-                                              ? static_cast<float>(static_cast<double>(raw[order[j]]) - lse)
+                        const float tlp = std::isfinite(raw[chosen])
+                                              ? static_cast<float>(static_cast<double>(raw[chosen]) - lse)
                                               : -1e9f;
                         chunk.top_logprobs.push_back(TopLogprob{std::move(tok_str), tlp});
                     }
@@ -2642,6 +2663,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     std::chrono::steady_clock::time_point t_first{};
     bool have_first = false;
     std::size_t delivered_bytes = exact_resume != nullptr ? static_cast<std::size_t>(exact_resume->delivered_offset_bytes) : 0;
+    std::size_t response_bytes = delivered_bytes;
     const std::uint64_t resume_chunk_base = exact_resume != nullptr ? exact_resume->delivered_chunks : 0;
     std::optional<Status> output_limit_failure;
 
@@ -2651,19 +2673,34 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         float probability = 0.0f;
         std::optional<std::string> text;
     };
+    const auto add_bytes_sat = [](std::size_t a, std::size_t b) noexcept -> std::size_t {
+        return a > std::numeric_limits<std::size_t>::max() - b ? std::numeric_limits<std::size_t>::max() : a + b;
+    };
     const auto deliver = [&](const TokenChunk& chunk, std::optional<TokenId> token_id, float probability,
                              auto&& fill_sonder_candidates) -> bool {
-        std::size_t chunk_bytes = chunk.text.size() + chunk.reasoning.size();
+        std::size_t chunk_bytes = add_bytes_sat(chunk.text.size(), chunk.reasoning.size());
         for (const auto& tcd : chunk.tool_call_deltas) {
-            chunk_bytes += tcd.id.size() + tcd.name.size() + tcd.arguments_delta.size();
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.id.size());
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.name.size());
+            chunk_bytes = add_bytes_sat(chunk_bytes, tcd.arguments_delta.size());
+        }
+        std::size_t retained_chunk_bytes = chunk_bytes;
+        if (request_options.retain_text && chunk.logprob.has_value()) {
+            retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, sizeof(TokenLogprob));
+            retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, chunk.text.size());
+            for (const auto& tlp : chunk.top_logprobs) {
+                retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, sizeof(TopLogprob));
+                retained_chunk_bytes = add_bytes_sat(retained_chunk_bytes, tlp.token.size());
+            }
         }
         if (request_options.max_response_bytes > 0 &&
-            (chunk_bytes > request_options.max_response_bytes ||
-             delivered_bytes > request_options.max_response_bytes - chunk_bytes)) {
+            (retained_chunk_bytes > request_options.max_response_bytes ||
+             response_bytes > request_options.max_response_bytes - retained_chunk_bytes)) {
             output_limit_failure = Status(ErrorCode::protocol_error, "response output exceeds cumulative byte limit");
             return false;
         }
-        delivered_bytes += chunk_bytes;
+        delivered_bytes = add_bytes_sat(delivered_bytes, chunk_bytes);
+        response_bytes = add_bytes_sat(response_bytes, retained_chunk_bytes);
         const auto now = std::chrono::steady_clock::now();
         if (!have_first) {
             have_first = true;

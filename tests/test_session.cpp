@@ -3,11 +3,31 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <new>
 #include <stdexcept>
 #include <set>
 #include <thread>
+#include <utility>
 
+#include "engine/request_runtime.hpp"
+#include "sonder_inference.h"
 #include "test_helpers.hpp"
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+namespace sonder::inference::detail {
+void test_set_c_api_error_alloc_fail(bool fail_alloc) noexcept;
+std::size_t test_take_pending_kv_copies(RequestRuntime& runtime);
+std::uint64_t test_runtime_locked_emits(const RequestRuntime& runtime);
+std::uint64_t test_runtime_locked_notifies(const RequestRuntime& runtime);
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime& runtime);
+}  // namespace sonder::inference::detail
+#endif
 
 using namespace sonder::inference;
 using namespace std::chrono_literals;
@@ -22,6 +42,19 @@ template <class Marker>
         throw;  // Rethrow the actual live exception object, without capture/copy.
     }
 }
+
+// Runs `fn` on scope exit, including stack unwinding from a failed REQUIRE, so
+// a test can never leave a joinable std::thread behind (std::terminate).
+class JoinOnExit {
+public:
+    explicit JoinOnExit(std::function<void()> fn) : fn_(std::move(fn)) {}
+    JoinOnExit(const JoinOnExit&) = delete;
+    JoinOnExit& operator=(const JoinOnExit&) = delete;
+    ~JoinOnExit() { fn_(); }
+
+private:
+    std::function<void()> fn_;
+};
 }  // namespace
 
 TEST_SUITE("session") {
@@ -1040,5 +1073,988 @@ TEST_CASE("session request lifecycle at TelemetryLevel::metrics carries model, r
     }
     CHECK(non_gen_completed == 3);
 }
+
+TEST_CASE("periodic sampler survives backend runtime_status exceptions and keeps sampling") {
+    struct TerminateGuard {
+        std::terminate_handler prev;
+        TerminateGuard()
+            : prev(std::set_terminate([] {
+                  std::fprintf(stderr, "TERMINATE_CALLED_FROM_SAMPLER_THREAD\n");
+                  std::fflush(stderr);
+                  std::_Exit(3);
+              })) {}
+        ~TerminateGuard() { std::set_terminate(prev); }
+    } terminate_guard;
+
+    struct ThrowingRuntimeBackend final : public Backend {
+        mutable std::atomic<int> calls{0};
+        std::string name() const override { return "throwing-runtime"; }
+        std::string description() const override { return "throws from runtime_status"; }
+        BackendCapabilities capabilities() const override { return {}; }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return Status(ErrorCode::unsupported, "no models");
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            const int n = calls.fetch_add(1) + 1;
+            if (n == 1) {
+                throw std::runtime_error("CANARY_SAMPLER_RUNTIME_EXCEPTION");
+            }
+            if (n == 2) {
+                throw std::bad_alloc();
+            }
+            if (n == 3) {
+                throw 42;
+            }
+            BackendRuntimeStatus st;
+            if (n == 4) {
+                st.take_events = []() -> std::vector<std::pair<std::string, json::Object>> {
+                    throw std::runtime_error("CANARY_TAKE_EVENTS_EXCEPTION");
+                };
+                return st;
+            }
+            st.gpu_memory.probe = "mock";
+            st.gpu_memory.status = "ok";
+            st.gpu_memory.samples = static_cast<std::uint64_t>(n);
+            return st;
+        }
+    };
+
+    struct HealthyRuntimeBackend final : public Backend {
+        mutable std::atomic<std::uint64_t> samples{0};
+        std::string name() const override { return "healthy-runtime"; }
+        std::string description() const override { return "healthy runtime_status"; }
+        BackendCapabilities capabilities() const override { return {}; }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return Status(ErrorCode::unsupported, "no models");
+        }
+        std::optional<BackendRuntimeStatus> runtime_status() const override {
+            BackendRuntimeStatus st;
+            st.gpu_memory.probe = "mock";
+            st.gpu_memory.status = "ok";
+            st.gpu_memory.samples = samples.fetch_add(1) + 1;
+            return st;
+        }
+    };
+
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    auto throwing_be = std::make_shared<ThrowingRuntimeBackend>();
+    auto healthy_be = std::make_shared<HealthyRuntimeBackend>();
+    {
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(5);
+        eo.scheduling.enabled = false;
+        Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(throwing_be).ok());
+        REQUIRE(engine.register_backend(healthy_be).ok());
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool saw_throwing_sample = false;
+        bool saw_healthy_sample = false;
+        bool saw_device_sample = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            engine.telemetry().flush();
+            for (const auto& line : sink->lines()) {
+                auto parsed = json::parse(line);
+                if (!parsed.ok()) continue;
+                const std::string type = parsed.value().find("event_type")->as_string();
+                if (type == "device.memory.sample") {
+                    saw_device_sample = true;
+                } else if (type == "backend.gpu_memory.sample") {
+                    const auto* attrs = parsed.value().find("attributes");
+                    if (attrs && attrs->find("backend")) {
+                        const std::string bname = attrs->find("backend")->as_string();
+                        if (bname == "throwing-runtime") saw_throwing_sample = true;
+                        if (bname == "healthy-runtime") saw_healthy_sample = true;
+                    }
+                }
+            }
+            if (throwing_be->calls.load() >= 6 && saw_throwing_sample && saw_healthy_sample && saw_device_sample) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        CHECK(throwing_be->calls.load() >= 6);
+        CHECK(saw_throwing_sample);
+        CHECK(saw_healthy_sample);
+        CHECK(saw_device_sample);
+    }
+
+    for (const auto& line : sink->lines()) {
+        CHECK(line.find("CANARY_SAMPLER_RUNTIME_EXCEPTION") == std::string::npos);
+        CHECK(line.find("CANARY_TAKE_EVENTS_EXCEPTION") == std::string::npos);
+    }
+}
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS) && defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+TEST_CASE("engine runtime drains KV copy-on-write BlockCopy records on fork and append") {
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 8;
+    eo.scheduling.kv_num_blocks = 64;
+    Engine engine(std::move(eo));
+
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    const TokenId base_tokens[] = {1, 2, 3, 4, 5};  // partial 8-token tail block
+    auto parent = rt->ensure_logical_sequence(0, base_tokens, 0xABCD1234ULL, ModelArchitecture::attention_only, 4);
+    REQUIRE(parent.ok());
+
+    for (int i = 0; i < 32; ++i) {
+        auto child = rt->fork_logical_sequence(parent.value().sequence_id);
+        REQUIRE(child.ok());
+        const TokenId suffix[] = {static_cast<TokenId>(100 + i)};
+        auto appended = rt->append_logical_sequence(child.value().sequence_id, suffix);
+        REQUIRE(appended.ok());
+        CHECK(appended.value().copy_on_write_count == 1u);
+        rt->release_logical_sequence(child.value().sequence_id);
+    }
+    rt->release_logical_sequence(parent.value().sequence_id);
+
+    CHECK(detail::test_take_pending_kv_copies(*rt) == 0u);
+}
+#endif
+
+#if defined(SONDER_HAS_SAMPLER_CHAIN)
+TEST_CASE("session cumulative response byte cap counts retained logprobs and top_logprobs") {
+    MockBackendOptions mo;
+    mo.token_logits = true;
+    mo.default_completion_tokens = 12;
+    sonder_test::Harness h(mo);
+    SamplingConfig sc = SamplingConfig::greedy(8);
+    sc.logprobs = true;
+    sc.top_logprobs = 5;
+    auto session = h.session(sc);
+    REQUIRE(session);
+
+    RequestOptions uncap;
+    uncap.max_response_bytes = 0;
+    auto base = session->generate("logprob cap check", {}, sc, uncap);
+    REQUIRE(base.ok());
+    REQUIRE(base.value().text.size() < 64u);
+    REQUIRE(base.value().logprobs.size() == 8u);
+
+    // Budget comfortably exceeds raw text bytes (< 64) yet is far smaller than
+    // 8 retained TokenLogprob records + 40 TopLogprob entries.
+    RequestOptions capped;
+    capped.retain_text = true;
+    capped.max_response_bytes = 96;
+    auto r = session->generate("logprob cap check", {}, sc, capped);
+    CHECK_FALSE(r.ok());
+    if (!r.ok()) {
+        CHECK(r.status().code() == ErrorCode::protocol_error);
+    }
+    CHECK(session->state() == SessionState::idle);
+
+    // When retain_text is false, result.logprobs is not retained so the text-only stream fits.
+    RequestOptions streaming;
+    streaming.retain_text = false;
+    streaming.max_response_bytes = 96;
+    auto sr = session->generate("logprob cap check", {}, sc, streaming);
+    CHECK(sr.ok());
+    if (sr.ok()) {
+        CHECK(sr.value().logprobs.empty());
+    }
+}
+#endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+TEST_CASE("C ABI exception guard survives bad_alloc and error string allocation failure") {
+    struct TerminateGuard {
+        std::terminate_handler prev;
+        TerminateGuard()
+            : prev(std::set_terminate([] {
+                  std::fprintf(stderr, "TERMINATE_CALLED_FROM_C_ABI_GUARD\n");
+                  std::fflush(stderr);
+                  std::_Exit(3);
+              })) {}
+        ~TerminateGuard() { std::set_terminate(prev); }
+    } terminate_guard;
+
+    struct AllocFailScope {
+        explicit AllocFailScope(bool on) noexcept { detail::test_set_c_api_error_alloc_fail(on); }
+        ~AllocFailScope() noexcept { detail::test_set_c_api_error_alloc_fail(false); }
+    };
+
+    sonder_engine* engine = nullptr;
+    REQUIRE(sonder_engine_create(nullptr, &engine) == SONDER_OK);
+    REQUIRE(sonder_engine_register_mock_backend(engine) == SONDER_OK);
+    sonder_model* model = nullptr;
+    REQUIRE(sonder_model_load(engine, "mock", "mock:tiny", &model) == SONDER_OK);
+    sonder_sampling_config cfg;
+    sonder_sampling_config_init(&cfg);
+    cfg.max_tokens = 2;
+    sonder_session* session = nullptr;
+    REQUIRE(sonder_session_create(engine, model, &cfg, &session) == SONDER_OK);
+
+    // 1. Callback throws std::bad_alloc while error-string allocation also fails.
+    {
+        auto throw_bad_alloc = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw std::bad_alloc();
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "oom", throw_bad_alloc, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 2. Callback throws std::runtime_error (long message > SSO) while error-string allocation fails.
+    {
+        auto throw_runtime = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw std::runtime_error("long exception message exceeding small string optimization buffer capacity");
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "err", throw_runtime, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 3. Callback throws non-std::exception while error-string allocation fails.
+    {
+        auto throw_int = [](void*, const char*, size_t) -> int {
+            detail::test_set_c_api_error_alloc_fail(true);
+            throw 77;
+        };
+        AllocFailScope scope(false);
+        const sonder_status st = sonder_session_generate(session, "unk", throw_int, nullptr, nullptr);
+        detail::test_set_c_api_error_alloc_fail(false);
+        CHECK(st == SONDER_ERROR_INTERNAL);
+        const char* msg = sonder_last_error_message();
+        REQUIRE(msg != nullptr);
+        CHECK(std::string_view(msg).size() > 0u);
+    }
+
+    // 4. Normal error reporting resets any static fallback message once allocation succeeds again.
+    CHECK(sonder_sampling_config_validate(nullptr) == SONDER_ERROR_INVALID_ARGUMENT);
+    CHECK(std::string(sonder_last_error_message()).find("null") != std::string::npos);
+
+    sonder_session_destroy(session);
+    sonder_model_release(model);
+    sonder_engine_destroy(engine);
+}
+#endif
+
+#if defined(SONDER_HAS_SAMPLER_CHAIN)
+TEST_CASE("top_logprobs selects tied top logits in canonical token id order across large vocabulary") {
+    struct TiedLogitsStream final : public TokenStream {
+        std::vector<TokenId> prompt{1, 2};
+        std::vector<float> logits;
+        TiedLogitsStream() : logits(4096, -2.0f) {
+            logits[0] = std::numeric_limits<float>::quiet_NaN();
+            for (std::size_t id : {2u, 5u, 7u, 9u, 11u, 15u}) {
+                logits[id] = 4.0f;
+            }
+            logits[20] = 3.0f;
+        }
+        std::size_t vocab_size() const override { return logits.size(); }
+        const std::vector<TokenId>& prompt_tokens() const override { return prompt; }
+        Result<std::span<const float>> next_logits(const CancellationToken&) override {
+            return std::span<const float>(logits);
+        }
+        Status accept(TokenId token, std::string& piece) override {
+            piece = "tok_" + std::to_string(token);
+            return Status::success();
+        }
+        bool is_end_of_generation(TokenId) const override { return false; }
+    };
+
+    struct TiedLogitsModel final : public BackendModel {
+        ModelDescriptor desc{"tied:model", "tied-logits", "mock", "mock", "0", "none", 0, 4096, true};
+        const ModelDescriptor& descriptor() const override { return desc; }
+        Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                       const TokenCallback&) override {
+            return Status(ErrorCode::unsupported, "use token_logits");
+        }
+        Result<std::vector<TokenId>> tokenize(std::string_view) override { return std::vector<TokenId>{1, 2}; }
+        Result<std::string> detokenize(std::span<const TokenId> tokens) override {
+            if (tokens.empty()) return std::string{};
+            return "tok_" + std::to_string(tokens[0]);
+        }
+        Result<std::unique_ptr<TokenStream>> open_token_stream(const GenerateRequest&) override {
+            return std::unique_ptr<TokenStream>(std::make_unique<TiedLogitsStream>());
+        }
+    };
+
+    struct TiedLogitsBackend final : public Backend {
+        std::shared_ptr<TiedLogitsModel> model = std::make_shared<TiedLogitsModel>();
+        std::string name() const override { return "tied-logits"; }
+        std::string description() const override { return "tied logits test backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::tokenization).add(Capability::token_logits).add(Capability::logprobs);
+        }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{model->descriptor()}; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = false;
+    Engine engine(std::move(eo));
+    REQUIRE(engine.register_backend(std::make_shared<TiedLogitsBackend>()).ok());
+    auto loaded = engine.load_model("tied-logits", {"tied:model", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    SamplingConfig sc = SamplingConfig::greedy(1);
+    sc.repeat_penalty = 1.0f;
+    sc.logprobs = true;
+    sc.top_logprobs = 5;
+    auto sess = engine.create_session(loaded.value(), SessionOptions{.sampling = sc});
+    REQUIRE(sess.ok());
+
+    auto res = sess.value()->generate("ties");
+    REQUIRE(res.ok());
+    CHECK(res.value().text == "tok_2");
+    REQUIRE(res.value().logprobs.size() == 1u);
+    const auto& top = res.value().logprobs[0].top_logprobs;
+    REQUIRE(top.size() == 5u);
+    std::vector<std::string> got_tokens;
+    for (const auto& entry : top) {
+        got_tokens.push_back(entry.token);
+        CHECK(std::isfinite(entry.logprob));
+    }
+    CHECK(got_tokens == std::vector<std::string>{"tok_2", "tok_5", "tok_7", "tok_9", "tok_11"});
+}
+
+namespace {
+// Generates one greedy token over a fixed logits vector (scheduling off) and
+// returns that token's top_logprobs. Token text is "tok_<id>".
+Result<std::vector<TopLogprob>> fixed_logits_top_logprobs(std::vector<float> logits, std::int32_t top_k) {
+    struct FixedLogitsStream final : public TokenStream {
+        std::vector<TokenId> prompt{1, 2};
+        std::vector<float> logits;
+        explicit FixedLogitsStream(std::vector<float> l) : logits(std::move(l)) {}
+        std::size_t vocab_size() const override { return logits.size(); }
+        const std::vector<TokenId>& prompt_tokens() const override { return prompt; }
+        Result<std::span<const float>> next_logits(const CancellationToken&) override {
+            return std::span<const float>(logits);
+        }
+        Status accept(TokenId token, std::string& piece) override {
+            piece = "tok_" + std::to_string(token);
+            return Status::success();
+        }
+        bool is_end_of_generation(TokenId) const override { return false; }
+    };
+
+    struct FixedLogitsModel final : public BackendModel {
+        ModelDescriptor desc{"fixed:model", "fixed-logits", "mock", "mock", "0", "none", 0, 4096, true};
+        std::vector<float> logits;
+        explicit FixedLogitsModel(std::vector<float> l) : logits(std::move(l)) {}
+        const ModelDescriptor& descriptor() const override { return desc; }
+        Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
+                                       const TokenCallback&) override {
+            return Status(ErrorCode::unsupported, "use token_logits");
+        }
+        Result<std::vector<TokenId>> tokenize(std::string_view) override { return std::vector<TokenId>{1, 2}; }
+        Result<std::string> detokenize(std::span<const TokenId> tokens) override {
+            if (tokens.empty()) return std::string{};
+            return "tok_" + std::to_string(tokens[0]);
+        }
+        Result<std::unique_ptr<TokenStream>> open_token_stream(const GenerateRequest&) override {
+            return std::unique_ptr<TokenStream>(std::make_unique<FixedLogitsStream>(logits));
+        }
+    };
+
+    struct FixedLogitsBackend final : public Backend {
+        std::shared_ptr<FixedLogitsModel> model;
+        explicit FixedLogitsBackend(std::vector<float> l) : model(std::make_shared<FixedLogitsModel>(std::move(l))) {}
+        std::string name() const override { return "fixed-logits"; }
+        std::string description() const override { return "fixed logits test backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::tokenization).add(Capability::token_logits).add(Capability::logprobs);
+        }
+        Result<std::string> probe() override { return std::string("ok"); }
+        Result<std::vector<ModelDescriptor>> list_models() override {
+            return std::vector<ModelDescriptor>{model->descriptor()};
+        }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+            return std::static_pointer_cast<BackendModel>(model);
+        }
+    };
+
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = false;
+    Engine engine(std::move(eo));
+    if (Status st = engine.register_backend(std::make_shared<FixedLogitsBackend>(std::move(logits))); !st.ok()) {
+        return st;
+    }
+    auto loaded = engine.load_model("fixed-logits", {"fixed:model", "cpu:0"});
+    if (!loaded.ok()) return loaded.status();
+
+    SamplingConfig sc = SamplingConfig::greedy(1);
+    sc.repeat_penalty = 1.0f;
+    sc.logprobs = true;
+    sc.top_logprobs = top_k;
+    auto sess = engine.create_session(loaded.value(), SessionOptions{.sampling = sc});
+    if (!sess.ok()) return sess.status();
+    auto res = sess.value()->generate("fixed");
+    if (!res.ok()) return res.status();
+    if (res.value().logprobs.size() != 1u) {
+        return Status(ErrorCode::internal, "expected exactly one logprob record");
+    }
+    return res.value().logprobs[0].top_logprobs;
+}
+}  // namespace
+
+TEST_CASE("top_logprobs larger than the vocabulary returns every token in logit order") {
+    // k = kMaxTopLogprobs (20) over a 3-token vocabulary.
+    auto top = fixed_logits_top_logprobs({0.5f, 2.0f, 1.0f}, SamplingConfig::kMaxTopLogprobs);
+    REQUIRE(top.ok());
+    REQUIRE(top.value().size() == 3u);
+    CHECK(top.value()[0].token == "tok_1");
+    CHECK(top.value()[1].token == "tok_2");
+    CHECK(top.value()[2].token == "tok_0");
+    double total = 0.0;
+    for (const auto& entry : top.value()) {
+        CHECK(std::isfinite(entry.logprob));
+        CHECK(entry.logprob <= 0.0f);
+        total += std::exp(static_cast<double>(entry.logprob));
+    }
+    CHECK(total == doctest::Approx(1.0).epsilon(1e-4));
+}
+
+TEST_CASE("top_logprobs ranks -inf logits last, in token id order, with the -1e9 sentinel") {
+    // Only ids 10 and 40 are finite; k = 5 forces three -inf entries in.
+    std::vector<float> logits(64, -std::numeric_limits<float>::infinity());
+    logits[10] = 2.0f;
+    logits[40] = 1.0f;
+    auto top = fixed_logits_top_logprobs(std::move(logits), 5);
+    REQUIRE(top.ok());
+    REQUIRE(top.value().size() == 5u);
+    std::vector<std::string> got;
+    for (const auto& entry : top.value()) {
+        got.push_back(entry.token);
+    }
+    CHECK(got == std::vector<std::string>{"tok_10", "tok_40", "tok_0", "tok_1", "tok_2"});
+    // log-sum-exp over the finite logits: 2 + log(1 + e^-1).
+    const double lse = 2.0 + std::log1p(std::exp(-1.0));
+    CHECK(top.value()[0].logprob == doctest::Approx(2.0 - lse).epsilon(1e-4));
+    CHECK(top.value()[1].logprob == doctest::Approx(1.0 - lse).epsilon(1e-4));
+    for (std::size_t i = 2; i < top.value().size(); ++i) {
+        CHECK(top.value()[i].logprob == -1e9f);
+    }
+}
+#endif
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS) && defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+TEST_CASE("scheduler loop releases runtime mutex before telemetry emission and condition notifications") {
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::standard;
+    eo.telemetry_sinks.push_back(sink);
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.mode = SchedulerMode::gate;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 32;
+    eo.scheduling.max_running_sequences = 2;
+
+    Engine engine(std::move(eo));
+    MockBackendOptions mo;
+    mo.token_delay = std::chrono::milliseconds(1);
+    mo.default_completion_tokens = 6;
+    REQUIRE(engine.register_backend(make_mock_backend(mo)).ok());
+    auto loaded = engine.load_model(kMockBackendName, {"mock:tiny", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    std::vector<std::thread> workers;
+    std::atomic<int> ok_count{0};
+    for (int i = 0; i < 4; ++i) {
+        workers.emplace_back([&, i] {
+            SessionOptions so;
+            so.sampling = SamplingConfig::greedy(6);
+            so.priority = i;
+            auto s = engine.create_session(loaded.value(), so);
+            if (!s.ok()) return;
+            auto r = s.value()->generate("alpha bravo charlie delta echo " + std::to_string(i));
+            if (r.ok() && r.value().outcome == RequestOutcome::completed) {
+                ok_count.fetch_add(1);
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(ok_count.load() == 4);
+
+    const detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+    CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+
+    engine.telemetry().flush();
+    bool saw_admitted = false;
+    bool saw_batch_formed = false;
+    bool saw_batch_completed = false;
+    for (const auto& line : sink->lines()) {
+        if (line.find("\"scheduler.admitted\"") != std::string::npos) saw_admitted = true;
+        if (line.find("\"scheduler.batch.formed\"") != std::string::npos) saw_batch_formed = true;
+        if (line.find("\"scheduler.batch.completed\"") != std::string::npos) saw_batch_completed = true;
+    }
+    CHECK(saw_admitted);
+    CHECK(saw_batch_formed);
+    CHECK(saw_batch_completed);
+}
+
+TEST_CASE("scheduler wait_for_grant uses targeted wakeups without 2 ms polling or per-token notify_all") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.mode = SchedulerMode::gate;
+    eo.scheduling.strict_priority_admission = true;
+    eo.scheduling.max_running_sequences = 1;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 128;
+
+    Engine engine(std::move(eo));
+    MockBackendOptions mo;
+    mo.token_delay = std::chrono::milliseconds(5);
+    mo.default_completion_tokens = 12;
+    REQUIRE(engine.register_backend(make_mock_backend(mo)).ok());
+    auto loaded = engine.load_model(kMockBackendName, {"mock:tiny", "cpu:0"});
+    REQUIRE(loaded.ok());
+
+    // 1. Run one active request (~60 ms, 12 tokens) while 4 queued requests wait.
+    std::atomic<bool> leader_started{false};
+    auto s_leader = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(12)}).value();
+    std::thread leader([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::interactive;
+        ro.on_backend_start = [&] { leader_started.store(true); };
+        (void)s_leader->generate("leader prompt", {}, std::nullopt, ro);
+    });
+    // A failed REQUIRE throws; never let it destroy a joinable std::thread.
+    JoinOnExit leader_join{[&] {
+        if (leader.joinable()) leader.join();
+    }};
+    const auto leader_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!leader_started.load() && std::chrono::steady_clock::now() < leader_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(leader_started.load());
+
+    std::vector<std::thread> waiters;
+    JoinOnExit waiters_join{[&] {
+        for (auto& t : waiters) {
+            if (t.joinable()) t.join();
+        }
+    }};
+    std::atomic<int> waiter_done{0};
+    for (int i = 0; i < 4; ++i) {
+        waiters.emplace_back([&, i] {
+            auto sw = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+            RequestOptions ro;
+            ro.priority_class = (i == 3) ? RequestPriority::interactive : RequestPriority::background;
+            auto res = sw->generate("waiter " + std::to_string(i), {}, std::nullopt, ro);
+            if (res.ok() && res.value().outcome == RequestOutcome::completed) {
+                waiter_done.fetch_add(1);
+            }
+        });
+    }
+    leader.join();
+    for (auto& t : waiters) {
+        t.join();
+    }
+    CHECK(waiter_done.load() == 4);
+
+    const detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+    CHECK(detail::test_runtime_unproductive_wait_wakeups(*rt) <= 8u);
+
+    // 2. Verify queued cancellation and admission deadline still wake promptly without 2 ms polling.
+    std::atomic<bool> blocker_started{false};
+    std::atomic<bool> release_blocker{false};
+    auto s_blocker = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(4)}).value();
+    std::thread blocker([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::interactive;
+        ro.on_backend_start = [&] { blocker_started.store(true); };
+        (void)s_blocker->generate(
+            "blocker",
+            [&](const TokenChunk&) {
+                while (!release_blocker.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                return false;
+            },
+            std::nullopt, ro);
+    });
+    // Release before joining: the blocker spins until release_blocker is set.
+    JoinOnExit blocker_join{[&] {
+        release_blocker.store(true);
+        if (blocker.joinable()) blocker.join();
+    }};
+    const auto blocker_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!blocker_started.load() && std::chrono::steady_clock::now() < blocker_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(blocker_started.load());
+
+    auto s_cancel = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+    Result<GenerationResult> cancel_res = Status(ErrorCode::internal, "unset");
+    std::thread cancel_thread([&] {
+        RequestOptions ro;
+        ro.priority_class = RequestPriority::background;
+        cancel_res = s_cancel->generate("queued cancel", {}, std::nullopt, ro);
+    });
+    JoinOnExit cancel_join{[&] {
+        s_cancel->cancel();
+        if (cancel_thread.joinable()) cancel_thread.join();
+    }};
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const auto t_cancel = std::chrono::steady_clock::now();
+    s_cancel->cancel();
+    cancel_thread.join();
+    const auto cancel_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_cancel).count();
+    REQUIRE(cancel_res.ok());
+    CHECK(cancel_res.value().outcome == RequestOutcome::cancelled);
+    CHECK(cancel_ms < 500);
+
+    auto s_deadline = engine.create_session(loaded.value(), SessionOptions{.sampling = SamplingConfig::greedy(2)}).value();
+    RequestOptions dl_ro;
+    dl_ro.priority_class = RequestPriority::background;
+    dl_ro.deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(25);
+    const auto t_dl = std::chrono::steady_clock::now();
+    auto dl_res = s_deadline->generate("queued deadline", {}, std::nullopt, dl_ro);
+    const auto dl_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t_dl).count();
+    CHECK(dl_res.status().code() == ErrorCode::timeout);
+    CHECK(dl_ms < 500);
+}
+
+TEST_CASE("KV-blocked queued request is admitted after a logical KV release with no other submit or finish") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 8;
+    Engine engine(std::move(eo));
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    // A session-owned logical branch holds 6 of the 8 blocks.
+    std::vector<TokenId> held(24);
+    for (std::size_t i = 0; i < held.size(); ++i) {
+        held[i] = static_cast<TokenId>(1000 + i);
+    }
+    auto seq = rt->ensure_logical_sequence(0, held, 0x5EED0001ULL, ModelArchitecture::attention_only, 4);
+    REQUIRE(seq.ok());
+    const std::uint64_t seq_id = seq.value().sequence_id;
+    REQUIRE(seq.value().block_count == 6u);
+
+    // A 12-token prompt needs 3 blocks, so it queues blocked on KV. It has no
+    // host admission ticket, so the loop sleeps with no periodic recheck.
+    detail::RuntimeRequestSpec spec;
+    for (TokenId t = 1; t <= 12; ++t) {
+        spec.prompt_tokens.push_back(t);
+    }
+    spec.max_new_tokens = 1;
+    spec.fingerprint = 0xF00D0002ULL;
+    auto sub = rt->submit(std::move(spec));
+    REQUIRE(sub.ok());
+    const std::uint64_t id = sub.value().id;
+    REQUIRE(id != 0u);
+    // Finish the request on every exit path so the runtime never keeps it.
+    JoinOnExit finish_guard{[&] { (void)rt->finish(id, RequestOutcome::cancelled); }};
+
+    // scheduler_counters() reads under the runtime mutex, which the loop holds
+    // from plan_step() until it records the generation it will wait on. Once
+    // the blocked admission is visible, the loop has committed to sleeping
+    // unless something bumps that generation: the release below is the only
+    // event, so without a wake this stays blocked deterministically.
+    const auto blocked_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().admission_kv_blocked == 0u && std::chrono::steady_clock::now() < blocked_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().admission_kv_blocked > 0u);
+    CHECK(rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
+              .code() == ErrorCode::timeout);
+
+    SUBCASE("release_logical_sequence") {
+        rt->release_logical_sequence(seq_id);
+    }
+    SUBCASE("truncate_logical_sequence") {
+        auto truncated = rt->truncate_logical_sequence(seq_id, 4);
+        REQUIRE(truncated.ok());
+        CHECK(truncated.value().block_count == 1u);
+    }
+
+    const Status admitted =
+        rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    CHECK(admitted.ok());
+    rt->release_logical_sequence(seq_id);
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+}
+
+TEST_CASE("KV-blocked queued request is admitted after release_checkpoint_retention with no other submit or finish") {
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::off;
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = true;
+    eo.scheduling.kv_block_size_tokens = 4;
+    eo.scheduling.kv_num_blocks = 8;
+    Engine engine(std::move(eo));
+    detail::RequestRuntime* rt = engine.request_runtime();
+    REQUIRE(rt != nullptr);
+
+    // An ungated request with checkpoint retention holds 6 of the 8 blocks even
+    // after the scheduler completes its logical prefill.
+    detail::RuntimeRequestSpec holder;
+    for (TokenId t = 0; t < 24; ++t) {
+        holder.prompt_tokens.push_back(static_cast<TokenId>(2000 + t));
+    }
+    holder.max_new_tokens = 1;
+    holder.fingerprint = 0x5EED0003ULL;
+    holder.architecture = ModelArchitecture::hybrid;
+    holder.gated = false;
+    holder.retain_for_checkpoint = true;
+    auto holder_sub = rt->submit(std::move(holder));
+    REQUIRE(holder_sub.ok());
+    const std::uint64_t holder_id = holder_sub.value().id;
+    REQUIRE(holder_id != 0u);
+    JoinOnExit finish_holder{[&] { (void)rt->finish(holder_id, RequestOutcome::completed); }};
+
+    REQUIRE(rt->admit_backend(holder_id, CancellationToken{},
+                              std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                .ok());
+    const auto holder_done_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().active_sequences > 0u && std::chrono::steady_clock::now() < holder_done_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().active_sequences == 0u);
+    REQUIRE(rt->kv_usage().pinned_blocks == 6u);
+
+    // A 12-token prompt needs 3 blocks, so it queues blocked on KV.
+    detail::RuntimeRequestSpec queued;
+    for (TokenId t = 1; t <= 12; ++t) {
+        queued.prompt_tokens.push_back(t);
+    }
+    queued.max_new_tokens = 1;
+    queued.fingerprint = 0xF00D0004ULL;
+    auto sub = rt->submit(std::move(queued));
+    REQUIRE(sub.ok());
+    const std::uint64_t id = sub.value().id;
+    REQUIRE(id != 0u);
+    JoinOnExit finish_queued{[&] { (void)rt->finish(id, RequestOutcome::cancelled); }};
+
+    const auto blocked_dl = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (rt->scheduler_counters().admission_kv_blocked == 0u && std::chrono::steady_clock::now() < blocked_dl) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(rt->scheduler_counters().admission_kv_blocked > 0u);
+    CHECK(rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::milliseconds(50))
+              .code() == ErrorCode::timeout);
+
+    rt->release_checkpoint_retention(holder_id);
+
+    const Status admitted =
+        rt->admit_backend(id, CancellationToken{}, std::chrono::steady_clock::now() + std::chrono::seconds(5));
+    CHECK(admitted.ok());
+    CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+}
+
+TEST_CASE("scheduler telemetry ordering is strictly causal across grant, passthrough, preemption, and failure") {
+    auto index_of = [](const std::vector<std::string>& lines, std::string_view event_type,
+                       std::size_t from = 0) -> std::size_t {
+        const std::string needle = std::string("\"event_type\":\"") + std::string(event_type) + "\"";
+        for (std::size_t i = from; i < lines.size(); ++i) {
+            if (lines[i].find(needle) != std::string::npos) {
+                return i;
+            }
+        }
+        return lines.size();
+    };
+
+    SUBCASE("lifecycle grant, passthrough completion, and finish emit causal telemetry before visibility") {
+        for (int iter = 0; iter < 8; ++iter) {
+            auto sink = std::make_shared<MemoryTelemetrySink>();
+            EngineOptions eo;
+            eo.telemetry.level = TelemetryLevel::standard;
+            eo.telemetry_sinks.push_back(sink);
+            eo.sample_devices_on_start = false;
+            eo.sample_gpu_devices = false;
+            eo.device_sample_interval = std::chrono::milliseconds(0);
+            eo.scheduling.enabled = true;
+            eo.scheduling.mode = SchedulerMode::gate;
+            eo.scheduling.kv_block_size_tokens = 4;
+            eo.scheduling.kv_num_blocks = 16;
+
+            Engine engine(std::move(eo));
+            detail::RequestRuntime* rt = engine.request_runtime();
+            REQUIRE(rt != nullptr);
+
+            detail::RuntimeRequestSpec spec;
+            spec.prompt_tokens = {1, 2, 3, 4};
+            spec.max_new_tokens = 1;
+            spec.gated = true;
+            spec.fingerprint = 0xCA050000ULL + static_cast<std::uint64_t>(iter);
+            auto sub = rt->submit(std::move(spec));
+            REQUIRE(sub.ok());
+            const std::uint64_t id = sub.value().id;
+            JoinOnExit finish_guard{[&] { (void)rt->finish(id, RequestOutcome::completed); }};
+
+            REQUIRE(rt->acquire_token(id, CancellationToken{},
+                                      std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                        .ok());
+            engine.telemetry().emit("test.grant_observed", TelemetryContext{}, json::Object{}, TelemetryLevel::metrics);
+
+            // Produce the single scheduled token; the next acquire_token returns
+            // immediately only after post_step publishes passthrough = true.
+            rt->token_produced(id, 42);
+            REQUIRE(rt->acquire_token(id, CancellationToken{},
+                                      std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                        .ok());
+            engine.telemetry().emit("test.passthrough_observed", TelemetryContext{}, json::Object{},
+                                    TelemetryLevel::metrics);
+
+            (void)rt->finish(id, RequestOutcome::completed);
+            engine.telemetry().emit("test.finish_observed", TelemetryContext{}, json::Object{},
+                                    TelemetryLevel::metrics);
+
+            engine.telemetry().flush();
+            const auto lines = sink->lines();
+            const std::size_t i_enq = index_of(lines, "scheduler.enqueued");
+            const std::size_t i_adm = index_of(lines, "scheduler.admitted");
+            const std::size_t i_pre = index_of(lines, "scheduler.prefill.completed");
+            const std::size_t i_bf = index_of(lines, "scheduler.batch.formed");
+            const std::size_t i_grant = index_of(lines, "test.grant_observed");
+            const std::size_t i_bc = index_of(lines, "scheduler.batch.completed");
+            const std::size_t i_pass = index_of(lines, "test.passthrough_observed");
+            const std::size_t i_freed = index_of(lines, "kv.freed");
+            const std::size_t i_fin = index_of(lines, "test.finish_observed");
+
+            REQUIRE(i_enq < lines.size());
+            REQUIRE(i_adm < lines.size());
+            REQUIRE(i_pre < lines.size());
+            REQUIRE(i_bf < lines.size());
+            REQUIRE(i_grant < lines.size());
+            REQUIRE(i_bc < lines.size());
+            REQUIRE(i_pass < lines.size());
+            REQUIRE(i_freed < lines.size());
+            REQUIRE(i_fin < lines.size());
+
+            CHECK(i_enq < i_adm);
+            CHECK(i_adm < i_pre);
+            CHECK(i_pre < i_bf);
+            CHECK(i_bf < i_grant);
+            CHECK(i_grant < i_bc);
+            CHECK(i_bc < i_pass);
+            CHECK(i_freed < i_fin);
+            CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+            CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+        }
+    }
+
+    SUBCASE("preemption failure emits kv.freed and scheduler.preempted before failure is visible") {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::standard;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        eo.scheduling.enabled = true;
+        eo.scheduling.mode = SchedulerMode::gate;
+        eo.scheduling.kv_block_size_tokens = 4;
+        eo.scheduling.kv_num_blocks = 4;
+        eo.scheduling.admission_watermark_blocks = 0;
+        eo.scheduling.max_running_sequences = 2;
+        eo.scheduling.max_requeue_count = 0;
+        eo.scheduling.enable_priority_preemption = true;
+        eo.scheduling.step_stall_timeout_ms = 20;
+
+        Engine engine(std::move(eo));
+        detail::RequestRuntime* rt = engine.request_runtime();
+        REQUIRE(rt != nullptr);
+
+        // Low-priority request takes 3 of 4 blocks and holds its token.
+        detail::RuntimeRequestSpec low;
+        low.prompt_tokens = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+        low.max_new_tokens = 4;
+        low.gated = true;
+        low.priority = -5;
+        low.fingerprint = 0xCA051001ULL;
+        auto low_sub = rt->submit(std::move(low));
+        REQUIRE(low_sub.ok());
+        const std::uint64_t low_id = low_sub.value().id;
+        JoinOnExit finish_low{[&] { (void)rt->finish(low_id, RequestOutcome::cancelled); }};
+
+        REQUIRE(rt->acquire_token(low_id, CancellationToken{},
+                                  std::chrono::steady_clock::now() + std::chrono::seconds(5))
+                    .ok());
+
+        // High-priority request needs 3 blocks and preempts the low-priority one,
+        // which fails immediately because max_requeue_count == 0.
+        detail::RuntimeRequestSpec high;
+        high.prompt_tokens = {21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32};
+        high.max_new_tokens = 1;
+        high.gated = true;
+        high.priority = 10;
+        high.fingerprint = 0xCA051002ULL;
+        auto high_sub = rt->submit(std::move(high));
+        REQUIRE(high_sub.ok());
+        const std::uint64_t high_id = high_sub.value().id;
+        JoinOnExit finish_high{[&] { (void)rt->finish(high_id, RequestOutcome::completed); }};
+
+        // Produce token 1 on low so the step completes and the next plan_step preempts low.
+        rt->token_produced(low_id, 99);
+        const Status low_next = rt->acquire_token(low_id, CancellationToken{},
+                                                  std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        CHECK(low_next.code() == ErrorCode::unavailable);
+        engine.telemetry().emit("test.failure_observed", TelemetryContext{}, json::Object{}, TelemetryLevel::metrics);
+
+        engine.telemetry().flush();
+        const auto lines = sink->lines();
+        const std::size_t i_freed = index_of(lines, "kv.freed");
+        const std::size_t i_preempt = index_of(lines, "scheduler.preempted");
+        const std::size_t i_obs = index_of(lines, "test.failure_observed");
+
+        REQUIRE(i_freed < lines.size());
+        REQUIRE(i_preempt < lines.size());
+        REQUIRE(i_obs < lines.size());
+        CHECK(i_freed < i_obs);
+        CHECK(i_preempt < i_obs);
+        CHECK(detail::test_runtime_locked_emits(*rt) == 0u);
+        CHECK(detail::test_runtime_locked_notifies(*rt) == 0u);
+    }
+}
+#endif
 
 }

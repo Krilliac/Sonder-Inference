@@ -3,6 +3,7 @@
 #if defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <map>
@@ -13,6 +14,7 @@
 #include <string_view>
 #include <thread>
 #include <utility>
+#include <variant>
 
 #include "engine/kv_capacity_adapter.hpp"
 #include "sonder/inference/cache/kv_cache_manager.hpp"
@@ -169,12 +171,14 @@ struct Req {
     sch::TimeUs submitted_at = 0;
     std::uint32_t credits = 0;  // grants not yet acquired by the session
     std::uint32_t pending = 0;  // grants not yet produced
-    bool done = false;          // session finished; no more tokens will come
-    bool passthrough = false;   // scheduler completed it; later tokens are not gated
+    bool done = false;                 // session finished; no more tokens will come
+    bool passthrough = false;          // scheduler completed it; later tokens are not gated
+    bool passthrough_pending = false;  // loop-internal completion awaiting causal telemetry drain
     // Missed a step deadline with a grant outstanding (pending > 0). Left out
     // of the step barrier, and not granted again, until it produces that token.
     bool lagging = false;
     std::optional<Status> failure;
+    bool failed_internal = false;  // loop-internal failure awaiting causal telemetry drain
     bool in_cache = false;
     std::size_t cached_tokens = 0;
     std::uint64_t admission_reused = 0;
@@ -183,13 +187,143 @@ struct Req {
     // false: one admission grant at the end of the logical prefill, then the
     // session streams without grants (SchedulerMode::account).
     bool gated = true;
+    bool grant_queued = false;
     bool retain_for_checkpoint = false;
     std::optional<RestoredCheckpoint> restored_checkpoint;
     bool preempted_pending = false;
     sch::PreemptionMode last_preemption_mode = sch::PreemptionMode::Recompute;
     const char* last_preemption_reason = nullptr;
     RuntimeRequestSummary summary;
+    std::shared_ptr<std::condition_variable> waiter = std::make_shared<std::condition_variable>();
 };
+
+struct EvBypassed {
+    std::uint64_t prompt = 0;
+    std::uint64_t capacity = 0;
+};
+struct EvRejected {
+    sch::RequestId id = 0;
+    const char* reason_literal = nullptr;
+    sch::FailureReason reason_enum = sch::FailureReason::None;
+    std::uint64_t prompt = 0;
+    std::optional<std::uint64_t> capacity;
+};
+struct EvEnqueued {
+    sch::RequestId id = 0;
+    sch::WorkloadClass workload = sch::WorkloadClass::ImplementationWorker;
+    int priority_rank = 0;
+    std::uint64_t prompt = 0;
+    bool exact_tokens = false;
+    std::uint64_t max_new = 0;
+    std::uint32_t context_limit = 0;
+    bool gated = true;
+};
+struct EvKvEvicted {
+    std::size_t blocks = 0;
+    sch::RequestId trigger = 0;
+    std::uint64_t total_evictions = 0;
+};
+struct EvKvCheckpointEvicted {
+    std::size_t checkpoints = 0;
+    std::uint64_t bytes = 0;
+    sch::RequestId trigger = 0;
+    std::uint64_t total_checkpoint_evictions = 0;
+};
+struct EvKvPressure {
+    kvc::PressureLevel level = kvc::PressureLevel::normal;
+    double utilization = 0.0;
+    std::size_t pinned_blocks = 0;
+    std::size_t total_blocks = 0;
+};
+struct EvKvFreed {
+    sch::RequestId id = 0;
+    std::size_t blocks = 0;
+    const char* reason = nullptr;
+};
+struct EvKvAllocated {
+    sch::RequestId id = 0;
+    std::size_t blocks = 0;
+    std::size_t tokens = 0;
+};
+struct EvKvReused {
+    sch::RequestId id = 0;
+    std::size_t tokens = 0;
+    std::size_t blocks = 0;
+    bool recompute = false;
+};
+struct EvPreempted {
+    sch::PreemptionEvent ev{};
+    std::uint32_t preemptions = 0;
+    double queue_ms = 0.0;
+};
+struct EvAdmitted {
+    sch::RequestId id = 0;
+    std::uint64_t step = 0;
+    double queue_ms = 0.0;
+    bool resumed = false;
+    std::size_t reserved_blocks = 0;
+};
+struct EvPrefillChunk {
+    sch::RequestId id = 0;
+    std::uint64_t step = 0;
+    sch::TokenCount tokens = 0;
+    sch::TokenCount context_offset = 0;
+    std::size_t reused_tokens = 0;
+    bool completes_prefill = false;
+    bool recompute = false;
+};
+struct EvPrefillCompleted {
+    sch::RequestId id = 0;
+    std::size_t context_tokens = 0;
+    std::size_t prompt_tokens = 0;
+    std::uint64_t reused_tokens = 0;
+    bool recompute = false;
+};
+struct EvBatchFormed {
+    std::uint64_t step = 0;
+    std::size_t work_size = 0;
+    sch::TokenCount prefill_tokens = 0;
+    sch::TokenCount decode_tokens = 0;
+    std::size_t admitted = 0;
+    std::size_t preempted = 0;
+    std::size_t running = 0;
+};
+struct EvBatchCompleted {
+    std::uint64_t step = 0;
+    double duration_ms = 0.0;
+    std::size_t finished = 0;
+};
+struct EvStalled {
+    sch::RequestId id = 0;
+    std::uint64_t step = 0;
+    bool prefill = false;
+    std::uint64_t timeout_ms = 0;
+};
+
+using DeferredPayload = std::variant<EvBypassed, EvRejected, EvEnqueued, EvKvEvicted, EvKvCheckpointEvicted,
+                                     EvKvPressure, EvKvFreed, EvKvAllocated, EvKvReused, EvPreempted, EvAdmitted,
+                                     EvPrefillChunk, EvPrefillCompleted, EvBatchFormed, EvBatchCompleted, EvStalled>;
+
+struct DeferredEvent {
+    std::uint64_t seq = 0;
+    TelemetryContext ctx;
+    TelemetryLevel level = TelemetryLevel::metrics;
+    DeferredPayload payload;
+};
+
+struct PendingPublication {
+    enum class Kind { grant, passthrough, failure, preempted, clear_preempted };
+    Kind kind = Kind::grant;
+    sch::RequestId id = 0;
+    bool gated = true;
+    Status status = Status::success();
+    sch::PreemptionMode preemption_mode = sch::PreemptionMode::Recompute;
+    const char* preemption_reason = nullptr;
+};
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+thread_local const void* g_tls_runtime_mu_owner = nullptr;
+#endif
 
 class SchedulingRuntime final : public RequestRuntime {
 public:
@@ -222,143 +356,161 @@ public:
     }
 
     ~SchedulingRuntime() override {
+        std::vector<std::shared_ptr<std::condition_variable>> waiters;
+        std::uint64_t target_seq = 0;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            MuGuard lock(*this);
             stopping_ = true;
+            target_seq = last_queued_event_seq_;
+            for (auto& [_, r] : reqs_) {
+                if (r.waiter) waiters.push_back(r.waiter);
+            }
         }
-        cv_.notify_all();
+        drain_events_unlocked(target_seq);
+        notify_loop_all();
+        for (auto& w : waiters) {
+            notify_waiter(*w);
+        }
         if (thread_.joinable()) {
             thread_.join();
         }
+        std::uint64_t final_seq = 0;
+        {
+            MuGuard lock(*this);
+            final_seq = last_queued_event_seq_;
+        }
+        drain_events_unlocked(final_seq);
         cache_.set_event_listener({});
         blob_store_.clear();
     }
 
     Result<RuntimeSubmission> submit(RuntimeRequestSpec spec) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (spec.prompt_tokens.empty()) {
-            return Status(ErrorCode::invalid_argument, "request has no prompt tokens");
-        }
-        const std::uint64_t block = cache_.config().block_size_tokens;
-        const std::uint64_t capacity = block * cache_.config().num_blocks;
-        const std::uint64_t prompt = spec.prompt_tokens.size();
-        const sch::RequestId id = next_id_++;
-
-        if (prompt + 1 > capacity && !spec.gated) {
-            // Ungated (remote-process) requests keep their KV upstream: a
-            // prompt beyond the logical pool runs unscheduled instead of
-            // being refused for a limit the upstream does not have.
-            bus_.emit("scheduler.bypassed", spec.context,
-                      json::Object{{"reason", "exceeds_kv_pool"},
-                                   {"prompt_tokens", prompt},
-                                   {"kv_capacity_tokens", capacity}},
-                      TelemetryLevel::metrics);
-            RuntimeSubmission bypass;
-            bypass.bypassed = true;
-            bypass.max_new_tokens = std::max<std::uint32_t>(1, spec.max_new_tokens);
-            if (spec.context_limit > 0) {
-                bypass.max_new_tokens = static_cast<std::uint32_t>(std::max<std::uint64_t>(
-                    1, std::min<std::uint64_t>(bypass.max_new_tokens,
-                                               spec.context_limit > prompt ? spec.context_limit - prompt : 1)));
-            }
-            return bypass;
-        }
-        if (prompt + 1 > capacity) {
-            bus_.emit("scheduler.rejected", spec.context,
-                      json::Object{{"scheduler_request_id", id},
-                                   {"reason", "never_fits"},
-                                   {"prompt_tokens", prompt},
-                                   {"kv_capacity_tokens", capacity}},
-                      TelemetryLevel::metrics);
-            return Status(ErrorCode::invalid_argument, "prompt needs " + std::to_string(prompt + 1) +
-                                                           " KV tokens but the engine KV pool holds " +
-                                                           std::to_string(capacity));
-        }
-        if (spec.exact_tokens && spec.context_limit > 0 && prompt >= spec.context_limit) {
-            bus_.emit("scheduler.rejected", spec.context,
-                      json::Object{{"scheduler_request_id", id},
-                                   {"reason", "invalid_request"},
-                                   {"prompt_tokens", prompt}},
-                      TelemetryLevel::metrics);
-            return Status(ErrorCode::invalid_argument, "prompt leaves no room for generation in the context window");
-        }
-        std::uint64_t max_new = std::max<std::uint32_t>(1, spec.max_new_tokens);
-        if (spec.context_limit > 0) {
-            max_new = std::min<std::uint64_t>(max_new, spec.context_limit > prompt ? spec.context_limit - prompt : 1);
-        }
-        if (spec.gated) {
-            // Ungated output is not accounted in the pool (it leaves the
-            // scheduler after its prefill), so only gated requests are capped.
-            max_new = std::max<std::uint64_t>(1, std::min<std::uint64_t>(max_new, capacity - prompt));
-        }
-
-        int rank = static_cast<int>(spec.workload) - spec.priority;
-        // Numeric HTTP headers retain the legacy scheduler rank, including
-        // explicit zero. Their host ticket still enforces interactive FIFO.
-        if (strict_priority_ && !spec.preserve_numeric_priority) {
-            // Hosted requests have three explicit classes. Missing metadata
-            // is deliberately interactive, matching the server default.
-            rank = spec.priority_class == RequestPriority::background ? 2
-                  : spec.priority_class == RequestPriority::subagent ? 1 : 0;
-        }
-        sch::RequestSpec rs;
-        rs.id = id;
-        rs.workload = static_cast<sch::WorkloadClass>(static_cast<int>(spec.workload));
-        if (strict_priority_ || spec.priority != 0) {
-            rs.priority_override = rank;
-        }
-        rs.task_id = spec.context.task_id.value_or("");
-        rs.prompt_tokens = static_cast<sch::TokenCount>(prompt);
-        // An ungated request completes in the scheduler with its first token,
-        // i.e. at the end of its logical prefill (admission + prompt KV).
-        rs.max_new_tokens = static_cast<sch::TokenCount>(spec.gated ? max_new : 1);
-        rs.cancellable = true;
-        if (spec.admission) {
-            rs.try_admit = [admission = spec.admission] { return admission->try_acquire(); };
-            rs.admission_ready = [admission = spec.admission] { return admission->ready(); };
-            rs.admission_order = spec.admission->order();
-        }
-        const sch::SubmitResult submitted = scheduler_.submit(rs);
-        if (!submitted.accepted) {
-            bus_.emit("scheduler.rejected", spec.context,
-                      json::Object{{"scheduler_request_id", id},
-                                   {"reason", str(sch::to_string(submitted.reason))},
-                                   {"prompt_tokens", prompt}},
-                      TelemetryLevel::metrics);
-            const bool caller_error = submitted.reason == sch::FailureReason::NeverFits ||
-                                      submitted.reason == sch::FailureReason::InvalidRequest;
-            return Status(caller_error ? ErrorCode::invalid_argument : ErrorCode::internal,
-                          "scheduler rejected the request: " + str(sch::to_string(submitted.reason)));
-        }
-
-        Req r;
-        r.id = id;
-        r.ctx = spec.context;
-        r.tokens = std::move(spec.prompt_tokens);
-        r.prompt_tokens = r.tokens.size();
-        r.fingerprint = kvc::CacheFingerprint{spec.fingerprint};
-        r.architecture = spec.architecture;
-        r.cache_priority = static_cast<kvc::Priority>(std::clamp(6 - rank, 0, 255));
-        r.submitted_at = clock_.now();
-        r.gated = spec.gated;
-        r.retain_for_checkpoint = spec.retain_for_checkpoint;
-        r.admission = std::move(spec.admission);
-        bus_.emit("scheduler.enqueued", r.ctx,
-                  json::Object{{"scheduler_request_id", id},
-                               {"workload", str(sch::to_string(rs.workload))},
-                               {"priority_rank", rank},
-                               {"prompt_tokens", prompt},
-                               {"exact_prompt_tokens", spec.exact_tokens},
-                               {"max_new_tokens", max_new},
-                               {"context_limit", spec.context_limit},
-                               {"gated", spec.gated}},
-                  TelemetryLevel::metrics);
-        reqs_.emplace(id, std::move(r));
-        ++generation_;
-        cv_.notify_all();
+        std::uint64_t target_seq = 0;
         RuntimeSubmission submission;
-        submission.id = static_cast<std::uint64_t>(id);
-        submission.max_new_tokens = static_cast<std::uint32_t>(max_new);
+        bool wake_loop = false;
+        std::optional<Status> reject_status;
+        {
+            MuGuard lock(*this);
+            if (spec.prompt_tokens.empty()) {
+                return Status(ErrorCode::invalid_argument, "request has no prompt tokens");
+            }
+            const std::uint64_t block = cache_.config().block_size_tokens;
+            const std::uint64_t capacity = block * cache_.config().num_blocks;
+            const std::uint64_t prompt = spec.prompt_tokens.size();
+            const sch::RequestId id = next_id_++;
+
+            if (prompt + 1 > capacity && !spec.gated) {
+                // Ungated (remote-process) requests keep their KV upstream: a
+                // prompt beyond the logical pool runs unscheduled instead of
+                // being refused for a limit the upstream does not have.
+                queue_event(spec.context, TelemetryLevel::metrics, EvBypassed{prompt, capacity});
+                target_seq = last_queued_event_seq_;
+                submission.bypassed = true;
+                submission.max_new_tokens = std::max<std::uint32_t>(1, spec.max_new_tokens);
+                if (spec.context_limit > 0) {
+                    submission.max_new_tokens = static_cast<std::uint32_t>(std::max<std::uint64_t>(
+                        1, std::min<std::uint64_t>(submission.max_new_tokens,
+                                                   spec.context_limit > prompt ? spec.context_limit - prompt : 1)));
+                }
+            } else if (prompt + 1 > capacity) {
+                queue_event(spec.context, TelemetryLevel::metrics,
+                            EvRejected{id, "never_fits", sch::FailureReason::None, prompt, capacity});
+                target_seq = last_queued_event_seq_;
+                reject_status = Status(ErrorCode::invalid_argument, "prompt needs " + std::to_string(prompt + 1) +
+                                                                        " KV tokens but the engine KV pool holds " +
+                                                                        std::to_string(capacity));
+            } else if (spec.exact_tokens && spec.context_limit > 0 && prompt >= spec.context_limit) {
+                queue_event(spec.context, TelemetryLevel::metrics,
+                            EvRejected{id, "invalid_request", sch::FailureReason::None, prompt, std::nullopt});
+                target_seq = last_queued_event_seq_;
+                reject_status =
+                    Status(ErrorCode::invalid_argument, "prompt leaves no room for generation in the context window");
+            } else {
+                std::uint64_t max_new = std::max<std::uint32_t>(1, spec.max_new_tokens);
+                if (spec.context_limit > 0) {
+                    max_new = std::min<std::uint64_t>(max_new,
+                                                      spec.context_limit > prompt ? spec.context_limit - prompt : 1);
+                }
+                if (spec.gated) {
+                    // Ungated output is not accounted in the pool (it leaves the
+                    // scheduler after its prefill), so only gated requests are capped.
+                    max_new = std::max<std::uint64_t>(1, std::min<std::uint64_t>(max_new, capacity - prompt));
+                }
+
+                int rank = static_cast<int>(spec.workload) - spec.priority;
+                // Numeric HTTP headers retain the legacy scheduler rank, including
+                // explicit zero. Their host ticket still enforces interactive FIFO.
+                if (strict_priority_ && !spec.preserve_numeric_priority) {
+                    // Hosted requests have three explicit classes. Missing metadata
+                    // is deliberately interactive, matching the server default.
+                    rank = spec.priority_class == RequestPriority::background ? 2
+                           : spec.priority_class == RequestPriority::subagent ? 1
+                                                                              : 0;
+                }
+                sch::RequestSpec rs;
+                rs.id = id;
+                rs.workload = static_cast<sch::WorkloadClass>(static_cast<int>(spec.workload));
+                if (strict_priority_ || spec.priority != 0) {
+                    rs.priority_override = rank;
+                }
+                rs.task_id = spec.context.task_id.value_or("");
+                rs.prompt_tokens = static_cast<sch::TokenCount>(prompt);
+                // An ungated request completes in the scheduler with its first token,
+                // i.e. at the end of its logical prefill (admission + prompt KV).
+                rs.max_new_tokens = static_cast<sch::TokenCount>(spec.gated ? max_new : 1);
+                rs.cancellable = true;
+                if (spec.admission) {
+                    rs.try_admit = [admission = spec.admission] { return admission->try_acquire(); };
+                    rs.admission_ready = [admission = spec.admission] { return admission->ready(); };
+                    rs.admission_order = spec.admission->order();
+                }
+                const sch::SubmitResult submitted = scheduler_.submit(rs);
+                if (!submitted.accepted) {
+                    queue_event(spec.context, TelemetryLevel::metrics,
+                                EvRejected{id, nullptr, submitted.reason, prompt, std::nullopt});
+                    target_seq = last_queued_event_seq_;
+                    const bool caller_error = submitted.reason == sch::FailureReason::NeverFits ||
+                                              submitted.reason == sch::FailureReason::InvalidRequest;
+                    reject_status = Status(caller_error ? ErrorCode::invalid_argument : ErrorCode::internal,
+                                           "scheduler rejected the request: " + str(sch::to_string(submitted.reason)));
+                } else {
+                    Req r;
+                    r.id = id;
+                    r.ctx = spec.context;
+                    r.tokens = std::move(spec.prompt_tokens);
+                    r.prompt_tokens = r.tokens.size();
+                    r.fingerprint = kvc::CacheFingerprint{spec.fingerprint};
+                    r.architecture = spec.architecture;
+                    r.cache_priority = static_cast<kvc::Priority>(std::clamp(6 - rank, 0, 255));
+                    r.submitted_at = clock_.now();
+                    r.gated = spec.gated;
+                    r.retain_for_checkpoint = spec.retain_for_checkpoint;
+                    r.admission = std::move(spec.admission);
+                    queue_event(r.ctx, TelemetryLevel::metrics,
+                                EvEnqueued{id, rs.workload, rank, prompt, spec.exact_tokens, max_new,
+                                           spec.context_limit, spec.gated});
+                    reqs_.emplace(id, std::move(r));
+                    ++generation_;
+                    target_seq = last_queued_event_seq_;
+                    wake_loop = true;
+                    submission.id = static_cast<std::uint64_t>(id);
+                    submission.max_new_tokens = static_cast<std::uint32_t>(max_new);
+                }
+            }
+        }
+        // Wake the loop before draining: the drain may wait on emit_mu_ while
+        // another thread emits, and admission must not wait behind telemetry.
+        // Ordering is unaffected: events carry their mu_-assigned sequence and
+        // are emitted in that order by whichever thread drains them, and the
+        // loop drains everything queued (including this enqueued event) before
+        // it publishes any grant.
+        if (wake_loop) {
+            notify_loop_one();
+        }
+        drain_events_unlocked(target_seq);
+        if (reject_status) {
+            return *reject_status;
+        }
         return submission;
     }
 
@@ -368,7 +520,7 @@ public:
     }
 
     GatePollResult try_acquire_token_nonblocking(std::uint64_t id, const CancellationToken& cancel) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         auto it = reqs_.find(id);
         if (it == reqs_.end()) {
             return GatePollResult{GatePollStatus::failed, Status(ErrorCode::internal, "unknown scheduled request"),
@@ -406,7 +558,7 @@ public:
     }
 
     SuspendDecision poll_suspend_decision(std::uint64_t id, const CancellationToken& cancel) override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         if (cancel.cancelled() || stopping_) {
             return SuspendDecision{};
         }
@@ -436,7 +588,15 @@ public:
     // cancel through the session's token, preserving partial-result semantics.
     Status wait_for_grant(std::uint64_t id, const CancellationToken& cancel,
                           std::optional<std::chrono::steady_clock::time_point> deadline, bool consume) {
+        // Declared before `lock` so reverse destruction unlocks `mu_` before
+        // `~CancellationRegistration()` waits on any in-flight cancel callback.
+        CancellationRegistration cancel_reg;
+        bool cancel_registered = false;
         std::unique_lock<std::mutex> lock(mu_);
+        MuOwnerScope owner_scope(*this);
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        bool waited = false;
+#endif
         for (;;) {
             auto it = reqs_.find(id);
             if (it == reqs_.end()) return Status(ErrorCode::internal, "unknown scheduled request");
@@ -452,34 +612,69 @@ public:
                 return Status::success();
             }
             if (stopping_) return Status(ErrorCode::unavailable, "engine is shutting down");
-            cv_.wait_for(lock, std::chrono::milliseconds(2));
+            auto waiter = r.waiter;
+            if (!cancel_registered && cancel.can_be_cancelled()) {
+                cancel_registered = true;
+                ScopedMuUnlocked unlock(*this, lock);
+                cancel_reg = cancel.on_cancel([this, waiter]() {
+                    {
+                        // Synchronize with wait_for_grant's check-under-mu_ before wait.
+                        MuGuard fence(*this);
+                    }
+                    notify_waiter(*waiter);
+                });
+                continue;
+            }
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            if (waited) {
+                unproductive_wait_wakeups_.fetch_add(1, std::memory_order_relaxed);
+            }
+            waited = true;
+#endif
+            ScopedMuOwnerDrop drop(*this);
+            if (deadline) {
+                waiter->wait_until(lock, *deadline);
+            } else {
+                waiter->wait(lock);
+            }
         }
     }
 
     void token_produced(std::uint64_t id, TokenId token) override {
+        bool wake_loop = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            MuGuard lock(*this);
             auto it = reqs_.find(id);
             if (it == reqs_.end()) {
                 return;
             }
             Req& r = it->second;
             r.tokens.push_back(token);
+            const bool was_pending = r.pending > 0;
             if (r.pending > 0) {
                 --r.pending;
             }
             if (r.pending == 0) {
                 r.lagging = false;
             }
-            ++generation_;
+            if (was_pending && r.pending == 0) {
+                ++generation_;
+                wake_loop = loop_waiting_progress_ ||
+                            (active_barrier_plan_ != nullptr && step_consumed(*active_barrier_plan_));
+            }
         }
-        cv_.notify_all();
+        if (wake_loop) {
+            notify_loop_one();
+        }
     }
 
     RuntimeRequestSummary finish(std::uint64_t id, RequestOutcome outcome) override {
         RuntimeRequestSummary summary;
+        std::uint64_t target_seq = 0;
+        std::shared_ptr<std::condition_variable> self_waiter;
+        bool wake_loop = false;
         {
-            std::lock_guard<std::mutex> lock(mu_);
+            MuGuard lock(*this);
             auto it = reqs_.find(id);
             if (it == reqs_.end()) {
                 return summary;
@@ -487,6 +682,7 @@ public:
             Req& r = it->second;
             r.done = true;
             r.restored_checkpoint.reset();
+            self_waiter = r.waiter;
             const auto state = scheduler_.state(id);
             bool terminal = !state || sch::is_terminal(*state);
             if (!terminal) {
@@ -507,8 +703,18 @@ public:
                 (void)scheduler_.forget(id);
             }
             ++generation_;
+            target_seq = last_queued_event_seq_;
+            wake_loop = true;
         }
-        cv_.notify_all();
+        // Wake the loop first so freed KV can admit queued work without
+        // waiting on emit_mu_ (see submit() for why ordering still holds).
+        if (wake_loop) {
+            notify_loop_one();
+        }
+        drain_events_unlocked(target_seq);
+        if (self_waiter) {
+            notify_waiter(*self_waiter);
+        }
         return summary;
     }
 
@@ -528,44 +734,54 @@ public:
         if (bytes.size() > kMaxRecurrentCheckpointBytes) {
             return Status(ErrorCode::invalid_argument, "checkpoint state exceeds kMaxRecurrentCheckpointBytes");
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        if (static_cast<std::uint64_t>(bytes.size()) > blob_store_.max_bytes()) {
-            return Status(ErrorCode::invalid_argument, "checkpoint state exceeds checkpoint store budget");
+        std::uint64_t target_seq = 0;
+        Status result = Status::success();
+        {
+            MuGuard lock(*this);
+            if (static_cast<std::uint64_t>(bytes.size()) > blob_store_.max_bytes()) {
+                return Status(ErrorCode::invalid_argument, "checkpoint state exceeds checkpoint store budget");
+            }
+            Req* r = find(id);
+            if (r == nullptr || !r->in_cache) {
+                return Status(ErrorCode::not_found, "active cache sequence not found for checkpoint registration");
+            }
+            if (r->architecture == ModelArchitecture::attention_only) {
+                return Status(ErrorCode::invalid_argument,
+                              "recurrent checkpoints require hybrid or recurrent architecture");
+            }
+            const auto pos = static_cast<std::size_t>(token_position);
+            const auto byte_size = static_cast<std::uint64_t>(bytes.size());
+            Status st = cache_.save_checkpoint(id, pos, byte_size);
+            if (!st.ok()) {
+                flush_cache_events(r->ctx, id);
+                target_seq = last_queued_event_seq_;
+                result = st;
+            } else {
+                const CheckpointHandle handle{id, token_position};
+                auto blob = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
+                if (!blob_store_.put(handle, std::move(blob))) {
+                    // Roll back cache bookkeeping without emitting a spurious
+                    // kv.checkpoint.evicted event for a blob that was never stored.
+                    const std::size_t prev_evicted = checkpoint_evicted_pending_;
+                    const std::uint64_t prev_bytes = checkpoint_evicted_bytes_pending_;
+                    (void)cache_.remove_checkpoint(id, pos);
+                    checkpoint_evicted_pending_ = prev_evicted;
+                    checkpoint_evicted_bytes_pending_ = prev_bytes;
+                    flush_cache_events(r->ctx, id);
+                    target_seq = last_queued_event_seq_;
+                    result = Status(ErrorCode::unavailable, "checkpoint blob store budget exceeded");
+                } else {
+                    flush_cache_events(r->ctx, id);
+                    target_seq = last_queued_event_seq_;
+                }
+            }
         }
-        Req* r = find(id);
-        if (r == nullptr || !r->in_cache) {
-            return Status(ErrorCode::not_found, "active cache sequence not found for checkpoint registration");
-        }
-        if (r->architecture == ModelArchitecture::attention_only) {
-            return Status(ErrorCode::invalid_argument,
-                          "recurrent checkpoints require hybrid or recurrent architecture");
-        }
-        const auto pos = static_cast<std::size_t>(token_position);
-        const auto byte_size = static_cast<std::uint64_t>(bytes.size());
-        Status st = cache_.save_checkpoint(id, pos, byte_size);
-        if (!st.ok()) {
-            flush_cache_events(r->ctx, id);
-            return st;
-        }
-        const CheckpointHandle handle{id, token_position};
-        auto blob = std::make_shared<const std::vector<std::uint8_t>>(std::move(bytes));
-        if (!blob_store_.put(handle, std::move(blob))) {
-            // Roll back cache bookkeeping without emitting a spurious
-            // kv.checkpoint.evicted event for a blob that was never stored.
-            const std::size_t prev_evicted = checkpoint_evicted_pending_;
-            const std::uint64_t prev_bytes = checkpoint_evicted_bytes_pending_;
-            (void)cache_.remove_checkpoint(id, pos);
-            checkpoint_evicted_pending_ = prev_evicted;
-            checkpoint_evicted_bytes_pending_ = prev_bytes;
-            flush_cache_events(r->ctx, id);
-            return Status(ErrorCode::unavailable, "checkpoint blob store budget exceeded");
-        }
-        flush_cache_events(r->ctx, id);
-        return Status::success();
+        drain_events_unlocked(target_seq);
+        return result;
     }
 
     std::optional<RestoredCheckpoint> lookup_restored_checkpoint(std::uint64_t id) const override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         const auto it = reqs_.find(id);
         if (it == reqs_.end()) {
             return std::nullopt;
@@ -574,17 +790,28 @@ public:
     }
 
     void release_checkpoint_retention(std::uint64_t id) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        Req* r = find(id);
-        if (r == nullptr || !r->retain_for_checkpoint) {
-            return;
+        std::uint64_t target_seq = 0;
+        bool wake_loop = false;
+        {
+            MuGuard lock(*this);
+            Req* r = find(id);
+            if (r == nullptr || !r->retain_for_checkpoint) {
+                return;
+            }
+            r->retain_for_checkpoint = false;
+            const auto state = scheduler_.state(id);
+            const bool terminal = !state || sch::is_terminal(*state);
+            if (terminal || !r->gated) {
+                free_cache(*r, "completed");
+                ++generation_;
+                wake_loop = true;
+                target_seq = last_queued_event_seq_;
+            }
         }
-        r->retain_for_checkpoint = false;
-        const auto state = scheduler_.state(id);
-        const bool terminal = !state || sch::is_terminal(*state);
-        if (terminal || !r->gated) {
-            free_cache(*r, "completed");
+        if (wake_loop) {
+            notify_loop_one();
         }
+        drain_events_unlocked(target_seq);
     }
 
     CheckpointStoreUsage checkpoint_store_usage() const override { return blob_store_.usage(); }
@@ -593,101 +820,161 @@ public:
         std::uint64_t existing_seq_id, std::span<const TokenId> tokens, std::uint64_t fingerprint,
         ModelArchitecture architecture, std::int32_t priority,
         std::span<const std::uint8_t> recurrent_checkpoint_blob) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        kvc::SequenceId seq_id = existing_seq_id;
-        if (seq_id != 0 && cache_.has_sequence(seq_id)) {
-            if (cache_.num_tokens(seq_id) == tokens.size()) {
-                return branch_info_locked(seq_id, 0);
-            }
-            (void)cache_.free_sequence(seq_id);
-        }
-        seq_id = next_branch_seq_id_++;
-        kvc::SequenceOptions so;
-        so.fingerprint = kvc::CacheFingerprint{fingerprint};
-        so.priority = static_cast<kvc::Priority>(std::clamp(priority, 0, 255));
-        so.architecture = architecture;
-        if (Status st = cache_.add_sequence(seq_id, so); !st.ok()) {
-            return st;
-        }
-        kvc::AppendResult ar;
-        if (!tokens.empty()) {
-            if (Status st = cache_.append_tokens(seq_id, tokens, &ar); !st.ok()) {
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            kvc::SequenceId seq_id = existing_seq_id;
+            if (seq_id != 0 && cache_.has_sequence(seq_id)) {
+                if (cache_.num_tokens(seq_id) == tokens.size()) {
+                    return branch_info_locked(seq_id, 0);
+                }
                 (void)cache_.free_sequence(seq_id);
-                return st;
             }
-            if (architecture != ModelArchitecture::attention_only && !recurrent_checkpoint_blob.empty()) {
-                (void)cache_.save_checkpoint(seq_id, tokens.size(),
-                                             static_cast<std::uint64_t>(recurrent_checkpoint_blob.size()));
+            seq_id = next_branch_seq_id_++;
+            kvc::SequenceOptions so;
+            so.fingerprint = kvc::CacheFingerprint{fingerprint};
+            so.priority = static_cast<kvc::Priority>(std::clamp(priority, 0, 255));
+            so.architecture = architecture;
+            if (Status st = cache_.add_sequence(seq_id, so); !st.ok()) {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = st;
+            } else {
+                kvc::AppendResult ar;
+                Status append_status = Status::success();
+                if (!tokens.empty()) {
+                    append_status = cache_.append_tokens(seq_id, tokens, &ar);
+                    (void)cache_.take_pending_copies();
+                    if (!append_status.ok()) {
+                        (void)cache_.free_sequence(seq_id);
+                    } else if (architecture != ModelArchitecture::attention_only && !recurrent_checkpoint_blob.empty()) {
+                        (void)cache_.save_checkpoint(seq_id, tokens.size(),
+                                                     static_cast<std::uint64_t>(recurrent_checkpoint_blob.size()));
+                    }
+                }
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = append_status.ok() ? Result<LogicalBranchInfo>(branch_info_locked(seq_id, ar.copy_on_write))
+                                         : Result<LogicalBranchInfo>(append_status);
             }
         }
-        return branch_info_locked(seq_id, ar.copy_on_write);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     Result<LogicalBranchInfo> fork_logical_sequence(
         std::uint64_t parent_seq_id, std::optional<std::size_t> rewind_to_tokens,
         std::optional<std::int32_t> child_priority) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (parent_seq_id == 0 || !cache_.has_sequence(parent_seq_id)) {
-            return Status(ErrorCode::not_found, "parent logical KV sequence not found");
-        }
-        const kvc::SequenceId child_id = next_branch_seq_id_++;
-        std::optional<kvc::Priority> prio;
-        if (child_priority) {
-            prio = static_cast<kvc::Priority>(std::clamp(*child_priority, 0, 255));
-        }
-        if (Status st = cache_.fork_sequence(parent_seq_id, child_id, prio); !st.ok()) {
-            return st;
-        }
-        if (rewind_to_tokens.has_value()) {
-            if (Status st = cache_.truncate(child_id, *rewind_to_tokens); !st.ok()) {
-                (void)cache_.free_sequence(child_id);
-                return st;
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            if (parent_seq_id == 0 || !cache_.has_sequence(parent_seq_id)) {
+                return Status(ErrorCode::not_found, "parent logical KV sequence not found");
+            }
+            const kvc::SequenceId child_id = next_branch_seq_id_++;
+            std::optional<kvc::Priority> prio;
+            if (child_priority) {
+                prio = static_cast<kvc::Priority>(std::clamp(*child_priority, 0, 255));
+            }
+            if (Status st = cache_.fork_sequence(parent_seq_id, child_id, prio); !st.ok()) {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = st;
+            } else if (rewind_to_tokens.has_value()) {
+                if (Status trunc_st = cache_.truncate(child_id, *rewind_to_tokens); !trunc_st.ok()) {
+                    (void)cache_.free_sequence(child_id);
+                    flush_cache_events(engine_ctx_, 0);
+                    target_seq = last_queued_event_seq_;
+                    out = trunc_st;
+                } else {
+                    flush_cache_events(engine_ctx_, 0);
+                    target_seq = last_queued_event_seq_;
+                    out = branch_info_locked(child_id, 0);
+                }
+            } else {
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+                out = branch_info_locked(child_id, 0);
             }
         }
-        return branch_info_locked(child_id, 0);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     Result<LogicalBranchInfo> truncate_logical_sequence(std::uint64_t seq_id, std::size_t new_length) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
-            return Status(ErrorCode::not_found, "logical KV sequence not found");
+        LogicalBranchInfo info;
+        std::uint64_t target_seq = 0;
+        {
+            MuGuard lock(*this);
+            if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
+                return Status(ErrorCode::not_found, "logical KV sequence not found");
+            }
+            if (Status st = cache_.truncate(seq_id, new_length); !st.ok()) {
+                return st;
+            }
+            flush_cache_events(engine_ctx_, 0);
+            ++generation_;
+            target_seq = last_queued_event_seq_;
+            info = branch_info_locked(seq_id, 0);
         }
-        if (Status st = cache_.truncate(seq_id, new_length); !st.ok()) {
-            return st;
-        }
-        return branch_info_locked(seq_id, 0);
+        notify_loop_one();
+        drain_events_unlocked(target_seq);
+        return info;
     }
 
     Result<LogicalBranchInfo> append_logical_sequence(std::uint64_t seq_id,
                                                       std::span<const TokenId> suffix_tokens) override {
-        std::lock_guard<std::mutex> lock(mu_);
-        if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
-            return Status(ErrorCode::not_found, "logical KV sequence not found");
-        }
-        kvc::AppendResult ar;
-        if (!suffix_tokens.empty()) {
-            if (Status st = cache_.append_tokens(seq_id, suffix_tokens, &ar); !st.ok()) {
-                return st;
+        std::uint64_t target_seq = 0;
+        Result<LogicalBranchInfo> out = LogicalBranchInfo{};
+        {
+            MuGuard lock(*this);
+            if (seq_id == 0 || !cache_.has_sequence(seq_id)) {
+                return Status(ErrorCode::not_found, "logical KV sequence not found");
             }
+            kvc::AppendResult ar;
+            Status st = Status::success();
+            if (!suffix_tokens.empty()) {
+                st = cache_.append_tokens(seq_id, suffix_tokens, &ar);
+                (void)cache_.take_pending_copies();
+                flush_cache_events(engine_ctx_, 0);
+                target_seq = last_queued_event_seq_;
+            }
+            out = st.ok() ? Result<LogicalBranchInfo>(branch_info_locked(seq_id, ar.copy_on_write))
+                          : Result<LogicalBranchInfo>(st);
         }
-        return branch_info_locked(seq_id, ar.copy_on_write);
+        drain_events_unlocked(target_seq);
+        return out;
     }
 
     void release_logical_sequence(std::uint64_t seq_id) override {
         if (seq_id == 0) {
             return;
         }
-        std::lock_guard<std::mutex> lock(mu_);
-        if (cache_.has_sequence(seq_id)) {
-            (void)cache_.free_sequence(seq_id);
+        std::uint64_t target_seq = 0;
+        bool wake_loop = false;
+        {
+            MuGuard lock(*this);
+            if (cache_.has_sequence(seq_id)) {
+                (void)cache_.free_sequence(seq_id);
+                flush_cache_events(engine_ctx_, 0);
+                ++generation_;
+                target_seq = last_queued_event_seq_;
+                wake_loop = true;
+            }
         }
+        if (wake_loop) {
+            notify_loop_one();
+        }
+        drain_events_unlocked(target_seq);
     }
 
     std::optional<LogicalBranchInfo> inspect_logical_sequence(std::uint64_t seq_id) const override {
         if (seq_id == 0) {
             return std::nullopt;
         }
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         if (!cache_.has_sequence(seq_id)) {
             return std::nullopt;
         }
@@ -695,12 +982,12 @@ public:
     }
 
     std::size_t tracked_requests() const override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         return std::max(reqs_.size(), scheduler_.tracked());
     }
 
     KvUsage kv_usage() const override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         const kvc::KvCacheStats s = cache_.stats();
         KvUsage u;
         u.active = true;
@@ -718,7 +1005,7 @@ public:
     }
 
     SchedulerCounters scheduler_counters() const override {
-        std::lock_guard<std::mutex> lock(mu_);
+        MuGuard lock(*this);
         const sch::SchedulerStats s = scheduler_.counters();
         SchedulerCounters c;
         c.active = true;
@@ -741,7 +1028,99 @@ public:
         return c;
     }
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    std::size_t take_pending_kv_copies_for_test() {
+        MuGuard lock(*this);
+        return cache_.take_pending_copies().size();
+    }
+    std::uint64_t locked_emits_for_test() const noexcept { return loop_locked_emits_.load(std::memory_order_relaxed); }
+    std::uint64_t locked_notifies_for_test() const noexcept {
+        return loop_locked_notifies_.load(std::memory_order_relaxed);
+    }
+    std::uint64_t unproductive_wait_wakeups_for_test() const noexcept {
+        return unproductive_wait_wakeups_.load(std::memory_order_relaxed);
+    }
+#endif
+
 private:
+    class MuOwnerScope {
+    public:
+        explicit MuOwnerScope(const SchedulingRuntime& self) noexcept : self_(self) {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = &self_;
+#else
+            (void)self_;
+#endif
+        }
+        ~MuOwnerScope() noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = nullptr;
+#endif
+        }
+        MuOwnerScope(const MuOwnerScope&) = delete;
+        MuOwnerScope& operator=(const MuOwnerScope&) = delete;
+
+    private:
+        const SchedulingRuntime& self_;
+    };
+
+    class ScopedMuOwnerDrop {
+    public:
+        explicit ScopedMuOwnerDrop(const SchedulingRuntime& self) noexcept : self_(self) {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = nullptr;
+#else
+            (void)self_;
+#endif
+        }
+        ~ScopedMuOwnerDrop() noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = &self_;
+#endif
+        }
+        ScopedMuOwnerDrop(const ScopedMuOwnerDrop&) = delete;
+        ScopedMuOwnerDrop& operator=(const ScopedMuOwnerDrop&) = delete;
+
+    private:
+        const SchedulingRuntime& self_;
+    };
+
+    class MuGuard {
+    public:
+        explicit MuGuard(const SchedulingRuntime& self) : lock_(self.mu_), owner_(self) {}
+        MuGuard(const MuGuard&) = delete;
+        MuGuard& operator=(const MuGuard&) = delete;
+
+    private:
+        std::lock_guard<std::mutex> lock_;
+        MuOwnerScope owner_;
+    };
+
+    class ScopedMuUnlocked {
+    public:
+        ScopedMuUnlocked(const SchedulingRuntime& self, std::unique_lock<std::mutex>& lock)
+            : self_(self), lock_(lock) {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = nullptr;
+#else
+            (void)self_;
+#endif
+            lock_.unlock();
+        }
+        ~ScopedMuUnlocked() {
+            lock_.lock();
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+            g_tls_runtime_mu_owner = &self_;
+#endif
+        }
+        ScopedMuUnlocked(const ScopedMuUnlocked&) = delete;
+        ScopedMuUnlocked& operator=(const ScopedMuUnlocked&) = delete;
+
+    private:
+        const SchedulingRuntime& self_;
+        std::unique_lock<std::mutex>& lock_;
+    };
+
     class ScopedReleaseReason {
     public:
         ScopedReleaseReason(const char*& slot, const char* next) noexcept : slot_(slot), prev_(slot) { slot_ = next; }
@@ -753,6 +1132,33 @@ private:
         const char*& slot_;
         const char* prev_;
     };
+
+    void notify_loop_one() noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        loop_cv_.notify_one();
+    }
+
+    void notify_loop_all() noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        loop_cv_.notify_all();
+    }
+
+    void notify_waiter(std::condition_variable& waiter) noexcept {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_notifies_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        waiter.notify_all();
+    }
 
     Req* find(sch::RequestId id) {
         auto it = reqs_.find(id);
@@ -773,35 +1179,278 @@ private:
         }
     }
 
-    // Emits aggregated eviction/pressure events after a cache mutation.
+    void emit_bus(std::string_view event_type, const TelemetryContext& ctx, json::Object attrs, TelemetryLevel level) {
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+        if (g_tls_runtime_mu_owner == this) {
+            loop_locked_emits_.fetch_add(1, std::memory_order_relaxed);
+        }
+#endif
+        bus_.emit(event_type, ctx, std::move(attrs), level);
+    }
+
+    void queue_event(const TelemetryContext& ctx, TelemetryLevel level, DeferredPayload payload) {
+        if (!bus_.enabled(level)) {
+            return;
+        }
+        const std::uint64_t seq = ++last_queued_event_seq_;
+        deferred_events_.push_back(DeferredEvent{seq, ctx, level, std::move(payload)});
+    }
+
+    void drain_events_unlocked(std::uint64_t target_seq) {
+        if (target_seq == 0 || emitted_event_seq_.load(std::memory_order_acquire) >= target_seq) {
+            return;
+        }
+        std::lock_guard<std::mutex> emit_lock(emit_mu_);
+        while (emitted_event_seq_.load(std::memory_order_relaxed) < target_seq) {
+            std::vector<DeferredEvent> batch;
+            {
+                MuGuard lock(*this);
+                if (deferred_events_.empty()) {
+                    break;
+                }
+                batch.swap(deferred_events_);
+            }
+            const std::uint64_t last_seq = batch.back().seq;
+            struct AdvanceSeq {
+                std::atomic<std::uint64_t>& slot;
+                std::uint64_t value;
+                ~AdvanceSeq() noexcept { slot.store(value, std::memory_order_release); }
+            } advance{emitted_event_seq_, last_seq};
+            emit_deferred(batch);
+        }
+    }
+
+    void emit_deferred(const std::vector<DeferredEvent>& events) {
+        for (const DeferredEvent& ev : events) {
+            std::visit(
+                [&](const auto& p) {
+                    using P = std::decay_t<decltype(p)>;
+                    if constexpr (std::is_same_v<P, EvBypassed>) {
+                        emit_bus("scheduler.bypassed", ev.ctx,
+                                 json::Object{{"reason", "exceeds_kv_pool"},
+                                              {"prompt_tokens", p.prompt},
+                                              {"kv_capacity_tokens", p.capacity}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvRejected>) {
+                        json::Object attrs{
+                            {"scheduler_request_id", p.id},
+                            {"reason", p.reason_literal ? std::string(p.reason_literal) : str(sch::to_string(p.reason_enum))},
+                            {"prompt_tokens", p.prompt}};
+                        if (p.capacity.has_value()) {
+                            attrs.set("kv_capacity_tokens", *p.capacity);
+                        }
+                        emit_bus("scheduler.rejected", ev.ctx, std::move(attrs), ev.level);
+                    } else if constexpr (std::is_same_v<P, EvEnqueued>) {
+                        emit_bus("scheduler.enqueued", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"workload", str(sch::to_string(p.workload))},
+                                              {"priority_rank", p.priority_rank},
+                                              {"prompt_tokens", p.prompt},
+                                              {"exact_prompt_tokens", p.exact_tokens},
+                                              {"max_new_tokens", p.max_new},
+                                              {"context_limit", p.context_limit},
+                                              {"gated", p.gated}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvEvicted>) {
+                        emit_bus("kv.evicted", ev.ctx,
+                                 json::Object{{"blocks", p.blocks},
+                                              {"trigger_scheduler_request_id", p.trigger},
+                                              {"total_evictions", p.total_evictions}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvCheckpointEvicted>) {
+                        emit_bus("kv.checkpoint.evicted", ev.ctx,
+                                 json::Object{{"checkpoints", p.checkpoints},
+                                              {"bytes", p.bytes},
+                                              {"trigger_scheduler_request_id", p.trigger},
+                                              {"total_checkpoint_evictions", p.total_checkpoint_evictions}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvPressure>) {
+                        emit_bus("kv.pressure", ev.ctx,
+                                 json::Object{{"level", kvc::to_string(p.level)},
+                                              {"occupancy", p.utilization},
+                                              {"utilization", p.utilization},
+                                              {"pinned_blocks", p.pinned_blocks},
+                                              {"total_blocks", p.total_blocks}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvFreed>) {
+                        emit_bus("kv.freed", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id}, {"blocks", p.blocks}, {"reason", p.reason}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvAllocated>) {
+                        emit_bus("kv.allocated", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id}, {"blocks", p.blocks}, {"tokens", p.tokens}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvKvReused>) {
+                        emit_bus("kv.reused", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"tokens", p.tokens},
+                                              {"avoided_prefill_tokens", p.tokens},
+                                              {"blocks", p.blocks},
+                                              {"recompute", p.recompute}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvPreempted>) {
+                        emit_bus("scheduler.preempted", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.ev.id},
+                                              {"reason", str(sch::to_string(p.ev.reason))},
+                                              {"mode", str(sch::to_string(p.ev.mode))},
+                                              {"kv_tokens", p.ev.kv_tokens},
+                                              {"recompute_cost_us", p.ev.recompute_cost_us},
+                                              {"spill_restore_cost_us", p.ev.spill_restore_cost_us},
+                                              {"estimated_spill_bytes", p.ev.estimated_spill_bytes},
+                                              {"beneficiary_scheduler_request_id", p.ev.beneficiary},
+                                              {"preemptions", p.preemptions},
+                                              {"queue_ms", p.queue_ms},
+                                              {"failed", p.ev.failed}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvAdmitted>) {
+                        emit_bus("scheduler.admitted", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"step", p.step},
+                                              {"queue_ms", p.queue_ms},
+                                              {"resumed", p.resumed},
+                                              {"reserved_blocks", p.reserved_blocks}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvPrefillChunk>) {
+                        emit_bus("scheduler.prefill.chunk", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"step", p.step},
+                                              {"tokens", p.tokens},
+                                              {"context_offset", p.context_offset},
+                                              {"reused_tokens", p.reused_tokens},
+                                              {"completes_prefill", p.completes_prefill},
+                                              {"recompute", p.recompute}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvPrefillCompleted>) {
+                        emit_bus("scheduler.prefill.completed", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"context_tokens", p.context_tokens},
+                                              {"prompt_tokens", p.prompt_tokens},
+                                              {"reused_tokens", p.reused_tokens},
+                                              {"recompute", p.recompute}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvBatchFormed>) {
+                        emit_bus("scheduler.batch.formed", ev.ctx,
+                                 json::Object{{"step", p.step},
+                                              {"batch_size", p.work_size},
+                                              {"sequences", p.work_size},
+                                              {"prefill_tokens", p.prefill_tokens},
+                                              {"decode_tokens", p.decode_tokens},
+                                              {"admitted", p.admitted},
+                                              {"preempted", p.preempted},
+                                              {"running", p.running}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvBatchCompleted>) {
+                        emit_bus("scheduler.batch.completed", ev.ctx,
+                                 json::Object{{"step", p.step},
+                                              {"duration_ms", p.duration_ms},
+                                              {"finished", p.finished}},
+                                 ev.level);
+                    } else if constexpr (std::is_same_v<P, EvStalled>) {
+                        emit_bus("scheduler.stalled", ev.ctx,
+                                 json::Object{{"scheduler_request_id", p.id},
+                                              {"step", p.step},
+                                              {"phase", p.prefill ? "prefill" : "decode"},
+                                              {"timeout_ms", p.timeout_ms}},
+                                 ev.level);
+                    }
+                },
+                ev.payload);
+        }
+    }
+
+    void queue_req_wakeup(const Req& r) {
+        if (r.waiter) {
+            pending_req_wakeups_.push_back(r.waiter);
+        }
+    }
+
+    void flush_unlocked(std::unique_lock<std::mutex>& lock, std::vector<PendingPublication>& local_pubs,
+                        std::vector<std::shared_ptr<std::condition_variable>>& wakeups) {
+        const std::uint64_t target_seq = last_queued_event_seq_;
+        local_pubs.clear();
+        wakeups.clear();
+        local_pubs.swap(pending_publications_);
+        wakeups.swap(pending_req_wakeups_);
+        const bool need_emit = target_seq > 0 && emitted_event_seq_.load(std::memory_order_acquire) < target_seq;
+        if (!need_emit && local_pubs.empty() && wakeups.empty()) {
+            return;
+        }
+        if (need_emit) {
+            ScopedMuUnlocked unlock(*this, lock);
+            drain_events_unlocked(target_seq);
+        }
+        for (const PendingPublication& pub : local_pubs) {
+            Req* r = find(pub.id);
+            if (r == nullptr) {
+                continue;
+            }
+            switch (pub.kind) {
+                case PendingPublication::Kind::grant:
+                    r->grant_queued = false;
+                    if (!r->done && !r->failure && !r->failed_internal) {
+                        ++r->credits;
+                        if (pub.gated) {
+                            ++r->pending;
+                        }
+                        if (r->waiter) {
+                            wakeups.push_back(r->waiter);
+                        }
+                    }
+                    break;
+                case PendingPublication::Kind::passthrough:
+                    r->passthrough = true;
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
+                    break;
+                case PendingPublication::Kind::failure:
+                    if (!r->failure) {
+                        r->failure = pub.status;
+                    }
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
+                    break;
+                case PendingPublication::Kind::preempted:
+                    r->preempted_pending = true;
+                    r->last_preemption_mode = pub.preemption_mode;
+                    r->last_preemption_reason = pub.preemption_reason;
+                    if (r->waiter) {
+                        wakeups.push_back(r->waiter);
+                    }
+                    break;
+                case PendingPublication::Kind::clear_preempted:
+                    r->preempted_pending = false;
+                    r->last_preemption_reason = nullptr;
+                    break;
+            }
+        }
+        if (!wakeups.empty()) {
+            ScopedMuUnlocked unlock(*this, lock);
+            for (auto& w : wakeups) {
+                notify_waiter(*w);
+            }
+        }
+    }
+
+    // Queues aggregated eviction/pressure events after a cache mutation.
     void flush_cache_events(const TelemetryContext& ctx, sch::RequestId trigger) {
         if (evicted_pending_ > 0) {
-            bus_.emit("kv.evicted", ctx,
-                      json::Object{{"blocks", evicted_pending_},
-                                   {"trigger_scheduler_request_id", trigger},
-                                   {"total_evictions", cache_.stats().evictions}},
-                      TelemetryLevel::metrics);
+            queue_event(ctx, TelemetryLevel::metrics,
+                        EvKvEvicted{evicted_pending_, trigger, cache_.stats().evictions});
             evicted_pending_ = 0;
         }
         if (checkpoint_evicted_pending_ > 0) {
-            bus_.emit("kv.checkpoint.evicted", ctx,
-                      json::Object{{"checkpoints", checkpoint_evicted_pending_},
-                                   {"bytes", checkpoint_evicted_bytes_pending_},
-                                   {"trigger_scheduler_request_id", trigger},
-                                   {"total_checkpoint_evictions", cache_.stats().checkpoint_evictions}},
-                      TelemetryLevel::metrics);
+            queue_event(ctx, TelemetryLevel::metrics,
+                        EvKvCheckpointEvicted{checkpoint_evicted_pending_, checkpoint_evicted_bytes_pending_, trigger,
+                                              cache_.stats().checkpoint_evictions});
             checkpoint_evicted_pending_ = 0;
             checkpoint_evicted_bytes_pending_ = 0;
         }
         if (pressure_pending_) {
             const auto s = cache_.stats();
-            bus_.emit("kv.pressure", engine_ctx_,
-                      json::Object{{"level", kvc::to_string(*pressure_pending_)},
-                                   {"occupancy", s.utilization},
-                                   {"utilization", s.utilization},
-                                   {"pinned_blocks", s.pinned_blocks},
-                                   {"total_blocks", s.total_blocks}},
-                      TelemetryLevel::metrics);
+            queue_event(engine_ctx_, TelemetryLevel::metrics,
+                        EvKvPressure{*pressure_pending_, s.utilization, s.pinned_blocks, s.total_blocks});
             pressure_pending_.reset();
         }
     }
@@ -814,15 +1463,18 @@ private:
         (void)cache_.free_sequence(r.id);
         r.in_cache = false;
         r.cached_tokens = 0;
-        bus_.emit("kv.freed", r.ctx,
-                  json::Object{{"scheduler_request_id", r.id}, {"blocks", blocks}, {"reason", reason}},
-                  TelemetryLevel::metrics);
+        queue_event(r.ctx, TelemetryLevel::metrics, EvKvFreed{r.id, blocks, reason});
         flush_cache_events(r.ctx, r.id);
     }
 
     void fail(Req& r, Status status) {
-        if (!r.failure) {
-            r.failure = std::move(status);
+        if (!r.failed_internal && !r.failure) {
+            r.failed_internal = true;
+            PendingPublication pub;
+            pub.kind = PendingPublication::Kind::failure;
+            pub.id = r.id;
+            pub.status = std::move(status);
+            pending_publications_.push_back(std::move(pub));
         }
         free_cache(r, "failed");
     }
@@ -847,6 +1499,7 @@ private:
         n = std::min(n, r.tokens.size() - offset);
         const std::span<const kvc::TokenId> span(r.tokens.data() + offset, n);
         Status st = cache_.append_tokens(r.id, span, &result);
+        (void)cache_.take_pending_copies();
         flush_cache_events(r.ctx, r.id);
         if (!st.ok()) {
             {
@@ -858,24 +1511,28 @@ private:
         }
         r.cached_tokens += n;
         if (result.blocks_allocated > 0) {
-            bus_.emit("kv.allocated", r.ctx,
-                      json::Object{{"scheduler_request_id", r.id},
-                                   {"blocks", result.blocks_allocated},
-                                   {"tokens", result.tokens_appended}},
-                      TelemetryLevel::standard);
+            queue_event(r.ctx, TelemetryLevel::standard,
+                        EvKvAllocated{r.id, result.blocks_allocated, result.tokens_appended});
         }
         return true;
     }
 
     // At most one grant is outstanding per request: a request still owing a
     // token from an earlier step (lagging) is not granted another.
+    // Credit publication is deferred until flush_unlocked() has emitted the
+    // step's telemetry events so lifecycle ordering (e.g. prefill.completed
+    // before decode.started) holds without holding mu_ across TelemetryBus.
     void grant(Req& r) {
-        if (r.pending > 0) {
+        if (r.pending > 0 || r.grant_queued || r.failed_internal || r.passthrough_pending) {
             r.lagging = true;
             return;
         }
-        ++r.credits;
-        ++r.pending;
+        r.grant_queued = true;
+        PendingPublication pub;
+        pub.kind = PendingPublication::Kind::grant;
+        pub.id = r.id;
+        pub.gated = true;
+        pending_publications_.push_back(std::move(pub));
     }
 
     // Returns the ids of planned requests that were lagging when the plan was
@@ -890,25 +1547,19 @@ private:
                 continue;
             }
             ++r->summary.preemptions;
-            r->preempted_pending = true;
-            r->last_preemption_mode = ev.mode;
-            r->last_preemption_reason =
-                ev.reason == sch::PreemptionReason::KvPressure ? "kv_pressure" : "priority_admission";
+            r->grant_queued = false;
             r->restored_checkpoint.reset();
+            const char* reason =
+                ev.reason == sch::PreemptionReason::KvPressure ? "kv_pressure" : "priority_admission";
             free_cache(*r, "preempted");
-            bus_.emit("scheduler.preempted", r->ctx,
-                      json::Object{{"scheduler_request_id", ev.id},
-                                   {"reason", str(sch::to_string(ev.reason))},
-                                   {"mode", str(sch::to_string(ev.mode))},
-                                   {"kv_tokens", ev.kv_tokens},
-                                   {"recompute_cost_us", ev.recompute_cost_us},
-                                   {"spill_restore_cost_us", ev.spill_restore_cost_us},
-                                   {"estimated_spill_bytes", ev.estimated_spill_bytes},
-                                   {"beneficiary_scheduler_request_id", ev.beneficiary},
-                                   {"preemptions", r->summary.preemptions},
-                                   {"queue_ms", r->summary.queue_ms},
-                                   {"failed", ev.failed}},
-                      TelemetryLevel::metrics);
+            queue_event(r->ctx, TelemetryLevel::metrics,
+                        EvPreempted{ev, r->summary.preemptions, r->summary.queue_ms});
+            PendingPublication pub;
+            pub.kind = PendingPublication::Kind::preempted;
+            pub.id = ev.id;
+            pub.preemption_mode = ev.mode;
+            pub.preemption_reason = reason;
+            pending_publications_.push_back(std::move(pub));
             if (ev.failed) {
                 fail(*r, Status(ErrorCode::unavailable,
                                 "request preempted more than max_requeue_count times under KV pressure"));
@@ -919,8 +1570,10 @@ private:
             if (r == nullptr) {
                 continue;
             }
-            r->preempted_pending = false;
-            r->last_preemption_reason = nullptr;
+            PendingPublication clear_pub;
+            clear_pub.kind = PendingPublication::Kind::clear_preempted;
+            clear_pub.id = id;
+            pending_publications_.push_back(std::move(clear_pub));
             const double queue_ms = ms_since(r->submitted_at, now);
             if (!r->admitted_once) {
                 r->admitted_once = true;
@@ -928,17 +1581,12 @@ private:
             }
             r->admission_reused = 0;
             r->restored_checkpoint.reset();
-            bus_.emit("scheduler.admitted", r->ctx,
-                      json::Object{{"scheduler_request_id", id},
-                                   {"step", plan.step_index},
-                                   {"queue_ms", queue_ms},
-                                   {"resumed", r->summary.preemptions > 0},
-                                   {"reserved_blocks", adapter_.blocks_held(id)}},
-                      TelemetryLevel::metrics);
+            queue_event(r->ctx, TelemetryLevel::metrics,
+                        EvAdmitted{id, plan.step_index, queue_ms, r->summary.preemptions > 0, adapter_.blocks_held(id)});
         }
         for (const sch::ScheduledWork& w : plan.work) {
             Req* r = find(w.id);
-            if (r == nullptr || r->done || r->failure) {
+            if (r == nullptr || r->done || r->failure || r->failed_internal) {
                 continue;
             }
             if (r->lagging) {
@@ -960,40 +1608,30 @@ private:
                 r->admission_reused += ar.tokens_reused;
                 const bool recompute = r->summary.preemptions > 0;
                 if (ar.tokens_reused > 0) {
-                    bus_.emit("kv.reused", r->ctx,
-                              json::Object{{"scheduler_request_id", w.id},
-                                           {"tokens", ar.tokens_reused},
-                                           {"avoided_prefill_tokens", ar.tokens_reused},
-                                           {"blocks", ar.blocks_reused},
-                                           {"recompute", recompute}},
-                              TelemetryLevel::metrics);
+                    queue_event(r->ctx, TelemetryLevel::metrics,
+                                EvKvReused{w.id, ar.tokens_reused, ar.blocks_reused, recompute});
                 }
-                bus_.emit("scheduler.prefill.chunk", r->ctx,
-                          json::Object{{"scheduler_request_id", w.id},
-                                       {"step", plan.step_index},
-                                       {"tokens", w.num_tokens},
-                                       {"context_offset", w.context_offset},
-                                       {"reused_tokens", ar.tokens_reused},
-                                       {"completes_prefill", w.completes_prefill},
-                                       {"recompute", recompute}},
-                          TelemetryLevel::standard);
+                queue_event(r->ctx, TelemetryLevel::standard,
+                            EvPrefillChunk{w.id, plan.step_index, w.num_tokens, w.context_offset, ar.tokens_reused,
+                                           w.completes_prefill, recompute});
                 if (w.completes_prefill) {
                     if (!recompute) {
                         r->summary.reused_prompt_tokens = r->admission_reused;
                     }
-                    bus_.emit("scheduler.prefill.completed", r->ctx,
-                              json::Object{{"scheduler_request_id", w.id},
-                                           {"context_tokens", r->cached_tokens},
-                                           {"prompt_tokens", r->prompt_tokens},
-                                           {"reused_tokens", r->admission_reused},
-                                           {"recompute", recompute}},
-                              TelemetryLevel::metrics);
+                    queue_event(r->ctx, TelemetryLevel::metrics,
+                                EvPrefillCompleted{w.id, r->cached_tokens, r->prompt_tokens, r->admission_reused,
+                                                   recompute});
                     if (r->gated) {
                         grant(*r);
-                    } else {
+                    } else if (!r->grant_queued) {
                         // Admission grant only: nothing is owed back, so the
                         // step barrier never waits on an ungated request.
-                        ++r->credits;
+                        r->grant_queued = true;
+                        PendingPublication pub;
+                        pub.kind = PendingPublication::Kind::grant;
+                        pub.id = r->id;
+                        pub.gated = false;
+                        pending_publications_.push_back(std::move(pub));
                     }
                 }
             } else {
@@ -1004,16 +1642,9 @@ private:
             }
         }
         if (!plan.empty() || !plan.preempted.empty()) {
-            bus_.emit("scheduler.batch.formed", engine_ctx_,
-                      json::Object{{"step", plan.step_index},
-                                   {"batch_size", plan.work.size()},
-                                   {"sequences", plan.work.size()},
-                                   {"prefill_tokens", plan.prefill_tokens},
-                                   {"decode_tokens", plan.decode_tokens},
-                                   {"admitted", plan.admitted.size()},
-                                   {"preempted", plan.preempted.size()},
-                                   {"running", scheduler_.running().size()}},
-                          TelemetryLevel::standard);
+            queue_event(engine_ctx_, TelemetryLevel::standard,
+                        EvBatchFormed{plan.step_index, plan.work.size(), plan.prefill_tokens, plan.decode_tokens,
+                                      plan.admitted.size(), plan.preempted.size(), scheduler_.running().size()});
         }
         return lagging;
     }
@@ -1021,7 +1652,8 @@ private:
     bool step_consumed(const sch::StepPlan& plan) {
         for (const sch::ScheduledWork& w : plan.work) {
             const Req* r = find(w.id);
-            if (r == nullptr || r->done || r->failure || r->passthrough || r->lagging) {
+            if (r == nullptr || r->done || r->failure || r->failed_internal || r->passthrough ||
+                r->passthrough_pending || r->lagging) {
                 continue;
             }
             if (r->pending > 0) {
@@ -1044,9 +1676,15 @@ private:
                 return;
             }
             if (state == sch::RequestState::Completed) {
-                r.passthrough = true;
+                if (!r.passthrough && !r.passthrough_pending) {
+                    r.passthrough_pending = true;
+                    PendingPublication pub;
+                    pub.kind = PendingPublication::Kind::passthrough;
+                    pub.id = id;
+                    pending_publications_.push_back(std::move(pub));
+                }
                 ++finished;
-            } else if (state == sch::RequestState::Failed && !r.failure) {
+            } else if (state == sch::RequestState::Failed && !r.failure && !r.failed_internal) {
                 fail(r, Status(ErrorCode::unavailable, "request failed in the scheduler"));
             }
             if (r.done) {
@@ -1058,37 +1696,56 @@ private:
         for (const auto& w : plan.work) settle(w.id);
         for (const auto& ev : plan.preempted) settle(ev.id);
         if (!plan.empty()) {
-            bus_.emit("scheduler.batch.completed", engine_ctx_,
-                      json::Object{{"step", plan.step_index},
-                                   {"duration_ms", ms_since(started, clock_.now())},
-                                   {"finished", finished}},
-                      TelemetryLevel::standard);
+            queue_event(engine_ctx_, TelemetryLevel::standard,
+                        EvBatchCompleted{plan.step_index, ms_since(started, clock_.now()), finished});
         }
     }
 
-    void wait_for_progress(std::unique_lock<std::mutex>& lock) {
-        const std::uint64_t seen = generation_;
+    void wait_for_progress(std::unique_lock<std::mutex>& lock, std::uint64_t seen) {
         const auto changed = [&] { return stopping_ || generation_ != seen; };
+        if (changed()) {
+            return;
+        }
         const bool host_waiting = std::any_of(reqs_.begin(), reqs_.end(), [](const auto& entry) {
             const Req& r = entry.second;
-            return r.admission && !r.admitted_once && !r.done && !r.failure;
+            return r.admission && !r.admitted_once && !r.done && !r.failure && !r.failed_internal;
         });
+        struct ProgressScope {
+            bool& flag;
+            explicit ProgressScope(bool& f) noexcept : flag(f) { flag = true; }
+            ~ProgressScope() noexcept { flag = false; }
+        } progress_scope{loop_waiting_progress_};
+        ScopedMuOwnerDrop drop(*this);
         if (host_waiting) {
             // Host permits outlive finish(): releasing one signals the host's
             // condition variable, not this runtime's generation counter. Also
             // recheck when a queued host ticket is removed without an engine
             // event. Keep the legacy event-only wait for unticketed requests.
-            cv_.wait_for(lock, std::chrono::milliseconds(20), changed);
+            loop_cv_.wait_for(lock, std::chrono::milliseconds(20), changed);
         } else {
-            cv_.wait(lock, changed);
+            loop_cv_.wait(lock, changed);
         }
     }
 
     void loop() {
+        std::vector<PendingPublication> local_pubs;
+        std::vector<std::shared_ptr<std::condition_variable>> wakeups;
+        local_pubs.reserve(16);
+        wakeups.reserve(16);
+
         std::unique_lock<std::mutex> lock(mu_);
+        MuOwnerScope owner_scope(*this);
         while (!stopping_) {
             if (scheduler_.idle()) {
-                cv_.wait(lock, [&] { return stopping_ || !scheduler_.idle(); });
+                flush_unlocked(lock, local_pubs, wakeups);
+                if (stopping_) {
+                    break;
+                }
+                if (!scheduler_.idle()) {
+                    continue;
+                }
+                ScopedMuOwnerDrop drop(*this);
+                loop_cv_.wait(lock, [&] { return stopping_ || !scheduler_.idle(); });
                 continue;
             }
             const sch::TimeUs started = clock_.now();
@@ -1103,30 +1760,45 @@ private:
                     scheduler_.complete_step(plan);
                 }
                 post_step(plan, started);
-                cv_.notify_all();
-                if (!plan.preempted.empty() || !plan.admitted.empty() || !plan.failed.empty()) {
+                const std::uint64_t pre_unlock_gen = generation_;
+                const bool state_changed = !plan.preempted.empty() || !plan.admitted.empty() || !plan.failed.empty();
+                flush_unlocked(lock, local_pubs, wakeups);
+                if (stopping_) {
+                    break;
+                }
+                if (state_changed || generation_ != pre_unlock_gen) {
                     continue;  // state changed; plan again
                 }
                 // Nothing runnable: either engine progress or a host permit
                 // becoming available can make the next plan runnable.
-                wait_for_progress(lock);
+                wait_for_progress(lock, pre_unlock_gen);
                 continue;
             }
-            cv_.notify_all();
+            const bool anything_runnable = std::any_of(plan.work.begin(), plan.work.end(), [&](const auto& w) {
+                const Req* r = find(w.id);
+                return r == nullptr || !r->lagging;
+            });
+            const std::uint64_t pre_unlock_gen = generation_;
+            flush_unlocked(lock, local_pubs, wakeups);
+            if (stopping_) {
+                break;
+            }
             // Bounded barrier: wait for this step's grants, but never longer
             // than the stall timeout. A step whose planned requests are all
             // still catching up on earlier grants has nothing to wait for but
             // their progress (or a submit/finish), so it sleeps until then
             // instead of spinning.
-            const bool anything_runnable = std::any_of(plan.work.begin(), plan.work.end(), [&](const auto& w) {
-                const Req* r = find(w.id);
-                return r == nullptr || !r->lagging;
-            });
             if (anything_runnable) {
                 const auto deadline = std::chrono::steady_clock::now() + stall_timeout_;
-                cv_.wait_until(lock, deadline, [&] { return stopping_ || step_consumed(plan); });
+                struct BarrierScope {
+                    const sch::StepPlan*& slot;
+                    BarrierScope(const sch::StepPlan*& s, const sch::StepPlan& p) noexcept : slot(s) { slot = &p; }
+                    ~BarrierScope() noexcept { slot = nullptr; }
+                } barrier_scope{active_barrier_plan_, plan};
+                ScopedMuOwnerDrop drop(*this);
+                loop_cv_.wait_until(lock, deadline, [&] { return stopping_ || step_consumed(plan); });
             } else {
-                wait_for_progress(lock);
+                wait_for_progress(lock, pre_unlock_gen);
             }
             if (stopping_) {
                 break;
@@ -1138,7 +1810,7 @@ private:
                     outcome.finished_early.push_back(w.id);
                     continue;
                 }
-                if (r->failure || r->passthrough) {
+                if (r->failure || r->failed_internal || r->passthrough || r->passthrough_pending) {
                     continue;
                 }
                 const bool was_lagging = std::find(lagging.begin(), lagging.end(), w.id) != lagging.end();
@@ -1148,12 +1820,9 @@ private:
                     outcome.stalled.push_back(w.id);
                     if (!r->lagging) {
                         r->lagging = true;
-                        bus_.emit("scheduler.stalled", r->ctx,
-                                  json::Object{{"scheduler_request_id", w.id},
-                                               {"step", plan.step_index},
-                                               {"phase", w.phase == sch::Phase::Prefill ? "prefill" : "decode"},
-                                               {"timeout_ms", static_cast<std::uint64_t>(stall_timeout_.count())}},
-                                  TelemetryLevel::metrics);
+                        queue_event(r->ctx, TelemetryLevel::metrics,
+                                    EvStalled{w.id, plan.step_index, w.phase == sch::Phase::Prefill,
+                                              static_cast<std::uint64_t>(stall_timeout_.count())});
                     }
                 } else if (was_lagging) {
                     // Caught up during this step: the token it produced is
@@ -1168,10 +1837,13 @@ private:
                 scheduler_.complete_step(plan, outcome);
             }
             post_step(plan, started);
-            cv_.notify_all();
+            flush_unlocked(lock, local_pubs, wakeups);
         }
         // Wake sessions blocked in acquire_token().
-        cv_.notify_all();
+        for (auto& [_, r] : reqs_) {
+            queue_req_wakeup(r);
+        }
+        flush_unlocked(lock, local_pubs, wakeups);
     }
 
     LogicalBranchInfo branch_info_locked(kvc::SequenceId seq_id, std::size_t cow_count) const {
@@ -1198,8 +1870,16 @@ private:
     sch::Scheduler scheduler_;
 
     mutable std::mutex mu_;
-    std::condition_variable cv_;
+    std::mutex emit_mu_;
+    std::condition_variable loop_cv_;
     std::map<sch::RequestId, Req> reqs_;
+    std::vector<DeferredEvent> deferred_events_;
+    std::uint64_t last_queued_event_seq_ = 0;
+    std::atomic<std::uint64_t> emitted_event_seq_{0};
+    std::vector<PendingPublication> pending_publications_;
+    std::vector<std::shared_ptr<std::condition_variable>> pending_req_wakeups_;
+    const sch::StepPlan* active_barrier_plan_ = nullptr;
+    bool loop_waiting_progress_ = false;
     sch::RequestId next_id_ = 1;
     kvc::SequenceId next_branch_seq_id_ = (std::uint64_t{1} << 62) + 1;
     std::uint64_t generation_ = 0;
@@ -1211,10 +1891,46 @@ private:
     std::chrono::milliseconds stall_timeout_;
     bool strict_priority_ = false;
     bool stopping_ = false;
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+    mutable std::atomic<std::uint64_t> loop_locked_emits_{0};
+    mutable std::atomic<std::uint64_t> loop_locked_notifies_{0};
+    mutable std::atomic<std::uint64_t> unproductive_wait_wakeups_{0};
+#endif
+
     std::thread thread_;
 };
 
 }  // namespace
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+std::size_t test_take_pending_kv_copies(RequestRuntime& runtime) {
+    if (auto* sr = dynamic_cast<SchedulingRuntime*>(&runtime)) {
+        return sr->take_pending_kv_copies_for_test();
+    }
+    return 0;
+}
+
+std::uint64_t test_runtime_locked_emits(const RequestRuntime& runtime) {
+    if (const auto* sr = dynamic_cast<const SchedulingRuntime*>(&runtime)) {
+        return sr->locked_emits_for_test();
+    }
+    return 0;
+}
+
+std::uint64_t test_runtime_locked_notifies(const RequestRuntime& runtime) {
+    if (const auto* sr = dynamic_cast<const SchedulingRuntime*>(&runtime)) {
+        return sr->locked_notifies_for_test();
+    }
+    return 0;
+}
+
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime& runtime) {
+    if (const auto* sr = dynamic_cast<const SchedulingRuntime*>(&runtime)) {
+        return sr->unproductive_wait_wakeups_for_test();
+    }
+    return 0;
+}
+#endif
 
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions& options, TelemetryBus& bus,
                                                      TelemetryContext engine_context,
@@ -1230,6 +1946,13 @@ std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions& op
 #else  // modules not built
 
 namespace sonder::inference::detail {
+
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+std::size_t test_take_pending_kv_copies(RequestRuntime&) { return 0; }
+std::uint64_t test_runtime_locked_emits(const RequestRuntime&) { return 0; }
+std::uint64_t test_runtime_locked_notifies(const RequestRuntime&) { return 0; }
+std::uint64_t test_runtime_unproductive_wait_wakeups(const RequestRuntime&) { return 0; }
+#endif
 
 std::unique_ptr<RequestRuntime> make_request_runtime(const SchedulingOptions&, TelemetryBus&, TelemetryContext,
                                                      CheckpointStoreOptions) {
