@@ -13,6 +13,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "server_test_support.hpp"
@@ -36,12 +37,18 @@ namespace {
 namespace si = sonder::inference;
 namespace wk = si::worker;
 using namespace std::chrono_literals;
-using server_test::eventually;
+// Wait deadlines in this file are hang guards, not timing windows: they must
+// hold under parallel ctest load on slow runners.
+template <typename Pred>
+bool eventually(Pred pred, std::chrono::milliseconds timeout = 60000ms) {
+    return server_test::eventually(std::move(pred), timeout);
+}
 
 wk::RemoteBackendOptions worker_options(std::chrono::milliseconds delay = 0ms) {
     wk::RemoteBackendOptions options;
     options.executable = SONDER_WORKER_EXECUTABLE;
     options.token_delay = delay;
+    options.startup_timeout = 60000ms; // hang guard; slow runners start workers late
     options.restart_initial_backoff = 20ms;
     options.restart_max_backoff = 100ms;
     return options;
@@ -263,9 +270,16 @@ TEST_CASE("worker: real serve CLI creates the mock worker through its backend fa
     auto child = wk::spawn_process(SONDER_WORKER_EXECUTABLE,
         {"serve", "--backend", "remote-mock", "--model", "mock:tiny", "--port", "0", "--ready-file", ready.string()});
     REQUIRE_MESSAGE(child.ok(), child.status().to_string());
-    REQUIRE(eventually([&] { return std::filesystem::exists(ready); }, 10000ms));
-    std::ifstream input(ready, std::ios::binary);
-    const std::string text((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+    // The writer publishes via tmp file + rename (serve_main.cpp), so the file is never
+    // partial. An open can still fail transiently just after the rename, leaving empty
+    // text, hence retry until the JSON parses. A crashed child fails immediately.
+    std::string text;
+    REQUIRE(eventually([&] {
+        std::ifstream input(ready, std::ios::binary);
+        text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        return (!text.empty() && si::json::parse(text).ok()) || !child.value()->running();
+    }));
+    REQUIRE_MESSAGE(child.value()->running(), "serve exited before writing the ready file");
     const auto parsed = si::json::parse(text);
     REQUIRE_MESSAGE(parsed.ok(), text);
     const auto* url = parsed->find("url");
@@ -297,7 +311,7 @@ TEST_CASE("worker: abrupt parent exit kills its engine worker without destructor
     } cleanup{pid_file};
     auto parent = wk::spawn_process(SONDER_WORKER_PARENT_PROBE, {SONDER_WORKER_EXECUTABLE, pid_file.string()});
     REQUIRE_MESSAGE(parent.ok(), parent.status().to_string());
-    REQUIRE(eventually([&] { return !parent.value()->running(); }, 10000ms));
+    REQUIRE(eventually([&] { return !parent.value()->running(); }, 60000ms));
     std::ifstream input(pid_file);
     std::uint32_t worker_pid = 0;
     REQUIRE(static_cast<bool>(input >> worker_pid));
@@ -512,7 +526,7 @@ TEST_CASE("worker: a crash fails the active HTTP request and restarts without re
         {{"X-Sonder-Run-Id", run}}, server_test::chat_body(R"(,"max_tokens":200,"stream":true)")));
     REQUIRE(eventually([&] { return event_for(fixture, "inference.token.generated", run); }));
     kill_worker(crashed_pid);
-    const auto failed_stream = client.read_all(5000ms);
+    const auto failed_stream = client.read_all(60000ms);
     CHECK(client.closed());
     CHECK(failed_stream.find("error") != std::string::npos);
     REQUIRE(eventually([&] { return event_for(fixture, "request.failed", run); }));
@@ -626,22 +640,22 @@ TEST_CASE("worker: spawned process isolates environment cwd and inherited handle
 TEST_CASE("worker: framing accepts the size boundary and preserves embedded bytes") {
     auto listener = wk::make_listener();
     REQUIRE(listener.ok());
-    auto client = wk::connect(listener.value()->endpoint(), 1000ms);
+    auto client = wk::connect(listener.value()->endpoint(), 60000ms);
     REQUIRE_MESSAGE(client.ok(), client.status().to_string());
-    auto server = listener.value()->accept(1000ms);
+    auto server = listener.value()->accept(60000ms);
     REQUIRE(server.ok());
     std::string payload(wk::kMaxFrameBytes, 'x');
     payload[0] = '\0';
     payload.back() = '\xff';
     si::Status sent;
-    std::thread writer([&] { sent = client.value()->write_frame(payload, 3000ms); });
-    const auto received = server.value()->read_frame(3000ms);
+    std::thread writer([&] { sent = client.value()->write_frame(payload, 60000ms); });
+    const auto received = server.value()->read_frame(60000ms);
     writer.join();
     REQUIRE_MESSAGE(sent.ok(), sent.to_string());
     REQUIRE(received.ok());
     CHECK(received.value() == payload);
-    CHECK(server.value()->write_frame("reply", 1000ms).ok());
-    const auto reply = client.value()->read_frame(1000ms);
+    CHECK(server.value()->write_frame("reply", 60000ms).ok());
+    const auto reply = client.value()->read_frame(60000ms);
     REQUIRE(reply.ok());
     CHECK(reply.value() == "reply");
 }
@@ -656,11 +670,11 @@ TEST_CASE("worker: zero oversized and truncated length prefixes fail closed") {
         auto listener = wk::make_listener();
         REQUIRE(listener.ok());
         RawPeer peer(listener.value()->endpoint());
-        auto receiver = listener.value()->accept(1000ms);
+        auto receiver = listener.value()->accept(15000ms);
         REQUIRE(receiver.ok());
         peer.write(prefix);
         if (prefix.size() != 4) peer.close();
-        const auto result = receiver.value()->read_frame(1000ms);
+        const auto result = receiver.value()->read_frame(15000ms);
         CHECK_FALSE(result.ok());
         CHECK(result.status().code() != si::ErrorCode::timeout);
         CHECK_FALSE(receiver.value()->write_frame("must not continue", 100ms).ok());
@@ -671,7 +685,7 @@ TEST_CASE("worker: incomplete frame timeout closes the channel while idle timeou
     auto listener = wk::make_listener();
     REQUIRE(listener.ok());
     RawPeer peer(listener.value()->endpoint());
-    auto receiver = listener.value()->accept(1000ms);
+    auto receiver = listener.value()->accept(60000ms);
     REQUIRE(receiver.ok());
     const auto idle = receiver.value()->read_frame(20ms);
     REQUIRE_FALSE(idle.ok());
@@ -687,7 +701,7 @@ TEST_CASE("worker: payload timeout starts after a delayed header arrives") {
     auto listener = wk::make_listener();
     REQUIRE(listener.ok());
     RawPeer peer(listener.value()->endpoint());
-    auto receiver = listener.value()->accept(1000ms);
+    auto receiver = listener.value()->accept(60000ms);
     REQUIRE(receiver.ok());
     si::Result<std::string> received = si::Status(si::ErrorCode::internal, "read not started");
     std::jthread reader([&] { received = receiver.value()->read_frame(1500ms); });
@@ -719,18 +733,18 @@ TEST_CASE("worker: malformed handshake terminates the actual worker connection")
         auto process = wk::spawn_process(SONDER_WORKER_EXECUTABLE,
             {"worker", "--endpoint", listener.value()->endpoint(), "--engine", "mock"});
         REQUIRE_MESSAGE(process.ok(), process.status().to_string());
-        auto channel = listener.value()->accept(5000ms);
+        auto channel = listener.value()->accept(15000ms);
         REQUIRE(channel.ok());
-        auto hello_frame = channel.value()->read_frame(5000ms);
+        auto hello_frame = channel.value()->read_frame(60000ms);
         REQUIRE(hello_frame.ok());
         auto hello = wk::parse_message(hello_frame.value());
         REQUIRE(hello.ok());
         REQUIRE(hello->find("type")->as_string() == "hello");
-        REQUIRE(channel.value()->write_frame(payload, 1000ms).ok());
-        const auto closed = channel.value()->read_frame(5000ms);
+        REQUIRE(channel.value()->write_frame(payload, 60000ms).ok());
+        const auto closed = channel.value()->read_frame(15000ms);
         CHECK_FALSE(closed.ok());
         CHECK(closed.status().code() != si::ErrorCode::timeout);
-        CHECK(eventually([&] { return !process.value()->running(); }));
+        CHECK(eventually([&] { return !process.value()->running(); }, 15000ms));
         process.value()->stop(0ms);
     }
 }
@@ -742,16 +756,16 @@ TEST_CASE("worker: invalid request payloads return typed errors and keep the wor
         {"worker", "--endpoint", listener.value()->endpoint(), "--engine", "mock"});
     REQUIRE_MESSAGE(process.ok(), process.status().to_string());
     const auto pid = process.value()->pid();
-    auto channel = listener.value()->accept(5000ms);
+    auto channel = listener.value()->accept(60000ms);
     REQUIRE(channel.ok());
-    const auto hello_frame = channel.value()->read_frame(5000ms);
+    const auto hello_frame = channel.value()->read_frame(60000ms);
     REQUIRE(hello_frame.ok());
     const auto hello = wk::parse_message(hello_frame.value());
     REQUIRE(hello.ok());
     REQUIRE(hello->find("type")->as_string() == "hello");
     auto ready = wk::message("ready", 0);
     ready.set("engine", "mock");
-    REQUIRE(channel.value()->write_frame(si::json::Value(std::move(ready)).dump(), 1000ms).ok());
+    REQUIRE(channel.value()->write_frame(si::json::Value(std::move(ready)).dump(), 60000ms).ok());
 
     std::uint64_t id = 0;
     const auto reject = [&](const char* kind, si::json::Value payload) {
@@ -759,8 +773,8 @@ TEST_CASE("worker: invalid request payloads return typed errors and keep the wor
         request.set("model", "mock:tiny");
         request.set("device", "cpu:0");
         request.set("request", std::move(payload));
-        REQUIRE(channel.value()->write_frame(si::json::Value(std::move(request)).dump(), 1000ms).ok());
-        const auto frame = channel.value()->read_frame(5000ms);
+        REQUIRE(channel.value()->write_frame(si::json::Value(std::move(request)).dump(), 60000ms).ok());
+        const auto frame = channel.value()->read_frame(60000ms);
         REQUIRE_MESSAGE(frame.ok(), frame.status().to_string());
         const auto reply = wk::parse_message(frame.value());
         REQUIRE(reply.ok());
@@ -801,9 +815,9 @@ TEST_CASE("worker: invalid request payloads return typed errors and keep the wor
     request.set("model", "mock:tiny");
     request.set("device", "cpu:0");
     request.set("request", encoded_generate.value());
-    REQUIRE(channel.value()->write_frame(si::json::Value(std::move(request)).dump(), 1000ms).ok());
+    REQUIRE(channel.value()->write_frame(si::json::Value(std::move(request)).dump(), 60000ms).ok());
     for (std::uint64_t token = 0; token < 2; ++token) {
-        const auto frame = channel.value()->read_frame(5000ms);
+        const auto frame = channel.value()->read_frame(60000ms);
         REQUIRE(frame.ok());
         const auto reply = wk::parse_message(frame.value());
         REQUIRE(reply.ok());
@@ -813,9 +827,9 @@ TEST_CASE("worker: invalid request payloads return typed errors and keep the wor
         CHECK(reply->find("chunk")->find("index")->as_uint() == token);
         auto ack = wk::message("ack", id);
         ack.set("index", token);
-        REQUIRE(channel.value()->write_frame(si::json::Value(std::move(ack)).dump(), 1000ms).ok());
+        REQUIRE(channel.value()->write_frame(si::json::Value(std::move(ack)).dump(), 60000ms).ok());
     }
-    const auto done_frame = channel.value()->read_frame(5000ms);
+    const auto done_frame = channel.value()->read_frame(60000ms);
     REQUIRE(done_frame.ok());
     const auto done = wk::parse_message(done_frame.value());
     REQUIRE(done.ok());
@@ -823,7 +837,7 @@ TEST_CASE("worker: invalid request payloads return typed errors and keep the wor
     CHECK(done->find("id")->as_uint() == id);
     CHECK(process.value()->running());
     CHECK(process.value()->pid() == pid);
-    REQUIRE(channel.value()->write_frame(si::json::Value(wk::message("shutdown", 0)).dump(), 1000ms).ok());
+    REQUIRE(channel.value()->write_frame(si::json::Value(wk::message("shutdown", 0)).dump(), 60000ms).ok());
     CHECK(eventually([&] { return !process.value()->running(); }));
 }
 

@@ -1,7 +1,9 @@
 # Actual CLI JSON and default-model behavior; no shell or external service needed.
+# backends --json probes two refused loopback ports (about 2 s each on Windows, 4.3 s total); the 60 s
+# guard leaves wide headroom under parallel ctest load without nearing the ctest TIMEOUT.
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=SONDER_INFER_BACKEND --unset=SONDER_INFER_MODEL
     "${WORKER_EXECUTABLE}" backends --json --ollama-url http://127.0.0.1:1
-    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 25)
+    RESULT_VARIABLE rc OUTPUT_VARIABLE output ERROR_VARIABLE errors TIMEOUT 60)
 if(NOT rc EQUAL 0)
     message(FATAL_ERROR "backends failed: ${rc}: ${errors}")
 endif()
