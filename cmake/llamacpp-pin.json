@@ -21,6 +21,12 @@
           "sha256": "9b96496c7d771e99a8ac19eb92f2417b6c4a4e64328884770948c248721a058b",
           "summary": "common/json-schema-to-grammar.cpp: the \"JSON schema conversion was incomplete\" warning goes through common_log (LOG_WRN) instead of fprintf(stderr), so the log threshold SI sets to -1 silences it; the message can carry request schema text (a regex pattern).",
           "upstream": "sonder-owned"
+        },
+        {
+          "file": "0003-peg-gbnf-deterministic-rule-names.patch",
+          "sha256": "738bf06829493310b8061658715f7d67ad2c8da4cf82b8d8537871808e2b52a2",
+          "summary": "common/peg-parser.cpp (common_peg_arena::build_grammar): until-/ac- GBNF rule names are numbered in walk order instead of by arena parser id, and rules_ is walked in name order via a std::map, so the generated grammar text no longer depends on the compiler's unspecified operand evaluation order in overloaded + and | (GCC and MSVC differed).",
+          "upstream": "sonder-owned"
         }
       ],
       "expected_features": [
