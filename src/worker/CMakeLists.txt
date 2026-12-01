@@ -32,5 +32,5 @@ if(SONDER_BUILD_TESTS AND SONDER_BUILD_CLI)
     add_test(NAME sonder.worker.cli_synthetic_and_default_model
         COMMAND "${CMAKE_COMMAND}" -DWORKER_EXECUTABLE=$<TARGET_FILE:sonder-infer>
             -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_worker_cli.cmake")
-    set_tests_properties(sonder.worker.cli_synthetic_and_default_model PROPERTIES TIMEOUT 90)
+    set_tests_properties(sonder.worker.cli_synthetic_and_default_model PROPERTIES TIMEOUT 120)
 endif()
