@@ -447,12 +447,14 @@ struct RuntimeState {
     bool configured_layer_telemetry = false;
     bool configured_native_tools = false;
     std::string configured_chat_engine = "legacy";
+    bool configured_chat_template_override = false;
 
     // Template-aware chat evidence (design 5.3): the engine the latest load chose, and counters of
     // the fallbacks the request path took. Reported through capability_statuses() notes.
     bool chat_latest_jinja = false;
     bool chat_latest_template_tools = false;
     std::string chat_latest_handler;
+    std::string chat_effective_template_sha256;
     std::uint64_t chat_jinja_requests = 0;
     std::uint64_t chat_template_fallbacks = 0;  // PlanChat failed: retried as sonder-hermes or legacy
     std::uint64_t chat_parse_fallbacks = 0;     // complete parse failed: raw tail delivered as content
@@ -493,6 +495,7 @@ struct RuntimeState {
           configured_layer_telemetry(lc::ShouldInstallGraphCallback(opts.telemetry_level)),
           configured_native_tools(opts.native_tools),
           configured_chat_engine(opts.chat_template_engine),
+          configured_chat_template_override(!opts.chat_template_file.empty()),
           device_health(std::make_shared<lc::DeviceHealthTracker>(kLlamaCppBackendName)) {
         gpu_memory.probe = "none";
         gpu_memory.status = "not_sampled";
@@ -557,11 +560,13 @@ struct RuntimeState {
         observed_layer_telemetry = true;
     }
 
-    void RecordChatEngine(bool use_jinja, std::string handler, bool template_tools) {
+    void RecordChatEngine(bool use_jinja, std::string handler, bool template_tools,
+                          std::string effective_template_sha256 = {}) {
         std::lock_guard<std::mutex> lock(mutex);
         chat_latest_jinja = use_jinja;
         chat_latest_handler = std::move(handler);
         chat_latest_template_tools = template_tools;
+        chat_effective_template_sha256 = std::move(effective_template_sha256);
     }
 
     enum class ChatEvent { kJinjaRequest, kTemplateFallback, kParseFallback, kStreamLoss, kRelaxedSchema, kBudgetDropped };
@@ -933,6 +938,13 @@ struct RuntimeState {
         }
         status.capability_statuses = BuildCapabilityStatusesLocked();
         status.effective_execution = BuildEffectiveExecutionLocked();
+        if (configured_chat_template_override) {
+            json::Object tpl{{"overridden", true}};
+            if (!chat_effective_template_sha256.empty()) {
+                tpl.set("source_sha256", chat_effective_template_sha256);
+            }
+            status.diagnostics = json::Object{{"chat_template", std::move(tpl)}};
+        }
         status.take_events = [dh = device_health, reg = kv_registry] {
             auto events = dh ? dh->DrainTelemetryEvents() : decltype(DrainKvEvents(*reg)){};
             if (reg) {
@@ -2536,8 +2548,15 @@ public:
             if (!decision.status.ok()) return decision.status;
             chat_cfg.use_jinja = decision.use_jinja;
         }
+        std::string effective_tpl_sha256;
+        if (!chat_cfg.override_source.empty()) {
+            effective_tpl_sha256 = (chat_cfg.info.overridden && !chat_cfg.info.source_sha256.empty())
+                                       ? chat_cfg.info.source_sha256
+                                       : detail::sha256_hex(chat_cfg.override_source);
+        }
         runtime_state_->RecordChatEngine(chat_cfg.use_jinja, chat_cfg.use_jinja ? chat_cfg.info.handler : std::string(),
-                                         chat_cfg.use_jinja && chat_cfg.info.supports_tools);
+                                         chat_cfg.use_jinja && chat_cfg.info.supports_tools,
+                                         std::move(effective_tpl_sha256));
         if (lc::ShouldInstallGraphCallback(options_.telemetry_level)) {
             TelemetryContext gctx = options_.telemetry_context;
             if (gctx.session_id.empty()) {

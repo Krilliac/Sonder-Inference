@@ -52,11 +52,19 @@ public:
         TimePoint expires_at{};
     };
 
+    enum class PutResult {
+        stored,
+        disabled,
+        too_many_messages,
+        entry_too_large,
+        scope_conflict,
+    };
+
     explicit ResponseHistoryStore(std::size_t capacity = kMaxEntries, std::size_t max_bytes = kMaxTotalBytes,
                                   std::chrono::milliseconds ttl = kDefaultTtl, ClockFn clock = {});
 
     [[nodiscard]] std::optional<Entry> get(const std::string& id, std::string_view caller_scope = {});
-    void put(Entry entry);
+    PutResult put(Entry entry);
     [[nodiscard]] std::size_t size() const;
     [[nodiscard]] std::chrono::milliseconds ttl() const noexcept { return ttl_; }
 
