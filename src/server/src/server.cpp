@@ -137,6 +137,7 @@ struct Server::Impl {
     std::atomic<std::uint64_t> http_requests_2xx{0};
     std::atomic<std::uint64_t> http_requests_4xx{0};
     std::atomic<std::uint64_t> http_requests_5xx{0};
+    std::atomic<std::uint64_t> http_requests_other{0};
 
     std::mutex inflight_mu;
     std::condition_variable inflight_cv;
@@ -179,6 +180,8 @@ struct Server::Impl {
             http_requests_4xx.fetch_add(1, std::memory_order_relaxed);
         } else if (status >= 500 && status < 600) {
             http_requests_5xx.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            http_requests_other.fetch_add(1, std::memory_order_relaxed);
         }
     }
 
@@ -503,7 +506,8 @@ struct Server::Impl {
             http_requests_total.load(std::memory_order_relaxed),
             http_requests_2xx.load(std::memory_order_relaxed),
             http_requests_4xx.load(std::memory_order_relaxed),
-            http_requests_5xx.load(std::memory_order_relaxed)};
+            http_requests_5xx.load(std::memory_order_relaxed),
+            http_requests_other.load(std::memory_order_relaxed)};
         return HealthSnapshot{
             opts, s, available, std::move(version), std::move(b), *residency, hub->stats(), emitted, dropped,
             admission.queued(), log_queue.stats(), instance_id, node_id, started_at, synthetic,

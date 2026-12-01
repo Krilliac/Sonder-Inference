@@ -1873,6 +1873,7 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
     http.requests_2xx = 30;
     http.requests_4xx = 4;
     http.requests_5xx = 1;
+    http.requests_other = 3;
 
     const std::string instance_id = "tel-unit-1";
     const std::string node_id = "node-unit";

@@ -719,13 +719,7 @@ std::string build_metrics_body(const HealthSnapshot& s) {
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_2xx, {{"status_class", "2xx"}});
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_4xx, {{"status_class", "4xx"}});
     w.sample_u64("sonder_inference_http_requests_total", s.http.requests_5xx, {{"status_class", "5xx"}});
-    {
-        // 1xx/3xx and anything else not counted in the classes above. The
-        // counters are read independently, so clamp against a torn read.
-        const std::uint64_t classified = s.http.requests_2xx + s.http.requests_4xx + s.http.requests_5xx;
-        const std::uint64_t other = s.http.requests_total > classified ? s.http.requests_total - classified : 0;
-        w.sample_u64("sonder_inference_http_requests_total", other, {{"status_class", "other"}});
-    }
+    w.sample_u64("sonder_inference_http_requests_total", s.http.requests_other, {{"status_class", "other"}});
 
     w.header("sonder_inference_admission_queued_requests", "gauge",
              "Requests waiting in priority admission queues by priority class.");

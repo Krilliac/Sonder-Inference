@@ -566,7 +566,7 @@ Every metric family emits `# HELP` and `# TYPE` lines (`counter` or `gauge`):
   `sonder_inference_uptime_seconds`, `sonder_inference_backend_available`,
   `sonder_inference_http_active_connections`,
   `sonder_inference_inflight_requests`,
-  `sonder_inference_http_requests_total{status_class="2xx|4xx|5xx|other"}` (`other` is 1xx/3xx and
+  `sonder_inference_http_requests_total{status_class="2xx|4xx|5xx|other"}` (`other` is its own counter: 1xx/3xx and
   anything not in the three classes).
 - **Admission & residency**:
   `sonder_inference_admission_queued_requests{priority_class="interactive|subagent|background"}`,

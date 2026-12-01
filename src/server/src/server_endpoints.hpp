@@ -67,6 +67,7 @@ struct HttpMetricsSnapshot {
     std::uint64_t requests_2xx = 0;
     std::uint64_t requests_4xx = 0;
     std::uint64_t requests_5xx = 0;
+    std::uint64_t requests_other = 0;  // 1xx/3xx and any status outside 2xx/4xx/5xx
 };
 
 struct HealthSnapshot {
