@@ -1163,8 +1163,10 @@ public:
         }
         // The chat template is fixed once the model is loaded, so decide here
         // rather than under mutex_, which is held for a whole generation.
+        // A named probe: GCC's -Wdangling-pointer flags an unnamed temporary here.
+        const std::vector<lc::ChatTurn> probe{lc::ChatTurn{"user", "x"}};
         std::string ignored;
-        native_chat_ = apply_legacy_template({lc::ChatTurn{"user", "x"}}, true, ignored).ok() || chat_cfg_.use_jinja;
+        native_chat_ = apply_legacy_template(probe, true, ignored).ok() || chat_cfg_.use_jinja;
     }
 
     ~LlamaCppModel() override {
