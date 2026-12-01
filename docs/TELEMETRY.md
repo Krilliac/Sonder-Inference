@@ -280,7 +280,8 @@ emits `request.failed` (or `request.cancelled` on client disconnect) at
 `error_code`, correlation fields, and (when parsed) `model` and
 `requested_model`, without emitting `request.started` or `request.queued`.
 Health exposes `queued_by_class` as instantaneous counts from admission tickets.
-There is no separate Prometheus metrics endpoint.
+For Prometheus scraping see the `GET /metrics` section of
+[SERVER.md](SERVER.md).
 
 All five request lifecycle events carry `kind` (`generate`, `chat`, `embed`,
 `rerank`, `score`), `model` (served model id when set via

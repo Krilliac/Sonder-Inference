@@ -1,9 +1,14 @@
 #include "server_endpoints.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
+#include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -585,6 +590,342 @@ json::Object build_health_body(const HealthSnapshot& s) {
         {"sonder", health_features(s.backend, s.opts, sonder_meta())}};
 }
 
+namespace {
+
+std::string escape_prom_label(std::string_view value) {
+    std::string out;
+    out.reserve(value.size());
+    for (const char c : value) {
+        if (c == '\\') {
+            out += "\\\\";
+        } else if (c == '"') {
+            out += "\\\"";
+        } else if (c == '\n') {
+            out += "\\n";
+        } else if (c == '\r') {
+            continue;
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+std::string format_prom_double(double value) {
+    if (std::isnan(value)) {
+        return "NaN";
+    }
+    if (std::isinf(value)) {
+        return value > 0.0 ? "+Inf" : "-Inf";
+    }
+    if (value == 0.0) {
+        return "0";
+    }
+    // Shortest round-trip representation; locale independent. Integral values
+    // below 1e15 print without exponent so they stay integral.
+    char buf[64];
+    const bool integral = std::fabs(value) < 1e15 && value == std::trunc(value);
+    const auto res = integral ? std::to_chars(buf, std::end(buf), value, std::chars_format::fixed)
+                              : std::to_chars(buf, std::end(buf), value);
+    return std::string(buf, res.ptr);
+}
+
+class PromWriter {
+public:
+    PromWriter() { out_.reserve(4096); }
+
+    void header(std::string_view name, std::string_view type, std::string_view help) {
+        out_ += "# HELP ";
+        out_ += name;
+        out_ += ' ';
+        out_ += help;
+        out_ += "\n# TYPE ";
+        out_ += name;
+        out_ += ' ';
+        out_ += type;
+        out_ += '\n';
+    }
+
+    void sample_u64(std::string_view name, std::uint64_t value,
+                    std::initializer_list<std::pair<std::string_view, std::string_view>> labels = {}) {
+        append_name_and_labels(name, labels);
+        out_ += ' ';
+        out_ += std::to_string(value);
+        out_ += '\n';
+    }
+
+    void sample_double(std::string_view name, double value,
+                       std::initializer_list<std::pair<std::string_view, std::string_view>> labels = {}) {
+        append_name_and_labels(name, labels);
+        out_ += ' ';
+        out_ += format_prom_double(value);
+        out_ += '\n';
+    }
+
+    [[nodiscard]] std::string finish() { return std::move(out_); }
+
+private:
+    void append_name_and_labels(std::string_view name,
+                                std::initializer_list<std::pair<std::string_view, std::string_view>> labels) {
+        out_ += name;
+        if (labels.size() > 0) {
+            out_ += '{';
+            bool first = true;
+            for (const auto& [k, v] : labels) {
+                if (!first) {
+                    out_ += ',';
+                }
+                first = false;
+                out_ += k;
+                out_ += "=\"";
+                out_ += escape_prom_label(v);
+                out_ += '"';
+            }
+            out_ += '}';
+        }
+    }
+
+    std::string out_;
+};
+
+}  // namespace
+
+std::string build_metrics_body(const HealthSnapshot& s) {
+    PromWriter w;
+    const std::string backend_name = s.backend ? s.backend->name() : std::string("none");
+
+    w.header("sonder_inference_info", "gauge", "Static build and backend metadata for this server instance.");
+    w.sample_u64("sonder_inference_info", 1,
+                 {{"version", version_string()},
+                  {"commit", build_commit()},
+                  {"backend", backend_name},
+                  {"synthetic", s.synthetic ? "true" : "false"}});
+
+    w.header("sonder_inference_ready", "gauge", "1 when the server state is ready, 0 while starting or draining.");
+    w.sample_u64("sonder_inference_ready", s.state == State::ready ? 1u : 0u);
+
+    w.header("sonder_inference_uptime_seconds", "gauge", "Seconds elapsed since the server listener started.");
+    w.sample_double("sonder_inference_uptime_seconds", std::max(0.0, seconds_since(s.started_at)));
+
+    w.header("sonder_inference_backend_available", "gauge", "1 when the last background backend probe succeeded.");
+    w.sample_u64("sonder_inference_backend_available", s.backend_available ? 1u : 0u);
+
+    w.header("sonder_inference_http_active_connections", "gauge", "Current open HTTP client connections.");
+    w.sample_u64("sonder_inference_http_active_connections", s.http.active_connections);
+
+    w.header("sonder_inference_inflight_requests", "gauge", "Current in-flight inference sessions.");
+    w.sample_u64("sonder_inference_inflight_requests", s.http.inflight_requests);
+
+    w.header("sonder_inference_http_requests_total", "counter", "Total completed HTTP requests by status class.");
+    w.sample_u64("sonder_inference_http_requests_total", s.http.requests_2xx, {{"status_class", "2xx"}});
+    w.sample_u64("sonder_inference_http_requests_total", s.http.requests_4xx, {{"status_class", "4xx"}});
+    w.sample_u64("sonder_inference_http_requests_total", s.http.requests_5xx, {{"status_class", "5xx"}});
+    w.sample_u64("sonder_inference_http_requests_total", s.http.requests_other, {{"status_class", "other"}});
+
+    w.header("sonder_inference_admission_queued_requests", "gauge",
+             "Requests waiting in priority admission queues by priority class.");
+    w.sample_u64("sonder_inference_admission_queued_requests", s.queued_by_class[0],
+                 {{"priority_class", "interactive"}});
+    w.sample_u64("sonder_inference_admission_queued_requests", s.queued_by_class[1], {{"priority_class", "subagent"}});
+    w.sample_u64("sonder_inference_admission_queued_requests", s.queued_by_class[2],
+                 {{"priority_class", "background"}});
+
+    const ResidencyTotals res = s.residency.totals();
+    w.header("sonder_inference_residency_models", "gauge", "Number of served models by residency state.");
+    w.sample_u64("sonder_inference_residency_models", static_cast<std::uint64_t>(res.registered),
+                 {{"state", "registered"}});
+    w.sample_u64("sonder_inference_residency_models", static_cast<std::uint64_t>(res.resident),
+                 {{"state", "resident"}});
+    w.sample_u64("sonder_inference_residency_models", static_cast<std::uint64_t>(res.loading), {{"state", "loading"}});
+    w.sample_u64("sonder_inference_residency_models", static_cast<std::uint64_t>(res.unloading),
+                 {{"state", "unloading"}});
+
+    w.header("sonder_inference_residency_loads_total", "counter", "Cumulative successful model loads.");
+    w.sample_u64("sonder_inference_residency_loads_total", res.loads);
+
+    w.header("sonder_inference_residency_load_failures_total", "counter", "Cumulative failed model loads.");
+    w.sample_u64("sonder_inference_residency_load_failures_total", res.load_failures);
+
+    w.header("sonder_inference_residency_evictions_total", "counter", "Cumulative model evictions.");
+    w.sample_u64("sonder_inference_residency_evictions_total", res.evictions);
+
+    w.header("sonder_inference_residency_admission_rejections_total", "counter",
+             "Cumulative model loads rejected by residency byte budgets.");
+    w.sample_u64("sonder_inference_residency_admission_rejections_total", res.admission_rejections);
+
+    w.header("sonder_inference_residency_vram_bytes", "gauge", "Tracked model residency VRAM footprint in bytes.");
+    w.sample_u64("sonder_inference_residency_vram_bytes", res.resident_vram_bytes, {{"kind", "resident"}});
+    w.sample_u64("sonder_inference_residency_vram_bytes", res.reserved_vram_bytes, {{"kind", "reserved"}});
+
+    w.header("sonder_inference_residency_ram_bytes", "gauge", "Tracked model residency host RAM footprint in bytes.");
+    w.sample_u64("sonder_inference_residency_ram_bytes", res.resident_ram_bytes, {{"kind", "resident"}});
+    w.sample_u64("sonder_inference_residency_ram_bytes", res.reserved_ram_bytes, {{"kind", "reserved"}});
+
+    const std::vector<ResidencySnapshot> models = s.residency.snapshot();
+    if (!models.empty()) {
+        w.header("sonder_inference_model_resident", "gauge", "1 when a served model is currently resident.");
+        for (const auto& m : models) {
+            w.sample_u64("sonder_inference_model_resident", m.state == ResidencyState::resident ? 1u : 0u,
+                         {{"model", m.id}, {"backend", m.backend}});
+        }
+        w.header("sonder_inference_model_in_flight", "gauge", "Current in-flight request pins holding a served model.");
+        for (const auto& m : models) {
+            w.sample_u64("sonder_inference_model_in_flight", m.pins, {{"model", m.id}, {"backend", m.backend}});
+        }
+    }
+
+    w.header("sonder_inference_scheduler_active", "gauge", "1 when the engine scheduler is active.");
+    w.sample_u64("sonder_inference_scheduler_active", s.scheduler.active ? 1u : 0u);
+
+    if (s.scheduler.counters) {
+        const SchedulerCounters& c = *s.scheduler.counters;
+        w.header("sonder_inference_scheduler_steps_total", "counter", "Cumulative scheduler steps executed.");
+        w.sample_u64("sonder_inference_scheduler_steps_total", c.steps);
+
+        w.header("sonder_inference_scheduler_empty_steps_total", "counter", "Cumulative empty scheduler steps.");
+        w.sample_u64("sonder_inference_scheduler_empty_steps_total", c.empty_steps);
+
+        w.header("sonder_inference_tokens_total", "counter", "Cumulative scheduled tokens by execution stage.");
+        w.sample_u64("sonder_inference_tokens_total", c.prefill_tokens, {{"stage", "prefill"}});
+        w.sample_u64("sonder_inference_tokens_total", c.decode_tokens, {{"stage", "decode"}});
+
+        w.header("sonder_inference_scheduler_active_sequences", "gauge",
+                 "Admitted sequences currently holding KV blocks in the scheduler.");
+        w.sample_u64("sonder_inference_scheduler_active_sequences", c.active_sequences);
+
+        w.header("sonder_inference_scheduler_queued_sequences", "gauge",
+                 "Sequences waiting in the scheduler queue.");
+        w.sample_u64("sonder_inference_scheduler_queued_sequences", c.queued_sequences);
+
+        w.header("sonder_inference_scheduler_oldest_queue_age_seconds", "gauge",
+                 "Age in seconds of the oldest sequence in the scheduler queue.");
+        w.sample_double("sonder_inference_scheduler_oldest_queue_age_seconds",
+                        static_cast<double>(c.oldest_queue_age_us) / 1e6);
+
+        w.header("sonder_inference_scheduler_max_starvation_age_seconds", "gauge",
+                 "Maximum starvation age in seconds observed by the scheduler.");
+        w.sample_double("sonder_inference_scheduler_max_starvation_age_seconds",
+                        static_cast<double>(c.max_starvation_age_us) / 1e6);
+
+        w.header("sonder_inference_scheduler_admission_kv_blocked_total", "counter",
+                 "Cumulative scheduler admissions blocked on KV capacity.");
+        w.sample_u64("sonder_inference_scheduler_admission_kv_blocked_total", c.admission_kv_blocked);
+
+        w.header("sonder_inference_scheduler_lookahead_admissions_total", "counter",
+                 "Cumulative scheduler lookahead admissions.");
+        w.sample_u64("sonder_inference_scheduler_lookahead_admissions_total", c.lookahead_admissions);
+
+        w.header("sonder_inference_scheduler_starvation_promotions_total", "counter",
+                 "Cumulative scheduler starvation promotions.");
+        w.sample_u64("sonder_inference_scheduler_starvation_promotions_total", c.starvation_promotions);
+
+        w.header("sonder_inference_scheduler_preemptions_total", "counter",
+                 "Cumulative scheduler preemptions by reason.");
+        w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_kv_pressure,
+                     {{"reason", "kv_pressure"}});
+        w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_priority, {{"reason", "priority"}});
+        w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_recompute,
+                     {{"reason", "recompute"}});
+        w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_swap, {{"reason", "swap"}});
+
+        w.header("sonder_inference_scheduler_batch_token_occupancy", "gauge",
+                 "Current scheduler batch token occupancy ratio.");
+        w.sample_double("sonder_inference_scheduler_batch_token_occupancy", c.batch_token_occupancy);
+    }
+
+    if (s.scheduler.kv) {
+        const KvUsage& k = *s.scheduler.kv;
+        w.header("sonder_inference_kv_block_size_tokens", "gauge", "Tokens per logical KV block.");
+        w.sample_u64("sonder_inference_kv_block_size_tokens", static_cast<std::uint64_t>(k.block_size_tokens));
+
+        w.header("sonder_inference_kv_blocks", "gauge", "Logical KV pool block counts by state.");
+        w.sample_u64("sonder_inference_kv_blocks", k.total_blocks, {{"state", "total"}});
+        w.sample_u64("sonder_inference_kv_blocks", k.free_blocks, {{"state", "free"}});
+        w.sample_u64("sonder_inference_kv_blocks", k.cached_blocks, {{"state", "cached"}});
+        w.sample_u64("sonder_inference_kv_blocks", k.pinned_blocks, {{"state", "pinned"}});
+        w.sample_u64("sonder_inference_kv_blocks", k.shared_blocks, {{"state", "shared"}});
+
+        const double kv_ratio =
+            k.total_blocks > 0
+                ? static_cast<double>(k.total_blocks - std::min(k.free_blocks, k.total_blocks)) /
+                      static_cast<double>(k.total_blocks)
+                : 0.0;
+        w.header("sonder_inference_kv_usage_ratio", "gauge", "Fraction of logical KV pool blocks currently in use.");
+        w.sample_double("sonder_inference_kv_usage_ratio", kv_ratio);
+
+        w.header("sonder_inference_kv_sequences", "gauge", "Live sequences tracked by the logical KV pool.");
+        w.sample_u64("sonder_inference_kv_sequences", k.sequences);
+
+        w.header("sonder_inference_kv_prefix_hit_blocks_total", "counter",
+                 "Cumulative logical KV blocks reused via prefix cache hits.");
+        w.sample_u64("sonder_inference_kv_prefix_hit_blocks_total", k.prefix_hit_blocks);
+
+        w.header("sonder_inference_kv_avoided_prefill_tokens_total", "counter",
+                 "Cumulative prefill tokens avoided via logical KV prefix reuse.");
+        w.sample_u64("sonder_inference_kv_avoided_prefill_tokens_total", k.avoided_prefill_tokens);
+
+        w.header("sonder_inference_kv_evictions_total", "counter", "Cumulative logical KV block evictions.");
+        w.sample_u64("sonder_inference_kv_evictions_total", k.evictions);
+    }
+
+    w.header("sonder_inference_telemetry_subscribers", "gauge", "Active live telemetry stream subscribers.");
+    w.sample_u64("sonder_inference_telemetry_subscribers", static_cast<std::uint64_t>(s.hub_stats.subscribers));
+
+    w.header("sonder_inference_telemetry_retained_events", "gauge",
+             "Main-stream telemetry events currently retained for resume.");
+    w.sample_u64("sonder_inference_telemetry_retained_events", static_cast<std::uint64_t>(s.hub_stats.retained));
+
+    w.header("sonder_inference_telemetry_capacity_events", "gauge",
+             "Main-stream telemetry ring buffer capacity in events.");
+    w.sample_u64("sonder_inference_telemetry_capacity_events", static_cast<std::uint64_t>(s.hub_stats.capacity));
+
+    w.header("sonder_inference_telemetry_events_emitted_total", "counter",
+             "Cumulative telemetry events accepted by the bus.");
+    w.sample_u64("sonder_inference_telemetry_events_emitted_total", s.telemetry_emitted);
+
+    w.header("sonder_inference_telemetry_events_dropped_total", "counter",
+             "Cumulative telemetry events dropped by the bus queue.");
+    w.sample_u64("sonder_inference_telemetry_events_dropped_total", s.telemetry_dropped);
+
+    w.header("sonder_inference_telemetry_subscriber_dropped_events_total", "counter",
+             "Cumulative telemetry events dropped from slow subscriber queues.");
+    w.sample_u64("sonder_inference_telemetry_subscriber_dropped_events_total", s.hub_stats.subscriber_dropped_events);
+
+    w.header("sonder_inference_log_queued", "gauge", "Access-log lines currently queued for writing.");
+    w.sample_u64("sonder_inference_log_queued", static_cast<std::uint64_t>(s.log_stats.queued));
+
+    w.header("sonder_inference_log_capacity", "gauge", "Access-log queue capacity in lines.");
+    w.sample_u64("sonder_inference_log_capacity", static_cast<std::uint64_t>(s.log_stats.capacity));
+
+    w.header("sonder_inference_log_written_total", "counter", "Cumulative access-log lines written.");
+    w.sample_u64("sonder_inference_log_written_total", s.log_stats.written);
+
+    w.header("sonder_inference_log_dropped_total", "counter", "Cumulative access-log lines dropped.");
+    w.sample_u64("sonder_inference_log_dropped_total", s.log_stats.dropped);
+
+    w.header("sonder_inference_grammar_cache_entries", "gauge", "Current compiled grammar cache entries.");
+    w.sample_u64("sonder_inference_grammar_cache_entries", static_cast<std::uint64_t>(s.grammar_cache.entries));
+
+    w.header("sonder_inference_grammar_cache_used_bytes", "gauge", "Current compiled grammar cache memory usage.");
+    w.sample_u64("sonder_inference_grammar_cache_used_bytes", static_cast<std::uint64_t>(s.grammar_cache.used_bytes));
+
+    w.header("sonder_inference_grammar_cache_hits_total", "counter", "Cumulative compiled grammar cache hits.");
+    w.sample_u64("sonder_inference_grammar_cache_hits_total", s.grammar_cache.hits);
+
+    w.header("sonder_inference_grammar_cache_misses_total", "counter", "Cumulative compiled grammar cache misses.");
+    w.sample_u64("sonder_inference_grammar_cache_misses_total", s.grammar_cache.misses);
+
+    w.header("sonder_inference_grammar_cache_evictions_total", "counter",
+             "Cumulative compiled grammar cache evictions.");
+    w.sample_u64("sonder_inference_grammar_cache_evictions_total", s.grammar_cache.evictions);
+
+    w.header("sonder_inference_grammar_cache_compile_failures_total", "counter",
+             "Cumulative compiled grammar cache compilation failures.");
+    w.sample_u64("sonder_inference_grammar_cache_compile_failures_total", s.grammar_cache.compile_failures);
+
+    return w.finish();
+}
+
 json::Object build_models_body(const ServerOptions& opts, const ModelResidency& residency,
                                const std::shared_ptr<Backend>& backend, bool synthetic) {
     const std::optional<BackendRuntimeStatus> backend_runtime = backend ? backend->runtime_status() : std::nullopt;
@@ -1022,6 +1363,7 @@ json::Object build_discovery_document(const ServerOptions& opts, const LiveTelem
         {"sampling_level", to_string(opts.telemetry_level)},
         {"text_capture", to_string(combine_text_capture(opts.text_capture, opts.capture_text))},
         {"links", json::Object{{"health", "/v1/sonder/health"},
+                               {"metrics", "/metrics"},
                                {"identity", "/v1/sonder/identity"},
                                {"models", "/v1/models"},
                                {"node", "/v1/sonder/node"},

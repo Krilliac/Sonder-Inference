@@ -547,6 +547,75 @@ since the last request finished (null while pinned or not resident);
 `lazy`, `idle_ttl_s` and `max_resident` are null when off, and the counters
 are totals over all models.
 
+### `GET /metrics`
+
+Prometheus text exposition format 0.0.4 endpoint (`Content-Type: text/plain;
+version=0.0.4; charset=utf-8`). OpenMetrics (`application/openmetrics-text`)
+is not served. Returns HTTP 200 in every server lifecycle
+state (`starting`, `ready`, `draining`) so scrapers continue receiving
+readiness and drain counters without dropping the scrape; subject to the exact
+same loopback `Host`, read-only CORS, `OPTIONS` preflight, and `--token-file`
+bearer-auth rules as `GET /v1/sonder/health` (non-`GET` methods return 405
+with `Allow: GET, OPTIONS`).
+
+Rendered from the same bounded `HealthSnapshot` used by `/v1/sonder/health`
+(no backend I/O on the scrape path; scheduler/KV blocks reuse the 1 s cache).
+Every metric family emits `# HELP` and `# TYPE` lines (`counter` or `gauge`):
+
+- **Server & HTTP**: `sonder_inference_info`, `sonder_inference_ready`,
+  `sonder_inference_uptime_seconds`, `sonder_inference_backend_available`,
+  `sonder_inference_http_active_connections`,
+  `sonder_inference_inflight_requests`,
+  `sonder_inference_http_requests_total{status_class="2xx|4xx|5xx|other"}` (`other` is its own counter: 1xx/3xx and
+  anything not in the three classes).
+- **Admission & residency**:
+  `sonder_inference_admission_queued_requests{priority_class="interactive|subagent|background"}`,
+  `sonder_inference_residency_models{state="registered|resident|loading|unloading"}`,
+  `sonder_inference_residency_loads_total`,
+  `sonder_inference_residency_load_failures_total`,
+  `sonder_inference_residency_evictions_total`,
+  `sonder_inference_residency_admission_rejections_total`,
+  `sonder_inference_residency_vram_bytes{kind="resident|reserved"}`,
+  `sonder_inference_residency_ram_bytes{kind="resident|reserved"}`,
+  `sonder_inference_model_resident{model,backend}`,
+  `sonder_inference_model_in_flight{model,backend}`.
+- **Scheduler & logical KV pool**: `sonder_inference_scheduler_active`; when
+  the scheduler is active, also `sonder_inference_scheduler_steps_total`,
+  `sonder_inference_scheduler_empty_steps_total`,
+  `sonder_inference_tokens_total{stage="prefill|decode"}`,
+  `sonder_inference_scheduler_active_sequences`,
+  `sonder_inference_scheduler_queued_sequences`,
+  `sonder_inference_scheduler_oldest_queue_age_seconds`,
+  `sonder_inference_scheduler_max_starvation_age_seconds`,
+  `sonder_inference_scheduler_admission_kv_blocked_total`,
+  `sonder_inference_scheduler_lookahead_admissions_total`,
+  `sonder_inference_scheduler_starvation_promotions_total`,
+  `sonder_inference_scheduler_preemptions_total{reason="kv_pressure|priority|recompute|swap"}`,
+  `sonder_inference_scheduler_batch_token_occupancy`,
+  `sonder_inference_kv_block_size_tokens`,
+  `sonder_inference_kv_blocks{state="total|free|cached|pinned|shared"}`,
+  `sonder_inference_kv_usage_ratio`, `sonder_inference_kv_sequences`,
+  `sonder_inference_kv_prefix_hit_blocks_total`,
+  `sonder_inference_kv_avoided_prefill_tokens_total`,
+  `sonder_inference_kv_evictions_total`.
+- **Telemetry, log & grammar cache**:
+  `sonder_inference_telemetry_subscribers`,
+  `sonder_inference_telemetry_retained_events`,
+  `sonder_inference_telemetry_capacity_events`,
+  `sonder_inference_telemetry_events_emitted_total`,
+  `sonder_inference_telemetry_events_dropped_total`,
+  `sonder_inference_telemetry_subscriber_dropped_events_total`,
+  `sonder_inference_log_queued`, `sonder_inference_log_capacity`,
+  `sonder_inference_log_written_total`, `sonder_inference_log_dropped_total`,
+  `sonder_inference_grammar_cache_entries`,
+  `sonder_inference_grammar_cache_used_bytes`,
+  `sonder_inference_grammar_cache_hits_total`,
+  `sonder_inference_grammar_cache_misses_total`,
+  `sonder_inference_grammar_cache_evictions_total`,
+  `sonder_inference_grammar_cache_compile_failures_total`.
+
+Advertised in `/.well-known/sonder-telemetry` under `links.metrics`.
+
 ### `GET /v1/models`
 
 ```json
@@ -1275,7 +1344,7 @@ Request fields:
              "streams":{"samples":{"retained_events":7,"oldest_sequence":0,"next_sequence":7}}},
  "auth":{"required":false,"schemes":["bearer"]},"clock":{"mono_ns":"host-monotonic"},
  "sampling_level":"standard","text_capture":"off",
- "links":{"health":"/v1/sonder/health","identity":"/v1/sonder/identity","models":"/v1/models",
+ "links":{"health":"/v1/sonder/health","metrics":"/metrics","identity":"/v1/sonder/identity","models":"/v1/models",
           "node":"/v1/sonder/node","plan":"/v1/sonder/plan"},
  "vocabularies":{"sonder.inference.events":1},
  "stats":{"subscribers":0,"max_subscribers":8,"capacity":8192,"subscriber_dropped_events":0},
@@ -1332,6 +1401,7 @@ must send the token as a bearer header; it never goes in a URL.
 
 ```sh
 curl -s http://127.0.0.1:11437/v1/sonder/health
+curl -s http://127.0.0.1:11437/metrics
 curl -s http://127.0.0.1:11437/v1/sonder/node
 curl -s http://127.0.0.1:11437/v1/models
 curl -s 'http://127.0.0.1:11437/v1/sonder/identity?model=default'

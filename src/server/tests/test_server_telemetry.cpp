@@ -5,15 +5,19 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
+#include <map>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
 
 #include "server_test_support.hpp"
 #include "src/openai.hpp"
+#include "src/server_endpoints.hpp"
 #include "src/test_hooks.hpp"
 
 using namespace server_test;
@@ -1579,4 +1583,366 @@ TEST_CASE("chat SSE streaming moves chunk objects and reuses frame buffer withou
     CHECK(det::chat_sse_object_copies_for_test() - copies_before == 0u);
     CHECK(det::chat_sse_frame_buffer_reuses_for_test() - reuses_before >= 6u);
 #endif
+}
+
+namespace {
+
+struct ParsedMetrics {
+    std::map<std::string, std::string> help;
+    std::map<std::string, std::string> type;
+    std::map<std::string, double> samples;  // key = "name" or "name{labels}"
+};
+
+ParsedMetrics parse_prometheus_text(const std::string& body) {
+    REQUIRE_FALSE(body.empty());
+    CHECK(body.back() == '\n');
+    ParsedMetrics out;
+    std::set<std::string> seen_type;
+    std::size_t pos = 0;
+    while (pos < body.size()) {
+        const std::size_t nl = body.find('\n', pos);
+        const std::string line = body.substr(pos, nl == std::string::npos ? std::string::npos : nl - pos);
+        pos = (nl == std::string::npos) ? body.size() : nl + 1;
+        if (line.empty()) continue;
+        if (line.rfind("# HELP ", 0) == 0) {
+            const std::size_t sp = line.find(' ', 7);
+            REQUIRE_MESSAGE(sp != std::string::npos, line);
+            const std::string name = line.substr(7, sp - 7);
+            const std::string desc = line.substr(sp + 1);
+            CHECK_FALSE(name.empty());
+            CHECK_FALSE(desc.empty());
+            out.help[name] = desc;
+            continue;
+        }
+        if (line.rfind("# TYPE ", 0) == 0) {
+            const std::size_t sp = line.find(' ', 7);
+            REQUIRE_MESSAGE(sp != std::string::npos, line);
+            const std::string name = line.substr(7, sp - 7);
+            const std::string kind = line.substr(sp + 1);
+            const bool valid_type = (kind == "counter" || kind == "gauge");
+            CHECK_MESSAGE(valid_type, line);
+            CHECK_MESSAGE(seen_type.insert(name).second, "duplicate # TYPE for " << name);
+            out.type[name] = kind;
+            continue;
+        }
+        REQUIRE_MESSAGE(line[0] != '#', "unexpected comment line: " << line);
+        const std::size_t sp = line.rfind(' ');
+        REQUIRE_MESSAGE(sp != std::string::npos, line);
+        const std::string lhs = line.substr(0, sp);
+        const std::string rhs = line.substr(sp + 1);
+        const std::size_t brace = lhs.find('{');
+        const std::string metric_name = brace == std::string::npos ? lhs : lhs.substr(0, brace);
+        CHECK_MESSAGE(out.help.count(metric_name) == 1u, "missing # HELP before sample: " << line);
+        CHECK_MESSAGE(out.type.count(metric_name) == 1u, "missing # TYPE before sample: " << line);
+        std::size_t consumed = 0;
+        const double value = std::stod(rhs, &consumed);
+        CHECK_MESSAGE(consumed == rhs.size(), "trailing chars in value: " << line);
+        CHECK_MESSAGE(std::isfinite(value), "non-finite value: " << line);
+        out.samples[lhs] = value;
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("metrics: GET /metrics renders Prometheus text exposition format 0.0.4 with live server telemetry") {
+    Fixture f;
+    // Complete one chat request before the first metrics scrape so scheduler
+    // token counters and HTTP request counters are non-zero on the fresh snapshot.
+    const Reply chat = post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":4)"));
+    REQUIRE_MESSAGE(chat.status == 200, chat.body);
+    f.envelopes();
+
+    const Reply r = get(f.port, "/metrics");
+    REQUIRE_MESSAGE(r.status == 200, r.body);
+    CHECK(r.complete);
+    CHECK(r.header("content-type") == "text/plain; version=0.0.4; charset=utf-8");
+    CHECK(r.header("x-sonder-inference-api") == "1");
+    CHECK(r.header("cache-control") == "no-store");
+    CHECK_FALSE(r.header("x-sonder-request-id").empty());
+
+    const ParsedMetrics m = parse_prometheus_text(r.body);
+
+    CHECK(m.type.at("sonder_inference_info") == "gauge");
+    CHECK(m.type.at("sonder_inference_ready") == "gauge");
+    CHECK(m.samples.at("sonder_inference_ready") == doctest::Approx(1.0));
+    CHECK(m.type.at("sonder_inference_uptime_seconds") == "gauge");
+    CHECK(m.samples.at("sonder_inference_uptime_seconds") >= 0.0);
+    CHECK(m.type.at("sonder_inference_backend_available") == "gauge");
+    CHECK(m.samples.at("sonder_inference_backend_available") == doctest::Approx(1.0));
+
+    CHECK(m.type.at("sonder_inference_http_active_connections") == "gauge");
+    CHECK(m.samples.at("sonder_inference_http_active_connections") >= 1.0);
+    CHECK(m.type.at("sonder_inference_inflight_requests") == "gauge");
+    CHECK(m.samples.at("sonder_inference_inflight_requests") >= 0.0);
+    CHECK(m.type.at("sonder_inference_http_requests_total") == "counter");
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="2xx"})") >= 1.0);
+    CHECK(m.samples.count(R"(sonder_inference_http_requests_total{status_class="4xx"})") == 1u);
+    CHECK(m.samples.count(R"(sonder_inference_http_requests_total{status_class="5xx"})") == 1u);
+
+    CHECK(m.type.at("sonder_inference_admission_queued_requests") == "gauge");
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="interactive"})") ==
+          doctest::Approx(0.0));
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="subagent"})") ==
+          doctest::Approx(0.0));
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="background"})") ==
+          doctest::Approx(0.0));
+
+    CHECK(m.type.at("sonder_inference_residency_models") == "gauge");
+    CHECK(m.samples.at(R"(sonder_inference_residency_models{state="registered"})") == doctest::Approx(1.0));
+    CHECK(m.samples.at(R"(sonder_inference_residency_models{state="resident"})") == doctest::Approx(1.0));
+    CHECK(m.type.at("sonder_inference_residency_loads_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_residency_loads_total") >= 1.0);
+    CHECK(m.type.at("sonder_inference_residency_load_failures_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_residency_load_failures_total") == doctest::Approx(0.0));
+    CHECK(m.type.at("sonder_inference_residency_evictions_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_residency_evictions_total") == doctest::Approx(0.0));
+    CHECK(m.type.at("sonder_inference_residency_admission_rejections_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_residency_admission_rejections_total") == doctest::Approx(0.0));
+    CHECK(m.type.at("sonder_inference_model_resident") == "gauge");
+    CHECK(m.samples.at(R"(sonder_inference_model_resident{model="mock:tiny",backend="mock"})") == doctest::Approx(1.0));
+    CHECK(m.type.at("sonder_inference_model_in_flight") == "gauge");
+    CHECK(m.samples.at(R"(sonder_inference_model_in_flight{model="mock:tiny",backend="mock"})") ==
+          doctest::Approx(0.0));
+
+    CHECK(m.type.at("sonder_inference_scheduler_active") == "gauge");
+    CHECK(m.samples.at("sonder_inference_scheduler_active") == doctest::Approx(1.0));
+    CHECK(m.type.at("sonder_inference_tokens_total") == "counter");
+    CHECK(m.samples.at(R"(sonder_inference_tokens_total{stage="prefill"})") > 0.0);
+    CHECK(m.samples.at(R"(sonder_inference_tokens_total{stage="decode"})") > 0.0);
+    CHECK(m.type.at("sonder_inference_kv_blocks") == "gauge");
+    CHECK(m.samples.at(R"(sonder_inference_kv_blocks{state="total"})") > 0.0);
+    CHECK(m.type.at("sonder_inference_kv_usage_ratio") == "gauge");
+    CHECK(m.samples.at("sonder_inference_kv_usage_ratio") >= 0.0);
+    CHECK(m.samples.at("sonder_inference_kv_usage_ratio") <= 1.0);
+
+    CHECK(m.type.at("sonder_inference_telemetry_subscribers") == "gauge");
+    CHECK(m.type.at("sonder_inference_telemetry_events_emitted_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_telemetry_events_emitted_total") > 0.0);
+    CHECK(m.type.at("sonder_inference_telemetry_events_dropped_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_telemetry_events_dropped_total") == doctest::Approx(0.0));
+    CHECK(m.type.at("sonder_inference_telemetry_subscriber_dropped_events_total") == "counter");
+    CHECK(m.samples.at("sonder_inference_telemetry_subscriber_dropped_events_total") == doctest::Approx(0.0));
+
+    CHECK(m.type.at("sonder_inference_log_queued") == "gauge");
+    CHECK(m.type.at("sonder_inference_log_written_total") == "counter");
+    CHECK(m.type.at("sonder_inference_log_dropped_total") == "counter");
+    CHECK(m.type.at("sonder_inference_grammar_cache_entries") == "gauge");
+    CHECK(m.type.at("sonder_inference_grammar_cache_hits_total") == "counter");
+    CHECK(m.type.at("sonder_inference_grammar_cache_misses_total") == "counter");
+
+    // Discovery links advertise /metrics alongside /v1/sonder/health.
+    const json::Value disc = get(f.port, "/.well-known/sonder-telemetry").json();
+    const json::Value* links = disc.find("links");
+    REQUIRE(links != nullptr);
+    REQUIRE(links->find("metrics") != nullptr);
+    CHECK(links->find("metrics")->as_string() == "/metrics");
+}
+
+TEST_CASE("metrics: auth, Host, CORS and method policy match /v1/sonder/health") {
+    auto o = Fixture::defaults();
+    o.token = "metrics-secret";
+    Fixture f(o);
+
+    // Bearer auth required when token is configured.
+    const Reply missing = get(f.port, "/metrics");
+    CHECK(missing.status == 401);
+    CHECK(missing.header("www-authenticate") == "Bearer");
+    CHECK(get(f.port, "/metrics", {{"Authorization", "Bearer wrong-token"}}).status == 401);
+
+    const Reply authed = get(f.port, "/metrics", {{"Authorization", "Bearer metrics-secret"}});
+    REQUIRE(authed.status == 200);
+    CHECK(authed.header("content-type") == "text/plain; version=0.0.4; charset=utf-8");
+
+    // Only GET (and OPTIONS preflight) is allowed.
+    const Reply wrong_method = post(f.port, "/metrics", "{}", {{"Authorization", "Bearer metrics-secret"}});
+    CHECK(wrong_method.status == 405);
+    CHECK(wrong_method.header("allow") == "GET, OPTIONS");
+
+    // DNS-rebinding Host check on loopback binds.
+    const Reply bad_host = roundtrip(
+        f.port, build_request("GET", "/metrics", f.port,
+                              {{"Host", "evil.example"}, {"Authorization", "Bearer metrics-secret"}}, std::nullopt,
+                              /*host_header=*/false));
+    CHECK(bad_host.status == 403);
+
+    // CORS: default read-only Observatory origin allowed, unknown origin rejected, OPTIONS preflight works.
+    const Reply cors_ok =
+        get(f.port, "/metrics", {{"Authorization", "Bearer metrics-secret"}, {"Origin", "http://127.0.0.1:5173"}});
+    CHECK(cors_ok.status == 200);
+    CHECK(cors_ok.header("access-control-allow-origin") == "http://127.0.0.1:5173");
+    CHECK(cors_ok.header("vary") == "Origin");
+
+    const Reply cors_bad =
+        get(f.port, "/metrics", {{"Authorization", "Bearer metrics-secret"}, {"Origin", "http://evil.example"}});
+    CHECK(cors_bad.status == 403);
+    CHECK_FALSE(cors_bad.has_header("access-control-allow-origin"));
+
+    const Reply preflight = roundtrip(f.port, build_request("OPTIONS", "/metrics", f.port,
+                                                            {{"Origin", "http://127.0.0.1:5173"},
+                                                             {"Access-Control-Request-Method", "GET"}}));
+    CHECK(preflight.status == 204);
+    CHECK(preflight.header("access-control-allow-origin") == "http://127.0.0.1:5173");
+}
+
+TEST_CASE("metrics: --scheduler off reports scheduler_active 0 without KV or scheduler counter families") {
+    auto o = Fixture::defaults();
+    o.scheduler = srv::SchedulerPolicy::off;
+    Fixture f(o);
+
+    const Reply r = get(f.port, "/metrics");
+    REQUIRE(r.status == 200);
+    CHECK(r.header("content-type") == "text/plain; version=0.0.4; charset=utf-8");
+    const ParsedMetrics m = parse_prometheus_text(r.body);
+    CHECK(m.samples.at("sonder_inference_scheduler_active") == doctest::Approx(0.0));
+    CHECK(m.type.count("sonder_inference_tokens_total") == 0u);
+    CHECK(m.type.count("sonder_inference_kv_blocks") == 0u);
+}
+
+TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, KV ratio and escaped labels") {
+    srv::ServerOptions opts = Fixture::defaults();
+    det::ModelResidency residency(
+        det::ResidencyConfig{},
+        [](const std::string&) -> si::Result<std::shared_ptr<si::Model>> {
+            return si::Status(si::ErrorCode::unavailable, "unused");
+        },
+        [](det::Eviction&) {});
+    REQUIRE(residency.add(R"(org/model "quoted"\v1)", "mock", true));
+
+    det::HubStats hub_stats;
+    hub_stats.subscribers = 3;
+    hub_stats.retained = 128;
+    hub_stats.capacity = 8192;
+    hub_stats.subscriber_dropped_events = 9;
+
+    det::LogQueueStats log_stats;
+    log_stats.queued = 4;
+    log_stats.capacity = 4096;
+    log_stats.written = 500;
+    log_stats.dropped = 2;
+
+    det::CompiledGrammarCacheStats grammar_stats;
+    grammar_stats.entries = 7;
+    grammar_stats.used_bytes = 12345;
+    grammar_stats.hits = 40;
+    grammar_stats.misses = 10;
+    grammar_stats.evictions = 1;
+    grammar_stats.compile_failures = 3;
+
+    si::KvUsage kv;
+    kv.active = true;
+    kv.block_size_tokens = 16;
+    kv.total_blocks = 100;
+    kv.free_blocks = 25;
+    kv.cached_blocks = 30;
+    kv.pinned_blocks = 45;
+    kv.shared_blocks = 12;
+    kv.sequences = 4;
+    kv.prefix_hit_blocks = 18;
+    kv.avoided_prefill_tokens = 288;
+    kv.evictions = 5;
+
+    si::SchedulerCounters counters;
+    counters.active = true;
+    counters.steps = 200;
+    counters.empty_steps = 11;
+    counters.prefill_tokens = 1500;
+    counters.decode_tokens = 450;
+    counters.active_sequences = 4;
+    counters.queued_sequences = 2;
+    counters.oldest_queue_age_us = 250000;
+    counters.max_starvation_age_us = 500000;
+    counters.admission_kv_blocked = 6;
+    counters.lookahead_admissions = 8;
+    counters.starvation_promotions = 2;
+    counters.preemptions_kv_pressure = 3;
+    counters.preemptions_priority = 1;
+    counters.preemptions_recompute = 2;
+    counters.preemptions_swap = 1;
+    counters.batch_token_occupancy = 0.75;
+
+    det::SchedulerHealth sched;
+    sched.active = true;
+    sched.kv = kv;
+    sched.counters = counters;
+
+    det::HttpMetricsSnapshot http;
+    http.active_connections = 5;
+    http.inflight_requests = 2;
+    http.requests_total = 38;
+    http.requests_2xx = 30;
+    http.requests_4xx = 4;
+    http.requests_5xx = 1;
+    http.requests_other = 3;
+
+    const std::string instance_id = "tel-unit-1";
+    const std::string node_id = "node-unit";
+    const det::HealthSnapshot snap{opts,
+                                   det::State::draining,
+                                   false,
+                                   "1.0",
+                                   nullptr,
+                                   residency,
+                                   hub_stats,
+                                   900,
+                                   7,
+                                   {1, 2, 3},
+                                   log_stats,
+                                   instance_id,
+                                   node_id,
+                                   std::chrono::steady_clock::now() -
+                                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                           std::chrono::duration<double>(1234567.25)),
+                                   true,
+                                   grammar_stats,
+                                   sched,
+                                   http};
+
+    const std::string text = det::build_metrics_body(snap);
+    const ParsedMetrics m = parse_prometheus_text(text);
+
+    // Full precision: "%.6g" would have rendered 1.23457e+06.
+    CHECK(text.find("sonder_inference_uptime_seconds 1234567.") != std::string::npos);
+    CHECK(m.samples.at("sonder_inference_uptime_seconds") >= 1234567.25);
+    CHECK(m.samples.at("sonder_inference_uptime_seconds") < 1234568.25);
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="other"})") == doctest::Approx(3.0));
+
+    CHECK(m.samples.at("sonder_inference_ready") == doctest::Approx(0.0));
+    CHECK(m.samples.at("sonder_inference_backend_available") == doctest::Approx(0.0));
+    CHECK(m.samples.at("sonder_inference_http_active_connections") == doctest::Approx(5.0));
+    CHECK(m.samples.at("sonder_inference_inflight_requests") == doctest::Approx(2.0));
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="2xx"})") == doctest::Approx(30.0));
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="4xx"})") == doctest::Approx(4.0));
+    CHECK(m.samples.at(R"(sonder_inference_http_requests_total{status_class="5xx"})") == doctest::Approx(1.0));
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="interactive"})") ==
+          doctest::Approx(1.0));
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="subagent"})") ==
+          doctest::Approx(2.0));
+    CHECK(m.samples.at(R"(sonder_inference_admission_queued_requests{priority_class="background"})") ==
+          doctest::Approx(3.0));
+    const std::string escaped_model_key =
+        R"(sonder_inference_model_resident{model="org/model \"quoted\"\\v1",backend="mock"})";
+    CHECK(m.samples.at(escaped_model_key) == doctest::Approx(0.0));
+    CHECK(m.samples.at(R"(sonder_inference_tokens_total{stage="prefill"})") == doctest::Approx(1500.0));
+    CHECK(m.samples.at(R"(sonder_inference_tokens_total{stage="decode"})") == doctest::Approx(450.0));
+    CHECK(m.samples.at("sonder_inference_kv_usage_ratio") == doctest::Approx(0.75));
+    CHECK(m.samples.at(R"(sonder_inference_kv_blocks{state="pinned"})") == doctest::Approx(45.0));
+    CHECK(m.samples.at("sonder_inference_kv_avoided_prefill_tokens_total") == doctest::Approx(288.0));
+    CHECK(m.samples.at("sonder_inference_scheduler_oldest_queue_age_seconds") == doctest::Approx(0.25));
+    CHECK(m.samples.at("sonder_inference_scheduler_max_starvation_age_seconds") == doctest::Approx(0.5));
+    CHECK(m.samples.at("sonder_inference_scheduler_admission_kv_blocked_total") == doctest::Approx(6.0));
+    CHECK(m.samples.at(R"(sonder_inference_scheduler_preemptions_total{reason="kv_pressure"})") ==
+          doctest::Approx(3.0));
+    CHECK(m.samples.at("sonder_inference_scheduler_batch_token_occupancy") == doctest::Approx(0.75));
+    CHECK(m.samples.at("sonder_inference_telemetry_events_emitted_total") == doctest::Approx(900.0));
+    CHECK(m.samples.at("sonder_inference_telemetry_events_dropped_total") == doctest::Approx(7.0));
+    CHECK(m.samples.at("sonder_inference_telemetry_subscriber_dropped_events_total") == doctest::Approx(9.0));
+    CHECK(m.samples.at("sonder_inference_log_written_total") == doctest::Approx(500.0));
+    CHECK(m.samples.at("sonder_inference_log_dropped_total") == doctest::Approx(2.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_entries") == doctest::Approx(7.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_used_bytes") == doctest::Approx(12345.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_hits_total") == doctest::Approx(40.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_misses_total") == doctest::Approx(10.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_evictions_total") == doctest::Approx(1.0));
+    CHECK(m.samples.at("sonder_inference_grammar_cache_compile_failures_total") == doctest::Approx(3.0));
 }
