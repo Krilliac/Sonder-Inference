@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <string>
@@ -624,8 +625,8 @@ std::string format_prom_double(double value) {
     // below 1e15 print without exponent so they stay integral.
     char buf[64];
     const bool integral = std::fabs(value) < 1e15 && value == std::trunc(value);
-    const auto res = integral ? std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::fixed)
-                              : std::to_chars(buf, buf + sizeof(buf), value);
+    const auto res = integral ? std::to_chars(buf, std::end(buf), value, std::chars_format::fixed)
+                              : std::to_chars(buf, std::end(buf), value);
     return std::string(buf, res.ptr);
 }
 
