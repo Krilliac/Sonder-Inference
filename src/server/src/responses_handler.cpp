@@ -35,45 +35,60 @@ std::string sse_named_event(std::string_view event, const json::Object& payload)
     return "event: " + std::string(event) + "\ndata: " + json::Value(payload).dump() + "\n\n";
 }
 
+json::Object make_reasoning_output_item(const std::string& item_id, const std::string& reasoning,
+                                        std::string_view status = "completed") {
+    return json::Object{
+        {"id", item_id},
+        {"type", "reasoning"},
+        {"status", std::string(status)},
+        {"summary", json::Array{json::Object{{"type", "summary_text"}, {"text", reasoning}}}}};
+}
+
+json::Object make_message_output_item(const std::string& item_id, const std::string& visible_text,
+                                      const GenerationResult* result, bool include_logprobs) {
+    json::Object text_part{{"type", "output_text"},
+                           {"text", visible_text},
+                           {"annotations", json::Array{}}};
+    if (include_logprobs && result != nullptr) {
+        json::Array lp_arr;
+        lp_arr.reserve(result->logprobs.size());
+        for (const auto& lp : result->logprobs) {
+            lp_arr.emplace_back(chat_token_logprob_json(lp));
+        }
+        text_part.set("logprobs", std::move(lp_arr));
+    }
+    return json::Object{
+        {"id", item_id},
+        {"type", "message"},
+        {"status", "completed"},
+        {"role", "assistant"},
+        {"content", json::Array{std::move(text_part)}}};
+}
+
+json::Object make_function_call_output_item(const std::string& item_id, const std::string& resp_id,
+                                            std::size_t ordinal, const ToolCall& tc) {
+    return json::Object{
+        {"id", item_id},
+        {"type", "function_call"},
+        {"status", "completed"},
+        {"call_id", tc.id.empty() ? ("call_" + resp_id + "_" + std::to_string(ordinal)) : tc.id},
+        {"name", tc.name},
+        {"arguments", tc.arguments_json.empty() ? "{}" : tc.arguments_json}};
+}
+
 json::Array build_output_items(const std::string& resp_id, const std::string& reasoning,
                                const std::string& visible_text, const std::vector<ToolCall>& tool_calls,
                                const GenerationResult* result, bool include_logprobs) {
     json::Array output;
     if (!reasoning.empty()) {
-        output.emplace_back(json::Object{
-            {"id", "rs_" + resp_id},
-            {"type", "reasoning"},
-            {"status", "completed"},
-            {"summary", json::Array{json::Object{{"type", "summary_text"}, {"text", reasoning}}}}});
+        output.emplace_back(make_reasoning_output_item("rs_" + resp_id, reasoning));
     }
     if (!visible_text.empty() || tool_calls.empty()) {
-        json::Object text_part{{"type", "output_text"},
-                               {"text", visible_text},
-                               {"annotations", json::Array{}}};
-        if (include_logprobs && result != nullptr) {
-            json::Array lp_arr;
-            lp_arr.reserve(result->logprobs.size());
-            for (const auto& lp : result->logprobs) {
-                lp_arr.emplace_back(chat_token_logprob_json(lp));
-            }
-            text_part.set("logprobs", std::move(lp_arr));
-        }
-        output.emplace_back(json::Object{
-            {"id", "msg_" + resp_id},
-            {"type", "message"},
-            {"status", "completed"},
-            {"role", "assistant"},
-            {"content", json::Array{std::move(text_part)}}});
+        output.emplace_back(make_message_output_item("msg_" + resp_id, visible_text, result, include_logprobs));
     }
     for (std::size_t i = 0; i < tool_calls.size(); ++i) {
-        const auto& tc = tool_calls[i];
-        output.emplace_back(json::Object{
-            {"id", "fc_" + resp_id + "_" + std::to_string(i)},
-            {"type", "function_call"},
-            {"status", "completed"},
-            {"call_id", tc.id.empty() ? ("call_" + resp_id + "_" + std::to_string(i)) : tc.id},
-            {"name", tc.name},
-            {"arguments", tc.arguments_json.empty() ? "{}" : tc.arguments_json}});
+        output.emplace_back(
+            make_function_call_output_item("fc_" + resp_id + "_" + std::to_string(i), resp_id, i, tool_calls[i]));
     }
     return output;
 }
@@ -82,7 +97,9 @@ json::Object build_response_object(const std::string& resp_id, std::int64_t crea
                                    const std::string& model, const std::optional<std::string>& prev_id,
                                    const std::string& reasoning, const std::string& visible_text,
                                    const std::vector<ToolCall>& tool_calls, const GenerationResult* result,
-                                   bool include_logprobs, json::Object sonder_meta) {
+                                   bool include_logprobs, json::Object sonder_meta,
+                                   const std::optional<std::string>& incomplete_reason = std::nullopt,
+                                   std::optional<json::Array> prebuilt_output = std::nullopt) {
     const std::uint64_t input_tokens = result ? result->stats.prompt_tokens : 0u;
     const std::uint64_t output_tokens = result ? result->stats.completion_tokens : 0u;
     json::Object usage{{"input_tokens", input_tokens},
@@ -111,11 +128,17 @@ json::Object build_response_object(const std::string& resp_id, std::int64_t crea
         {"object", "response"},
         {"created_at", created_at},
         {"status", status},
+        {"incomplete_details", incomplete_reason.has_value()
+                                   ? json::Value(json::Object{{"reason", *incomplete_reason}})
+                                   : json::Value(nullptr)},
         {"model", model},
         {"previous_response_id", prev_id},
         {"output", status == "in_progress"
                        ? json::Array{}
-                       : build_output_items(resp_id, reasoning, visible_text, tool_calls, result, include_logprobs)},
+                       : (prebuilt_output.has_value()
+                              ? std::move(*prebuilt_output)
+                              : build_output_items(resp_id, reasoning, visible_text, tool_calls, result,
+                                                   include_logprobs))},
         {"output_text", visible_text},
         {"usage", std::move(usage)},
         {"sonder", std::move(sonder_meta)}};
@@ -266,9 +289,9 @@ std::optional<ResponseHistoryStore::Entry> ResponseHistoryStore::get(const std::
     return *it->second;
 }
 
-void ResponseHistoryStore::put(Entry entry) {
+ResponseHistoryStore::PutResult ResponseHistoryStore::put(Entry entry) {
     if (ttl_.count() <= 0) {
-        return;
+        return PutResult::disabled;
     }
     // Strip raw binary media blobs from retained history to prevent O(N^2) RAM
     // amplification across chained previous_response_id turns.
@@ -284,11 +307,11 @@ void ResponseHistoryStore::put(Entry entry) {
         m.media.shrink_to_fit();
     }
     if (entry.messages.size() > kMaxMessagesPerEntry) {
-        return;
+        return PutResult::too_many_messages;
     }
     entry.approx_bytes = estimate_entry_bytes(entry);
     if (entry.approx_bytes > kMaxEntryBytes || entry.approx_bytes > max_bytes_) {
-        return;
+        return PutResult::entry_too_large;
     }
     const TimePoint current = now();
     entry.expires_at = current + ttl_;
@@ -297,7 +320,7 @@ void ResponseHistoryStore::put(Entry entry) {
     auto it = index_.find(entry.id);
     if (it != index_.end()) {
         if (!constant_time_equals(it->second->caller_scope, entry.caller_scope)) {
-            return;
+            return PutResult::scope_conflict;
         }
         const auto list_it = it->second;
         const std::size_t old_b = list_it->approx_bytes;
@@ -312,6 +335,7 @@ void ResponseHistoryStore::put(Entry entry) {
     const std::string key = entry.id;
     lru_.push_front(std::move(entry));
     index_[key] = lru_.begin();
+    return PutResult::stored;
 }
 
 std::size_t ResponseHistoryStore::size() const {
@@ -1047,7 +1071,55 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     ToolCallStreamParser stream_parser("call_" + *ro.request_id + "_", allow_parallel);
     std::optional<std::uint32_t> single_native_tool_index;
     std::string streamed_visible_text;
-    std::vector<ToolCall> streamed_tool_calls;
+    std::vector<ToolCall> streamed_native_tool_calls;
+    std::vector<ToolCall> streamed_parsed_tool_calls;
+
+    enum class StreamSlotKind { reasoning, message, native_function_call, parsed_function_call };
+    struct StreamOutputSlot {
+        StreamSlotKind kind = StreamSlotKind::message;
+        std::string item_id;
+        std::size_t tool_index = 0;
+        std::size_t fc_ordinal = 0;
+    };
+    std::vector<StreamOutputSlot> stream_slots;
+    std::optional<std::int64_t> reasoning_slot_index;
+    std::optional<std::int64_t> message_slot_index;
+    std::unordered_map<std::uint64_t, std::int64_t> fn_slot_indices;
+    std::size_t next_fc_ordinal = 0;
+
+    const auto ensure_reasoning_slot = [&]() -> std::int64_t {
+        if (!reasoning_slot_index.has_value()) {
+            reasoning_slot_index = static_cast<std::int64_t>(stream_slots.size());
+            stream_slots.push_back(StreamOutputSlot{StreamSlotKind::reasoning, "rs_" + response_id, 0, 0});
+        }
+        return *reasoning_slot_index;
+    };
+    const auto ensure_message_slot = [&]() -> std::int64_t {
+        if (!message_slot_index.has_value()) {
+            message_slot_index = static_cast<std::int64_t>(stream_slots.size());
+            stream_slots.push_back(StreamOutputSlot{StreamSlotKind::message, "msg_" + response_id, 0, 0});
+        }
+        return *message_slot_index;
+    };
+    const auto ensure_fn_slot = [&](bool parsed, std::size_t tool_idx) -> const StreamOutputSlot& {
+        const std::uint64_t key = (parsed ? (std::uint64_t{1} << 32) : std::uint64_t{0}) |
+                                  static_cast<std::uint64_t>(tool_idx);
+        auto it = fn_slot_indices.find(key);
+        if (it == fn_slot_indices.end()) {
+            const std::int64_t out_idx = static_cast<std::int64_t>(stream_slots.size());
+            const std::size_t ord = next_fc_ordinal++;
+            stream_slots.push_back(StreamOutputSlot{
+                parsed ? StreamSlotKind::parsed_function_call : StreamSlotKind::native_function_call,
+                "fc_" + response_id + "_" + std::to_string(ord), tool_idx, ord});
+            it = fn_slot_indices.emplace(key, out_idx).first;
+        }
+        return stream_slots[static_cast<std::size_t>(it->second)];
+    };
+    const auto fn_slot_output_index = [&](bool parsed, std::size_t tool_idx) -> std::int64_t {
+        const std::uint64_t key = (parsed ? (std::uint64_t{1} << 32) : std::uint64_t{0}) |
+                                  static_cast<std::uint64_t>(tool_idx);
+        return fn_slot_indices.at(key);
+    };
 
     const auto send_frame = [&](std::string_view frame) { return sse.write_frame(frame); };
     const auto make_meta = [&](const GenerationResult* r) {
@@ -1076,12 +1148,86 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         });
     };
 
+    std::string streamed_reasoning;
+    bool reasoning_item_opened = false;
+    bool reasoning_item_closed = false;
+
+    const auto close_reasoning_item = [&]() -> bool {
+        if (!reasoning_item_opened || reasoning_item_closed) {
+            return true;
+        }
+        reasoning_item_closed = true;
+        const std::int64_t r_idx = *reasoning_slot_index;
+        const std::string rs_id = "rs_" + response_id;
+        return ensure_stream_head() &&
+               send_frame(sse_named_event(
+                   "response.reasoning_summary_text.done",
+                   json::Object{{"type", "response.reasoning_summary_text.done"},
+                                {"item_id", rs_id},
+                                {"output_index", r_idx},
+                                {"summary_index", 0},
+                                {"text", streamed_reasoning}})) &&
+               send_frame(sse_named_event(
+                   "response.reasoning_summary_part.done",
+                   json::Object{{"type", "response.reasoning_summary_part.done"},
+                                {"item_id", rs_id},
+                                {"output_index", r_idx},
+                                {"summary_index", 0},
+                                {"part", json::Object{{"type", "summary_text"}, {"text", streamed_reasoning}}}})) &&
+               send_frame(sse_named_event(
+                   "response.output_item.done",
+                   json::Object{{"type", "response.output_item.done"},
+                                {"output_index", r_idx},
+                                {"item", make_reasoning_output_item(rs_id, streamed_reasoning, "completed")}}));
+    };
+
+    const auto emit_reasoning_delta = [&](std::string_view delta) -> bool {
+        if (delta.empty() || reasoning_item_closed) {
+            return true;
+        }
+        const std::int64_t r_idx = ensure_reasoning_slot();
+        const std::string rs_id = "rs_" + response_id;
+        if (!ensure_stream_head()) {
+            return false;
+        }
+        if (!reasoning_item_opened) {
+            reasoning_item_opened = true;
+            if (!send_frame(sse_named_event(
+                    "response.output_item.added",
+                    json::Object{{"type", "response.output_item.added"},
+                                 {"output_index", r_idx},
+                                 {"item", json::Object{{"id", rs_id},
+                                                       {"type", "reasoning"},
+                                                       {"status", "in_progress"},
+                                                       {"summary", json::Array{}}}}})) ||
+                !send_frame(sse_named_event(
+                    "response.reasoning_summary_part.added",
+                    json::Object{{"type", "response.reasoning_summary_part.added"},
+                                 {"item_id", rs_id},
+                                 {"output_index", r_idx},
+                                 {"summary_index", 0},
+                                 {"part", json::Object{{"type", "summary_text"}, {"text", ""}}}}))) {
+                return false;
+            }
+        }
+        streamed_reasoning.append(delta.data(), delta.size());
+        return send_frame(sse_named_event(
+            "response.reasoning_summary_text.delta",
+            json::Object{{"type", "response.reasoning_summary_text.delta"},
+                         {"item_id", rs_id},
+                         {"output_index", r_idx},
+                         {"summary_index", 0},
+                         {"delta", std::string(delta)}}));
+    };
+
     const auto emit_text_delta = [&](std::string_view delta, const TokenLogprob* token_lp = nullptr) -> bool {
         if (delta.empty()) return true;
+        if (!close_reasoning_item()) return false;
+        const std::int64_t out_idx = ensure_message_slot();
         streamed_visible_text.append(delta.data(), delta.size());
         json::Object payload{{"type", "response.output_text.delta"},
                              {"item_id", "msg_" + response_id},
-                             {"output_index", 0},
+                             {"output_index", out_idx},
                              {"content_index", 0},
                              {"delta", std::string(delta)}};
         if (job.sampling.logprobs) {
@@ -1093,14 +1239,15 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         }
         return ensure_stream_head() && send_frame(sse_named_event("response.output_text.delta", payload));
     };
-    const auto emit_fn_delta = [&](std::uint32_t idx, const std::string& call_id, const std::string& name,
-                                   std::string_view args_delta) -> bool {
-        const std::int64_t out_idx =
-            static_cast<std::int64_t>(idx) + (streamed_visible_text.empty() ? 0 : 1);
+    const auto emit_fn_delta = [&](bool parsed, std::size_t tool_idx, const std::string& call_id,
+                                   const std::string& name, std::string_view args_delta) -> bool {
+        if (!close_reasoning_item()) return false;
+        const StreamOutputSlot& slot = ensure_fn_slot(parsed, tool_idx);
+        const std::int64_t out_idx = fn_slot_output_index(parsed, tool_idx);
         return ensure_stream_head() &&
                send_frame(sse_named_event("response.function_call_arguments.delta",
                                           json::Object{{"type", "response.function_call_arguments.delta"},
-                                                       {"item_id", "fc_" + response_id + "_" + std::to_string(idx)},
+                                                       {"item_id", slot.item_id},
                                                        {"output_index", out_idx},
                                                        {"call_id", call_id},
                                                        {"name", name},
@@ -1110,11 +1257,20 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     TokenCallback on_chunk;
     if (job.stream) {
         on_chunk = [&](const TokenChunk& chunk) -> bool {
+            if (!chunk.reasoning.empty()) {
+                if (!emit_reasoning_delta(chunk.reasoning)) {
+                    session->cancel();
+                    return false;
+                }
+            }
             if (grammar_matcher && !chunk.text.empty()) {
                 (void)grammar_matcher->accept_chunk(chunk.text);
             }
             for (const auto& tcd : chunk.tool_call_deltas) {
                 if (tcd.index >= 64u) {
+                    continue;
+                }
+                if (tcd.id.empty() && tcd.name.empty() && tcd.arguments_delta.empty()) {
                     continue;
                 }
                 if (!allow_parallel) {
@@ -1124,15 +1280,15 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                         continue;
                     }
                 }
-                if (tcd.index >= streamed_tool_calls.size()) {
-                    streamed_tool_calls.resize(static_cast<std::size_t>(tcd.index) + 1);
+                if (tcd.index >= streamed_native_tool_calls.size()) {
+                    streamed_native_tool_calls.resize(static_cast<std::size_t>(tcd.index) + 1);
                 }
-                ToolCall& dst = streamed_tool_calls[tcd.index];
+                ToolCall& dst = streamed_native_tool_calls[tcd.index];
                 if (!tcd.id.empty()) dst.id = tcd.id;
                 else if (dst.id.empty()) dst.id = "call_" + *ro.request_id + "_" + std::to_string(tcd.index);
                 if (!tcd.name.empty()) dst.name = tcd.name;
                 dst.arguments_json += tcd.arguments_delta;
-                if (!emit_fn_delta(tcd.index, dst.id, dst.name, tcd.arguments_delta)) {
+                if (!emit_fn_delta(false, tcd.index, dst.id, dst.name, tcd.arguments_delta)) {
                     session->cancel();
                     return false;
                 }
@@ -1153,8 +1309,9 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                         }
                     }
                     for (const auto& ev : out.tool_calls) {
-                        streamed_tool_calls.push_back(ToolCall{ev.id, ev.name, ev.arguments_json});
-                        if (!emit_fn_delta(ev.index, ev.id, ev.name, ev.arguments_json)) {
+                        const std::size_t p_idx = streamed_parsed_tool_calls.size();
+                        streamed_parsed_tool_calls.push_back(ToolCall{ev.id, ev.name, ev.arguments_json});
+                        if (!emit_fn_delta(true, p_idx, ev.id, ev.name, ev.arguments_json)) {
                             session->cancel();
                             return false;
                         }
@@ -1224,6 +1381,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     }
     std::string final_visible;
     std::vector<ToolCall> final_calls;
+    std::optional<json::Array> streamed_output_items;
     if (job.stream) {
         if (parse_text_tools) {
             const ToolCallStreamOutput tail = stream_parser.flush();
@@ -1231,16 +1389,55 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                 (void)emit_text_delta(tail.visible_text);
             }
             for (const auto& ev : tail.tool_calls) {
-                streamed_tool_calls.push_back(ToolCall{ev.id, ev.name, ev.arguments_json});
-                (void)emit_fn_delta(ev.index, ev.id, ev.name, ev.arguments_json);
+                const std::size_t p_idx = streamed_parsed_tool_calls.size();
+                streamed_parsed_tool_calls.push_back(ToolCall{ev.id, ev.name, ev.arguments_json});
+                (void)emit_fn_delta(true, p_idx, ev.id, ev.name, ev.arguments_json);
             }
         }
+        (void)close_reasoning_item();
         final_visible = streamed_visible_text;
-        for (const auto& tc : streamed_tool_calls) {
-            if (!tc.name.empty() || !tc.arguments_json.empty()) {
-                final_calls.push_back(tc);
+        const std::string& final_reasoning = !r.reasoning.empty() ? r.reasoning : streamed_reasoning;
+        for (const auto& slot : stream_slots) {
+            if (slot.kind == StreamSlotKind::native_function_call) {
+                const ToolCall& tc = streamed_native_tool_calls[slot.tool_index];
+                if (!tc.name.empty() || !tc.arguments_json.empty()) {
+                    final_calls.push_back(tc);
+                }
+            } else if (slot.kind == StreamSlotKind::parsed_function_call) {
+                const ToolCall& tc = streamed_parsed_tool_calls[slot.tool_index];
+                if (!tc.name.empty() || !tc.arguments_json.empty()) {
+                    final_calls.push_back(tc);
+                }
             }
         }
+        if (!final_reasoning.empty() && !reasoning_slot_index.has_value()) {
+            (void)ensure_reasoning_slot();
+        }
+        if ((!final_visible.empty() || fn_slot_indices.empty()) && !message_slot_index.has_value()) {
+            (void)ensure_message_slot();
+        }
+        json::Array ordered_output;
+        ordered_output.reserve(stream_slots.size());
+        for (const auto& slot : stream_slots) {
+            switch (slot.kind) {
+                case StreamSlotKind::reasoning:
+                    ordered_output.emplace_back(make_reasoning_output_item(slot.item_id, final_reasoning));
+                    break;
+                case StreamSlotKind::message:
+                    ordered_output.emplace_back(
+                        make_message_output_item(slot.item_id, final_visible, &r, job.sampling.logprobs));
+                    break;
+                case StreamSlotKind::native_function_call:
+                    ordered_output.emplace_back(make_function_call_output_item(
+                        slot.item_id, response_id, slot.fc_ordinal, streamed_native_tool_calls[slot.tool_index]));
+                    break;
+                case StreamSlotKind::parsed_function_call:
+                    ordered_output.emplace_back(make_function_call_output_item(
+                        slot.item_id, response_id, slot.fc_ordinal, streamed_parsed_tool_calls[slot.tool_index]));
+                    break;
+            }
+        }
+        streamed_output_items = std::move(ordered_output);
     } else if (!r.tool_calls.empty()) {
         final_visible = r.text;
         for (const auto& tc : r.tool_calls) {
@@ -1277,25 +1474,48 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         if (!r.reasoning.empty()) assistant_turn.reasoning_content = r.reasoning;
         assistant_turn.tool_calls = final_calls;
         entry.messages.push_back(std::move(assistant_turn));
-        history.put(std::move(entry));
+        switch (history.put(std::move(entry))) {
+            case ResponseHistoryStore::PutResult::stored:
+                break;
+            case ResponseHistoryStore::PutResult::disabled:
+                warnings.emplace_back("response_history_not_stored: history store is disabled");
+                break;
+            case ResponseHistoryStore::PutResult::too_many_messages:
+                warnings.emplace_back("response_history_not_stored: conversation exceeds 256 messages");
+                break;
+            case ResponseHistoryStore::PutResult::entry_too_large:
+                warnings.emplace_back("response_history_not_stored: entry exceeds response history byte limit");
+                break;
+            case ResponseHistoryStore::PutResult::scope_conflict:
+                warnings.emplace_back("response_history_not_stored: response id collided with another caller scope");
+                break;
+        }
     }
 
-    const std::string status_str = r.outcome == RequestOutcome::cancelled ? "incomplete" : "completed";
-    json::Object completed_resp =
+    std::optional<std::string> incomplete_reason;
+    if (r.outcome == RequestOutcome::cancelled) {
+        incomplete_reason = "cancelled";
+    } else if (r.stats.stop_reason == StopReason::max_tokens) {
+        incomplete_reason = "max_output_tokens";
+    }
+    const std::string status_str = incomplete_reason.has_value() ? "incomplete" : "completed";
+    json::Object final_resp =
         build_response_object(response_id, created_at, status_str, model, job.previous_response_id, r.reasoning,
-                              final_visible, final_calls, &r, job.sampling.logprobs, make_meta(&r));
+                              final_visible, final_calls, &r, job.sampling.logprobs, make_meta(&r),
+                              incomplete_reason, std::move(streamed_output_items));
     session->close();
 
     if (!job.stream) {
-        ex.send_json(200, completed_resp);
+        ex.send_json(200, final_resp);
         return;
     }
     if (!ensure_stream_head()) {
         return;
     }
+    const char* terminal_event = (status_str == "incomplete") ? "response.incomplete" : "response.completed";
     (void)send_frame(sse_named_event(
-        "response.completed",
-        json::Object{{"type", "response.completed"}, {"response", std::move(completed_resp)}}));
+        terminal_event,
+        json::Object{{"type", terminal_event}, {"response", std::move(final_resp)}}));
 }
 
 }  // namespace sonder::inference::server::detail

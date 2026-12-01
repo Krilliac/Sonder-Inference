@@ -46,6 +46,7 @@ sonder_add_module_tests(llamacpp
     test_chat_format_hardening.cpp
     test_jinja_input_provenance.cpp
     test_chat_plan.cpp
+    test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp)

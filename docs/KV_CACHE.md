@@ -235,6 +235,13 @@ Record:
 
 Treat KV quantization as a backend/capability choice with quality/performance tests. Cache format becomes part of compatibility fingerprinting.
 
+### `LLAMA_ATTN_ROT_DISABLE` and `q4_0` K-cache rotation policy (`llamacpp`)
+
+In the native `llamacpp` backend (`src/backends/llamacpp/kv_policy.cpp`), 4-bit `q4_0` K-cache quantization (`type_k = q4_0`, even when explicitly permitted via `kv_k_q4_allowed` / `--allow-q4-k-cache`) requires runtime Hadamard K-rotation support (`KvRotationSupport::kSupported`). During `ProbeGgufKvRotationSupport` and `CheckKvPolicyAtLoad`, SI reads `LLAMA_ATTN_ROT_DISABLE` from the process environment to stay aligned with upstream `llama.cpp`'s runtime rotation switch:
+
+- Any value with `std::atoi(val) != 0` (for example `LLAMA_ATTN_ROT_DISABLE=1`) sets `env_attn_rot_disable = true`; `"0"`, empty, non-numeric, or unset leaves it `false`.
+- `DetectKvRotationSupport` returns `KvRotationSupport::kUnsupported` whenever `env_attn_rot_disable` is `true` or `model.attn_rot == false` (pinned `llama.cpp` `v1.0.0` initialises `llama_model::attn_rot = true`), so loading with `type_k = q4_0` fails closed with `invalid_argument` rather than quantizing an unrotated 4-bit K cache. Non-`q4_0` K-cache types (`f16`, `bf16`, `q8_0`, etc.) are unaffected.
+
 ## Distributed cache
 
 Study LMCache/Mooncake concepts.
