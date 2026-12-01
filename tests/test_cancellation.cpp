@@ -1,6 +1,8 @@
 #include <doctest/doctest.h>
 
+#include <atomic>
 #include <chrono>
+#include <memory>
 #include <thread>
 
 #include "test_helpers.hpp"
@@ -103,5 +105,59 @@ TEST_CASE("close cancels an in-flight request and is terminal") {
     CHECK(r.value().outcome == RequestOutcome::cancelled);
     CHECK(session->state() == SessionState::closed);
     CHECK(session->generate("again").status().code() == ErrorCode::invalid_state);
+}
+
+TEST_CASE("on_cancel invokes callbacks immediately on cancel and synchronizes unregistration") {
+    // Default token never fires.
+    CancellationToken never;
+    std::atomic<int> never_fired{0};
+    auto never_reg = never.on_cancel([&] { never_fired.fetch_add(1); });
+    CHECK_FALSE(static_cast<bool>(never_reg));
+    CHECK(never_fired.load() == 0);
+
+    // Active token fires once on cancel; repeated cancel is idempotent.
+    CancellationSource src;
+    auto tok = src.token();
+    std::atomic<int> fired{0};
+    auto reg = tok.on_cancel([&] { fired.fetch_add(1); });
+    CHECK(static_cast<bool>(reg));
+    CHECK(fired.load() == 0);
+    src.cancel();
+    src.cancel();
+    CHECK(fired.load() == 1);
+
+    // Already-cancelled token fires synchronously inside on_cancel.
+    std::atomic<int> late_fired{0};
+    auto late_reg = tok.on_cancel([&] { late_fired.fetch_add(1); });
+    CHECK_FALSE(static_cast<bool>(late_reg));
+    CHECK(late_fired.load() == 1);
+
+    // Unregistering before cancel prevents firing.
+    CancellationSource src2;
+    std::atomic<int> suppressed{0};
+    {
+        auto scoped = src2.token().on_cancel([&] { suppressed.fetch_add(1); });
+        CHECK(static_cast<bool>(scoped));
+    }
+    src2.cancel();
+    CHECK(suppressed.load() == 0);
+
+    // Destroying a registration concurrently with cancel() waits until the
+    // in-flight callback has completed.
+    CancellationSource src3;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> callback_done{false};
+    auto reg3 = std::make_unique<CancellationRegistration>(src3.token().on_cancel([&] {
+        entered.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(25ms);
+        callback_done.store(true, std::memory_order_release);
+    }));
+    std::thread canceller([&] { src3.cancel(); });
+    while (!entered.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    reg3.reset();
+    CHECK(callback_done.load(std::memory_order_acquire));
+    canceller.join();
 }
 }
