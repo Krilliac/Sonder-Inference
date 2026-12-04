@@ -456,10 +456,10 @@ reject with `never_fits` or `invalid_request`, both caller errors (400).
 
 ```json
 {"status":"ready","api_version":1,"version":"0.1.0","commit":"912503a…","abi_version":1,
- "instance_id":"tel-…","node_id":"host","uptime_s":12.5,"synthetic":true,"auth_required":false,
+ "instance_id":"tel-…","node_id":"host","process":{"pid":4242},"uptime_s":12.5,"synthetic":true,"auth_required":false,
  "backends":[{"name":"mock","available":true,"capabilities":["tokenization","streaming","deterministic"],"version":"mock-1"}],
  "models":[{"id":"mock:tiny","backend":"mock","default":true,"state":"resident","resident":true,"in_flight":0,
-            "loads":1,"load_failures":0,"evictions":0,"idle_s":3.2,"model_instance_id":"…"}],
+            "loads":1,"load_failures":0,"evictions":0,"idle_s":3.2,"model_instance_id":"…","file":null}],
  "queued_by_class":{"interactive":0,"subagent":0,"background":0},
  "residency":{"mode":"eager","idle_ttl_s":null,"max_resident":null,"registered":1,"resident":1,"loading":0,
               "unloading":0,"loads":1,"load_failures":0,"evictions":0},
@@ -540,6 +540,17 @@ only; see [`POST /infill`](#post-infill-and-suffix-fill-in-the-middle)). Each `m
 `capabilities`, an array, only when it is non-empty (currently only `["fim"]`, when that model's
 vocabulary has the FIM prefix, suffix and middle tokens). The key is absent otherwise, including for a
 model that has never loaded.
+
+`process.pid` (additive) is the server's process id, and `models[].file`
+(additive) is the basename of the GGUF file behind a model, or null: it is set
+when the backend's descriptor for the loaded model has format `gguf` and a name
+ending in `.gguf` (the direct `llamacpp` backend names a model after its file,
+except a model loaded through a LoRA alias), and null for other backends, for an
+alias and for a model that has never loaded. Health never carries a directory.
+Both let an out-of-process observer on the same host, such as
+[Sonder X-ray](https://github.com/Krilliac/Sonder-Xray), find this process and
+match the model file views it sees in it to model ids. The same pid is in the
+`--ready-file` document.
 
 Model residency fields (additive; see [Model residency](#model-residency)):
 `models[].state` is `unloaded`, `loading`, `resident` or `unloading` (evicted,

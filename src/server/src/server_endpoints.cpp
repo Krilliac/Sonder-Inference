@@ -1,6 +1,7 @@
 #include "server_endpoints.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <charconv>
 #include <chrono>
 #include <cmath>
@@ -25,6 +26,12 @@
 #include "sonder/inference/launch_profile.hpp"
 #include "sonder/inference/placement_planner.hpp"
 #include "sonder_inference.h"
+
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace sonder::inference::server::detail {
 
@@ -404,15 +411,42 @@ json::Array model_capabilities_json(const std::optional<ModelDescriptor>& descri
     return caps;
 }
 
+// The GGUF file behind a model, by basename only (never a directory: health
+// stays path-free), when the backend's descriptor names one: the llamacpp
+// backend names a model after its file unless it was loaded through a LoRA
+// alias. Null otherwise, including for a model that has never loaded.
+json::Value model_file_json(const std::optional<ModelDescriptor>& descriptor) {
+    if (!descriptor || descriptor->format != "gguf") return json::Value(nullptr);
+    const std::string& name = descriptor->name;
+    const std::size_t slash = name.find_last_of("/\\");
+    std::string base = slash == std::string::npos ? name : name.substr(slash + 1);
+    std::string tail = base.size() >= 5 ? base.substr(base.size() - 5) : std::string();
+    std::transform(tail.begin(), tail.end(), tail.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    if (tail != ".gguf") return json::Value(nullptr);
+    return json::Value(std::move(base));
+}
+
 }  // namespace
+
+int current_process_id() {
+#if defined(_WIN32)
+    return _getpid();
+#else
+    return static_cast<int>(getpid());
+#endif
+}
 
 json::Array build_health_models(const ModelResidency& residency) {
     json::Array models;
     for (const auto& m : residency.snapshot()) {
         json::Object entry{{"id", m.id}, {"backend", m.backend}, {"default", m.is_default}};
-        if (auto caps = model_capabilities_json(residency.last_descriptor(m.id)); !caps.empty()) {
+        const std::optional<ModelDescriptor> descriptor = residency.last_descriptor(m.id);
+        if (auto caps = model_capabilities_json(descriptor); !caps.empty()) {
             entry.set("capabilities", std::move(caps));
         }
+        // Additive: lets an out-of-process observer (Sonder X-ray) match the
+        // file view it sees in this process to this model id.
+        entry.set("file", model_file_json(descriptor));
         // Additive residency fields (docs/SERVER.md "Model residency").
         entry.set("state", residency_state_name(m.state));
         entry.set("resident", m.state == ResidencyState::resident);
@@ -572,6 +606,7 @@ json::Object build_health_body(const HealthSnapshot& s) {
         {"abi_version", SONDER_ABI_VERSION},
         {"instance_id", s.instance_id},
         {"node_id", s.node_id},
+        {"process", json::Object{{"pid", current_process_id()}}},
         {"uptime_s", seconds_since(s.started_at)},
         {"synthetic", s.synthetic},
         {"auth_required", !s.opts.token.empty()},

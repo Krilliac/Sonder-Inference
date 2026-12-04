@@ -91,6 +91,9 @@ struct HealthSnapshot {
     HttpMetricsSnapshot http{};
 };
 
+// This process id (health `process.pid`).
+int current_process_id();
+
 json::Object build_health_body(const HealthSnapshot& snapshot);
 std::string build_metrics_body(const HealthSnapshot& snapshot);
 
