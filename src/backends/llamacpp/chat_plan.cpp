@@ -85,6 +85,12 @@ ChatEngineDecision DecideChatEngine(ChatTemplateEngine engine, const lc::ChatTem
     return d;
 }
 
+bool ShouldFallBackToJinja(ChatTemplateEngine engine, bool has_template, bool legacy_matches,
+                           const lc::ChatTemplateInfo* info) noexcept {
+    return engine == ChatTemplateEngine::kLegacy && has_template && !legacy_matches && info != nullptr &&
+           info->available && info->has_explicit_template;
+}
+
 std::string_view ToString(ChatRoute route) noexcept {
     switch (route) {
         case ChatRoute::kLegacy: return "legacy";

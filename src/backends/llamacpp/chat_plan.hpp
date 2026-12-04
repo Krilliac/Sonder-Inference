@@ -54,6 +54,16 @@ struct ChatEngineDecision {
 [[nodiscard]] ChatEngineDecision DecideChatEngine(ChatTemplateEngine engine,
                                                   const sonder::backends::llamacpp::ChatTemplateInfo* info);
 
+// Fallback for the default `legacy` engine (Orrery / unknown-template models): llama.cpp's built-in
+// matcher (llama_chat_apply_template) knows only a fixed list of template shapes, and a model
+// whose GGUF template is none of them used to get the generic "User:" prompt. When the model has a
+// template (`has_template`), the legacy matcher cannot render it (`legacy_matches` false) and the
+// Jinja engine initialised and parsed that template (`info` available with an explicit template),
+// the model uses the Jinja engine instead. Never changes a model the legacy matcher handles, and
+// never applies to an explicit `auto` / `jinja` engine (DecideChatEngine already covers those).
+[[nodiscard]] bool ShouldFallBackToJinja(ChatTemplateEngine engine, bool has_template, bool legacy_matches,
+                                         const sonder::backends::llamacpp::ChatTemplateInfo* info) noexcept;
+
 // How one request is rendered and parsed.
 //   kLegacy: llama_chat_apply_template + ThinkingStreamSplitter, exactly the pre-PR3 path (tools,
 //            when present, were rendered by the server as Hermes text; the backend only preflights).

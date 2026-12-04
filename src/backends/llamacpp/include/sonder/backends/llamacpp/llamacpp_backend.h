@@ -927,6 +927,20 @@ struct ChatFmtPlan;
 class ChatFmtStream;
 struct ChatTemplateInfo;
 
+// FIM control tokens of a vocabulary; -1 (llama.cpp's LLAMA_TOKEN_NULL) means absent.
+struct FimTokens {
+    std::int32_t pre = -1;  // <|fim_prefix|>
+    std::int32_t suf = -1;  // <|fim_suffix|>
+    std::int32_t mid = -1;  // <|fim_middle|>
+    std::int32_t pad = -1;  // <|fim_pad|>
+    std::int32_t rep = -1;  // <|repo_name|>
+    std::int32_t sep = -1;  // <|file_sep|>
+    std::int32_t bos = -1;
+    bool add_bos = false;
+    // Prompt-style FIM needs all three of prefix, suffix and middle.
+    [[nodiscard]] bool usable() const noexcept { return pre >= 0 && suf >= 0 && mid >= 0; }
+};
+
 class LlamaCppBackend {
 public:
     LlamaCppBackend();
@@ -1007,6 +1021,10 @@ public:
     Status Detokenize(std::span<const Token> tokens, std::string& out, bool remove_special = false,
                       bool unparse_special = false) const;
     [[nodiscard]] bool IsEndOfGeneration(Token token) const;
+
+    // Fill-in-the-middle control tokens of the loaded vocabulary (-1 = absent; all -1 when
+    // nothing is loaded). `add_bos` and `bos` mirror llama_vocab_get_add_bos / llama_vocab_bos.
+    [[nodiscard]] FimTokens GetFimTokens() const;
 
     // Chat template stored in the GGUF metadata (tokenizer.chat_template), or
     // empty when the model has none / nothing is loaded.

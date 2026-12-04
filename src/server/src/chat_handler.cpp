@@ -812,6 +812,7 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
     }
     ro.retain_text = !job.stream;
     ro.grammar = job.grammar;
+    ro.fim = job.fim;
     ro.priority_class = priority;
     ro.preserve_numeric_priority = corr.numeric_priority;
     if (deadline_ms) ro.deadline = deadline;
@@ -936,7 +937,22 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
         ro.admission = ticket;
     }
 
+    // POST /infill (llama.cpp shape): streamed chunks and the final document use "content"/"stop".
+    const auto infill_final = [&](std::string content, const GenerationResult& r, json::Object meta) {
+        return json::Object{{"index", 0},
+                            {"content", std::move(content)},
+                            {"stop", true},
+                            {"stop_type", r.stats.stop_reason == StopReason::max_tokens ? "limit" : "eos"},
+                            {"model", model},
+                            {"tokens_predicted", r.stats.completion_tokens},
+                            {"tokens_evaluated", r.stats.prompt_tokens},
+                            {"timings", timings_json(r)},
+                            {"sonder", std::move(meta)}};
+    };
     const auto chunk_object = [&](std::string text, json::Value finish, json::Value logprobs_val = nullptr) {
+        if (job.infill) {
+            return json::Object{{"index", 0}, {"content", std::move(text)}, {"stop", false}};
+        }
         return json::Object{{"id", completion_id},
                             {"object", "text_completion"},
                             {"created", created_at},
@@ -1049,6 +1065,18 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
         {"session_id", session->id()}, {"backend", backend},
         {"synthetic", ex.synthetic},   {"token_counts_from_backend", r.stats.token_counts_from_backend}};
     session->close();
+    if (job.infill) {
+        if (!job.stream) {
+            ex.send_json(200, infill_final(r.text, r, std::move(meta)));
+            return;
+        }
+        if (!ensure_stream_head()) {
+            return;
+        }
+        // llama.cpp's /infill stream ends with its stop chunk and no "[DONE]" sentinel.
+        (void)send_event(infill_final(std::string{}, r, std::move(meta)));
+        return;
+    }
     if (!job.stream) {
         std::string text = job.echo ? (job.prompt + r.text) : r.text;
         json::Value lp_val =

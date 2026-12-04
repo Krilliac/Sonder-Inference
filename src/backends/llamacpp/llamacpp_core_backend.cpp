@@ -35,6 +35,7 @@
 #include "common/diag_log.hpp"
 #include "common/sha256.hpp"
 #include "device_health.hpp"
+#include "fim_prompt.hpp"
 #include "graph_telemetry.hpp"
 #include "kv_telemetry.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
@@ -420,6 +421,7 @@ struct ActiveModelEntry {
     bool uma_target = false;
     std::string target_identity;
     lc::SpeculativeLoadInfo spec_info;
+    bool fim = false;  // the model's vocabulary has FIM prefix/suffix/middle tokens
 };
 
 struct RuntimeState {
@@ -513,14 +515,22 @@ struct RuntimeState {
         device_health = std::move(dh);
     }
 
+    // True while at least one loaded model has FIM tokens (Capability::fim is advertised then).
+    bool AnyFimModel() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return std::any_of(active_models.begin(), active_models.end(),
+                           [](const ActiveModelEntry& e) noexcept { return e.fim; });
+    }
+
     std::uint64_t RegisterModel(std::uint32_t n_ctx, bool gpu_offload, bool uma_target, std::string target_identity,
-                                lc::SpeculativeLoadInfo spec_info, std::shared_ptr<lc::KvTelemetry> kv) {
+                                lc::SpeculativeLoadInfo spec_info, std::shared_ptr<lc::KvTelemetry> kv,
+                                bool fim = false) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             id = next_model_id++;
             active_models.push_back(
-                ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity, std::move(spec_info)});
+                ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity, std::move(spec_info), fim});
         }
         if (kv) {
             kv_registry->Register(id, std::move(target_identity), std::move(kv));
@@ -1391,8 +1401,15 @@ public:
             exclusive_guard = std::unique_lock<std::shared_mutex>(mutex_);
         }
         std::vector<lc::Token> prompt_tokens;
-        if (lc::Status s = runtime_.Tokenize(request.prompt, /*add_special=*/true, prompt_tokens, /*parse_special=*/false);
-            !s.ok()) {
+        if (request.fim.has_value()) {
+            // Fill-in-the-middle: the control tokens go in by id and every request text is
+            // tokenized as plain text, so request text cannot inject a control token.
+            auto fim_tokens = fim_prompt_tokens(*request.fim);
+            if (!fim_tokens.ok()) return fim_tokens.status();
+            prompt_tokens = std::move(fim_tokens).value();
+        } else if (lc::Status s =
+                       runtime_.Tokenize(request.prompt, /*add_special=*/true, prompt_tokens, /*parse_special=*/false);
+                   !s.ok()) {
             return ToStatus(s);
         }
         return run_tokens(std::move(prompt_tokens), request.sampling, cancel, on_chunk, request.session_key,
@@ -1413,7 +1430,9 @@ public:
     // handled in the backend. Template scaffolding is tokenized with parse_special=true while
     // untrusted message content is strictly tokenized with parse_special=false (G0028) on every
     // route. With the default options (engine legacy, native_tools off) every request takes the
-    // legacy route, unchanged.
+    // legacy route, except that a template llama.cpp's built-in matcher cannot match makes the
+    // load-time fallback (see the load path) choose the Jinja engine, even if legacy was set
+    // explicitly; "legacy" does not force legacy-only rendering.
     Result<GenerateStats> chat(const ChatRequest& request, const CancellationToken& cancel,
                                const TokenCallback& on_chunk) override {
         if (Status dh = check_device_health(); !dh.ok()) return dh;
@@ -1440,6 +1459,24 @@ public:
     }
 
 private:
+    // The prompt tokens of a FIM request (llamacpp_detail::AssembleFimPrompt over this model's
+    // vocabulary). invalid_argument "model has no FIM tokens" when the vocabulary lacks them.
+    Result<std::vector<lc::Token>> fim_prompt_tokens(const FimPrompt& fim) const {
+        const lc::FimTokens t = runtime_.GetFimTokens();
+        llamacpp_detail::FimVocab vocab;
+        vocab.pre = t.pre;
+        vocab.suf = t.suf;
+        vocab.mid = t.mid;
+        vocab.rep = t.rep;
+        vocab.sep = t.sep;
+        vocab.bos = t.bos;
+        vocab.add_bos = t.add_bos;
+        return llamacpp_detail::AssembleFimPrompt(
+            vocab, fim, [this](std::string_view text, std::vector<std::int32_t>& out) {
+                return ToStatus(runtime_.Tokenize(text, /*add_special=*/false, out, /*parse_special=*/false));
+            });
+    }
+
     // The legacy render: the effective template (chat_template_file when set, else the GGUF's)
     // through llama.cpp's built-in matcher.
     lc::Status apply_legacy_template(const std::vector<lc::ChatTurn>& turns, bool add_assistant,
@@ -2362,6 +2399,10 @@ public:
             .add(Capability::execution_checkpoint)
             .add(Capability::selective_preemption)
             .add(Capability::lora);
+        // Fill-in-the-middle is advertised while a loaded model's vocabulary has FIM tokens.
+        if (runtime_state_ && runtime_state_->AnyFimModel()) {
+            caps.add(Capability::fim);
+        }
         if (options_.slots > 1u) {
             caps.add(Capability::continuous_batch_decode);
         }
@@ -2549,6 +2590,34 @@ public:
                 llamacpp_detail::DecideChatEngine(chat_cfg.engine, &chat_cfg.info);
             if (!decision.status.ok()) return decision.status;
             chat_cfg.use_jinja = decision.use_jinja;
+        } else {
+            // Default engine: keep the legacy renderer for every template llama.cpp's built-in
+            // matcher handles. A model whose own template it cannot match (an Orrery or other
+            // new-family GGUF) uses the Jinja engine instead of the generic "User:" prompt.
+            const std::string legacy_source =
+                chat_cfg.override_source.empty() ? runtime.ChatTemplate() : chat_cfg.override_source;
+            if (!legacy_source.empty()) {
+                const std::vector<lc::ChatTurn> probe{lc::ChatTurn{"user", "x"}};
+                std::string rendered;
+                const bool legacy_matches =
+                    (chat_cfg.override_source.empty() ? runtime.ApplyChatTemplate(probe, true, rendered)
+                                                      : lc::LlamaCppBackend::FormatChat(chat_cfg.override_source,
+                                                                                        probe, true, rendered))
+                        .ok();
+                if (!legacy_matches) {
+                    (void)runtime.InitChatTemplates(chat_cfg.override_source);
+                    const lc::ChatTemplateInfo fallback_info = runtime.GetChatTemplateInfo();
+                    if (llamacpp_detail::ShouldFallBackToJinja(chat_cfg.engine, true, legacy_matches,
+                                                               &fallback_info)) {
+                        chat_cfg.info = fallback_info;
+                        chat_cfg.use_jinja = true;
+                        // One line per model load: the load path runs once per model.
+                        (void)diag::log("sonder llamacpp: chat template of '" + path +
+                                        "' is not matched by llama.cpp's built-in templates; using the Jinja "
+                                        "engine instead of the generic prompt\n");
+                    }
+                }
+            }
         }
         std::string effective_tpl_sha256;
         if (!chat_cfg.override_source.empty()) {
@@ -2585,6 +2654,7 @@ public:
         d.format = "gguf";
         d.family = info.description;  // e.g. "llama 7B Q4_0"
         d.architecture = info.architecture;
+        d.fim = runtime.GetFimTokens().usable();
         d.size_bytes = info.size_bytes;
         d.context_length = info.n_ctx;
         const std::size_t sp = info.description.find(' ');
@@ -2613,7 +2683,7 @@ public:
         const std::uint32_t loaded_slots = std::max<std::uint32_t>(1u, runtime.SlotCount());
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
         const std::uint64_t model_id = runtime_state_->RegisterModel(
-            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry));
+            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim);
         runtime_state_->RefreshGpuMemory(/*force=*/true);
         lc::SpecModelCaps spec_caps;
         spec_caps.mtp_available = spec_info.mtp_build_supported && spec_info.mtp_model_supported;

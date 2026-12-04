@@ -390,10 +390,29 @@ json::Object model_footprint_json(const ModelResourceFootprint& fp) {
                         {"ram", resource_footprint_json(fp.ram)}};
 }
 
+namespace {
+
+// Per-model capabilities derived from the model's descriptor ("fim": its vocabulary has the
+// fill-in-the-middle prefix/suffix/middle tokens). Empty when the descriptor is unknown (a model
+// that has never loaded). Callers emit the key only when non-empty so the shape stays unchanged
+// for models without capabilities.
+json::Array model_capabilities_json(const std::optional<ModelDescriptor>& descriptor) {
+    json::Array caps;
+    if (descriptor && descriptor->fim) {
+        caps.emplace_back("fim");
+    }
+    return caps;
+}
+
+}  // namespace
+
 json::Array build_health_models(const ModelResidency& residency) {
     json::Array models;
     for (const auto& m : residency.snapshot()) {
         json::Object entry{{"id", m.id}, {"backend", m.backend}, {"default", m.is_default}};
+        if (auto caps = model_capabilities_json(residency.last_descriptor(m.id)); !caps.empty()) {
+            entry.set("capabilities", std::move(caps));
+        }
         // Additive residency fields (docs/SERVER.md "Model residency").
         entry.set("state", residency_state_name(m.state));
         entry.set("resident", m.state == ResidencyState::resident);
@@ -935,6 +954,10 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         std::optional<BackendRuntimeStatus> runtime = backend_runtime;
         attribute_effective_execution(runtime, residency, m.id);
         json::Object ext{{"backend", m.backend}, {"default", m.is_default}, {"synthetic", synthetic}};
+        // Additive: per-model capabilities ("fim" when the model's vocabulary has FIM tokens).
+        if (auto caps = model_capabilities_json(residency.last_descriptor(m.id)); !caps.empty()) {
+            ext.set("capabilities", std::move(caps));
+        }
         // Additive: context fit, GPU memory and warnings of the backend
         // process serving this model, when the backend reports them. This
         // describes the backend process, not the model handle, so it is
@@ -987,12 +1010,18 @@ json::Object build_identity_body(const ModelResidency& residency, const std::str
         const std::optional<ModelDescriptor> last = residency.last_descriptor(served_id);
         id = backend_identity(backend_name, served_id, last ? &*last : nullptr, probed);
     }
+    // Additive: "fim" is true when this model's vocabulary has FIM tokens (false when unknown).
+    json::Object identity_caps = server_capabilities(nullptr, ServerOptions{});
+    const std::shared_ptr<Model> resident = residency.resident_model(served_id);
+    const std::optional<ModelDescriptor> identity_desc =
+        resident ? std::optional<ModelDescriptor>(resident->descriptor()) : residency.last_descriptor(served_id);
+    identity_caps.set("fim", identity_desc && identity_desc->fim);
     return json::Object{{"schema", "sonder.inference.identity/1"},
                         {"model", served_id},
                         {"synthetic", synthetic},
                         {"backend_identity", id.backend_identity},
                         {"reason", id.reason},
-                        {"capabilities", server_capabilities(nullptr, ServerOptions{})},
+                        {"capabilities", std::move(identity_caps)},
                         {"sonder", sonder_meta()}};
 }
 

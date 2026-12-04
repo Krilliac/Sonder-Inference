@@ -302,6 +302,10 @@ struct RequestOptions {
     bool no_text_capture = false;
     // Optional GBNF grammar constraining output (empty = unconstrained).
     std::string grammar;
+    // Optional fill-in-the-middle prompt (generate() only). `prompt` then carries the prefix for
+    // accounting; the backend assembles the real prompt. Needs Capability::fim: the session fails
+    // the request with invalid_argument on a backend without it.
+    std::optional<FimPrompt> fim = std::nullopt;
     // Optional OpenAI response_format hint ("text", "json_object", "json_schema")
     // and serialized JSON schema for native-format upstreams.
     std::optional<std::string> response_format_type = std::nullopt;

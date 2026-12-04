@@ -201,6 +201,57 @@ TEST_CASE("chat plan: engine decision table (5.3)") {
     CHECK(ld::DecideChatEngine(ld::ChatTemplateEngine::kLegacy, &failed).status.ok());
 }
 
+TEST_CASE("chat plan: legacy-matcher miss falls back to Jinja only for the default engine") {
+    lc::ChatTemplateInfo ok;
+    ok.available = true;
+    ok.has_explicit_template = true;
+    lc::ChatTemplateInfo no_template = ok;
+    no_template.has_explicit_template = false;
+    lc::ChatTemplateInfo failed;
+    failed.available = false;
+
+    const auto kLegacy = ld::ChatTemplateEngine::kLegacy;
+    // The one case that switches: legacy engine, a template exists, the matcher misses, Jinja parsed it.
+    CHECK(ld::ShouldFallBackToJinja(kLegacy, true, false, &ok));
+    // The matcher handles the template: behaviour unchanged.
+    CHECK_FALSE(ld::ShouldFallBackToJinja(kLegacy, true, true, &ok));
+    // No template at all: the generic prompt stays.
+    CHECK_FALSE(ld::ShouldFallBackToJinja(kLegacy, false, false, &ok));
+    CHECK_FALSE(ld::ShouldFallBackToJinja(kLegacy, true, false, &no_template));
+    // The Jinja engine did not initialise (or is not compiled in): no fallback.
+    CHECK_FALSE(ld::ShouldFallBackToJinja(kLegacy, true, false, &failed));
+    CHECK_FALSE(ld::ShouldFallBackToJinja(kLegacy, true, false, nullptr));
+    // auto / jinja decide through DecideChatEngine, never through the fallback.
+    CHECK_FALSE(ld::ShouldFallBackToJinja(ld::ChatTemplateEngine::kAuto, true, false, &ok));
+    CHECK_FALSE(ld::ShouldFallBackToJinja(ld::ChatTemplateEngine::kJinja, true, false, &ok));
+}
+
+TEST_CASE("chat plan: llama.cpp's built-in matcher decides which templates fall back") {
+    const std::vector<lc::ChatTurn> turns{lc::ChatTurn{"user", "hi"}};
+    std::string out;
+    // A built-in name the matcher knows: no fallback needed.
+    CHECK(lc::LlamaCppBackend::FormatChat("chatml", turns, true, out).ok());
+    // A template shape none of the matcher's heuristics recognise (a new model family).
+    const std::string unknown =
+        "{% for m in messages %}[[{{ m.role }}]] {{ m.content }}{% endfor %}{% if add_generation_prompt %}[[assistant]]"
+        "{% endif %}";
+    CHECK_FALSE(lc::LlamaCppBackend::FormatChat(unknown, turns, true, out).ok());
+
+#if defined(SONDER_LLAMACPP_HAS_COMMON_CHAT)
+    // With the Jinja engine compiled in, the same unknown template initialises and is selected.
+    lc::LlamaCppBackend be;
+    lc::LoadOptions opts;
+    opts.model_path = std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-qwen35.gguf";
+    opts.vocab_only = true;
+    REQUIRE(be.Load(opts).ok());
+    REQUIRE(be.InitChatTemplates(unknown).ok());
+    const lc::ChatTemplateInfo info = be.GetChatTemplateInfo();
+    CHECK(info.available);
+    CHECK(info.has_explicit_template);
+    CHECK(ld::ShouldFallBackToJinja(ld::ChatTemplateEngine::kLegacy, true, /*legacy_matches=*/false, &info));
+#endif
+}
+
 TEST_CASE("chat plan: route table (5.3 tool format, native_tools off keeps the default)") {
     const si::ChatRequest plain = UserRequest();
     si::ChatRequest with_tools = UserRequest();

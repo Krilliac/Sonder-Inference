@@ -179,7 +179,11 @@ struct LlamaCppBackendOptions {
     // SONDER_LLAMACPP_NATIVE_TOOLS (read once when the backend is created, overriding the two
     // defaults below only when the option still has its default value).
     //
-    // chat_template_engine: "legacy" (default here: llama_chat_apply_template, as before), "auto"
+    // chat_template_engine: "legacy" (default here: llama_chat_apply_template). NOTE: "legacy" does
+    // not guarantee legacy-only rendering: when llama.cpp's built-in matcher cannot match the
+    // model's template (or the override), the backend falls back to the Jinja engine at load
+    // time, even when "legacy" was set explicitly. Templates the matcher handles still render
+    // through llama_chat_apply_template. "auto"
     // (the model's own Jinja template when it initialises, else legacy) or "jinja" (load fails
     // when the template does not initialise). With the jinja engine, a chat with no tools and no
     // tool history renders through the model's template, so enable_thinking / reasoning_effort

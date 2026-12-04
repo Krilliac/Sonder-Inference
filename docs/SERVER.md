@@ -534,6 +534,12 @@ sink is blocked. Without a log sink the three counters stay 0.
 is exactly `["thinking","chat_template_kwargs","enable_thinking",
 "reasoning_effort","reasoning_budget","prompt_cache_key","priority_classes"]`;
 for the mock backend it is `[]`. `sonder.pins.mode` is `override` or `default`.
+`fim` appears in `sonder.features`, in `backends[].capabilities` and as `capabilities.fim: true` while the
+backend can serve fill-in-the-middle and a loaded model's vocabulary has FIM tokens (direct `llamacpp`
+only; see [`POST /infill`](#post-infill-and-suffix-fill-in-the-middle)). Each `models[]` entry also carries
+`capabilities`, an array, only when it is non-empty (currently only `["fim"]`, when that model's
+vocabulary has the FIM prefix, suffix and middle tokens). The key is absent otherwise, including for a
+model that has never loaded.
 
 Model residency fields (additive; see [Model residency](#model-residency)):
 `models[].state` is `unloaded`, `loading`, `resident` or `unloading` (evicted,
@@ -629,7 +635,9 @@ status (same object as `backends[].runtime` in health). It describes the
 backend process, not the model handle, so it is reported whatever the
 model's residency state (lazy, loading or evicted). Top-level `sonder.features` uses the
 same exact backend list as health: the seven llama-server features above, or
-`[]` for mock.
+`[]` for mock. Each model's `sonder.capabilities` (additive) is an array present only when
+non-empty (currently only `["fim"]`, when the model's vocabulary has FIM tokens) and absent otherwise,
+including for a model that has never loaded, as in health `models[].capabilities`.
 
 With `--profile` or `--all-profiles`, every served model's `sonder` object
 carries `profile` (context length, cache types, backend, capabilities,
@@ -674,6 +682,10 @@ is greater than 0. When any value cannot be measured, `backend_identity` is
   `reason` (never fabricates a digest) when the model is unloaded/lazy, the
   file cannot be read, or required metadata (`backend_version`, tokenizer
   metadata, or `tokenizer.chat_template`) is missing.
+
+`capabilities` (additive) is the same object as in health, with `fim` true only when this
+model's vocabulary has the FIM prefix, suffix and middle tokens (false when the model has never
+loaded).
 
 Unknown model: 404 `model_not_found`.
 
@@ -951,7 +963,8 @@ ranges are 400 `invalid_sampling` naming the field.
 
 Additional OpenAI-compatible and utility endpoints served alongside `/v1/chat/completions`:
 - `POST /v1/responses`: OpenAI Responses API with stateful `previous_response_id` chaining, `tools`, `text.format`, and SSE events (see [below](#post-v1responses)).
-- `POST /v1/completions`: raw prompt text completions (`prompt`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters).
+- `POST /v1/completions`: raw prompt text completions (`prompt`, `suffix`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters). `suffix` turns the request into fill-in-the-middle (see [below](#post-infill-and-suffix-fill-in-the-middle)).
+- `POST /infill`: llama.cpp-compatible fill-in-the-middle for editor plugins (see [below](#post-infill-and-suffix-fill-in-the-middle)).
 - `POST /v1/embeddings`: dense vector embeddings (`model`, `input` as a string, string array, token array or array of token arrays, `encoding_format` `float` or `base64`, optional `dimensions`; see [below](#post-v1embeddings)). Returns 501 `not_implemented` on backends without embedding support.
 - `POST /v1/rerank` (aliases `POST /rerank`, `POST /v1/reranking`): cross-encoder document reranking (`model`, `query`, `documents` or TEI `texts` as strings or Jina/Cohere `{"text": "..."}` objects, optional `top_n` and `return_documents`; see [below](#post-v1rerank)). Returns 501 `not_implemented` on backends without reranking support.
 - `POST /v1/tokenize` and `POST /v1/detokenize`: model vocabulary tokenization (`content` or `text`) and detokenization (`tokens` integer array). Returns 501 `not_implemented` on backends without tokenizer support.
@@ -1329,6 +1342,50 @@ Request fields:
 | `top_n` | Optional integer from 1 to 256 limiting the number of top-ranked results returned. |
 | `return_documents` | Optional boolean (default `false`); when `true`, each result includes `"document": {"text": "..."}`. |
 | `priority`, `deadline_ms` | As on the other routes. |
+
+### `POST /infill` and `suffix` (fill-in-the-middle)
+
+Fill-in-the-middle (FIM) asks the model to write the text between a prefix and a suffix. Two request
+shapes reach the same code path.
+
+- `POST /v1/completions` with `suffix` (OpenAI style): `prompt` is the prefix. A `null` suffix is
+  ignored. An empty `prompt` is accepted only together with a non-empty `suffix`. The answer is the
+  usual `text_completion` document (or SSE stream); `echo` returns the prefix plus the completion.
+- `POST /infill` (alias `POST /v1/infill`), the llama.cpp `/infill` shape that llama.vscode and other
+  editor plugins call:
+
+| Field | Meaning |
+| --- | --- |
+| `input_prefix`, `input_suffix` | Required strings. |
+| `prompt` | Optional string, appended to the prefix (llama.cpp places it after the prefix, before `<fim_suffix>`). |
+| `input_extra` | Optional array (at most 256) of `{"text": string, "filename": string?}` repo-level context chunks (`filename` defaults to `tmp`). |
+| `n_predict` / `max_tokens` | Token budget: `n_predict` `-1` keeps the default (1024), otherwise 1 to the usual limit; `max_tokens` wins when both are present. |
+| `stream`, `model`, sampling fields, `priority`, `deadline_ms` | As on `/v1/completions`. |
+
+Other llama.cpp fields (`cache_prompt`, `samplers`, `n_indent`, `t_max_*`, `response_fields`, ...) are
+ignored. A non-streaming answer is `{"index":0,"content":"...","stop":true,"stop_type":"eos"|"limit",
+"model":"...","tokens_predicted":N,"tokens_evaluated":N,"timings":{...},"sonder":{...}}`. A streaming
+answer is SSE `data:` events `{"index":0,"content":"...","stop":false}` ending with the stop document
+above (empty `content`); like llama-server it does not send `[DONE]`.
+
+How the prompt is built (direct `llamacpp` backend): by token id, never by text. The prompt is
+`[BOS if the vocabulary adds it] [repo context] <fim_prefix> prefix <fim_suffix> suffix <fim_middle>`
+(Qwen2.5-Coder PSM order). The user text (prefix, suffix, extra chunks, file names) is tokenized with
+control-token parsing off, so a literal `<|fim_middle|>` in a request is ordinary text and can never
+inject the control token. Repo context is added only when `input_extra` is non-empty:
+`<fim_rep>` and the project name (`myproject`) with a newline, then per chunk `<fim_sep>`, the file
+name, a newline and the chunk text, then `<fim_sep>`, a file name and a newline for the file
+being edited (llama.cpp's layout; without a `<fim_sep>` token a plain-text divider is used). Generation
+stops on any end-of-generation token; llama.cpp counts `<fim_pad>`, `<fim_rep>` and `<fim_sep>` among
+them, besides the EOS and EOT tokens.
+
+Availability: the model's vocabulary must expose the FIM prefix, suffix and middle tokens. Otherwise
+the request is refused with 400 `unsupported_parameter` ("model has no FIM tokens", param `suffix` or
+`input_suffix`). Backends other than the in-process `llamacpp` backend (`llamaserver`, `ollama`,
+`ollama_cloud`, `remote-mock`, the mock) do not implement FIM here and answer 400
+`unsupported_parameter` ("backend '...' does not support fill-in-the-middle"); point editor plugins at
+the llamacpp backend. `/infill` uses the same authentication, `Host` check, body limit and CORS rules as
+the other POST routes.
 
 ## Live telemetry
 

@@ -56,6 +56,7 @@ json::Object health_features_impl(std::string_view backend, const BackendCapabil
             if (capabilities->has(Capability::embeddings)) features.emplace_back("embeddings");
             if (capabilities->has(Capability::reranking)) features.emplace_back("reranking");
             if (capabilities->has(Capability::logprobs)) features.emplace_back("logprobs");
+            if (capabilities->has(Capability::fim)) features.emplace_back("fim");
             if (capabilities->has(Capability::multimodal)) features.emplace_back("multimodal");
             if (capabilities->has(Capability::recurrent_checkpoint)) features.emplace_back("recurrent_checkpoint");
             if (capabilities->has(Capability::execution_checkpoint)) features.emplace_back("execution_checkpoint");
@@ -126,6 +127,7 @@ json::Object server_capabilities(const std::shared_ptr<Backend>& backend, const 
         {"structured_output", bc.has(Capability::structured_output)},
         {"multimodal", bc.has(Capability::multimodal)},
         {"logprobs", bc.has(Capability::logprobs)},
+        {"fim", bc.has(Capability::fim)},
         {"embeddings", bc.has(Capability::embeddings)},
         {"reranking", bc.has(Capability::reranking)},
         {"grammar_engine", json::Object{
