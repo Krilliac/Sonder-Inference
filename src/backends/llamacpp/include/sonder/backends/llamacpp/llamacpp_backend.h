@@ -1013,10 +1013,10 @@ public:
         std::int32_t nextn_layers = 0;
     };
     [[nodiscard]] LayerInfo GetLayerInfo() const;
-    // ggml names of the non-CPU devices (GPU, integrated GPU, accelerator) llama.cpp was
-    // actually given by the last successful Load(). Empty when n_gpu_layers was 0, no
-    // such device was selected (CPU-only), or no model is loaded.
-    [[nodiscard]] std::vector<std::string> EffectiveGpuDevices() const;
+    // ggml names of the devices llama.cpp was actually given by the last successful
+    // Load() (CPU entry included). Empty when n_gpu_layers was 0, the selection was
+    // empty (CPU-only), or no model is loaded.
+    [[nodiscard]] std::vector<std::string> EffectiveDeviceNames() const;
     [[nodiscard]] SpeculativeLoadInfo GetSpeculativeInfo() const;
 
     // parse_special: treat control-token text (e.g. "<|im_start|>") as the

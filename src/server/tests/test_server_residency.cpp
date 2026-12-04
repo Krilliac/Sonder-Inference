@@ -858,6 +858,8 @@ namespace {
 
 // Distinctive values (none 0, false-by-default or a default string) so a test
 // cannot pass on a zero-initialised or hard-coded object.
+// Note: main_gpu together with split mode "layer" and two devices is a serialization fixture only;
+// the producer never emits that combination (main_gpu needs split mode "none" and one device).
 si::ModelOffloadSummary full_offload_summary() {
     si::ModelOffloadSummary s;
     s.total_layers = 37;

@@ -1259,3 +1259,60 @@ TEST_CASE("llamacpp offload pin: the health id comes from the OS adapter, not th
     REQUIRE(pinned.size() == 1u);
     CHECK(os_id.empty());
 }
+
+TEST_CASE("llamacpp offload devices: the effective device list is classified against the inventory") {
+    namespace lc = sonder::backends::llamacpp;
+    const std::vector<lc::DeviceInfo> inventory{
+        {"CPU", "Ryzen", lc::DeviceKind::kCpu, 0, 0},
+        {"CUDA0", "NVIDIA GeForce RTX 5070 Ti", lc::DeviceKind::kGpu, 16000, 15000},
+        {"Vulkan1", "AMD Radeon 780M Graphics", lc::DeviceKind::kIntegratedGpu, 512, 512},
+        {"BLAS", "OpenBLAS", lc::DeviceKind::kAccelerator, 0, 0},
+    };
+
+    SUBCASE("a GPU only") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CUDA0"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("an accelerator is not a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"BLAS"}, inventory);
+        CHECK(c.gpu_count == 0u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("the CPU beside a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CPU", "CUDA0"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK(c.has_cpu);
+    }
+    SUBCASE("an integrated GPU counts as a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"Vulkan1"}, inventory);
+        CHECK(c.gpu_count == 1u);
+    }
+    SUBCASE("a name that is not in the inventory is neither a GPU nor the CPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CUDA7"}, inventory);
+        CHECK(c.gpu_count == 0u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("names match case-insensitively") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"cuda0", "cpu"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK(c.has_cpu);
+    }
+}
+
+TEST_CASE("llamacpp offload summary: the CPU beside a GPU marks the split approximate") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 32;
+    in.n_gpu_layers = -1;
+    in.gpu_device_count = 1;
+    in.cpu_device_present = true;
+    CHECK(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+
+    in.cpu_device_present = false;
+    CHECK_FALSE(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+
+    // A CPU-only selection offloads nothing, so there is no split to be approximate.
+    in.gpu_device_count = 0;
+    in.cpu_device_present = true;
+    CHECK_FALSE(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+}

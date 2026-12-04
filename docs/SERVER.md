@@ -568,8 +568,9 @@ only when its backend reports it; the direct `llamacpp` backend does): `total_la
 [TELEMETRY](TELEMETRY.md), so a viewer that attaches after the event has left the ring still sees them.
 `gpu_layers` counts transformer blocks on a GPU (not the output layer); `first_gpu_layer` equals
 `total_layers` when none is offloaded; `gpu_layers_requested` is the count as passed to llama.cpp;
-`tensor_overrides: true` means a per-tensor override or the MoE host cache is configured, so the layer
-split is approximate. `residency.mode` is `eager` or
+`tensor_overrides: true` means the layer split is approximate: a per-tensor override or the MoE host
+cache is configured, or the device list holds the CPU beside a GPU. `gpu_layers` reports placement, not
+memory, so a NextN block in the offloaded range counts even when its tensors are not loaded. `residency.mode` is `eager` or
 `lazy`, `idle_ttl_s` and `max_resident` are null when off, and the counters
 are totals over all models.
 

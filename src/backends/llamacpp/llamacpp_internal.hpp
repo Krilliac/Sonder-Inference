@@ -518,14 +518,44 @@ inline Status ResolveGpuDevicePin(std::string_view device_id,
     return Status::success();
 }
 
+// Classification of the ggml device names llama.cpp was given, against the device inventory.
+struct EffectiveDeviceClass {
+    std::size_t gpu_count = 0;  // devices of kind kGpu or kIntegratedGpu
+    bool has_cpu = false;       // the CPU device is in the list
+};
+
+// Names match the inventory case-insensitively (as ggml does). A name that is not in the inventory
+// and any other kind (accelerator, other) is neither a GPU nor the CPU.
+inline EffectiveDeviceClass ClassifyEffectiveDevices(
+    const std::vector<std::string>& names, const std::vector<sonder::backends::llamacpp::DeviceInfo>& inventory) {
+    namespace lc = sonder::backends::llamacpp;
+    EffectiveDeviceClass out;
+    for (const std::string& name : names) {
+        const auto it = std::find_if(inventory.begin(), inventory.end(), [&](const lc::DeviceInfo& d) {
+            return LowerAscii(d.name) == LowerAscii(name);
+        });
+        if (it == inventory.end()) continue;
+        if (it->kind == lc::DeviceKind::kGpu || it->kind == lc::DeviceKind::kIntegratedGpu) {
+            ++out.gpu_count;
+        } else if (it->kind == lc::DeviceKind::kCpu) {
+            out.has_cpu = true;
+        }
+    }
+    return out;
+}
+
 // Inputs of the GPU offload summary a loaded llamacpp model reports (telemetry and health).
 struct LlamaCppOffloadInputs {
     std::int32_t n_layer = 0;         // llama_model_n_layer (blocks without the NextN/MTP blocks)
-    std::int32_t n_layer_nextn = 0;   // llama_model_n_layer_nextn (0 without MTP support)
+    std::int32_t n_layer_nextn = 0;   // llama_model_n_layer_nextn (0 when the tree lacks it)
     std::int32_t n_gpu_layers = 0;    // as passed to llama.cpp (after ResolveGpuLayers)
-    // Devices llama.cpp was actually given that can hold layers (GPU, integrated GPU,
-    // accelerator); a CPU-only selection, or a list with only the CPU entry, is 0.
+    // Devices llama.cpp was actually given that can hold layers on a GPU (GPU or integrated GPU
+    // only; an accelerator such as BLAS or AMX works with the CPU backend and is not a GPU).
+    // A CPU-only selection, or a list with only the CPU entry, is 0.
     std::size_t gpu_device_count = 0;
+    // The selection also holds the CPU device. llama.cpp splits layers over every device it is
+    // given, so beside a GPU the GPU layer count is an upper bound.
+    bool cpu_device_present = false;
     sonder::backends::llamacpp::SplitMode split_mode = sonder::backends::llamacpp::SplitMode::kLayer;
     // Health `gpus[].id` of the OS adapter a `gpu:N` request was pinned to (see ResolveGpuDevicePin);
     // empty when nothing was pinned or the adapter could not be identified.
@@ -544,7 +574,9 @@ inline ModelOffloadSummary BuildLlamaCppOffloadSummary(const LlamaCppOffloadInpu
     ModelOffloadSummary s = compute_requested_offload(in.n_gpu_layers, n_layer + nextn, gpu_active);
     s.nextn_layers = nextn;
     s.source = OffloadSource::requested;
-    s.tensor_overrides = in.tensor_overrides || in.moe_host_cache;
+    // The flag means "the per-layer split is approximate": overrides, the MoE host cache, or the CPU
+    // sharing the split with a GPU.
+    s.tensor_overrides = in.tensor_overrides || in.moe_host_cache || (gpu_active && in.cpu_device_present);
     if (gpu_active) {
         s.split_mode = std::string(sonder::backends::llamacpp::ToString(in.split_mode));
         // Health ids are reported only when the request pinned exactly one adapter that was identified.

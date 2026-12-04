@@ -2323,7 +2323,7 @@ TEST_CASE("model.load.completed omits every GPU offload field for a backend that
     REQUIRE(loaded.size() == 1);
     const auto* attrs = loaded[0].find("attributes");
     REQUIRE(attrs != nullptr);
-    for (const char* key : {"total_layers", "gpu_layers", "first_gpu_layer", "output_on_gpu", "gpu_layers_requested",
+    for (const char* key : {"total_layers", "nextn_layers", "gpu_layers", "first_gpu_layer", "output_on_gpu", "gpu_layers_requested",
                             "split_mode", "main_gpu", "devices", "tensor_overrides", "offload_source"}) {
         CHECK_MESSAGE(attrs->find(key) == nullptr, key);
     }

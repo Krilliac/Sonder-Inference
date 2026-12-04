@@ -2705,7 +2705,12 @@ public:
         offload_in.n_layer = layers.block_count - layers.nextn_layers;
         offload_in.n_layer_nextn = layers.nextn_layers;
         offload_in.n_gpu_layers = lo.n_gpu_layers;
-        offload_in.gpu_device_count = runtime.EffectiveGpuDevices().size();
+        {
+            const llamacpp_detail::EffectiveDeviceClass device_class = llamacpp_detail::ClassifyEffectiveDevices(
+                runtime.EffectiveDeviceNames(), lc::LlamaCppBackend::EnumerateDevices());
+            offload_in.gpu_device_count = device_class.gpu_count;
+            offload_in.cpu_device_present = device_class.has_cpu;
+        }
         offload_in.split_mode = lo.split_mode;
         offload_in.pinned_os_gpu_id = pinned_os_gpu_id;
         offload_in.tensor_overrides = !lo.tensor_overrides.empty();

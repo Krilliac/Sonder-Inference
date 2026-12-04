@@ -468,7 +468,8 @@ json::Array build_health_models(const ModelResidency& residency) {
         // The snapshot state gates the lookup so a model that left residency in between is not paired.
         const std::shared_ptr<Model> resident =
             m.state == ResidencyState::resident ? residency.resident_model(m.id) : nullptr;
-        if (resident) {
+        // A different instance id means the model was reloaded since the snapshot: omit rather than mix.
+        if (resident && (m.model_instance_id.empty() || resident->instance_id() == m.model_instance_id)) {
             if (const auto offload = resident->backend_model().offload_summary()) {
                 entry.set("offload", offload_summary_attributes(*offload));
             }

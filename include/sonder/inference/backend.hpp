@@ -740,7 +740,8 @@ struct ModelOffloadSummary {
 };
 
 // llama.cpp's layer arithmetic for an `n_gpu_layers` request (v1.0.0,
-// src/llama-model.cpp: i_gpu_start = max(n_layer + 1 - n_gpu_layers, 0); the
+// src/llama-model.cpp: i_gpu_start = max(n_layer_all + 1 - n_gpu_layers, 0), where
+// n_layer_all is total_layers; the
 // count includes the output layer, which is offloaded first). A negative
 // request means all. `gpu_active` is false for a CPU-only load, whatever was
 // requested. total_layers < 0 is treated as 0.
