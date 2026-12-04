@@ -159,6 +159,12 @@ struct EngineOptions {
 // Leaves `out` unchanged when none of those fields are populated.
 void append_gpu_device_telemetry_json(json::Object& out, const GpuDeviceInfo& gpu);
 
+// The GPU offload attributes of `model.load.completed` and of the health
+// document's `models[].offload`: total_layers, gpu_layers, first_gpu_layer,
+// output_on_gpu, gpu_layers_requested, tensor_overrides, offload_source, plus
+// split_mode, main_gpu and devices when the summary carries them.
+[[nodiscard]] json::Object offload_summary_attributes(const ModelOffloadSummary& offload);
+
 class Engine {
 public:
     explicit Engine(EngineOptions options = {});

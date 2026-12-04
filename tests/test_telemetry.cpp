@@ -2290,3 +2290,100 @@ TEST_CASE("VIS-03: Sonder sampler emits inference.sampling.candidates with bound
     }
 }
 #endif
+
+TEST_CASE("model.load.completed carries GPU offload fields when the backend reports a summary") {
+    MockBackendOptions mo;
+    ModelOffloadSummary summary = compute_requested_offload(20, 32, true);
+    summary.split_mode = "none";
+    summary.main_gpu = "gpu:0";
+    summary.devices = {"gpu:0"};
+    summary.tensor_overrides = true;
+    mo.offload_summary = summary;
+    sonder_test::Harness h(mo);
+    auto loaded = h.events_of("model.load.completed");
+    REQUIRE(loaded.size() == 1);
+    const auto* attrs = loaded[0].find("attributes");
+    REQUIRE(attrs != nullptr);
+    CHECK(attrs->find("total_layers")->as_int() == 32);
+    CHECK(attrs->find("gpu_layers")->as_int() == 19);
+    CHECK(attrs->find("first_gpu_layer")->as_int() == 13);
+    CHECK(attrs->find("output_on_gpu")->as_bool());
+    CHECK(attrs->find("gpu_layers_requested")->as_int() == 20);
+    CHECK(attrs->find("tensor_overrides")->as_bool());
+    CHECK(attrs->find("offload_source")->as_string() == "requested");
+    CHECK(attrs->find("split_mode")->as_string() == "none");
+    CHECK(attrs->find("main_gpu")->as_string() == "gpu:0");
+    REQUIRE(attrs->find("devices")->as_array().size() == 1);
+    CHECK(attrs->find("devices")->as_array()[0].as_string() == "gpu:0");
+}
+
+TEST_CASE("model.load.completed omits every GPU offload field for a backend that reports none") {
+    sonder_test::Harness h;
+    auto loaded = h.events_of("model.load.completed");
+    REQUIRE(loaded.size() == 1);
+    const auto* attrs = loaded[0].find("attributes");
+    REQUIRE(attrs != nullptr);
+    for (const char* key : {"total_layers", "nextn_layers", "gpu_layers", "first_gpu_layer", "output_on_gpu", "gpu_layers_requested",
+                            "split_mode", "main_gpu", "devices", "tensor_overrides", "offload_source"}) {
+        CHECK_MESSAGE(attrs->find(key) == nullptr, key);
+    }
+}
+
+TEST_CASE("model.load.completed keeps its existing attributes and omits unset optional offload fields") {
+    MockBackendOptions mo;
+    ModelOffloadSummary summary = compute_requested_offload(-1, 8, true);
+    summary.source = OffloadSource::observed;
+    mo.offload_summary = summary;
+    sonder_test::Harness h(mo);
+    auto loaded = h.events_of("model.load.completed");
+    REQUIRE(loaded.size() == 1);
+    const auto* attrs = loaded[0].find("attributes");
+    REQUIRE(attrs != nullptr);
+    CHECK(attrs->find("backend")->as_string() == kMockBackendName);
+    CHECK(attrs->find("model")->as_string() == "mock:tiny");
+    CHECK(attrs->find("format")->as_string() == "mock");
+    CHECK(attrs->find("resident")->as_bool());
+    CHECK(attrs->find("duration_ms") != nullptr);
+    CHECK(attrs->find("offload_source")->as_string() == "observed");
+    CHECK(attrs->find("split_mode") == nullptr);
+    CHECK(attrs->find("main_gpu") == nullptr);
+    CHECK(attrs->find("devices") == nullptr);
+}
+
+TEST_CASE("compute_requested_offload follows llama.cpp's layer arithmetic") {
+    SUBCASE("-1 and over-large requests mean all blocks and the output layer") {
+        for (const std::int32_t requested : {-1, 33, 999}) {
+            const auto s = compute_requested_offload(requested, 32, true);
+            CHECK(s.total_layers == 32);
+            CHECK(s.gpu_layers == 32);
+            CHECK(s.first_gpu_layer == 0);
+            CHECK(s.output_on_gpu);
+            CHECK(s.gpu_layers_requested == requested);
+        }
+    }
+    SUBCASE("0 offloads nothing") {
+        const auto s = compute_requested_offload(0, 32, true);
+        CHECK(s.gpu_layers == 0);
+        CHECK(s.first_gpu_layer == 32);
+        CHECK_FALSE(s.output_on_gpu);
+    }
+    SUBCASE("a request equal to the block count leaves block 0 on the CPU (the output counts first)") {
+        const auto s = compute_requested_offload(32, 32, true);
+        CHECK(s.gpu_layers == 31);
+        CHECK(s.first_gpu_layer == 1);
+        CHECK(s.output_on_gpu);
+    }
+    SUBCASE("1 offloads only the output layer") {
+        const auto s = compute_requested_offload(1, 32, true);
+        CHECK(s.gpu_layers == 0);
+        CHECK(s.first_gpu_layer == 32);
+        CHECK(s.output_on_gpu);
+    }
+    SUBCASE("a CPU-only load reports zero whatever was requested") {
+        const auto s = compute_requested_offload(-1, 32, false);
+        CHECK(s.gpu_layers == 0);
+        CHECK(s.first_gpu_layer == 32);
+        CHECK_FALSE(s.output_on_gpu);
+        CHECK(s.gpu_layers_requested == -1);
+    }
+}

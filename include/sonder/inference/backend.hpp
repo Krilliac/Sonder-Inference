@@ -702,6 +702,67 @@ Status tokenize_chat_segments(
 // trailing "Assistant:" cue asks the model to produce the next reply.
 [[nodiscard]] std::string format_chat_prompt(const std::vector<ChatMessage>& messages);
 
+// How a loaded model's layers were placed on GPUs, for the
+// `model.load.completed` event and the health document. Reported only by
+// backends that know it; see BackendModel::offload_summary().
+enum class OffloadSource {
+    requested,  // computed from the load options
+    observed,   // read back from the backend after the load
+};
+
+struct ModelOffloadSummary {
+    // Transformer blocks in the model, NextN/MTP blocks included (the output
+    // layer is not counted).
+    std::int32_t total_layers = 0;
+    // The last `nextn_layers` of `total_layers` are NextN/MTP blocks. 0 = none
+    // (not emitted).
+    std::int32_t nextn_layers = 0;
+    // Blocks placed on a GPU; 0 for a CPU-only load.
+    std::int32_t gpu_layers = 0;
+    // 0-based index of the first offloaded block; total_layers when none is.
+    std::int32_t first_gpu_layer = 0;
+    // Whether the output layer is offloaded.
+    bool output_on_gpu = false;
+    // The layer-count option as passed to the backend (-1 = all).
+    std::int32_t gpu_layers_requested = 0;
+    // The backend's split mode name ("none", "layer", "row"). Empty = not reported.
+    std::string split_mode{};
+    // Device id in the health document's `gpus[].id` form (e.g. "gpu:0"), set
+    // only when split_mode is "none". Empty = not reported.
+    std::string main_gpu{};
+    // Health `gpus[].id` of the single adapter that holds layers, when known;
+    // empty = not reported.
+    std::vector<std::string> devices{};
+    // True when a per-tensor override or the MoE host cache is configured, so
+    // the per-layer fields above are approximate.
+    bool tensor_overrides = false;
+    OffloadSource source = OffloadSource::requested;
+};
+
+// llama.cpp's layer arithmetic for an `n_gpu_layers` request (v1.0.0,
+// src/llama-model.cpp: i_gpu_start = max(n_layer_all + 1 - n_gpu_layers, 0), where
+// n_layer_all is total_layers; the
+// count includes the output layer, which is offloaded first). A negative
+// request means all. `gpu_active` is false for a CPU-only load, whatever was
+// requested. total_layers < 0 is treated as 0.
+[[nodiscard]] inline ModelOffloadSummary compute_requested_offload(std::int32_t requested, std::int32_t total_layers,
+                                                                bool gpu_active) noexcept {
+    ModelOffloadSummary s;
+    s.total_layers = total_layers < 0 ? 0 : total_layers;
+    s.gpu_layers_requested = requested;
+    s.first_gpu_layer = s.total_layers;
+    if (!gpu_active || requested == 0) {
+        return s;
+    }
+    const std::int64_t n_all = static_cast<std::int64_t>(s.total_layers) + 1;  // blocks + output
+    const std::int64_t act = (requested < 0 || requested > n_all) ? n_all : requested;
+    const std::int64_t first = n_all - act;  // i_gpu_start
+    s.output_on_gpu = true;                   // act >= 1 offloads the output layer first
+    s.first_gpu_layer = static_cast<std::int32_t>(first > s.total_layers ? s.total_layers : first);
+    s.gpu_layers = s.total_layers - s.first_gpu_layer;
+    return s;
+}
+
 class BackendModel {
 public:
     virtual ~BackendModel() = default;
@@ -792,6 +853,12 @@ public:
     // Diagnostic counters for physical slot occupancy and reclamation.
     [[nodiscard]] virtual std::size_t active_physical_slots() const { return 0; }
     [[nodiscard]] virtual std::uint64_t reclaimed_physical_slots() const { return 0; }
+
+    // Optional GPU placement of this loaded model. Cheap, non-blocking, safe
+    // from any thread. nullopt (the default) means the backend cannot know
+    // (remote backends, a child process before it reports); the engine then
+    // adds no offload fields to `model.load.completed`.
+    [[nodiscard]] virtual std::optional<ModelOffloadSummary> offload_summary() const { return std::nullopt; }
 };
 
 class Backend {

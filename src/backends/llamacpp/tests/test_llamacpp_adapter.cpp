@@ -1115,3 +1115,204 @@ TEST_CASE("NAT-16: llamacpp runtime_status surfaces amd_vk_coopmat_disabled warn
         CHECK(has_ubatch);
     }
 }
+
+TEST_CASE("llamacpp offload summary: NextN blocks count in the layer total and shift the first offloaded block") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 46;
+    in.n_layer_nextn = 1;
+    in.gpu_device_count = 1;
+
+    in.n_gpu_layers = 30;  // counts the output layer first: i_gpu_start = 47 + 1 - 30 = 18
+    auto s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.total_layers == 47);
+    CHECK(s.nextn_layers == 1);
+    CHECK(s.first_gpu_layer == 18);
+    CHECK(s.gpu_layers == 29);
+    CHECK(s.output_on_gpu);
+    CHECK(s.gpu_layers_requested == 30);
+    CHECK(s.source == OffloadSource::requested);
+
+    in.n_gpu_layers = 47;  // one short of "all": block 0 stays on the CPU
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.first_gpu_layer == 1);
+    CHECK(s.gpu_layers == 46);
+    CHECK(s.output_on_gpu);
+
+    in.n_gpu_layers = -1;
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.first_gpu_layer == 0);
+    CHECK(s.gpu_layers == 47);
+    CHECK(s.gpu_layers_requested == -1);
+
+    in.n_layer_nextn = 0;  // no NextN blocks: nextn_layers stays 0 so the attribute is not emitted
+    in.n_layer = 47;
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.total_layers == 47);
+    CHECK(s.nextn_layers == 0);
+}
+
+TEST_CASE("llamacpp offload summary: a CPU-only device list or zero layers offloads nothing") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 32;
+    in.n_gpu_layers = -1;
+    in.gpu_device_count = 0;  // only the CPU device was handed to llama.cpp
+    in.pinned_os_gpu_id = "gpu:0";
+    auto s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.total_layers == 32);
+    CHECK(s.gpu_layers == 0);
+    CHECK(s.first_gpu_layer == 32);
+    CHECK_FALSE(s.output_on_gpu);
+    CHECK(s.gpu_layers_requested == -1);
+    CHECK(s.split_mode.empty());
+    CHECK(s.main_gpu.empty());
+    CHECK(s.devices.empty());
+
+    in.gpu_device_count = 1;
+    in.n_gpu_layers = 0;
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.gpu_layers == 0);
+    CHECK(s.first_gpu_layer == 32);
+    CHECK_FALSE(s.output_on_gpu);
+    CHECK(s.split_mode.empty());
+}
+
+TEST_CASE("llamacpp offload summary: devices and main_gpu need one identified pinned adapter") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 32;
+    in.n_gpu_layers = -1;
+    in.gpu_device_count = 1;
+    in.pinned_os_gpu_id = "gpu:1";
+    in.split_mode = sonder::backends::llamacpp::SplitMode::kLayer;
+    auto s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.split_mode == "layer");
+    REQUIRE(s.devices.size() == 1u);
+    CHECK(s.devices[0] == "gpu:1");
+    CHECK(s.main_gpu.empty());  // main_gpu is reported only for split mode none
+
+    in.split_mode = sonder::backends::llamacpp::SplitMode::kNone;
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.split_mode == "none");
+    CHECK(s.main_gpu == "gpu:1");
+
+    in.pinned_os_gpu_id.clear();  // not pinned (allowlist) or adapter unidentified
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.split_mode == "none");
+    CHECK(s.main_gpu.empty());
+    CHECK(s.devices.empty());
+
+    in.pinned_os_gpu_id = "gpu:1";
+    in.gpu_device_count = 2;  // several devices may hold layers: no single id
+    s = llamacpp_detail::BuildLlamaCppOffloadSummary(in);
+    CHECK(s.devices.empty());
+    CHECK(s.main_gpu.empty());
+}
+
+TEST_CASE("llamacpp offload summary: tensor overrides and the MoE host cache mark the split approximate") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 8;
+    in.n_gpu_layers = -1;
+    in.gpu_device_count = 1;
+    CHECK_FALSE(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+    in.tensor_overrides = true;
+    CHECK(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+    in.tensor_overrides = false;
+    in.moe_host_cache = true;
+    CHECK(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+}
+
+TEST_CASE("llamacpp offload pin: the health id comes from the OS adapter, not the request index") {
+    namespace lc = sonder::backends::llamacpp;
+    const std::vector<lc::DeviceInfo> devs{
+        {"CPU", "Ryzen", lc::DeviceKind::kCpu, 0, 0},
+        {"CUDA0", "NVIDIA GeForce RTX 5070 Ti", lc::DeviceKind::kGpu, 16000, 15000},
+    };
+    // The integrated GPU is enumerated first, so the discrete card is health gpu:1.
+    GpuDeviceInfo os_igpu;
+    os_igpu.id = "gpu:0";
+    os_igpu.name = "AMD Radeon(TM) Graphics";
+    os_igpu.vendor = GpuVendor::amd;
+    os_igpu.is_integrated_uma = true;
+    GpuDeviceInfo os_nv;
+    os_nv.id = "gpu:1";
+    os_nv.name = "NVIDIA GeForce RTX 5070 Ti";
+    os_nv.vendor = GpuVendor::nvidia;
+    const std::vector<GpuDeviceInfo> os_gpus{os_igpu, os_nv};
+
+    std::vector<std::string> pinned;
+    std::int32_t main_gpu = 0;
+    std::string os_id = "stale";
+    CHECK(llamacpp_detail::ResolveGpuDevicePin("gpu:0", devs, pinned, main_gpu, {}, os_gpus, &os_id).ok());
+    REQUIRE(pinned.size() == 1u);
+    CHECK(pinned[0] == "CUDA0");
+    CHECK(os_id == "gpu:1");
+
+    // A backend-wide allowlist is kept untouched: nothing is pinned, so no health id is reported.
+    pinned = {"CUDA0"};
+    os_id = "stale";
+    CHECK(llamacpp_detail::ResolveGpuDevicePin("gpu:0", devs, pinned, main_gpu, {}, os_gpus, &os_id).ok());
+    CHECK(os_id.empty());
+
+    // Without the OS inventory the pin still happens but the adapter cannot be identified.
+    pinned.clear();
+    os_id = "stale";
+    CHECK(llamacpp_detail::ResolveGpuDevicePin("gpu:0", devs, pinned, main_gpu, {}, {}, &os_id).ok());
+    REQUIRE(pinned.size() == 1u);
+    CHECK(os_id.empty());
+}
+
+TEST_CASE("llamacpp offload devices: the effective device list is classified against the inventory") {
+    namespace lc = sonder::backends::llamacpp;
+    const std::vector<lc::DeviceInfo> inventory{
+        {"CPU", "Ryzen", lc::DeviceKind::kCpu, 0, 0},
+        {"CUDA0", "NVIDIA GeForce RTX 5070 Ti", lc::DeviceKind::kGpu, 16000, 15000},
+        {"Vulkan1", "AMD Radeon 780M Graphics", lc::DeviceKind::kIntegratedGpu, 512, 512},
+        {"BLAS", "OpenBLAS", lc::DeviceKind::kAccelerator, 0, 0},
+    };
+
+    SUBCASE("a GPU only") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CUDA0"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("an accelerator is not a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"BLAS"}, inventory);
+        CHECK(c.gpu_count == 0u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("the CPU beside a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CPU", "CUDA0"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK(c.has_cpu);
+    }
+    SUBCASE("an integrated GPU counts as a GPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"Vulkan1"}, inventory);
+        CHECK(c.gpu_count == 1u);
+    }
+    SUBCASE("a name that is not in the inventory is neither a GPU nor the CPU") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"CUDA7"}, inventory);
+        CHECK(c.gpu_count == 0u);
+        CHECK_FALSE(c.has_cpu);
+    }
+    SUBCASE("names match case-insensitively") {
+        const auto c = llamacpp_detail::ClassifyEffectiveDevices({"cuda0", "cpu"}, inventory);
+        CHECK(c.gpu_count == 1u);
+        CHECK(c.has_cpu);
+    }
+}
+
+TEST_CASE("llamacpp offload summary: the CPU beside a GPU marks the split approximate") {
+    llamacpp_detail::LlamaCppOffloadInputs in;
+    in.n_layer = 32;
+    in.n_gpu_layers = -1;
+    in.gpu_device_count = 1;
+    in.cpu_device_present = true;
+    CHECK(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+
+    in.cpu_device_present = false;
+    CHECK_FALSE(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+
+    // A CPU-only selection offloads nothing, so there is no split to be approximate.
+    in.gpu_device_count = 0;
+    in.cpu_device_present = true;
+    CHECK_FALSE(llamacpp_detail::BuildLlamaCppOffloadSummary(in).tensor_overrides);
+}

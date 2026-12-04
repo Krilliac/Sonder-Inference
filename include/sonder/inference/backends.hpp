@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string_view>
 
 #include "sonder/inference/backend.hpp"
@@ -48,6 +49,9 @@ struct MockBackendOptions {
     std::size_t physical_slots = 4;
     // Optional tokenizer salt so tests can construct distinct tokenizer fingerprints.
     std::uint64_t tokenizer_salt = 0;
+    // Offload summary the mock's models report (nullopt = report none, the
+    // default). Lets telemetry tests exercise the GPU offload fields.
+    std::optional<ModelOffloadSummary> offload_summary{};
 };
 inline constexpr const char* kMockBackendName = "mock";
 // Both execution paths produce synthetic test data, including in mixed engines.
