@@ -852,3 +852,145 @@ TEST_CASE("residency: server enforces max_resident_vram_bytes using profile foot
     CHECK(attrs->find("reason")->as_string() == "vram_budget");
     CHECK(attrs->find("freed_vram_bytes")->as_uint() == 4 * kGiB);
 }
+
+// ------------------------------------------------------------ health: GPU offload
+namespace {
+
+// Distinctive values (none 0, false-by-default or a default string) so a test
+// cannot pass on a zero-initialised or hard-coded object.
+// Note: main_gpu together with split mode "layer" and two devices is a serialization fixture only;
+// the producer never emits that combination (main_gpu needs split mode "none" and one device).
+si::ModelOffloadSummary full_offload_summary() {
+    si::ModelOffloadSummary s;
+    s.total_layers = 37;
+    s.nextn_layers = 3;
+    s.gpu_layers = 29;
+    s.first_gpu_layer = 8;
+    s.output_on_gpu = true;
+    s.gpu_layers_requested = 30;
+    s.split_mode = "layer";
+    s.main_gpu = "gpu:1";
+    s.devices = {"gpu:1", "gpu:3"};
+    s.tensor_overrides = true;
+    s.source = si::OffloadSource::observed;
+    return s;
+}
+
+}  // namespace
+
+TEST_CASE("residency: health lists offload for a resident model with every field as configured") {
+    auto mock = si::MockBackendOptions{};
+    mock.offload_summary = full_offload_summary();
+    auto backend = std::make_shared<CountingBackend>(mock);
+    auto o = counting_options(backend);
+    o.models = {"mock:a"};
+    Fixture f(o);
+    const json::Value h = get(f.port, "/v1/sonder/health").json();
+    const json::Value* m = health_model(h, "mock:a");
+    REQUIRE(m != nullptr);
+    CHECK(m->find("state")->as_string() == "resident");
+    const json::Value* off = m->find("offload");
+    REQUIRE(off != nullptr);
+    REQUIRE(off->is_object());
+    CHECK(off->find("total_layers")->as_int() == 37);
+    REQUIRE(off->find("nextn_layers") != nullptr);
+    CHECK(off->find("nextn_layers")->as_int() == 3);
+    CHECK(off->find("gpu_layers")->as_int() == 29);
+    CHECK(off->find("first_gpu_layer")->as_int() == 8);
+    REQUIRE(off->find("output_on_gpu") != nullptr);
+    CHECK(off->find("output_on_gpu")->as_bool() == true);
+    CHECK(off->find("gpu_layers_requested")->as_int() == 30);
+    REQUIRE(off->find("tensor_overrides") != nullptr);
+    CHECK(off->find("tensor_overrides")->as_bool() == true);
+    CHECK(off->find("offload_source")->as_string() == "observed");
+    CHECK(off->find("split_mode")->as_string() == "layer");
+    CHECK(off->find("main_gpu")->as_string() == "gpu:1");
+    const json::Value* devices = off->find("devices");
+    REQUIRE(devices != nullptr);
+    REQUIRE(devices->as_array().size() == 2u);
+    CHECK(devices->as_array()[0].as_string() == "gpu:1");
+    CHECK(devices->as_array()[1].as_string() == "gpu:3");
+}
+
+TEST_CASE("residency: health offload omits the optional fields when the summary leaves them empty") {
+    si::ModelOffloadSummary s;
+    s.total_layers = 23;
+    s.gpu_layers = 11;
+    s.first_gpu_layer = 12;
+    s.output_on_gpu = false;
+    s.gpu_layers_requested = 11;
+    s.tensor_overrides = false;
+    s.source = si::OffloadSource::requested;
+    auto mock = si::MockBackendOptions{};
+    mock.offload_summary = s;
+    auto backend = std::make_shared<CountingBackend>(mock);
+    auto o = counting_options(backend);
+    o.models = {"mock:a"};
+    Fixture f(o);
+    const json::Value h = get(f.port, "/v1/sonder/health").json();
+    const json::Value* m = health_model(h, "mock:a");
+    REQUIRE(m != nullptr);
+    const json::Value* off = m->find("offload");
+    REQUIRE(off != nullptr);
+    CHECK(off->find("total_layers")->as_int() == 23);
+    CHECK(off->find("gpu_layers")->as_int() == 11);
+    CHECK(off->find("first_gpu_layer")->as_int() == 12);
+    REQUIRE(off->find("output_on_gpu") != nullptr);
+    CHECK(off->find("output_on_gpu")->as_bool() == false);
+    CHECK(off->find("gpu_layers_requested")->as_int() == 11);
+    REQUIRE(off->find("tensor_overrides") != nullptr);
+    CHECK(off->find("tensor_overrides")->as_bool() == false);
+    CHECK(off->find("offload_source")->as_string() == "requested");
+    CHECK(off->find("nextn_layers") == nullptr);
+    CHECK(off->find("split_mode") == nullptr);
+    CHECK(off->find("main_gpu") == nullptr);
+    CHECK(off->find("devices") == nullptr);
+}
+
+TEST_CASE("residency: health has no offload key for a resident model whose backend reports none") {
+    auto backend = std::make_shared<CountingBackend>();  // MockBackendOptions::offload_summary is nullopt
+    auto o = counting_options(backend);
+    o.models = {"mock:a"};
+    Fixture f(o);
+    const json::Value h = get(f.port, "/v1/sonder/health").json();
+    const json::Value* m = health_model(h, "mock:a");
+    REQUIRE(m != nullptr);
+    CHECK(m->find("state")->as_string() == "resident");
+    CHECK(m->find("offload") == nullptr);  // absent, not null
+}
+
+TEST_CASE("residency: health has no offload key for a lazy unloaded or evicted model, only the resident one") {
+    auto mock = si::MockBackendOptions{};
+    mock.offload_summary = full_offload_summary();
+    auto backend = std::make_shared<CountingBackend>(mock);
+    auto o = counting_options(backend);
+    o.models = {"mock:a", "mock:b"};
+    o.lazy_models = true;
+    o.max_resident_models = 1;
+    Fixture f(o);
+
+    // Lazy, nothing loaded yet: neither entry has offload.
+    const json::Value h0 = get(f.port, "/v1/sonder/health").json();
+    REQUIRE(health_model(h0, "mock:a") != nullptr);
+    REQUIRE(health_model(h0, "mock:b") != nullptr);
+    CHECK(health_model(h0, "mock:a")->find("state")->as_string() == "unloaded");
+    CHECK(health_model(h0, "mock:a")->find("offload") == nullptr);
+    CHECK(health_model(h0, "mock:b")->find("offload") == nullptr);
+
+    // Load mock:a: only it gains offload; mock:b stays without.
+    CHECK(post(f.port, "/v1/chat/completions", chat_for("mock:a")).status == 200);
+    const json::Value h1 = get(f.port, "/v1/sonder/health").json();
+    CHECK(health_model(h1, "mock:a")->find("state")->as_string() == "resident");
+    REQUIRE(health_model(h1, "mock:a")->find("offload") != nullptr);
+    CHECK(health_model(h1, "mock:a")->find("offload")->find("total_layers")->as_int() == 37);
+    CHECK(health_model(h1, "mock:b")->find("state")->as_string() == "unloaded");
+    CHECK(health_model(h1, "mock:b")->find("offload") == nullptr);
+
+    // Loading mock:b evicts mock:a (max 1): the offload object moves with residency.
+    CHECK(post(f.port, "/v1/chat/completions", chat_for("mock:b")).status == 200);
+    const json::Value h2 = get(f.port, "/v1/sonder/health").json();
+    CHECK(health_model(h2, "mock:a")->find("state")->as_string() == "unloaded");
+    CHECK(health_model(h2, "mock:a")->find("offload") == nullptr);
+    CHECK(health_model(h2, "mock:b")->find("state")->as_string() == "resident");
+    REQUIRE(health_model(h2, "mock:b")->find("offload") != nullptr);
+}

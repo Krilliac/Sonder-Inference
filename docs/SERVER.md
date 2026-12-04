@@ -560,7 +560,17 @@ before loading it again); `in_flight` counts the requests pinning the model
 (including those waiting for its load);
 `loads`, `load_failures` and `evictions` are cumulative; `idle_s` is the time
 since the last request finished (null while pinned or not resident);
-`model_instance_id` is null unless resident. `residency.mode` is `eager` or
+`model_instance_id` is null unless resident. A resident model's entry also carries `offload` (additive,
+only when its backend reports it; the direct `llamacpp` backend does): `total_layers`, `gpu_layers`,
+`first_gpu_layer`, `output_on_gpu`, `gpu_layers_requested`, `tensor_overrides` and `offload_source`, plus
+`nextn_layers` (only when > 0: the last `nextn_layers` of `total_layers` are NextN/MTP blocks), and
+`split_mode`, `main_gpu` and `devices` when known. The fields are those of `model.load.completed` in
+[TELEMETRY](TELEMETRY.md), so a viewer that attaches after the event has left the ring still sees them.
+`gpu_layers` counts transformer blocks on a GPU (not the output layer); `first_gpu_layer` equals
+`total_layers` when none is offloaded; `gpu_layers_requested` is the count as passed to llama.cpp;
+`tensor_overrides: true` means the layer split is approximate: a per-tensor override or the MoE host
+cache is configured, or the device list holds the CPU beside a GPU. `gpu_layers` reports placement, not
+memory, so a NextN block in the offloaded range counts even when its tensors are not loaded. `residency.mode` is `eager` or
 `lazy`, `idle_ttl_s` and `max_resident` are null when off, and the counters
 are totals over all models.
 

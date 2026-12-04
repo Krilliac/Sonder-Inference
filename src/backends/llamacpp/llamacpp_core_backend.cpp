@@ -1141,7 +1141,8 @@ public:
                   std::shared_ptr<RuntimeState> runtime_state = nullptr, std::uint64_t runtime_model_id = 0,
                   std::vector<std::string> gpu_devices = {},
                   std::shared_ptr<lc::SpecController> spec_controller = nullptr,
-                  lc::SpecModelCaps spec_caps = {}, ChatTemplateConfig chat_cfg = {})
+                  lc::SpecModelCaps spec_caps = {}, ChatTemplateConfig chat_cfg = {},
+                  std::optional<ModelOffloadSummary> offload = std::nullopt)
         : desc_(std::move(desc)),
           runtime_(std::move(runtime)),
           load_ns_(MsToNs(load_ms)),
@@ -1153,7 +1154,8 @@ public:
           template_tool_preflight_(llamacpp_detail::MakeLlamaCppTemplateToolGrammarCompiler(runtime_)),
           gpu_devices_(std::move(gpu_devices)),
           spec_controller_(std::move(spec_controller)),
-          spec_caps_(spec_caps) {
+          spec_caps_(spec_caps),
+          offload_(std::move(offload)) {
         const std::string legacy_source =
             chat_cfg_.override_source.empty() ? runtime_.ChatTemplate() : chat_cfg_.override_source;
         chat_template_id_ = ChatFormatId(llamacpp_detail::ToString(chat_cfg_.engine), "sonder-hermes",
@@ -1187,6 +1189,8 @@ public:
     }
 
     [[nodiscard]] const ModelDescriptor& descriptor() const override { return desc_; }
+
+    [[nodiscard]] std::optional<ModelOffloadSummary> offload_summary() const override { return offload_; }
 
     Result<std::vector<TokenId>> tokenize(std::string_view text) override {
         std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -2273,6 +2277,7 @@ private:
     std::vector<std::string> gpu_devices_;
     std::shared_ptr<lc::SpecController> spec_controller_;
     lc::SpecModelCaps spec_caps_;
+    const std::optional<ModelOffloadSummary> offload_;  // fixed at load
     bool spec_controller_active_ = false;
     bool native_chat_ = false;  // set in the constructor, read-only afterwards
     mutable std::shared_mutex mutex_;
@@ -2503,6 +2508,7 @@ public:
                 has_gpu = has_gpu || d.kind == lc::DeviceKind::kGpu || d.kind == lc::DeviceKind::kIntegratedGpu;
             }
         }
+        std::string pinned_os_gpu_id;  // health gpus[].id of the adapter a gpu:N request was pinned to
         const auto gpu_layers = llamacpp_detail::ResolveGpuLayers(effective, dev, has_gpu);
         if (!gpu_layers.ok()) return gpu_layers.status();
         lo.n_gpu_layers = gpu_layers.value();
@@ -2515,7 +2521,7 @@ public:
                     ? enumerate_gpu_devices()
                     : std::vector<GpuDeviceInfo>{};
             if (Status s = llamacpp_detail::ResolveGpuDevicePin(dev, enumerated_devices, lo.devices, lo.main_gpu,
-                                                                lo.tensor_split, os_gpus);
+                                                                lo.tensor_split, os_gpus, &pinned_os_gpu_id);
                 !s.ok()) {
                 return s;
             }
@@ -2691,9 +2697,28 @@ public:
         spec_caps.hybrid_rs_cap = spec_info.hybrid_rs_cap;
         spec_caps.can_hybrid_spec_ckpt = spec_info.can_hybrid_spec_ckpt;
         spec_caps.ctx_outputs_max_per_seq = spec_info.ctx_outputs_max_per_seq;
+        // GPU placement for telemetry and health. llama.cpp is not asked what it placed, so this is
+        // computed from the load options with llama.cpp's own layer arithmetic ("requested"), over
+        // the devices Load() actually handed to llama.cpp.
+        const lc::LlamaCppBackend::LayerInfo layers = runtime.GetLayerInfo();
+        llamacpp_detail::LlamaCppOffloadInputs offload_in;
+        offload_in.n_layer = layers.block_count - layers.nextn_layers;
+        offload_in.n_layer_nextn = layers.nextn_layers;
+        offload_in.n_gpu_layers = lo.n_gpu_layers;
+        {
+            const llamacpp_detail::EffectiveDeviceClass device_class = llamacpp_detail::ClassifyEffectiveDevices(
+                runtime.EffectiveDeviceNames(), lc::LlamaCppBackend::EnumerateDevices());
+            offload_in.gpu_device_count = device_class.gpu_count;
+            offload_in.cpu_device_present = device_class.has_cpu;
+        }
+        offload_in.split_mode = lo.split_mode;
+        offload_in.pinned_os_gpu_id = pinned_os_gpu_id;
+        offload_in.tensor_overrides = !lo.tensor_overrides.empty();
+        offload_in.moe_host_cache = options_.moe_cache_mib > 0;
+        ModelOffloadSummary offload = llamacpp_detail::BuildLlamaCppOffloadSummary(offload_in);
         return std::shared_ptr<BackendModel>(std::make_shared<LlamaCppModel>(
             std::move(d), std::move(runtime), load_ms, loaded_slots, runtime_state_, model_id,
-            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg)));
+            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg), std::move(offload)));
     }
 
     Status RecoverDevice(std::string_view device) {

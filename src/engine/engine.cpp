@@ -134,6 +134,31 @@ void append_gpu_device_telemetry_json(json::Object& out, const GpuDeviceInfo& gp
     }
 }
 
+json::Object offload_summary_attributes(const ModelOffloadSummary& offload) {
+    json::Object attrs{{"total_layers", offload.total_layers},
+                       {"gpu_layers", offload.gpu_layers},
+                       {"first_gpu_layer", offload.first_gpu_layer},
+                       {"output_on_gpu", offload.output_on_gpu},
+                       {"gpu_layers_requested", offload.gpu_layers_requested},
+                       {"tensor_overrides", offload.tensor_overrides},
+                       {"offload_source", offload.source == OffloadSource::observed ? "observed" : "requested"}};
+    if (offload.nextn_layers > 0) {
+        attrs.set("nextn_layers", offload.nextn_layers);
+    }
+    if (!offload.split_mode.empty()) {
+        attrs.set("split_mode", offload.split_mode);
+    }
+    if (!offload.main_gpu.empty()) {
+        attrs.set("main_gpu", offload.main_gpu);
+    }
+    if (!offload.devices.empty()) {
+        json::Array ids;
+        for (const auto& id : offload.devices) ids.emplace_back(id);
+        attrs.set("devices", std::move(ids));
+    }
+    return attrs;
+}
+
 json::Object gpu_memory_sample_attributes(const GpuDeviceInfo& gpu) {
     json::Object attrs{{"kind", "gpu"},
                        {"name", gpu.name},
@@ -542,17 +567,21 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
     }
     auto model = std::make_shared<Model>(instance_id, backend_name, options.device_id, std::move(loaded).value());
     const auto& d = model->descriptor();
-    telemetry_->emit("model.load.completed", ctx,
-                     json::Object{{"backend", backend_name},
-                                  {"model", d.name},
-                                  {"format", d.format},
-                                  {"family", d.family},
-                                  {"parameter_size", d.parameter_size},
-                                  {"quantization", d.quantization},
-                                  {"size_bytes", d.size_bytes},
-                                  {"resident", d.resident},
-                                  {"duration_ms", ms}},
-                     TelemetryLevel::metrics);
+    json::Object load_attrs{{"backend", backend_name},
+                            {"model", d.name},
+                            {"format", d.format},
+                            {"family", d.family},
+                            {"parameter_size", d.parameter_size},
+                            {"quantization", d.quantization},
+                            {"size_bytes", d.size_bytes},
+                            {"resident", d.resident},
+                            {"duration_ms", ms}};
+    if (const auto offload = model->backend_model().offload_summary()) {
+        for (const auto& member : offload_summary_attributes(*offload)) {
+            load_attrs.set(member.first, member.second);
+        }
+    }
+    telemetry_->emit("model.load.completed", ctx, std::move(load_attrs), TelemetryLevel::metrics);
     {
         std::lock_guard<std::mutex> lock(mutex_);
         models_[instance_id] = model;
