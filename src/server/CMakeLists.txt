@@ -50,6 +50,7 @@ sonder_add_module_tests(server
     tests/test_server_chat.cpp
     tests/test_server_features.cpp
     tests/test_server_fim.cpp
+    tests/test_server_process_link.cpp
     tests/test_grammar_cache.cpp
     tests/test_server_telemetry.cpp
     tests/test_server_text_capture.cpp
