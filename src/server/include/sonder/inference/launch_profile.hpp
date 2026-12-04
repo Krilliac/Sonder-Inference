@@ -388,7 +388,10 @@ struct VramEstimate {
     std::uint64_t compute_bytes = 0;    // compute buffers and runtime allowance
     std::uint64_t moe_cache_bytes = 0;  // dynamic SLRU MoE expert VRAM cache (--moe-cache-mib)
     std::uint64_t total_bytes = 0;
-    std::uint32_t gpu_layers = 0;
+    std::uint32_t gpu_layers = 0;  // transformer blocks on the GPU (the output layer is not counted)
+    // True when any weights are placed on a GPU: blocks on it, or just the output layer (n_gpu_layers = 1).
+    // False for n_gpu_layers = 0 and `--device none`. Use this, not gpu_layers > 0, to ask "is the GPU in use".
+    bool gpu_in_use = false;
     std::uint32_t attention_layers = 0;      // attention layers whose KV is on the GPU (full and sliding-window)
     std::uint32_t swa_attention_layers = 0;  // of those, sliding-window layers
     // KV bytes per cached token: over the full-attention layers on the GPU,
@@ -416,8 +419,9 @@ struct VramEstimate {
 
     // ---- Host RAM (additive). What llama-server keeps in system memory:
     // blocks not offloaded, tensors placed on the CPU by -ot/--n-cpu-moe/
-    // --cpu-moe, token_embd, the output tensors when not every block is
-    // offloaded, and KV/recurrent state of non-offloaded blocks. Weights are
+    // --cpu-moe, token_embd, the output tensors when n_gpu_layers is 0
+    // or no GPU device is selected (the output layer counts as one of the
+    // n_gpu_layers), and KV/recurrent state of non-offloaded blocks. Weights are
     // page-cache-backed (mmap) unless --load-mode is none, mlock, mmap+mlock or dio: those pages are
     // clean file cache the kernel can drop, not private memory.
     std::uint64_t host_dense_weight_bytes = 0;   // host non-expert weights (token_embd, host blocks, ...)
@@ -508,8 +512,10 @@ struct VramEstimateInputs {
 inline constexpr std::uint64_t kLlamaServerFitTargetBytes = 1ull << 30;
 
 // Estimate for serving `profile` with `model`:
-//   weights  blocks on the GPU (the last n_gpu_layers, llama.cpp order),
-//            plus output tensors when every block is offloaded; MTP (nextn)
+//   weights  blocks on the GPU (the last n_gpu_layers - 1, llama.cpp order:
+//            the output layer is one of the n_gpu_layers), plus the output
+//            tensors when n_gpu_layers != 0 and a GPU device is selected;
+//            MTP (nextn)
 //            blocks only when speculative types include draft-mtp
 //   KV       sum over GPU attention layers of n_kv_heads x (key_length x
 //            bytes(k) + value_length x bytes(v)) x cells x sequences:

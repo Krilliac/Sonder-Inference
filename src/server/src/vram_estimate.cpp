@@ -71,12 +71,19 @@ VramEstimate estimate_vram(const GgufModelInfo& m, const LaunchProfile& p, const
     const bool mtp =
         p.speculative &&
         std::find(p.speculative->types.begin(), p.speculative->types.end(), "draft-mtp") != p.speculative->types.end();
-    // llama.cpp: `--device none` disables GPU offload regardless of n_gpu_layers;
-    // otherwise -1/all, or more layers than blocks, also offloads the output.
+    // llama.cpp: `--device none` disables GPU offload regardless of n_gpu_layers.
+    // Otherwise the output layer counts as one of the n_gpu_layers
+    // (i_gpu_start = max(n_layer + 1 - n_gpu_layers, 0), llama-model.cpp): a
+    // request of k >= 1 puts the last k - 1 blocks plus the output layer on the
+    // GPU, 0 puts nothing, and a negative request or one above n_layer
+    // (k >= n_layer + 1) offloads every block and the output layer.
     const bool device_none = is_device_none(p.device);
     const std::int64_t requested = device_none ? 0 : p.n_gpu_layers.value_or(-1);
-    const bool all = !device_none && (requested < 0 || requested > static_cast<std::int64_t>(n_layer));
-    const std::uint32_t offloaded = all ? n_layer : static_cast<std::uint32_t>(requested);
+    const bool output_on_gpu = requested != 0;
+    e.gpu_in_use = output_on_gpu;  // any block on the GPU implies the output layer is there too
+    const std::uint32_t offloaded =
+        requested < 0 ? n_layer
+                      : static_cast<std::uint32_t>(std::min<std::int64_t>(std::max<std::int64_t>(requested - 1, 0), n_layer));
     const std::uint32_t first_gpu = n_layer - offloaded;
     const std::uint32_t first_nextn = n_layer - std::min(m.nextn_layers, n_layer);
 
@@ -213,7 +220,7 @@ VramEstimate estimate_vram(const GgufModelInfo& m, const LaunchProfile& p, const
         if (i >= first_nextn && !mtp) continue;
         e.weights_bytes = saturating_add(e.weights_bytes, placed.moved_to_gpu[i]);
     }
-    if (all) e.weights_bytes = saturating_add(e.weights_bytes, m.output_bytes);
+    if (output_on_gpu) e.weights_bytes = saturating_add(e.weights_bytes, m.output_bytes);
     e.kv_bytes_per_token = saturating_u64(kv_per_token);
     e.swa_kv_bytes_per_token = saturating_u64(swa_kv_per_token);
     double kv = kv_per_token * static_cast<double>(ctx_per_sequence) * e.sequences;
@@ -293,7 +300,7 @@ VramEstimate estimate_vram(const GgufModelInfo& m, const LaunchProfile& p, const
     if (mtp && m.nextn_layers > 0) {
         e.notes.emplace_back("the MTP draft context's compute buffer, which grows with the context, is not included");
     }
-    if (offloaded > 0) {
+    if (output_on_gpu) {  // any GPU use: blocks, or just the output layer
         const std::uint64_t logits_buf = saturating_mul(saturating_mul(m.vocab_size, ubatch), 4u);
         const std::uint64_t act_buf = saturating_mul(saturating_mul(m.embedding_length, ubatch), 16u);
         e.compute_bytes = saturating_add(saturating_add(logits_buf, act_buf), 256u * kMiB);
@@ -390,11 +397,11 @@ VramEstimate estimate_vram(const GgufModelInfo& m, const LaunchProfile& p, const
 
     // ---- Host RAM resident estimate.
     // Weights: token_embd and the other non-block tensors, the output tensors
-    // unless every block is offloaded, host blocks (minus what -ot sends to
+    // unless it is offloaded (n_gpu_layers != 0), host blocks (minus what -ot sends to
     // the GPU) and the tensors of offloaded blocks that -ot/--n-cpu-moe keep
     // on the host. A vision encoder that is not offloaded also lives here.
     std::uint64_t host_weights = saturating_add(m.embedding_bytes, m.other_bytes);
-    if (!all) host_weights = saturating_add(host_weights, m.output_bytes);
+    if (!output_on_gpu) host_weights = saturating_add(host_weights, m.output_bytes);
     for (std::uint32_t i = 0; i < n_layer && i < m.block_bytes.size(); ++i) {
         if (i >= first_nextn && !mtp) continue;
         if (i < first_gpu) {
@@ -502,7 +509,7 @@ VramEstimate estimate_vram(const GgufModelInfo& m, const LaunchProfile& p, const
     e.host_kv_bytes = saturating_u64(host_kv);
     e.host_recurrent_bytes = host_recurrent;
     e.host_compute_bytes = saturating_add(kHostWorkspaceBytes, saturating_mul(m.vocab_size, saturating_mul(ubatch, 4)));
-    if (offloaded == 0) {
+    if (!output_on_gpu) {
         // Nothing is offloaded: the compute graph's activations are host buffers too.
         e.host_compute_bytes =
             saturating_add(e.host_compute_bytes, saturating_mul(saturating_mul(4 * m.embedding_length, ubatch), 4));

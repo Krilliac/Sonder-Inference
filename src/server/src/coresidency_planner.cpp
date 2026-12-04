@@ -596,11 +596,12 @@ CoResidencyPlan plan_coresident_models(const std::vector<CoResidencyEntry>& entr
             }
         } else {
             if (model_plan.profile.n_gpu_layers.has_value() && *model_plan.profile.n_gpu_layers > 0 &&
-                static_cast<std::uint32_t>(*model_plan.profile.n_gpu_layers) < entry.model.block_count) {
+                static_cast<std::uint64_t>(*model_plan.profile.n_gpu_layers) <= entry.model.block_count) {
                 result.warnings.push_back("model[" + std::to_string(idx) + "] '" + model_plan.profile.name +
                                           "' uses partial GPU offload (" +
-                                          std::to_string(*model_plan.profile.n_gpu_layers) + "/" +
-                                          std::to_string(entry.model.block_count) + " layers on GPU)");
+                                          std::to_string(*model_plan.profile.n_gpu_layers - 1) + "/" +
+                                          std::to_string(entry.model.block_count) +
+                                          " blocks and the output layer on GPU; use -1 to offload every layer)");
             } else if (!cpu_spill_warned && !explicit_cpu && !gpus.empty() &&
                        model_plan.recommended_backend_hint == "cpu") {
                 result.warnings.push_back("model[" + std::to_string(idx) + "] '" + model_plan.profile.name +

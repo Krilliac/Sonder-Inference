@@ -273,10 +273,12 @@ and compares it with a budget:
   else the largest adapter's dedicated memory (DXGI on Windows) minus 1,536
   MiB. Other platforms need an explicit budget. The command line wins, so an
   operator can tighten the budget of a shared profile without editing it.
-- **weights** = tensor bytes of the blocks on the GPU. llama.cpp offloads the
-  last `n_gpu_layers` blocks, and adds the output tensors when every block
-  is offloaded (`-1`/`all`, or more layers than blocks). `token_embd` stays
-  on the CPU. MTP blocks (`nextn_predict_layers`) count only when
+- **weights** = tensor bytes of the blocks on the GPU. llama.cpp counts the
+  output layer as one of the `n_gpu_layers`: a request of `k` >= 1 offloads
+  the last `k - 1` blocks plus the output tensors, `0` offloads nothing, and
+  `-1`/`all` or `k` greater than the block count (`k >= block count + 1`)
+  offloads every block and the output layer
+  (`i_gpu_start = max(n_layer + 1 - k, 0)`). `token_embd` stays on the CPU. MTP blocks (`nextn_predict_layers`) count only when
   `speculative.types` has `draft-mtp`, because llama.cpp skips them
   otherwise. The mmproj and draft files count when offloaded.
 - **KV** = sum over GPU attention layers of n_kv_heads × (key_length ×
