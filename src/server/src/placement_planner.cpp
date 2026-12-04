@@ -2092,7 +2092,7 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
             plan.reasons.push_back("even 1 GPU layer (the output layer alone) exceeds VRAM budget (" + std::to_string(plan.budget_mib) +
                                    " MiB); fell back to n_gpu_layers=0");
             plan.warnings.push_back("partial GPU offload fell back to 0 GPU layers (CPU-only); VRAM budget " +
-                                    std::to_string(plan.budget_mib) + " MiB is too small for 1 layer + compute");
+                                    std::to_string(plan.budget_mib) + " MiB is too small for even the output layer alone + compute");
         } else {
             profile = std::move(partial_base);
             profile.n_gpu_layers = static_cast<std::int32_t>(best_layers);
@@ -2105,7 +2105,8 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
                                    std::to_string(est.total_mib()) + " MiB)");
             plan.warnings.push_back("partial GPU offload (" + std::to_string(best_layers - 1) + "/" +
                                     std::to_string(model.block_count) +
-                                    " blocks and the output layer on GPU); remaining weights run on CPU");
+                                    " blocks and the output layer on GPU); remaining weights run on CPU "
+                                    "(use -1 to offload every layer)");
         }
     } else {
         plan.fits_in_vram = true;
@@ -2443,6 +2444,7 @@ json::Object placement_plan_to_json(const PlacementPlan& plan) {
     est.set("max_gpu_bytes", plan.estimate.max_gpu_bytes);
     est.set("max_gpu_mib", plan.estimate.max_gpu_mib());
     est.set("gpu_layers", plan.estimate.gpu_layers);
+    est.set("gpu_in_use", plan.estimate.gpu_in_use);
     est.set("attention_layers", plan.estimate.attention_layers);
     est.set("swa_attention_layers", plan.estimate.swa_attention_layers);
     est.set("context", plan.estimate.context);

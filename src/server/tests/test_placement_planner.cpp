@@ -656,6 +656,16 @@ TEST_CASE("placement planner: full offload is block_count + 1 and a request of k
         // The GPU is in use at k = 1 (output layer), so the repack handling matches k = 2.
         REQUIRE(two_plan.profile.n_gpu_layers == std::optional<std::int32_t>(2));
         CHECK(smallest_plan.estimate.gpu_in_use);
+        {
+            // k = 1 serialises gpu_layers 0 with gpu_in_use true.
+            const json::Object doc = si::placement_plan_to_json(smallest_plan);
+            const auto* est_json = doc.find("estimate");
+            REQUIRE(est_json != nullptr);
+            REQUIRE(est_json->find("gpu_layers") != nullptr);
+            CHECK(est_json->find("gpu_layers")->as_uint() == 0u);
+            REQUIRE(est_json->find("gpu_in_use") != nullptr);
+            CHECK(est_json->find("gpu_in_use")->as_bool());
+        }
         CHECK(smallest_plan.repack_policy == two_plan.repack_policy);
         CHECK(any_contains(smallest_plan.reasons, "omitted global --repack") ==
               any_contains(two_plan.reasons, "omitted global --repack"));
@@ -723,6 +733,8 @@ TEST_CASE("placement planner: CPU-only fallback and placement_plan_to_json seria
     CHECK(root.find("estimate")->is_object());
     REQUIRE(root.find("estimate")->find("host_resident_mib") != nullptr);
     CHECK(root.find("estimate")->find("host_resident_mib")->as_uint() == plan.estimate.host_resident_mib());
+    REQUIRE(root.find("estimate")->find("gpu_in_use") != nullptr);
+    CHECK_FALSE(root.find("estimate")->find("gpu_in_use")->as_bool());  // CPU-only plan
     REQUIRE(root.find("recommended_env") != nullptr);
     CHECK(root.find("recommended_env")->is_object());
     REQUIRE(root.find("reasons") != nullptr);
