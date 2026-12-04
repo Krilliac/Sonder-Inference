@@ -1004,6 +1004,19 @@ public:
     [[nodiscard]] SpeculativeVerificationMode RequestedSpecVerificationMode() const noexcept;
     [[nodiscard]] SpeculativeVerificationMode EffectiveSpecVerificationMode() const noexcept;
     [[nodiscard]] ModelInfo GetModelInfo() const;
+    // The loaded model's block count as llama.cpp places layers over it
+    // (n_layer_all: llama_model_n_layer + llama_model_n_layer_nextn, i.e. the GGUF
+    // block_count) and how many of the last blocks are NextN/MTP blocks. Zeros when
+    // no model is loaded; nextn is 0 on a build without MTP support.
+    struct LayerInfo {
+        std::int32_t block_count = 0;
+        std::int32_t nextn_layers = 0;
+    };
+    [[nodiscard]] LayerInfo GetLayerInfo() const;
+    // ggml names of the non-CPU devices (GPU, integrated GPU, accelerator) llama.cpp was
+    // actually given by the last successful Load(). Empty when n_gpu_layers was 0, no
+    // such device was selected (CPU-only), or no model is loaded.
+    [[nodiscard]] std::vector<std::string> EffectiveGpuDevices() const;
     [[nodiscard]] SpeculativeLoadInfo GetSpeculativeInfo() const;
 
     // parse_special: treat control-token text (e.g. "<|im_start|>") as the

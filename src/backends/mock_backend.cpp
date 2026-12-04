@@ -425,6 +425,10 @@ public:
 
     const ModelDescriptor& descriptor() const override { return descriptor_; }
 
+    [[nodiscard]] std::optional<ModelOffloadSummary> offload_summary() const override {
+        return options_.offload_summary;
+    }
+
     Result<std::vector<TokenId>> tokenize(std::string_view text) override {
         return mock_tokenize_with_salt(text, options_.tokenizer_salt);
     }

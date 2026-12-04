@@ -464,6 +464,15 @@ json::Array build_health_models(const ModelResidency& residency) {
                                                                           : m.observed_footprint));
         entry.set("model_instance_id",
                   m.model_instance_id.empty() ? json::Value(nullptr) : json::Value(m.model_instance_id));
+        // Additive: GPU placement of a resident model, only when its backend reports it.
+        // The snapshot state gates the lookup so a model that left residency in between is not paired.
+        const std::shared_ptr<Model> resident =
+            m.state == ResidencyState::resident ? residency.resident_model(m.id) : nullptr;
+        if (resident) {
+            if (const auto offload = resident->backend_model().offload_summary()) {
+                entry.set("offload", offload_summary_attributes(*offload));
+            }
+        }
         models.emplace_back(std::move(entry));
     }
     return models;

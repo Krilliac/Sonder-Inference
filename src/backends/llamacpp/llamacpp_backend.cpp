@@ -903,6 +903,8 @@ Status BuildSampler(const SamplingParams& p, const llama_vocab* vocab, int32_t n
 
 struct LlamaCppBackend::Impl {
     GgufCompatOverlay compat_overlay;
+    // Non-CPU ggml devices handed to llama.cpp by the last Load() (empty = CPU-only).
+    std::vector<std::string> effective_gpu_devices;
     llama_model* model = nullptr;
     llama_context* ctx = nullptr;
     const llama_vocab* vocab = nullptr;
@@ -3632,6 +3634,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     }
     LoadOptions effective_options = options;
     std::vector<void*> resolved_devices;
+    std::vector<std::string> effective_gpu_devices;
     if (options.n_gpu_layers != 0 || !options.devices.empty() || !options.tensor_split.empty() ||
         options.main_gpu != 0) {
         if (Status s = ResolveDevices(options.devices, nullptr); !s.ok()) {
@@ -3647,6 +3650,24 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         }
         if (Status s = ResolveDevices(sel.names, &resolved_devices); !s.ok()) {
             return s;
+        }
+        if (options.n_gpu_layers != 0) {
+            // Which of the selected devices can hold layers: a CPU entry is the CPU offload
+            // device and places nothing on a GPU.
+            const std::vector<DeviceInfo> inventory = EnumerateDevices();
+            for (const std::string& name : sel.names) {
+                const auto it = std::find_if(inventory.begin(), inventory.end(), [&](const DeviceInfo& d) {
+                    return d.name.size() == name.size() &&
+                           std::equal(d.name.begin(), d.name.end(), name.begin(), [](char a, char b) {
+                               return std::tolower(static_cast<unsigned char>(a)) ==
+                                      std::tolower(static_cast<unsigned char>(b));
+                           });
+                });
+                if (it != inventory.end() && (it->kind == DeviceKind::kGpu || it->kind == DeviceKind::kIntegratedGpu ||
+                                              it->kind == DeviceKind::kAccelerator)) {
+                    effective_gpu_devices.push_back(it->name);
+                }
+            }
         }
         effective_options.devices = std::move(sel.names);
         effective_options.tensor_split = std::move(sel.tensor_split);
@@ -3754,6 +3775,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     impl_->model = model;
     impl_->vocab = llama_model_get_vocab(model);
     impl_->options = effective_options;
+    impl_->effective_gpu_devices = std::move(effective_gpu_devices);
     impl_->architecture = ReadModelArchitecture(model);
     impl_->aux_domain = ResolveAuxExecutionDomain(options.n_gpu_layers, options.main_gpu, options.devices);
     if (options.shared_aux_gate != nullptr) {
@@ -4141,6 +4163,23 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
     info.n_ctx = Impl::EffectiveCtxSeq(impl_->ctx);
     info.architecture = impl_->architecture;
     return info;
+}
+
+LlamaCppBackend::LayerInfo LlamaCppBackend::GetLayerInfo() const {
+    LayerInfo info;
+    if (!IsLoaded()) return info;
+    std::int32_t nextn = 0;
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    nextn = std::max<std::int32_t>(0, llama_model_n_layer_nextn(impl_->model));
+#endif
+    info.nextn_layers = nextn;
+    info.block_count = std::max<std::int32_t>(0, llama_model_n_layer(impl_->model)) + nextn;
+    return info;
+}
+
+std::vector<std::string> LlamaCppBackend::EffectiveGpuDevices() const {
+    if (!IsLoaded()) return {};
+    return impl_->effective_gpu_devices;
 }
 
 SpeculativeLoadInfo LlamaCppBackend::GetSpeculativeInfo() const {
