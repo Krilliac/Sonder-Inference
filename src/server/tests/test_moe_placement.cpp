@@ -288,15 +288,18 @@ TEST_CASE("estimate: -ot applies the first matching rule, per tensor") {
 
 TEST_CASE("estimate: non-offloaded blocks and their KV are host RAM") {
     const auto m = moe_model();
-    const si::VramEstimate e = si::estimate_vram(m, profile({}, 4));  // blocks 2..5 on the GPU, 0 and 1 on the host
-    CHECK(e.gpu_layers == 4u);
-    CHECK(e.kv_bytes == 4ull * 1024 * 4096);
-    CHECK(e.host_kv_bytes == 2ull * 1024 * 4096);
-    // Blocks 0 and 1 (all tensors), token_embd, and the output tensor (not every block is offloaded).
-    CHECK(e.host_expert_bytes == 6000 * kMiB);
-    CHECK(e.host_dense_weight_bytes == (2 * 110 + 200 + 150) * kMiB);
+    // The output layer counts as one of the n_gpu_layers: with 6 blocks, a request of 6 is blocks 1..5 plus the output
+    // on the GPU (i_gpu_start = 6 + 1 - 6 = 1), block 0 on the host.
+    const si::VramEstimate e = si::estimate_vram(m, profile({}, 6));
+    CHECK(e.gpu_layers == 5u);
+    CHECK(e.kv_bytes == 5ull * 1024 * 4096);
+    CHECK(e.host_kv_bytes == 1ull * 1024 * 4096);
+    // Block 0 (3 x 1000 MiB experts) on the host; its dense tensors (100 attn + 10 shexp) and token_embd (200).
+    // The output tensor is on the GPU.
+    CHECK(e.host_expert_bytes == 3000 * kMiB);
+    CHECK(e.host_dense_weight_bytes == (110 + 200) * kMiB);
     // -ot can put a tensor of a host block on the GPU.
-    const si::VramEstimate pulled = si::estimate_vram(m, profile({"-ot", "blk\\.0\\.ffn_up_exps=CUDA0"}, 4));
+    const si::VramEstimate pulled = si::estimate_vram(m, profile({"-ot", "blk\\.0\\.ffn_up_exps=CUDA0"}, 6));
     CHECK(pulled.weights_bytes - e.weights_bytes == 1000 * kMiB);
     CHECK(e.host_expert_bytes - pulled.host_expert_bytes == 1000 * kMiB);
 }

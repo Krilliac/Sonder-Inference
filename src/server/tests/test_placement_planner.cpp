@@ -597,6 +597,72 @@ TEST_CASE("placement planner: solver steps KV q8_0/q8_0 -> q8_0/q4_0 -> q4_0/q4_
     }
 }
 
+TEST_CASE("placement planner: full offload is block_count + 1 and a request of k is k - 1 blocks plus the output") {
+    // Full offload: the planner writes -1, never block_count (which would leave block 0 on the CPU).
+    {
+        si::GgufModelInfo m = dense_model(16, 256, 4);
+        m.output_bytes = 100 * kMiB;  // differs from a block so the weight checks tell the two rules apart
+        si::PlacementPlanRequest req;
+        req.profile_name = "full";
+        req.model_path = "m.gguf";
+        req.target_ctx_size = 8192;
+        const si::PlacementPlan plan =
+            si::plan_model_placement(m, std::vector<si::GpuDeviceInfo>{make_rtx_5070_ti()}, host_ram(32, 24), req);
+        CHECK(plan.fits_in_vram);
+        CHECK(plan.profile.n_gpu_layers == -1);
+
+        si::LaunchProfile p = plan.profile;
+        p.n_gpu_layers = static_cast<std::int32_t>(m.block_count) + 1;
+        const si::VramEstimate full = si::estimate_vram(m, p);
+        CHECK(full.gpu_layers == m.block_count);
+        CHECK(full.weights_bytes == plan.estimate.weights_bytes);
+        p.n_gpu_layers = static_cast<std::int32_t>(m.block_count);
+        const si::VramEstimate last = si::estimate_vram(m, p);
+        CHECK(last.gpu_layers == m.block_count - 1);  // block 0 stays on the CPU
+        CHECK(full.weights_bytes == (16 * 256 + 100) * kMiB);
+        CHECK(last.weights_bytes == (15 * 256 + 100) * kMiB);  // the output stays on the GPU
+    }
+    // Smallest partial result: sweep the free VRAM down; the last non-zero request before the CPU-only
+    // fallback is 1, the output layer alone, with no block on the GPU.
+    {
+        const si::GgufModelInfo m = dense_model(20, 500, 4);
+        std::int32_t smallest = 0;
+        si::PlacementPlan smallest_plan;
+        si::PlacementPlan two_plan;
+        for (std::uint64_t free_mib = 8192; free_mib >= 512; free_mib -= 32) {
+            si::GpuDeviceInfo gpu = make_rtx_5070_ti("gpu:0", free_mib);
+            gpu.dedicated_total = si::MemoryReading::known(free_mib * kMiB);
+            si::PlacementPlanRequest req;
+            req.profile_name = "smallest-partial";
+            req.model_path = "m.gguf";
+            req.target_ctx_size = 8192;
+            req.min_ctx_size = 8192;
+            si::PlacementPlan plan =
+                si::plan_model_placement(m, std::vector<si::GpuDeviceInfo>{gpu}, host_ram(32, 24), req);
+            const std::int32_t k = plan.profile.n_gpu_layers.value_or(-1);
+            if (k == 2) two_plan = plan;
+            if (k > 0) {
+                smallest = k;
+                smallest_plan = std::move(plan);
+            }
+        }
+        REQUIRE(smallest > 0);
+        // The checks on gpu_layers, weights and the warning below are the ones that tell the old rule from the
+        // new one; `smallest == 1` alone also holds under the old rule.
+        CHECK(smallest == 1);
+        CHECK(smallest_plan.estimate.gpu_layers == 0u);
+        CHECK(smallest_plan.estimate.weights_bytes == m.output_bytes);
+        CHECK(any_contains(smallest_plan.warnings, "0/20 blocks and the output layer"));
+        // The GPU is in use at k = 1 (output layer), so the repack handling matches k = 2.
+        REQUIRE(two_plan.profile.n_gpu_layers == std::optional<std::int32_t>(2));
+        CHECK(smallest_plan.estimate.gpu_in_use);
+        CHECK(smallest_plan.repack_policy == two_plan.repack_policy);
+        CHECK(any_contains(smallest_plan.reasons, "omitted global --repack") ==
+              any_contains(two_plan.reasons, "omitted global --repack"));
+        CHECK(any_contains(smallest_plan.reasons, "omitted global --repack"));
+    }
+}
+
 TEST_CASE("placement planner: CPU-only fallback and placement_plan_to_json serialization") {
     const si::GgufModelInfo model = dense_model(16, 256, 4);  // ~4 GiB weights
     si::PlacementPlanRequest req;

@@ -201,7 +201,7 @@ server::ModelResourceFootprint footprint_from_placement_plan(const PlacementPlan
                                                              std::uint64_t projector_bytes,
                                                              std::uint64_t adapter_vram_bytes,
                                                              std::uint64_t adapter_ram_bytes) noexcept {
-    const bool mmproj_on_gpu = !plan.profile.mmproj.empty() && plan.estimate.gpu_layers > 0 &&
+    const bool mmproj_on_gpu = !plan.profile.mmproj.empty() && plan.estimate.gpu_in_use &&
                                plan.profile.mmproj_offload.value_or(true);
     const std::uint64_t proj_vram = mmproj_on_gpu ? projector_bytes : 0;
     const std::uint64_t proj_ram = (!plan.profile.mmproj.empty() && !mmproj_on_gpu) ? projector_bytes : 0;

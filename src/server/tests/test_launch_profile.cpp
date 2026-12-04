@@ -1423,11 +1423,11 @@ TEST_CASE("VRAM estimate: parallel sequences and unified KV and MTP and partial 
     CHECK(with_mtp.weights_bytes == one.weights_bytes + 351008768ull);
 
     LaunchProfile partial = parse_single(kMeasuredProfile);
-    partial.n_gpu_layers = 20;  // llama.cpp offloads the last 20 blocks, not the output
+    partial.n_gpu_layers = 20;  // the output layer is one of the 20: blocks 46..64 plus the output
     const si::VramEstimate p20 = si::estimate_vram(m, partial);
-    CHECK(p20.gpu_layers == 19u);  // blocks 45..63 (block 64 is the unloaded MTP block)
+    CHECK(p20.gpu_layers == 18u);  // blocks 46..63 (block 64 is the unloaded MTP block)
     CHECK(p20.attention_layers == 5u);  // 47, 51, 55, 59, 63
-    CHECK(p20.weights_bytes == 19 * m.block_bytes[1]);
+    CHECK(p20.weights_bytes == 18 * m.block_bytes[1] + m.output_bytes);
 
     LaunchProfile none = parse_single(kMeasuredProfile);
     none.n_gpu_layers = 0;
@@ -1438,6 +1438,73 @@ TEST_CASE("VRAM estimate: parallel sequences and unified KV and MTP and partial 
     f16.cache_type_k = "f16";
     f16.cache_type_v = "f16";
     CHECK(si::estimate_vram(m, f16).kv_bytes_per_token == 16u * 4 * 256 * 4);
+}
+
+TEST_CASE("VRAM estimate: n_gpu_layers counts the output layer (llama.cpp i_gpu_start)") {
+    // llama.cpp: i_gpu_start = max(n_layer + 1 - n_gpu_layers, 0); blocks
+    // i_gpu_start..n_layer-1 and the output layer (index n_layer) are offloaded.
+    constexpr std::uint32_t kBlocks = 8;
+    constexpr std::uint64_t kBlockBytes = 1000;
+    constexpr std::uint64_t kOutputBytes = 777;
+    si::GgufModelInfo m;
+    m.architecture = "llama";
+    m.kind = si::ModelArchitecture::attention_only;
+    m.block_count = kBlocks;
+    m.block_bytes.assign(kBlocks, kBlockBytes);
+    m.kv_heads.assign(kBlocks, 0);
+    m.output_bytes = kOutputBytes;
+    m.embedding_length = 64;
+    m.vocab_size = 100;
+    m.metadata = {{"general.architecture", "llama"}};
+
+    struct Case {
+        std::int64_t request;
+        std::uint32_t gpu_blocks;
+        bool output_on_gpu;  // also what gpu_in_use must report
+    };
+    const Case cases[] = {
+        {0, 0, false},
+        {1, 0, true},  // only the output layer
+        {kBlocks - 1, kBlocks - 2, true},
+        {kBlocks, kBlocks - 1, true},  // block 0 stays on the host
+        {kBlocks + 1, kBlocks, true},
+        {-1, kBlocks, true},
+        {2147483647, kBlocks, true},
+    };
+    for (const Case& c : cases) {
+        CAPTURE(c.request);
+        LaunchProfile p = parse_single(kMeasuredProfile);
+        p.fit = false;
+        p.n_gpu_layers = static_cast<std::int32_t>(c.request);
+        const si::VramEstimate e = si::estimate_vram(m, p);
+        const std::uint64_t gpu_output = c.output_on_gpu ? kOutputBytes : 0;
+        CHECK(e.gpu_layers == c.gpu_blocks);
+        CHECK(e.gpu_in_use == c.output_on_gpu);  // request 1: true with gpu_layers 0
+        // Any GPU use (even the output layer alone) allocates the GPU compute buffers. For a partial offload
+        // the host activation buffer is deliberately not charged (only a fully CPU request adds it), as before.
+        constexpr std::uint64_t kLogits = 100ull * 512 * 4;        // vocab x ubatch x 4
+        constexpr std::uint64_t kActivations = 64ull * 512 * 16;   // n_embd x ubatch x 16
+        constexpr std::uint64_t kHostActivations = 4ull * 64 * 512 * 4;
+        if (c.output_on_gpu) {
+            CHECK(e.compute_bytes == kLogits + kActivations + (256ull << 20));
+            CHECK(e.host_compute_bytes == (256ull << 20) + kLogits);
+        } else {
+            CHECK(e.compute_bytes == 0u);
+            CHECK(e.host_compute_bytes == (256ull << 20) + kLogits + kHostActivations);
+        }
+        CHECK(e.weights_bytes == c.gpu_blocks * kBlockBytes + gpu_output);
+        // Host side (no token_embd or other tensors in this model): the blocks
+        // below i_gpu_start and the output layer only when it is not offloaded.
+        CHECK(e.host_dense_weight_bytes == (kBlocks - c.gpu_blocks) * kBlockBytes + (kOutputBytes - gpu_output));
+    }
+    // `--device none` disables offload whatever n_gpu_layers says.
+    LaunchProfile none = parse_single(kMeasuredProfile);
+    none.fit = false;
+    none.n_gpu_layers = 99;
+    none.device = "none";
+    const si::VramEstimate cpu_only = si::estimate_vram(m, none);
+    CHECK_FALSE(cpu_only.gpu_in_use);
+    CHECK(cpu_only.gpu_layers == 0u);
 }
 
 TEST_CASE("VRAM estimate: speculative rollback keeps one recurrent snapshot per draft position") {

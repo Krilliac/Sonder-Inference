@@ -2037,7 +2037,10 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
         }
     }
 
-    // Step 4: last resort — reduce n_gpu_layers to the maximum offloaded layer count that fits.
+    // Step 4: last resort — reduce n_gpu_layers to the largest request that fits. llama.cpp counts the
+    // output layer in n_gpu_layers: a request of k puts k - 1 blocks plus the output layer on the GPU,
+    // so k = 1 is the output layer alone and k = block_count + 1 (or -1) is full offload, which the
+    // steps above already tried. The search therefore covers 1..block_count.
     if (!fits_vram(est, profile)) {
         LaunchProfile partial_base = profile;
         if (partial_base.load_mode && *partial_base.load_mode == "none") {
@@ -2086,7 +2089,7 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
             max_single_usable_mib = 0;
             est = evaluate(profile, std::nullopt);
             plan.fits_in_vram = false;
-            plan.reasons.push_back("even 1 GPU layer exceeds VRAM budget (" + std::to_string(plan.budget_mib) +
+            plan.reasons.push_back("even 1 GPU layer (the output layer alone) exceeds VRAM budget (" + std::to_string(plan.budget_mib) +
                                    " MiB); fell back to n_gpu_layers=0");
             plan.warnings.push_back("partial GPU offload fell back to 0 GPU layers (CPU-only); VRAM budget " +
                                     std::to_string(plan.budget_mib) + " MiB is too small for 1 layer + compute");
@@ -2095,13 +2098,14 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
             profile.n_gpu_layers = static_cast<std::int32_t>(best_layers);
             est = evaluate(profile, profile.vram_budget_mib);
             plan.fits_in_vram = true;
-            plan.reasons.push_back("reduced n_gpu_layers to " + std::to_string(best_layers) + "/" +
-                                   std::to_string(model.block_count) + " (maximum layers fitting VRAM budget: " +
+            // n_gpu_layers = X puts X - 1 blocks and the output layer on the GPU; N is the block count.
+            plan.reasons.push_back("reduced n_gpu_layers to " + std::to_string(best_layers) + " (" +
+                                   std::to_string(best_layers - 1) + "/" + std::to_string(model.block_count) +
+                                   " blocks plus the output layer; maximum fitting VRAM budget: " +
                                    std::to_string(est.total_mib()) + " MiB)");
-            plan.warnings.push_back("partial GPU offload (" + std::to_string(best_layers) + "/" +
-                                    std::to_string(model.block_count) + " layers on GPU" +
-                                    (best_layers == model.block_count ? ", output tensor on host" : "") +
-                                    "); remaining weights run on CPU");
+            plan.warnings.push_back("partial GPU offload (" + std::to_string(best_layers - 1) + "/" +
+                                    std::to_string(model.block_count) +
+                                    " blocks and the output layer on GPU); remaining weights run on CPU");
         }
     } else {
         plan.fits_in_vram = true;
@@ -2147,7 +2151,7 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
     };
 
     const std::optional<std::uint64_t> avail_host_bytes = host.available_physical.value();
-    if (plan.fits_in_vram && est.gpu_layers > 0 && model_is_moe) {
+    if (plan.fits_in_vram && est.gpu_in_use && model_is_moe) {
         if (est.host_expert_bytes == 0) {
             profile.moe_cache_mib = std::nullopt;
             profile.moe_cache_cpu_share = std::nullopt;
@@ -2251,18 +2255,19 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
     // Step 6: Selective CPU-only tensor repacking guard & physical-core thread recommendation.
     // NEVER recommend global tensor repacking (--repack / no_repack=false) while GPU layers
     // remain active (avoids row-interleaved GPU CPU-fallback regression).
-    if (est.gpu_layers > 0 && profile.no_repack.has_value() && !*profile.no_repack) {
+    if (est.gpu_in_use && profile.no_repack.has_value() && !*profile.no_repack) {
         profile.no_repack = std::nullopt;
     }
     const bool partial_gpu_layers =
-        profile.n_gpu_layers && *profile.n_gpu_layers >= 0 &&
-        static_cast<std::uint32_t>(*profile.n_gpu_layers) < model.block_count;
+        profile.n_gpu_layers && *profile.n_gpu_layers > 0 &&
+        static_cast<std::uint64_t>(*profile.n_gpu_layers) <= model.block_count;  // block_count + 1 is full offload;
+    // n_gpu_layers == 0 is CPU-only: the policy branch below already covers it through est.gpu_layers == 0.
     const std::uint32_t final_n_cpu_moe = extract_n_cpu_moe_count(profile, model.block_count);
     if (profile.no_repack.value_or(false)) {
         plan.repack_policy = "disabled_no_repack";
     } else if (est.host_expert_bytes > 0 || partial_gpu_layers || est.gpu_layers == 0) {
         plan.repack_policy = "cpu_only_selective";
-        if (est.gpu_layers > 0) {
+        if (est.gpu_in_use) {
             plan.reasons.emplace_back(
                 "selective CPU-only repacking policy: omitted global --repack while GPU layers remain active "
                 "to avoid row-interleaved GPU CPU-fallback regression");
@@ -2295,7 +2300,7 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
         (model.block_count == 0 ||
          (plan.estimate.gpu_layers > 0 &&
           (!plan.profile.n_gpu_layers.has_value() || *plan.profile.n_gpu_layers < 0 ||
-           static_cast<std::uint32_t>(*plan.profile.n_gpu_layers) >= model.block_count)));
+           static_cast<std::uint64_t>(*plan.profile.n_gpu_layers) > model.block_count)));  // block_count + 1 is full
     const bool mmproj_spilled_to_cpu =
         !plan.profile.mmproj.empty() && plan.profile.mmproj_offload.has_value() && !*plan.profile.mmproj_offload;
     plan.zero_cpu_spill = all_layers_on_gpu && plan.estimate.host_expert_bytes == 0 &&
