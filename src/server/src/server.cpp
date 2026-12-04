@@ -1006,7 +1006,7 @@ struct Server::Impl {
                           tokenizer_id, backend_has_capability(Capability::structured_output));
     }
 
-    void handle_completions(Exchange& ex, const RequestHead& head, const std::string& body) {
+    void handle_completions(Exchange& ex, const RequestHead& head, const std::string& body, bool infill = false) {
         ex.request_id = make_id("req");
         auto corr_v = parse_correlation(head);
         if (auto* e = std::get_if<ApiError>(&corr_v)) {
@@ -1028,7 +1028,7 @@ struct Server::Impl {
                 fail_inference_request(ex, "generate", e, corr);
                 return;
             }
-            job_v = parse_completion_request(body);
+            job_v = infill ? parse_infill_request(body) : parse_completion_request(body);
         }
         if (auto* e = std::get_if<ApiError>(&job_v)) {
             fail_inference_request(ex, "generate", *e, corr);
@@ -1055,6 +1055,27 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        if (job.fim) {
+            // Fill-in-the-middle is assembled by token id inside the backend (llamacpp only; the
+            // mock does not advertise Capability::fim). Other backends (llamaserver, ollama, ollama_cloud, remote)
+            // refuse with a clear 400, as does a model whose vocabulary has no FIM tokens.
+            const char* fim_param = job.infill ? "input_suffix" : "suffix";
+            if (!backend_has_capability(Capability::fim)) {
+                fail_inference_request(
+                    ex, "generate",
+                    make_error(400, "unsupported_parameter",
+                               "backend '" + pin.backend() + "' does not support fill-in-the-middle", fim_param),
+                    corr, job.priority_class, pin.id(), job.model, pin.model());
+                return;
+            }
+            if (!pin.model()->descriptor().fim) {
+                fail_inference_request(
+                    ex, "generate",
+                    make_error(400, "unsupported_parameter", "model has no FIM tokens", fim_param), corr,
+                    job.priority_class, pin.id(), job.model, pin.model());
+                return;
+            }
+        }
         if (!job.grammar.empty() && !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
                 ex, "generate",
@@ -1732,6 +1753,7 @@ struct Server::Impl {
             case Route::sonder_plan: handle_plan(ex, checked.body); break;
             case Route::chat: handle_chat(ex, head, checked.body); break;
             case Route::completions: handle_completions(ex, head, checked.body); break;
+            case Route::infill: handle_completions(ex, head, checked.body, /*infill=*/true); break;
             case Route::responses: handle_responses(ex, head, checked.body); break;
             case Route::messages: handle_chat(ex, head, checked.body, ChatProtocol::anthropic); break;
             case Route::embeddings: handle_embeddings(ex, head, checked.body); break;

@@ -54,6 +54,7 @@ enum class Route {
     sonder_plan,
     chat,
     completions,
+    infill,
     responses,
     messages,
     embeddings,

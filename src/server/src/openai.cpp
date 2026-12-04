@@ -964,8 +964,12 @@ std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view 
             return bad("unsupported_parameter", "only best_of = 1 is supported", "best_of");
         }
     }
-    if (present(body.find("suffix"))) {
-        return bad("unsupported_parameter", "suffix is not supported by sonder-inference", "suffix");
+    std::optional<std::string> suffix;
+    if (const json::Value* sfx = body.find("suffix"); present(sfx)) {
+        if (!sfx->is_string()) {
+            return bad("invalid_request", "suffix must be a string", "suffix");
+        }
+        suffix = sfx->as_string();
     }
 
     if (const json::Value* model = body.find("model"); present(model)) {
@@ -975,10 +979,17 @@ std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view 
         job.model = model->as_string();
     }
     const json::Value* prompt = body.find("prompt");
-    if (!present(prompt) || !prompt->is_string() || prompt->as_string().empty()) {
+    if (!present(prompt) || !prompt->is_string() ||
+        (prompt->as_string().empty() && (!suffix || suffix->empty()))) {
         return bad("invalid_request", "prompt must be a non-empty string", "prompt");
     }
     job.prompt = prompt->as_string();
+    if (suffix) {
+        FimPrompt fim;
+        fim.prefix = job.prompt;
+        fim.suffix = std::move(*suffix);
+        job.fim = std::move(fim);
+    }
 
     if (const json::Value* stream = body.find("stream"); present(stream)) {
         if (!stream->is_bool()) {
@@ -1055,6 +1066,110 @@ std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view 
     if (Status st = validate(job.sampling); !st.ok()) {
         return bad("invalid_sampling", st.message());
     }
+    return job;
+}
+
+std::variant<CompletionJob, ApiError> parse_infill_request(std::string_view body_text) {
+    auto parsed = json::parse(body_text, json::ParseLimits{128, 65536});
+    if (!parsed.ok()) {
+        return bad("invalid_json", "request body is not valid JSON: " + parsed.status().message());
+    }
+    if (!parsed.value().is_object()) {
+        return bad("invalid_json", "request body must be a JSON object");
+    }
+    const json::Object& body = parsed.value().as_object();
+    CompletionJob job;
+    job.infill = true;
+
+    if (const json::Value* model = body.find("model"); present(model)) {
+        if (!model->is_string() || model->as_string().empty()) {
+            return bad("invalid_json", "model must be a non-empty string", "model");
+        }
+        job.model = model->as_string();
+    }
+    FimPrompt fim;
+    const json::Value* in_prefix = body.find("input_prefix");
+    if (!present(in_prefix) || !in_prefix->is_string()) {
+        return bad("invalid_request", "input_prefix is required and must be a string", "input_prefix");
+    }
+    const json::Value* in_suffix = body.find("input_suffix");
+    if (!present(in_suffix) || !in_suffix->is_string()) {
+        return bad("invalid_request", "input_suffix is required and must be a string", "input_suffix");
+    }
+    fim.prefix = in_prefix->as_string();
+    fim.suffix = in_suffix->as_string();
+    if (const json::Value* prompt = body.find("prompt"); present(prompt)) {
+        if (!prompt->is_string()) {
+            return bad("invalid_request", "prompt must be a string", "prompt");
+        }
+        // llama.cpp places the prompt after the prefix, before <fim_suffix>.
+        fim.prefix += prompt->as_string();
+    }
+    if (const json::Value* extra = body.find("input_extra"); present(extra)) {
+        if (!extra->is_array()) {
+            return bad("invalid_request", "input_extra must be an array of {\"filename\": string, \"text\": string}",
+                       "input_extra");
+        }
+        const auto& arr = extra->as_array();
+        if (arr.size() > kMaxInfillExtraChunks) {
+            return bad("invalid_request",
+                       "input_extra accepts at most " + std::to_string(kMaxInfillExtraChunks) + " chunks",
+                       "input_extra");
+        }
+        fim.extra.reserve(arr.size());
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            const std::string where = "input_extra[" + std::to_string(i) + "]";
+            if (!arr[i].is_object()) {
+                return bad("invalid_request", where + " must be an object", "input_extra");
+            }
+            const json::Value* text = arr[i].find("text");
+            if (!present(text) || !text->is_string()) {
+                return bad("invalid_request", where + ".text must be a string", "input_extra");
+            }
+            FimExtraChunk chunk;
+            chunk.text = text->as_string();
+            chunk.filename = "tmp";
+            if (const json::Value* fn = arr[i].find("filename"); present(fn)) {
+                if (!fn->is_string()) {
+                    return bad("invalid_request", where + ".filename must be a string", "input_extra");
+                }
+                chunk.filename = fn->as_string();
+            }
+            fim.extra.push_back(std::move(chunk));
+        }
+    }
+    if (const json::Value* stream = body.find("stream"); present(stream)) {
+        if (!stream->is_bool()) {
+            return bad("invalid_json", "stream must be a boolean", "stream");
+        }
+        job.stream = stream->as_bool();
+    }
+    if (auto e = read_request_hints(body, job.priority_class, job.deadline_ms)) return *e;
+
+    job.sampling = SamplingConfig{};
+    job.sampling.max_tokens = kDefaultMaxTokens;
+    if (auto e = read_sampling(body, job.sampling)) return *e;
+    // llama.cpp's name for the token budget: -1 means "no explicit limit" (keep the default);
+    // max_tokens, when also present, wins.
+    if (const json::Value* np = body.find("n_predict"); present(np) && !present(body.find("max_tokens"))) {
+        const auto exact = np->try_as_int();
+        if (exact && *exact == -1) {
+            // default budget
+        } else {
+            std::int64_t n = 0;
+            bool set = false;
+            if (auto e = read_int(body, "n_predict", 1, SamplingConfig::kMaxTokensLimit, n, set)) return *e;
+            if (set) {
+                job.sampling.max_tokens = static_cast<std::int32_t>(n);
+                job.sampling.explicit_fields |= SamplingConfig::kMaxTokens;
+            }
+        }
+    }
+    if (Status st = validate(job.sampling); !st.ok()) {
+        return bad("invalid_sampling", st.message());
+    }
+    job.prompt = fim.prefix;
+    job.fim = std::move(fim);
     return job;
 }
 

@@ -129,6 +129,12 @@ struct CompletionJob {
     std::string grammar;
     std::optional<RequestPriority> priority_class;
     std::optional<std::uint64_t> deadline_ms;
+    // Fill-in-the-middle prompt (POST /v1/completions with `suffix`, or POST /infill). `prompt`
+    // then holds the prefix, for echo and accounting; the backend assembles the real prompt.
+    std::optional<FimPrompt> fim;
+    // True for POST /infill: the response uses llama.cpp's /infill document shape
+    // ({"content", "stop", ...}) instead of the OpenAI text_completion shape.
+    bool infill = false;
 };
 
 struct TokenizeJob {
@@ -160,7 +166,16 @@ std::variant<EmbedJob, ApiError> parse_embed_request(std::string_view body);
 std::variant<EmbedJob, ApiError> parse_embed_request(std::string_view body, const EmbedRouteLimits& limits);
 std::variant<RerankJob, ApiError> parse_rerank_request(std::string_view body);
 std::variant<ScoreJob, ApiError> parse_score_request(std::string_view body);
+// POST /v1/completions. `suffix` (a string) turns the request into fill-in-the-middle: the job's
+// `fim` carries prompt as the prefix. An empty `prompt` is accepted only with a non-empty suffix.
 std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view body);
+// POST /infill (llama.cpp shape): input_prefix and input_suffix (required strings), prompt
+// (optional string, appended to the prefix), input_extra (optional array of {text, filename?}),
+// n_predict (-1 or 1..limit) / max_tokens, stream, model, sampling fields and scheduling hints.
+// Unknown fields are ignored. The job has `fim` set and `infill` true.
+std::variant<CompletionJob, ApiError> parse_infill_request(std::string_view body);
+// Maximum input_extra entries accepted by POST /infill.
+inline constexpr std::size_t kMaxInfillExtraChunks = 256;
 std::variant<TokenizeJob, ApiError> parse_tokenize_request(std::string_view body);
 std::variant<DetokenizeJob, ApiError> parse_detokenize_request(std::string_view body);
 

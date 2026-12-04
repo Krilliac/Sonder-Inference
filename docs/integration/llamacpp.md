@@ -80,6 +80,29 @@ handling stays on the legacy path unless opted in via options or environment ove
   is created; applies only while `LlamaCppBackendOptions::native_tools` is still at its `false`
   default. Unrecognised values log one diagnostic line and are ignored.
 
+- **Fallback for templates the legacy matcher cannot match.** `llama_chat_apply_template` only knows a
+  fixed list of template shapes; a model whose GGUF `tokenizer.chat_template` is none of them (a new
+  model family, an Orrery export) used to get the generic `User:` / `Assistant:` prompt. On a build with
+  the Jinja engine (`SONDER_LLAMACPP_CHAT_TEMPLATES` ON, `HasChatTemplateBuildSupport()`), when
+  `chat_template_engine` is the default `legacy`, the model has a template (GGUF or `chat_template_file`),
+  and the legacy matcher fails to render it, `load_model` initialises the Jinja templates; if that
+  succeeds the model uses the Jinja engine for its chat turns instead of the generic prompt. One diagnostic
+  line is logged per such model load. Models the legacy matcher already handles are untouched, and
+  `auto` / `jinja` keep their own rules (`DecideChatEngine`). The decision is
+  `llamacpp_detail::ShouldFallBackToJinja` (`chat_plan.cpp`). With `native_tools` off the Jinja route is
+  taken for requests without tools or tool history, as for any model on the Jinja engine; a model that
+  needs template-native tool calls should also set `native_tools` (see `SONDER_LLAMACPP_NATIVE_TOOLS`).
+  An explicit `chat_template_engine=legacy` cannot be told apart from the default, so it falls back too.
+- **Fill-in-the-middle** (`Capability::fim`). `GenerateRequest::fim` carries prefix, suffix and optional
+  repo-level chunks. The core adapter assembles the prompt by token id with `llamacpp_detail::AssembleFimPrompt`
+  (`fim_prompt.cpp`): `[bos] [<fim_rep> project, <fim_sep> file text ...] <fim_prefix> prefix <fim_suffix>
+  suffix <fim_middle>`, tokenizing all user text with `parse_special=false` so request text cannot inject a
+  control token. `LlamaCppBackend::GetFimTokens()` reads the ids (`llama_vocab_fim_*`); a vocabulary
+  without prefix, suffix and middle fails the request with `invalid_argument` "model has no FIM tokens".
+  `ModelDescriptor::fim` reports it per model and the backend advertises `fim` while a loaded model has
+  FIM tokens. Generation stops on `llama_vocab_is_eog`, which includes `<fim_pad>`, `<fim_rep>` and
+  `<fim_sep>` besides EOS/EOT. HTTP side: `suffix` on `/v1/completions` and `POST /infill`
+  (docs/SERVER.md).
 - Option `SONDER_LLAMACPP_CHAT_TEMPLATES` (default ON since the licence record in
   docs/LICENSE_REVIEW.md was approved on 2026-11-29; only read when
   `SONDER_WITH_LLAMA_CPP=ON`). Opt out with `-DSONDER_LLAMACPP_CHAT_TEMPLATES=OFF`. ON adds the public define `SONDER_LLAMACPP_HAS_COMMON_CHAT=1`; OFF builds the same API with

@@ -52,6 +52,7 @@ enum class Capability : std::uint32_t {
     reranking = 1u << 21,      // supports native cross-encoder reranking and pair scoring
     execution_checkpoint = 1u << 22,  // supports same-process execution-state capture & restore
     selective_preemption = 1u << 23,  // supports non-blocking per-request safe-point suspension & slot reclamation
+    fim = 1u << 24,            // can serve fill-in-the-middle (GenerateRequest::fim); each model still needs FIM vocab tokens
 };
 
 // Maximum serialized byte size permitted for a single recurrent-state snapshot.
@@ -194,6 +195,9 @@ struct ModelDescriptor {
     // resident (e.g. Ollama loads lazily on first request).
     bool resident = true;
     ModelArchitecture architecture = ModelArchitecture::attention_only;
+    // The loaded model's vocabulary exposes the fill-in-the-middle control tokens
+    // (prefix, suffix and middle), so GenerateRequest::fim can be served.
+    bool fim = false;
 };
 
 struct ModelLoadOptions {
@@ -209,8 +213,30 @@ struct ModelLoadOptions {
     std::vector<std::string> devices{};
 };
 
+// One extra repo-level context file for a FIM request (llama.cpp /infill `input_extra`).
+struct FimExtraChunk {
+    std::string filename;
+    std::string text;
+};
+
+// Fill-in-the-middle prompt parts. The backend assembles the prompt BY TOKEN ID as
+// [bos] [repo/extra context] <fim_pre> tokenize(prefix) <fim_suf> tokenize(suffix) <fim_mid>,
+// tokenizing every text part with control-token parsing OFF, so request text can never inject
+// a control token. Prompt-style (PSM) only; generation ends on any end-of-generation token.
+struct FimPrompt {
+    std::string prefix;
+    std::string suffix;
+    // Repo-level context, rendered only when non-empty: <fim_rep>project NEWLINE, then per chunk
+    // <fim_sep>filename NEWLINE text, then <fim_sep>current_filename NEWLINE (llama.cpp /infill layout).
+    std::vector<FimExtraChunk> extra;
+    std::string project_name = "myproject";
+    std::string current_filename = "filename";
+};
+
 struct GenerateRequest {
     std::string request_id;
+    // With `fim` set this carries the prefix (accounting/echo only); the backend builds the
+    // real prompt from `fim`.
     std::string prompt;
     SamplingConfig sampling;
     // Optional conversation/slot affinity key for backends with prefix caching.
@@ -256,6 +282,9 @@ struct GenerateRequest {
     std::uint32_t telemetry_candidates_stride = 1;
     std::uint32_t telemetry_candidates_max_events = 0;  // 0 = uncapped
     bool telemetry_capture_text = false;
+    // Optional fill-in-the-middle prompt (see FimPrompt). Requires Capability::fim and a model
+    // whose vocabulary has FIM tokens; `prompt` then carries the prefix for accounting only.
+    std::optional<FimPrompt> fim = std::nullopt;
 };
 
 // Bounded batch limits for embedding, reranking, and pair-scoring requests.

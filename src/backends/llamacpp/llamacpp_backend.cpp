@@ -4262,6 +4262,21 @@ Status LlamaCppBackend::TokenToPiece(Token token, std::string& out, bool special
     });
 }
 
+FimTokens LlamaCppBackend::GetFimTokens() const {
+    FimTokens out;
+    if (!IsLoaded()) return out;
+    const llama_vocab* vocab = impl_->vocab;
+    out.pre = llama_vocab_fim_pre(vocab);
+    out.suf = llama_vocab_fim_suf(vocab);
+    out.mid = llama_vocab_fim_mid(vocab);
+    out.pad = llama_vocab_fim_pad(vocab);
+    out.rep = llama_vocab_fim_rep(vocab);
+    out.sep = llama_vocab_fim_sep(vocab);
+    out.bos = llama_vocab_bos(vocab);
+    out.add_bos = llama_vocab_get_add_bos(vocab);
+    return out;
+}
+
 Status LlamaCppBackend::Detokenize(std::span<const Token> tokens, std::string& out, bool remove_special,
                                    bool unparse_special) const {
     out.clear();

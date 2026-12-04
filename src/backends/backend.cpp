@@ -34,6 +34,7 @@ std::vector<std::string> BackendCapabilities::names() const {
         {Capability::reranking, "reranking"},
         {Capability::execution_checkpoint, "execution_checkpoint"},
         {Capability::selective_preemption, "selective_preemption"},
+        {Capability::fim, "fim"},
     };
     std::vector<std::string> out;
     for (const auto& [cap, name] : kNames) {

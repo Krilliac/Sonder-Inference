@@ -1246,3 +1246,151 @@ TEST_CASE("execution lifecycle: shared-worker selective preemption parks victim 
         CHECK(suspended.value().text + resumed.value().text == base_async.text);
     }
 }
+
+namespace {
+
+// Minimal backend that advertises Capability::fim, tokenizes by whitespace-separated word and
+// answers every request with one chunk. Records whether a request carried a FIM prompt.
+struct FimLifecycleBackend final : Backend {
+    struct Model final : BackendModel {
+        ModelDescriptor desc;
+        std::atomic<int> fim_requests{0};
+        Model() {
+            desc.name = "fim:tiny";
+            desc.backend = "fim-lifecycle";
+            desc.context_length = 4096;
+            desc.fim = true;
+        }
+        const ModelDescriptor& descriptor() const override { return desc; }
+        Result<std::vector<TokenId>> tokenize(std::string_view text) override {
+            std::vector<TokenId> out;
+            bool in_word = false;
+            for (const char c : text) {
+                const bool space = c == ' ' || c == '\n';
+                if (!space && !in_word) out.push_back(static_cast<TokenId>(out.size() + 1));
+                in_word = !space;
+            }
+            return out;
+        }
+        Result<GenerateStats> generate(const GenerateRequest& request, const CancellationToken&,
+                                       const TokenCallback& on_chunk) override {
+            if (request.fim.has_value()) fim_requests.fetch_add(1);
+            if (on_chunk) (void)on_chunk(TokenChunk{"mid", 0});
+            GenerateStats st;
+            st.completion_tokens = 1;
+            st.chunks = 1;
+            st.stop_reason = StopReason::end_of_sequence;
+            return st;
+        }
+    };
+    std::shared_ptr<Model> model = std::make_shared<Model>();
+    std::string name() const override { return "fim-lifecycle"; }
+    std::string description() const override { return "fim lifecycle test backend"; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.add(Capability::tokenization).add(Capability::streaming).add(Capability::fim);
+        return caps;
+    }
+    Result<std::string> probe() override { return std::string("fim-lifecycle"); }
+    Result<std::vector<ModelDescriptor>> list_models() override {
+        return std::vector<ModelDescriptor>{model->descriptor()};
+    }
+    Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+        return std::static_pointer_cast<BackendModel>(model);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("execution lifecycle: FIM accounting covers suffix and input_extra, not just the prefix") {
+    Engine engine(make_test_engine_options(/*block_size=*/4, /*num_blocks=*/512));
+    auto backend = std::make_shared<FimLifecycleBackend>();
+    REQUIRE(engine.register_backend(backend).ok());
+    auto model = engine.load_model("fim-lifecycle", ModelLoadOptions{"fim:tiny"});
+    REQUIRE(model.ok());
+
+    SessionOptions so;
+    so.sampling.temperature = 0.0f;
+    so.sampling.max_tokens = 4;
+
+    const auto accounted = [&](const FimPrompt& fim) -> std::uint64_t {
+        auto session = engine.create_session(model.value(), so);
+        REQUIRE(session.ok());
+        RequestOptions opts;
+        opts.fim = fim;
+        auto res = session.value()->generate(fim.prefix, {}, std::nullopt, opts);
+        REQUIRE(res.ok());
+        REQUIRE(res.value().scheduling.scheduled);
+        return res.value().scheduling.accounted_prompt_tokens;
+    };
+
+    FimPrompt base;
+    base.prefix = "def f(a, b):";
+    const std::uint64_t prefix_only = accounted(base);
+    REQUIRE(prefix_only > 0);
+
+    FimPrompt with_suffix = base;
+    with_suffix.suffix = "return a plus b and then some more text here";
+    const std::uint64_t suffix_tokens = accounted(with_suffix);
+    CHECK(suffix_tokens > prefix_only);
+
+    FimPrompt with_extra = with_suffix;
+    with_extra.extra.push_back(FimExtraChunk{"util.py", "def helper one two three four five"});
+    with_extra.extra.push_back(FimExtraChunk{"more.py", "x = 1 y = 2 z = 3"});
+    const std::uint64_t extra_tokens = accounted(with_extra);
+    CHECK(extra_tokens > suffix_tokens);
+}
+
+TEST_CASE("execution lifecycle: FIM is refused on a branched session and never rewrites session context") {
+    Engine engine(make_test_engine_options(/*block_size=*/4, /*num_blocks=*/64));
+    auto backend = std::make_shared<FimLifecycleBackend>();
+    REQUIRE(engine.register_backend(backend).ok());
+    auto model = engine.load_model("fim-lifecycle", ModelLoadOptions{"fim:tiny"});
+    REQUIRE(model.ok());
+
+    SessionOptions so;
+    so.sampling.temperature = 0.0f;
+    so.sampling.max_tokens = 4;
+
+    RequestOptions fim_opts;
+    FimPrompt fim;
+    fim.prefix = "def f(";
+    fim.suffix = "): pass";
+    fim_opts.fim = fim;
+
+    // A fresh session serves FIM but its text context is not touched by the assembled prompt.
+    auto fresh = engine.create_session(model.value(), so);
+    REQUIRE(fresh.ok());
+    auto fim_result = fresh.value()->generate("def f(", {}, std::nullopt, fim_opts);
+    REQUIRE(fim_result.ok());
+    CHECK(backend->model->fim_requests.load() == 1);
+    CHECK(fresh.value()->context_prompt().empty());
+    CHECK(fresh.value()->context_tokens().empty());
+    CHECK(fresh.value()->logical_kv_sequence_id() == 0u);
+
+    // A branched session (and the parent once it owns a logical sequence) refuses FIM and keeps
+    // its context byte-for-byte.
+    auto parent_res = engine.create_session(model.value(), so);
+    REQUIRE(parent_res.ok());
+    auto parent = parent_res.value();
+    REQUIRE(parent->generate("alpha bravo charlie delta").ok());
+    auto forked = parent->fork();
+    REQUIRE(forked.ok());
+    auto child = forked.value();
+
+    const std::string child_prompt_before = child->context_prompt();
+    const std::vector<TokenId> child_tokens_before = child->context_tokens();
+    const std::uint64_t child_seq_before = child->logical_kv_sequence_id();
+    REQUIRE(child_seq_before != 0u);
+    REQUIRE_FALSE(child_tokens_before.empty());
+
+    const int fim_before = backend->model->fim_requests.load();
+    auto refused_child = child->generate("def f(", {}, std::nullopt, fim_opts);
+    CHECK_FALSE(refused_child.ok());
+    auto refused_parent = parent->generate("def f(", {}, std::nullopt, fim_opts);
+    CHECK_FALSE(refused_parent.ok());
+    CHECK(backend->model->fim_requests.load() == fim_before);
+    CHECK(child->context_prompt() == child_prompt_before);
+    CHECK(child->context_tokens() == child_tokens_before);
+    CHECK(child->logical_kv_sequence_id() == child_seq_before);
+}

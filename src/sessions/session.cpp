@@ -175,6 +175,41 @@ std::uint64_t compute_fingerprint_digest(const ModelCompatibilityFingerprint& fp
     return h;
 }
 
+// Approximate accounting text for a FIM request. The backend assembles the real prompt by token id
+// (control ids + prefix + suffix + repo/extra chunks), so accounting only the prefix would understate
+// the KV footprint by the whole suffix and extra context. Control tokens are stood in for by one
+// word each so the word-based estimate also covers the assembly overhead.
+std::string fim_accounting_text(const FimPrompt& fim) {
+    std::string text;
+    std::size_t reserve = fim.prefix.size() + fim.suffix.size() + fim.project_name.size() +
+                          fim.current_filename.size() + 96;
+    for (const auto& chunk : fim.extra) {
+        reserve += chunk.filename.size() + chunk.text.size() + 16;
+    }
+    text.reserve(reserve);
+    if (!fim.extra.empty()) {
+        text += "<|repo_name|> ";
+        text += fim.project_name;
+        text += '\n';
+        for (const auto& chunk : fim.extra) {
+            text += "<|file_sep|> ";
+            text += chunk.filename;
+            text += '\n';
+            text += chunk.text;
+            text += '\n';
+        }
+        text += "<|file_sep|> ";
+        text += fim.current_filename;
+        text += '\n';
+    }
+    text += "<|fim_prefix|> ";
+    text += fim.prefix;
+    text += " <|fim_suffix|> ";
+    text += fim.suffix;
+    text += " <|fim_middle|>";
+    return text;
+}
+
 std::vector<std::string> build_prompt_token_pieces(std::string_view prompt, std::span<const TokenId> tokens) {
     // Matches accounting_tokenize(): leading BOS (empty piece) + 1 piece per word
     // preserving exact original whitespace so prefix slices reconstruct verbatim.
@@ -2238,6 +2273,19 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         (!std::isfinite(*request_options.target_itl_ms) || *request_options.target_itl_ms <= 0.0)) {
         return Status(ErrorCode::invalid_argument, "target_itl_ms must be finite and > 0");
     }
+    if (request_options.fim.has_value()) {
+        // FIM is a plain-generate feature served only by backends that assemble the prompt by
+        // token id; refuse before any state changes rather than silently sending the prefix alone.
+        const auto fim_backend = engine_.find_backend(model_->backend_name());
+        if (messages != nullptr || exact_resume != nullptr) {
+            return Status(ErrorCode::invalid_argument, "fill-in-the-middle requires a plain generate request");
+        }
+        if (!fim_backend || !fim_backend->capabilities().has(Capability::fim)) {
+            return Status(ErrorCode::invalid_argument,
+                          "backend '" + model_->backend_name() + "' does not support fill-in-the-middle");
+        }
+    }
+    const bool is_fim = request_options.fim.has_value();
     const RequestPriority effective_priority = [&]() noexcept -> RequestPriority {
         if (request_options.priority_class.has_value()) {
             return *request_options.priority_class;
@@ -2266,6 +2314,12 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         if (state_ == SessionState::running) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
+        if (is_fim && (branched_context_ || logical_kv_seq_id_ != 0)) {
+            // The FIM path ignores `prompt`, so a branch's context would be silently dropped, and the
+            // backend's KV for the assembled FIM prompt does not extend the branch's logical sequence.
+            return Status(ErrorCode::invalid_state,
+                          "fill-in-the-middle is not supported on a branched session");
+        }
         existing_branch_seq_id = logical_kv_seq_id_;
         if (exact_resume == nullptr && messages == nullptr && branched_context_ && !context_prompt_.empty()) {
             using_branch_prefix = true;
@@ -2288,6 +2342,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                              ? *request_options.request_id
                              : make_id("req");
     request.prompt = effective_prompt;
+    request.fim = request_options.fim;
     request.sampling = sampling;
     request.session_key = request_options.session_key;
     request.grammar = request_options.grammar;
@@ -2506,12 +2561,12 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     std::unique_ptr<TokenStream> stream;
     const ModelArchitecture arch = model_->descriptor().architecture;
     const bool checkpoint_candidate =
-        runtime != nullptr && !backend_chat_call &&
+        runtime != nullptr && !backend_chat_call && !is_fim &&
         (arch == ModelArchitecture::hybrid || arch == ModelArchitecture::recurrent) &&
         backend && backend->capabilities().has(Capability::recurrent_checkpoint);
 #if defined(SONDER_HAS_SAMPLER_CHAIN)
     const bool use_token_logits =
-        !backend_chat_call && (request.grammar.empty() || request_options.grammar_hooks.has_value()) && backend &&
+        !backend_chat_call && !request.fim.has_value() && (request.grammar.empty() || request_options.grammar_hooks.has_value()) && backend &&
         backend->capabilities().has(Capability::token_logits);
     const bool defer_stream_open =
         (engine_.scheduling_options().strict_priority_admission || checkpoint_candidate) && use_token_logits;
@@ -2559,17 +2614,19 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         if (stream) {
             spec.prompt_tokens = stream->prompt_tokens();
             spec.exact_tokens = true;
-        } else if (!native_chat) {
+        } else if (!native_chat && !is_fim) {
             // Exact only for the prompt the backend actually receives: a native
             // chat template differs from the generic prompt, so native chat is
-            // accounted approximately below.
+            // accounted approximately below. A FIM request is assembled by token id in the
+            // backend (control ids, suffix, extra context), so the prefix text is never exact.
             if (auto tk = backend_model.tokenize(effective_prompt); tk.ok() && !tk.value().empty()) {
                 spec.prompt_tokens = std::move(tk).value();
                 spec.exact_tokens = true;
             }
         }
         if (spec.prompt_tokens.empty()) {
-            spec.prompt_tokens = detail::accounting_tokenize(effective_prompt);
+            spec.prompt_tokens = detail::accounting_tokenize(
+                is_fim ? fim_accounting_text(*request_options.fim) : effective_prompt);
             spec.exact_tokens = false;
         }
         tracked_prompt_tokens = spec.prompt_tokens;
@@ -2622,14 +2679,15 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         if (stream) {
             tracked_prompt_tokens = stream->prompt_tokens();
             tracked_exact_tokens = true;
-        } else if (!native_chat) {
+        } else if (!native_chat && !is_fim) {
             if (auto tk = backend_model.tokenize(effective_prompt); tk.ok() && !tk.value().empty()) {
                 tracked_prompt_tokens = std::move(tk).value();
                 tracked_exact_tokens = true;
             }
         }
         if (tracked_prompt_tokens.empty()) {
-            tracked_prompt_tokens = detail::accounting_tokenize(effective_prompt);
+            tracked_prompt_tokens = detail::accounting_tokenize(
+                is_fim ? fim_accounting_text(*request_options.fim) : effective_prompt);
             tracked_exact_tokens = false;
         }
     }
@@ -3356,6 +3414,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     // Update session context tracking, logical KV branch (if already forked),
     // continuation state, and safe cleanup on cancellation.
     if (outcome == RequestOutcome::cancelled) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        last_continuation_.reset();
+    } else if (outcome == RequestOutcome::completed && is_fim) {
+        // The assembled FIM prompt is not the session's text context: leave the context, logical
+        // KV sequence and captured continuation untouched, and drop the (now stale) continuation.
         std::lock_guard<std::mutex> lock(mutex_);
         last_continuation_.reset();
     } else if (outcome == RequestOutcome::completed) {
