@@ -45,10 +45,8 @@ def test_ci_llamacpp_linux_job_builds_and_tests_cpu_llamacpp() -> None:
     jobs = _extract_jobs(CI_WORKFLOW.read_text(encoding="utf-8"))
     assert "llamacpp-linux" in jobs, "missing llamacpp-linux job in ci.yml"
     linux_body = jobs["llamacpp-linux"]
-    # Non-blocking until the lane has been green a few times (see the comment above the job).
-    assert re.search(r"^\s*continue-on-error:\s*true\s*$", linux_body, flags=re.MULTILINE), (
-        "llamacpp-linux stays non-blocking (continue-on-error: true) until it has a green record"
-    )
+    # Blocking since it was green on main five runs in a row (2026-12-01 to 2026-12-04).
+    assert not _COE_KEY.search(linux_body), "llamacpp-linux must be blocking (no continue-on-error)"
     assert re.search(r"^\s*runs-on:\s*ubuntu-latest\s*$", linux_body, flags=re.MULTILINE)
     assert "cmake/llamacpp-pin.json" in linux_body
     assert "llamacpp-tarball-${{ steps.pin.outputs.sha256 }}" in linux_body
