@@ -554,7 +554,9 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
     telemetry_->emit("model.load.started", ctx, json::Object{{"backend", backend_name}, {"model", options.model}},
                      TelemetryLevel::metrics);
     const auto t0 = std::chrono::steady_clock::now();
-    auto loaded = backend->load_model(options);
+    ModelLoadOptions backend_options = options;
+    backend_options.model_instance_id = instance_id;
+    auto loaded = backend->load_model(backend_options);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     if (!loaded.ok()) {
         const auto st = loaded.status();
