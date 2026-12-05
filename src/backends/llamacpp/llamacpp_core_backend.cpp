@@ -2634,8 +2634,14 @@ public:
         runtime_state_->RecordChatEngine(chat_cfg.use_jinja, chat_cfg.use_jinja ? chat_cfg.info.handler : std::string(),
                                          chat_cfg.use_jinja && chat_cfg.info.supports_tools,
                                          std::move(effective_tpl_sha256));
+        // The name `model.load.completed` reports (descriptor name); also stamped on this model's
+        // deep graph timing events so they join the load event.
+        const std::string model_name = matched_alias ? matched_alias->alias : PathToUtf8(PathFromUtf8(path).filename());
         if (lc::ShouldInstallGraphCallback(options_.telemetry_level)) {
             TelemetryContext gctx = options_.telemetry_context;
+            if (!options.model_instance_id.empty()) {
+                gctx.model_instance_id = options.model_instance_id;
+            }
             if (gctx.session_id.empty()) {
                 gctx.session_id = kLlamaCppBackendName;
             }
@@ -2645,17 +2651,17 @@ public:
             TelemetryBus* bus = options_.telemetry_bus;
             const TelemetryLevel level = options_.telemetry_level;
             runtime.SetGraphEvalSink([state = runtime_state_, bus, gctx = std::move(gctx),
-                                      level](const lc::GraphEvalSummary& summary) {
+                                      level, model_name](const lc::GraphEvalSummary& summary) {
                 if (state) state->RecordGraphTelemetryObserved();
                 if (bus != nullptr) {
-                    (void)lc::EmitGraphTelemetry(*bus, gctx, summary, level, kLlamaCppBackendName);
+                    (void)lc::EmitGraphTelemetry(*bus, gctx, summary, level, kLlamaCppBackendName, model_name);
                 }
             });
         }
 
         const lc::ModelInfo info = runtime.GetModelInfo();
         ModelDescriptor d;
-        d.name = matched_alias ? matched_alias->alias : PathToUtf8(PathFromUtf8(path).filename());
+        d.name = model_name;
         d.backend = kLlamaCppBackendName;
         d.format = "gguf";
         d.family = info.description;  // e.g. "llama 7B Q4_0"

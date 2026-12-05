@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <filesystem>
@@ -2386,4 +2387,87 @@ TEST_CASE("compute_requested_offload follows llama.cpp's layer arithmetic") {
         CHECK_FALSE(s.output_on_gpu);
         CHECK(s.gpu_layers_requested == -1);
     }
+}
+
+namespace {
+
+// Test backend that records the ModelLoadOptions the engine hands to load_model().
+class RecordingLoadModel final : public BackendModel {
+public:
+    RecordingLoadModel() {
+        desc_.name = "recorded:model";
+        desc_.backend = "recording-load";
+        desc_.format = "test";
+    }
+    const ModelDescriptor& descriptor() const override { return desc_; }
+    Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&, const TokenCallback&) override {
+        return Status(ErrorCode::internal, "not used");
+    }
+
+private:
+    ModelDescriptor desc_;
+};
+
+class RecordingLoadBackend final : public Backend {
+public:
+    std::string name() const override { return "recording-load"; }
+    std::string description() const override { return "test backend recording ModelLoadOptions"; }
+    BackendCapabilities capabilities() const override { return BackendCapabilities{}; }
+    Result<std::string> probe() override { return std::string("test"); }
+    Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+    Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions& options) override {
+        received.push_back(options);
+        return std::shared_ptr<BackendModel>(std::make_shared<RecordingLoadModel>());
+    }
+    std::vector<ModelLoadOptions> received;
+};
+
+}  // namespace
+
+TEST_CASE("engine load_model hands the backend the instance id carried by model.load.completed, and overwrites a caller-set one") {
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    EngineOptions eo;
+    eo.telemetry_sinks.push_back(sink);
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    Engine engine(std::move(eo));
+    auto backend = std::make_shared<RecordingLoadBackend>();
+    REQUIRE(engine.register_backend(backend).ok());
+
+    ModelLoadOptions plain;
+    plain.model = "m-plain";
+    auto first = engine.load_model("recording-load", plain);
+    REQUIRE_MESSAGE(first.ok(), first.status().to_string());
+
+    // A caller must not be able to choose the instance id that backends stamp on their telemetry.
+    ModelLoadOptions spoof;
+    spoof.model = "m-spoof";
+    spoof.model_instance_id = "model_spoofed_by_caller";
+    auto second = engine.load_model("recording-load", spoof);
+    REQUIRE_MESSAGE(second.ok(), second.status().to_string());
+
+    REQUIRE(backend->received.size() == 2u);
+    CHECK(backend->received[0].model == "m-plain");
+    CHECK(backend->received[1].model == "m-spoof");
+    CHECK_FALSE(first.value()->instance_id().empty());
+    CHECK(first.value()->instance_id() != second.value()->instance_id());
+    CHECK(backend->received[0].model_instance_id == first.value()->instance_id());
+    CHECK(backend->received[1].model_instance_id == second.value()->instance_id());
+    CHECK(backend->received[1].model_instance_id != "model_spoofed_by_caller");
+    // The caller's own options object is left untouched.
+    CHECK(spoof.model_instance_id == "model_spoofed_by_caller");
+
+    engine.telemetry().flush();
+    std::vector<std::string> completed_ids;
+    for (const auto& line : sink->lines()) {
+        auto parsed = json::parse(line);
+        REQUIRE(parsed.ok());
+        if (parsed->find("event_type")->as_string() == "model.load.completed") {
+            completed_ids.push_back(parsed->find("model_instance_id")->as_string());
+        }
+    }
+    REQUIRE(completed_ids.size() == 2u);
+    CHECK(completed_ids[0] == backend->received[0].model_instance_id);
+    CHECK(completed_ids[1] == backend->received[1].model_instance_id);
 }

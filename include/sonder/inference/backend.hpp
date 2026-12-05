@@ -211,6 +211,11 @@ struct ModelLoadOptions {
     // (a cpu:* id offloads no layers, so the default "cpu:0" ignores the list);
     // the server sets gpu:0 for it. Ignored by backends without named devices.
     std::vector<std::string> devices{};
+    // Model instance id the engine assigned to this load (the id carried by the
+    // load events' envelope). Set by Engine::load_model; a backend may stamp it
+    // on its own per-model telemetry so those events join the load events.
+    // Empty when the backend is driven directly, without an engine.
+    std::string model_instance_id{};
 };
 
 // One extra repo-level context file for a FIM request (llama.cpp /infill `input_extra`).

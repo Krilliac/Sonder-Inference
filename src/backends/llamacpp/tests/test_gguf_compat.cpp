@@ -956,3 +956,103 @@ TEST_CASE("VIS-03: native llamacpp emits token probabilities and inference.sampl
         }
     }
 }
+
+TEST_CASE("graph telemetry: every layer/operator event joins its own model's model.load.completed (two models, one engine)") {
+    namespace si = sonder::inference;
+    TempDir dir;
+    // Same zero-weight tiny model written under two file names: the descriptor name is the file name.
+    const std::filesystem::path path_a = WriteLoadableQwen35Gguf(dir, "ident-model-a.gguf", {11, 11, 10, 0});
+    const std::filesystem::path path_b = WriteLoadableQwen35Gguf(dir, "ident-model-b.gguf", {11, 11, 10, 0});
+
+    auto sink = std::make_shared<si::MemoryTelemetrySink>();
+    si::EngineOptions eo;
+    eo.telemetry.level = si::TelemetryLevel::deep;
+    eo.telemetry_sinks.push_back(sink);
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds(0);
+    eo.scheduling.enabled = false;
+    si::Engine engine(std::move(eo));
+    si::LlamaCppBackendOptions bo;
+    bo.context_length = 64;
+    bo.batch_size = 32;
+    bo.gpu_layers = 0;
+    bo.model_dirs.push_back(PathToUtf8(path_a.parent_path()));
+    bo.telemetry_level = si::TelemetryLevel::deep;
+    bo.graph_telemetry_sample_every = 1;
+    bo.telemetry_bus = &engine.telemetry();
+    REQUIRE(engine.register_backend(si::make_llamacpp_backend(bo)).ok());
+
+    // Model A by absolute path, model B by bare file name resolved through model_dirs.
+    // (A LoRA alias would need a real adapter GGUF, which the fixture does not write.)
+    auto model_a = engine.load_model(si::kLlamaCppBackendName, si::ModelLoadOptions{PathToUtf8(path_a), "cpu:0"});
+    REQUIRE_MESSAGE(model_a.ok(), model_a.status().to_string());
+    auto model_b = engine.load_model(si::kLlamaCppBackendName, si::ModelLoadOptions{"ident-model-b.gguf", "cpu:0"});
+    REQUIRE_MESSAGE(model_b.ok(), model_b.status().to_string());
+
+    // Run A, B, A so both models emit graph events from separate runs. The per-event checks below catch
+    // a sink stamped with the other load's id or name; they do not attribute events to individual runs.
+    for (const auto& m : {model_a.value(), model_b.value(), model_a.value()}) {
+        auto sess = engine.create_session(m, {});
+        REQUIRE(sess.ok());
+        auto res = sess.value()->generate("a", {}, si::SamplingConfig::greedy(2));
+        REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    }
+    engine.telemetry().flush();
+
+    struct LoadInfo {
+        std::string model;
+        std::string instance_id;
+        std::string producer;
+        std::size_t layer_events = 0;
+        std::size_t op_events = 0;
+    };
+    std::vector<si::json::Value> graph_events;
+    std::vector<LoadInfo> loads;
+    for (const auto& line : sink->lines()) {
+        auto parsed = si::json::parse(line);
+        REQUIRE(parsed.ok());
+        const std::string type = parsed->find("event_type")->as_string();
+        if (type == "model.load.completed") {
+            loads.push_back({parsed->find("attributes")->find("model")->as_string(),
+                             parsed->find("model_instance_id")->as_string(), parsed->find("producer")->dump()});
+        } else if (type == "backend.layer.timing" || type == "backend.operator.activity") {
+            graph_events.push_back(std::move(parsed).value());
+        }
+    }
+    REQUIRE(loads.size() == 2u);
+    CHECK(loads[0].model == "ident-model-a.gguf");
+    CHECK(loads[1].model == "ident-model-b.gguf");
+    CHECK(loads[0].instance_id == model_a.value()->instance_id());
+    CHECK(loads[1].instance_id == model_b.value()->instance_id());
+    CHECK(loads[0].instance_id != loads[1].instance_id);
+    REQUIRE_FALSE(graph_events.empty());
+
+    for (const auto& e : graph_events) {
+        const std::string type = e.find("event_type")->as_string();
+        const auto* attrs = e.find("attributes");
+        REQUIRE(attrs != nullptr);
+        REQUIRE(attrs->find("model") != nullptr);
+        REQUIRE(e.find("model_instance_id") != nullptr);
+        const std::string model = attrs->find("model")->as_string();
+        const std::string instance = e.find("model_instance_id")->as_string();
+        LoadInfo* own = nullptr;
+        LoadInfo* other = nullptr;
+        for (std::size_t i = 0; i < loads.size(); ++i) {
+            (loads[i].model == model ? own : other) = &loads[i];
+        }
+        REQUIRE_MESSAGE(own != nullptr, "event model '" << model << "' matches no model.load.completed");
+        REQUIRE(other != nullptr);
+        CHECK_MESSAGE(instance == own->instance_id, type << " carries instance " << instance << " for " << model);
+        CHECK(instance != other->instance_id);
+        CHECK(model != other->model);
+        // Same producer identity (name, version, node_id, producer instance_id) as the load event.
+        CHECK(e.find("producer")->dump() == own->producer);
+        if (type == "backend.layer.timing") ++own->layer_events;
+        else ++own->op_events;
+    }
+    for (const auto& l : loads) {
+        CHECK_MESSAGE(l.layer_events > 0u, "no backend.layer.timing for " << l.model);
+        CHECK_MESSAGE(l.op_events > 0u, "no backend.operator.activity for " << l.model);
+    }
+}

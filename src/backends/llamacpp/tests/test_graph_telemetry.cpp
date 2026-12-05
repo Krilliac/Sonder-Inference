@@ -433,6 +433,65 @@ TEST_CASE("graph_telemetry: Observatory envelope shapes for backend.layer.timing
     CHECK(std_sink->lines().empty());
 }
 
+TEST_CASE("graph_telemetry: layer and operator events carry the model name and the context's model instance id") {
+    FakeClock clock;
+    lc::GraphTelemetryAggregator agg;
+    lc::GraphTelemetryConfig cfg;
+    cfg.level = si::TelemetryLevel::deep;
+    cfg.clock_fn = &FakeClock::Read;
+    cfg.clock_ctx = &clock;
+    agg.Configure(cfg);
+
+    REQUIRE(agg.BeginEval(lc::GraphEvalKind::kDecode, 1));
+    FeedNodes(agg, clock, {
+        {"Qcur-0", 28, "MUL_MAT", "CUDA0", 1'500'000},
+        {"attn_out-1", 72, "FLASH_ATTN_EXT", "CPU", 2'000'000},
+    });
+    lc::GraphEvalSummary summary;
+    REQUIRE(agg.EndEval(summary));
+
+    // Two models in one process: each emission carries its own name and instance id.
+    for (const char* tag : {"a", "b"}) {
+        const std::string name = std::string("model-") + tag + ".gguf";
+        const std::string instance = std::string("model_inst_") + tag;
+        auto sink = std::make_shared<si::MemoryTelemetrySink>();
+        si::TelemetryOptions topts;
+        topts.level = si::TelemetryLevel::deep;
+        si::TelemetryBus bus(topts);
+        bus.add_sink(sink);
+        si::TelemetryContext ctx;
+        ctx.session_id = "llamacpp";
+        ctx.model_instance_id = instance;
+        CHECK(lc::EmitGraphTelemetry(bus, ctx, summary, si::TelemetryLevel::deep, "llamacpp", name) == 4u);
+        bus.flush();
+
+        const auto lines = sink->lines();
+        REQUIRE(lines.size() == 4u);
+        int layer_events = 0;
+        int op_events = 0;
+        for (const auto& line : lines) {
+            const auto parsed = si::json::parse(line);
+            REQUIRE(parsed.ok());
+            const auto& env = parsed.value();
+            const auto* attrs = env.find("attributes");
+            REQUIRE(attrs != nullptr);
+            REQUIRE(attrs->find("model") != nullptr);
+            CHECK(attrs->find("model")->as_string() == name);
+            REQUIRE(env.find("model_instance_id") != nullptr);
+            CHECK(env.find("model_instance_id")->as_string() == instance);
+            const std::string etype = env.find("event_type")->as_string();
+            if (etype == "backend.layer.timing") ++layer_events;
+            if (etype == "backend.operator.activity") ++op_events;
+        }
+        CHECK(layer_events == 2);
+        CHECK(op_events == 2);
+    }
+
+    // Without a model name the attribute is omitted rather than emitted empty.
+    CHECK(lc::BuildLayerTimingAttributes(summary, summary.layers[0]).find("model") == nullptr);
+    CHECK(lc::BuildOperatorActivityAttributes(summary, summary.operators[0]).find("model") == nullptr);
+}
+
 TEST_CASE("graph_telemetry: backend capability and context callback installation gate strictly on deep") {
     // 1. Default options (standard): layer_telemetry NOT advertised; cb_eval NOT installed.
     {
