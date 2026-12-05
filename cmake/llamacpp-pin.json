@@ -27,6 +27,12 @@
           "sha256": "738bf06829493310b8061658715f7d67ad2c8da4cf82b8d8537871808e2b52a2",
           "summary": "common/peg-parser.cpp (common_peg_arena::build_grammar): until-/ac- GBNF rule names are numbered in walk order instead of by arena parser id, and rules_ is walked in name order via a std::map, so the generated grammar text no longer depends on the compiler's unspecified operand evaluation order in overloaded + and | (GCC and MSVC differed).",
           "upstream": "sonder-owned"
+        },
+        {
+          "file": "0004-qwen3-value-residual.patch",
+          "sha256": "ea1bf5a7ce3cbe9f5da9f3ef26121e6fec0e1878e1acff1394d69c2665256f3e",
+          "summary": "Optional ResFormer value residual for the qwen3 architecture only (v = lam*v + (1-lam)*v_first, v_first being layer 0's V): GGUF bool qwen3.attention.value_residual plus an F32 blk.<i>.attn_v_residual.weight of shape [1] for i = 1..L-1 (src/models/qwen3.cpp loader and graph, llama-arch/hparams/model/model-loader). The loader refuses a missing, extra, wrong-type, wrong-shape, wrong-rank or non-finite coefficient, V/QKV biases, fewer than 2 layers and nextn layers, and qwen3's own loader refuses the flag on a qwen3 subclass (vllm-decision2) and refuses the coefficient tensors there, instead of loading without the mix; other architectures ignore the key and refuse the tensors only through stock tensor counting. ggml/src/gguf.cpp keeps the original tensor rank, so a [1,1] tensor cannot pass as [1]. llama-quant.cpp keeps the scalars F32, refuses pruning layers of a value-residual model and refuses conflicting KV overrides (identical duplicates collapse). Tensor-split planning skips a null wo and uses the lcm of the wo block sizes. Models without the flag load and run unchanged.",
+          "upstream": "sonder-owned"
         }
       ],
       "expected_features": [
