@@ -1805,6 +1805,7 @@ struct LlamaCppBackend::Impl {
 #endif
         cfg.type_k = ggml_type_name(cp.type_k);
         cfg.type_v = ggml_type_name(cp.type_v);
+        cfg.prefix_cache = options.prefix_cache;
         cfg.device = options.n_gpu_layers == 0 ? "cpu" : (options.devices.empty() ? "gpu" : options.devices.front());
 
         const auto read_u64 = [&](const std::string& key) -> std::uint64_t {
@@ -1848,15 +1849,58 @@ struct LlamaCppBackend::Impl {
     void ObserveKvUsage(bool force) const {
         if (!kv_tel || ctx == nullptr) return;
         const std::uint64_t now = KvNowMs();
-        if (!force && !kv_tel->WantsUsageSample(now)) return;
+        const bool growth_due = kv_tel->WantsUsageSample(now);
+        if (!force && !growth_due) return;
         llama_memory_t mem = llama_get_memory(ctx);
         if (mem == nullptr) return;
         std::uint64_t used = 0;
+        std::vector<KvSequenceInput> seqs;
+        seqs.reserve(slots.size());
         for (const auto& slot : slots) {
-            const int64_t pos_max = llama_memory_seq_pos_max(mem, static_cast<llama_seq_id>(slot.id));
+            const auto sid = static_cast<llama_seq_id>(slot.id);
+            const int64_t pos_max = llama_memory_seq_pos_max(mem, sid);
             if (pos_max >= 0) used += static_cast<std::uint64_t>(pos_max) + 1u;
+            KvSequenceInput in;
+            in.seq_id = slot.id;
+            in.pos_max = pos_max;
+            in.pos_min = pos_max >= 0 ? static_cast<std::int64_t>(llama_memory_seq_pos_min(mem, sid)) : -1;
+            in.active = slot.active;
+            in.owner_tag = slot.owner_tag;
+            in.last_active_ms = slot.last_active_ms;
+            seqs.push_back(std::move(in));
         }
         kv_tel->ObserveUsage(KvUsageSample{used, llama_n_ctx(ctx)}, now);
+        kv_tel->ObserveSequences(std::move(seqs), growth_due, now);
+    }
+
+    // Slot ownership stamps for kv.sequence.usage. Only the opaque request id is
+    // kept (never the session key). A release or a new owner is an ownership
+    // change: observed at once so the event is not left for the next token.
+    void StampSlotActive(std::size_t idx, std::string_view owner_tag) {
+        if (idx >= slots.size()) return;
+        slots[idx].owner_tag.assign(owner_tag);
+        slots[idx].active = true;
+        slots[idx].last_active_ms = KvNowMs();
+    }
+    void StampSlotReleased(std::size_t idx) noexcept {
+        if (idx >= slots.size() || !slots[idx].active) return;
+        slots[idx].active = false;
+        slots[idx].last_active_ms = KvNowMs();
+    }
+    void ReleaseSlotOwner(std::size_t idx) noexcept {
+        StampSlotReleased(idx);
+        ObserveAfterOwnerChange();
+    }
+    void ReleaseAllSlotOwners() noexcept {
+        for (std::size_t i = 0; i < slots.size(); ++i) StampSlotReleased(i);
+        ObserveAfterOwnerChange();
+    }
+    void ObserveAfterOwnerChange() const noexcept {
+        try {
+            ObserveKvUsage(/*force=*/true);
+        } catch (...) {
+            // Telemetry must never fail a request (an allocation failure here is dropped).
+        }
     }
 
     void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {}) const {
@@ -5787,6 +5831,20 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     }
 
+    // kv.sequence.usage: this request owns slot_idx until the function returns.
+    struct SlotOwnerGuard {
+        Impl* impl;
+        std::size_t idx;
+        bool armed;
+        ~SlotOwnerGuard() noexcept {
+            if (armed) impl->ReleaseSlotOwner(idx);
+        }
+    } owner_guard{this, slot_idx, !slots.empty()};
+    if (owner_guard.armed) {
+        StampSlotActive(slot_idx, request.owner_tag);
+        ObserveAfterOwnerChange();
+    }
+
     if (Status s = ValidateSeqId(slot_id, std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(slots.size())));
         !s.ok()) {
         return fail(s.code, s.message);
@@ -7325,6 +7383,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slot_busy.size()) {
             slot_busy[s.slot_idx] = 0u;
         }
+        ReleaseSlotOwner(s.slot_idx);
         complete_task(s.task, std::move(s.result));
         s.task = nullptr;
     };
@@ -7397,6 +7456,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         s->enqueue_time_us = task->enqueue_time_us;
         s->last_service_time_us = 0;
         slot_busy[s->slot_idx] = 1u;
+        StampSlotActive(s->slot_idx, task->req->owner_tag);
+        ObserveAfterOwnerChange();
 
         const GenerateRequest& req = *task->req;
         const std::uint64_t verify_seed =
@@ -9771,6 +9832,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         if (inflight_admit != nullptr) {
             if (inflight_admit_slot < slot_busy.size()) slot_busy[inflight_admit_slot] = 0u;
+            StampSlotReleased(inflight_admit_slot);
             GenerateResult res;
             res.status = Status::Error(ErrorCode::kDecodeFailed, err_msg);
             res.stop_reason = StopReason::kError;
@@ -9787,6 +9849,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         prefix_coalescer.ResetActive();
         SyncCoalescerStats();
         std::fill(slot_busy.begin(), slot_busy.end(), std::uint8_t{0});
+        ReleaseAllSlotOwners();
     } catch (...) {
         batch_abort_fn = nullptr;
         active_cancel = nullptr;
@@ -9799,6 +9862,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         if (inflight_admit != nullptr) {
             if (inflight_admit_slot < slot_busy.size()) slot_busy[inflight_admit_slot] = 0u;
+            StampSlotReleased(inflight_admit_slot);
             GenerateResult res;
             res.status = Status::Error(ErrorCode::kDecodeFailed, "batch worker internal exception");
             res.stop_reason = StopReason::kError;
@@ -9815,6 +9879,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         prefix_coalescer.ResetActive();
         SyncCoalescerStats();
         std::fill(slot_busy.begin(), slot_busy.end(), std::uint8_t{0});
+        ReleaseAllSlotOwners();
     }
 
     // Mark stopped under `queue_mu` BEFORE draining so no new caller can enqueue

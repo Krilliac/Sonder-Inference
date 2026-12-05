@@ -37,6 +37,7 @@
 #include "device_health.hpp"
 #include "fim_prompt.hpp"
 #include "graph_telemetry.hpp"
+#include "kv_sequence_events.hpp"
 #include "kv_telemetry.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include "sonder/inference/backends/llamacpp.hpp"
@@ -332,6 +333,12 @@ std::vector<std::pair<std::string, json::Object>> DrainKvEvents(lc::KvTelemetryR
                        std::move(a.value));
         }
         out.emplace_back(std::move(ev.type), std::move(attrs));
+    }
+    // kv.sequence.usage snapshots no direct emission delivered (no bus, or between
+    // two direct emissions): the engine sampler adds `backend` and the level.
+    for (auto& d : registry.DrainAllSequences()) {
+        out.emplace_back("kv.sequence.usage",
+                         lc::BuildKvSequenceUsageAttributes(d.snapshot, d.model_id, d.model, std::string_view{}));
     }
     return out;
 }
@@ -1425,7 +1432,8 @@ public:
                           lc::ClassifyGenerateRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
-                          /*budget_start_in_thinking=*/false, request.requeue_count);
+                          /*budget_start_in_thinking=*/false, request.requeue_count, /*chat_gen=*/nullptr,
+                          request.request_id);
     }
 
     // Chat (design wf/si-design-chat-templates-2026-11-29.md 5.3). The route is chosen per request
@@ -1658,7 +1666,7 @@ private:
                                  lc::ClassifyChatRequest(request), request.telemetry_top_k,
                                  request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                  request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
-                                 prompt_in_thinking, request.requeue_count, &gen);
+                                 prompt_in_thinking, request.requeue_count, &gen, request.request_id);
         if (!result.ok() || !adapter) return result;
         GenerateStats stats = std::move(result.value());
         if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
@@ -1740,7 +1748,8 @@ private:
                                       lc::ClassifyChatRequest(request), request.telemetry_top_k,
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                       request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
-                                      /*budget_start_in_thinking=*/false, request.requeue_count);
+                                      /*budget_start_in_thinking=*/false, request.requeue_count,
+                                      /*chat_gen=*/nullptr, request.request_id);
                 }
                 if (shared_guard.owns_lock()) shared_guard.unlock();
                 if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
@@ -1781,7 +1790,7 @@ private:
                           std::move(llg_schema), lc::ClassifyChatRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
-                          prompt_in_thinking, request.requeue_count);
+                          prompt_in_thinking, request.requeue_count, /*chat_gen=*/nullptr, request.request_id);
     }
 
 public:
@@ -1872,7 +1881,8 @@ private:
                                      const llamacpp_detail::ResolvedReasoningBudget* reasoning_budget = nullptr,
                                      bool budget_start_in_thinking = false,
                                      std::uint32_t requeue_count = 0,
-                                     const ChatGenerationPlan* chat_gen = nullptr) {
+                                     const ChatGenerationPlan* chat_gen = nullptr,
+                                     std::string_view owner_tag = {}) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -1921,6 +1931,7 @@ private:
             req.render_special_tokens = chat_gen->render_special_tokens;
         }
         req.session_key = std::string(session_key);
+        req.owner_tag = std::string(owner_tag);
         req.media_blobs = std::move(media_blobs);
         req.media_prompt_text = std::move(media_prompt_text);
         req.media_prompt_parts = std::move(media_prompt_parts);
@@ -2185,7 +2196,7 @@ private:
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
                                   telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                   /*budget_start_in_thinking=*/false, requeue_count,
-                                  resumed_gen ? &*resumed_gen : nullptr);
+                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
@@ -2556,6 +2567,7 @@ public:
         }
         double load_ms = 0.0;
         auto kv_telemetry = std::make_shared<lc::KvTelemetry>();
+        const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle = kv_telemetry;
         runtime.SetKvTelemetry(kv_telemetry);
         runtime.SetTelemetrySink([&](const lc::TelemetryEvent& e) {
             if (e.kind == lc::TelemetryKind::kModelLoaded) load_ms = e.elapsed_ms;
@@ -2696,6 +2708,25 @@ public:
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
         const std::uint64_t model_id = runtime_state_->RegisterModel(
             info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim);
+        if (options_.telemetry_bus != nullptr) {
+            // Direct kv.sequence.usage emission from the decode thread: a bounded,
+            // non-blocking enqueue (rate limited by KvTelemetry). Without a bus the
+            // sampler drain delivers the newest snapshot, labelled "batched".
+            TelemetryContext kctx = options_.telemetry_context;
+            if (!options.model_instance_id.empty()) {
+                kctx.model_instance_id = options.model_instance_id;
+            }
+            if (kctx.session_id.empty()) {
+                kctx.session_id = kLlamaCppBackendName;
+            }
+            if (!kctx.device_id.has_value() && !options.device_id.empty()) {
+                kctx.device_id = options.device_id;
+            }
+            kv_telemetry_handle->SetSequenceSink([bus = options_.telemetry_bus, kctx = std::move(kctx), model_id,
+                                                  model_name](const lc::KvSequenceSnapshot& snap) {
+                return lc::EmitKvSequenceUsage(*bus, kctx, snap, model_id, model_name, kLlamaCppBackendName);
+            });
+        }
         runtime_state_->RefreshGpuMemory(/*force=*/true);
         lc::SpecModelCaps spec_caps;
         spec_caps.mtp_available = spec_info.mtp_build_supported && spec_info.mtp_model_supported;

@@ -140,6 +140,49 @@ KvEvent MakeKvShiftedEvent(std::int64_t seq_id, std::int64_t p0, std::int64_t p1
     return ev;
 }
 
+KvSequenceSnapshot BuildKvSequenceSnapshot(const KvPoolConfig& pool, std::vector<KvSequenceInput> inputs,
+                                           std::uint64_t now_ms) {
+    std::stable_sort(inputs.begin(), inputs.end(),
+                     [](const KvSequenceInput& a, const KvSequenceInput& b) noexcept { return a.seq_id < b.seq_id; });
+    KvSequenceSnapshot snap;
+    snap.n_ctx = pool.n_ctx;
+    snap.n_ctx_seq = pool.n_ctx_seq;
+    snap.n_seq = pool.n_seq;
+    snap.kv_unified = pool.kv_unified;
+    snap.shared_possible = pool.kv_unified && pool.n_seq > 1 && pool.prefix_cache;
+    snap.observed_ms = now_ms;
+    if (inputs.size() > kKvSequenceMaxEntries) {
+        snap.sequences_truncated = true;
+        inputs.resize(kKvSequenceMaxEntries);
+    }
+    snap.sequences.reserve(inputs.size());
+    for (auto& in : inputs) {
+        KvSequenceEntry e;
+        e.seq_id = in.seq_id;
+        const bool has_cells = in.pos_max >= 0;
+        if (has_cells) {
+            const std::int64_t lo = std::max<std::int64_t>(0, in.pos_min);
+            e.pos_min = lo;
+            e.pos_max = in.pos_max;
+            e.cells = static_cast<std::uint64_t>(in.pos_max - lo) + 1u;
+        }
+        if (in.active) {
+            e.state = KvSeqState::kActive;
+            e.request_id = std::move(in.owner_tag);
+        } else if (has_cells) {
+            e.state = KvSeqState::kIdle;
+            e.last_request_id = std::move(in.owner_tag);
+            if (in.last_active_ms != 0) {
+                e.idle_ms = now_ms > in.last_active_ms ? now_ms - in.last_active_ms : std::uint64_t{0};
+            }
+        } else {
+            e.state = KvSeqState::kEmpty;
+        }
+        snap.sequences.push_back(std::move(e));
+    }
+    return snap;
+}
+
 // --- limiter ---------------------------------------------------------------
 
 void KvUsageLimiter::AddTokens(std::uint64_t n) noexcept { tokens_since_ = SatAdd(tokens_since_, n); }
@@ -185,6 +228,12 @@ void KvTelemetry::Configure(const KvPoolConfig& cfg, std::uint64_t now_ms) {
     limiter_.Reset();
     queued_usage_.reset();
     pending_usage_.reset();
+    pool_ = cfg;
+    last_seq_sig_.clear();
+    have_seq_sig_ = false;
+    pending_seq_.reset();
+    seq_dirty_ = false;
+    seq_emitted_once_ = false;
     KvEvent ev = MakeKvPoolConfiguredEvent(cfg);
     AppendObserved(ev, now_ms);
     PushLocked(std::move(ev));
@@ -231,6 +280,62 @@ void KvTelemetry::NoteShifted(std::int64_t seq_id, std::int64_t p0, std::int64_t
     KvEvent ev = MakeKvShiftedEvent(seq_id, p0, p1, delta, tokens_discarded, bytes_per_token_);
     AppendObserved(ev, now_ms);
     PushLocked(std::move(ev));
+}
+
+void KvTelemetry::SetSequenceSink(KvSequenceSink sink) {
+    std::shared_ptr<const KvSequenceSink> held;
+    if (sink) held = std::make_shared<const KvSequenceSink>(std::move(sink));
+    std::lock_guard<std::mutex> lock(mutex_);
+    seq_sink_ = std::move(held);
+}
+
+void KvTelemetry::ObserveSequences(std::vector<KvSequenceInput> inputs, bool growth_due, std::uint64_t now_ms) {
+    std::shared_ptr<const KvSequenceSink> sink;
+    KvSequenceSnapshot to_emit;
+    bool emit = false;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        KvSequenceSnapshot snap = BuildKvSequenceSnapshot(pool_, std::move(inputs), now_ms);
+        std::vector<SeqSig> sig;
+        sig.reserve(snap.sequences.size());
+        for (const auto& e : snap.sequences) {
+            sig.push_back(SeqSig{e.seq_id, e.state, e.state == KvSeqState::kActive ? e.request_id : e.last_request_id});
+        }
+        const bool changed = !have_seq_sig_ || sig != last_seq_sig_;
+        last_seq_sig_ = std::move(sig);
+        have_seq_sig_ = true;
+        seq_dirty_ = seq_dirty_ || changed;
+        pending_seq_ = std::move(snap);
+        sink = seq_sink_;
+        const std::uint64_t since = now_ms > seq_last_emit_ms_ ? now_ms - seq_last_emit_ms_ : 0;
+        const bool gap_ok = !seq_emitted_once_ || since >= kKvSequenceMinGapMs;
+        if (sink && gap_ok && (seq_dirty_ || growth_due)) {
+            to_emit = std::move(*pending_seq_);
+            to_emit.delivery = "direct";
+            pending_seq_.reset();
+            seq_dirty_ = false;
+            seq_emitted_once_ = true;
+            seq_last_emit_ms_ = now_ms;
+            emit = true;
+        }
+    }
+    if (!emit) return;
+    if ((*sink)(to_emit)) return;
+    // Filtered or dropped by the bus: keep the state for the sampler drain unless a newer one arrived.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!pending_seq_) {
+        to_emit.delivery = "batched";
+        pending_seq_ = std::move(to_emit);
+    }
+}
+
+std::optional<KvSequenceSnapshot> KvTelemetry::DrainSequences() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::optional<KvSequenceSnapshot> out = std::move(pending_seq_);
+    pending_seq_.reset();
+    seq_dirty_ = false;
+    if (out) out->delivery = "batched";
+    return out;
 }
 
 std::vector<KvEvent> KvTelemetry::Drain() {
@@ -294,6 +399,21 @@ std::vector<KvEvent> KvTelemetryRegistry::DrainAll() {
                 ev.attrs.push_back(Attr("model", entry.model));
             }
             out.push_back(std::move(ev));
+        }
+    }
+    return out;
+}
+
+std::vector<KvTelemetryRegistry::SequenceDrain> KvTelemetryRegistry::DrainAllSequences() {
+    std::vector<Entry> snapshot;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        snapshot = entries_;
+    }
+    std::vector<SequenceDrain> out;
+    for (const auto& entry : snapshot) {
+        if (auto snap = entry.kv->DrainSequences()) {
+            out.push_back(SequenceDrain{entry.model_id, entry.model, std::move(*snap)});
         }
     }
     return out;
