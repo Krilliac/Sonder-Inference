@@ -344,6 +344,20 @@ TEST_CASE("max_tokens is range-checked before narrowing (B2)") {
     CHECK_FALSE(corpus_with("4294967360").ok());  // used to wrap to 64
     CHECK_FALSE(corpus_with("-4294967295").ok());
     CHECK_FALSE(corpus_with("0").ok());
+    // A present value that does not convert to an integer is rejected, not
+    // silently replaced by the default of 64.
+    CHECK_FALSE(corpus_with("1e19").ok());
+    CHECK_FALSE(corpus_with("18446744073709551615").ok());
+    CHECK_FALSE(corpus_with("\"x\"").ok());
+    CHECK_FALSE(corpus_with("null").ok());
+    CHECK_FALSE(corpus_with("true").ok());
+    CHECK_FALSE(corpus_with("12.5").ok());
+    auto integral_double = corpus_with("128.0");
+    REQUIRE(integral_double.ok());
+    CHECK(integral_double.value().prompts[0].max_tokens == 128);
+    auto absent = bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[{"id":"p","prompt":"x"}]})");
+    REQUIRE(absent.ok());
+    CHECK(absent.value().prompts[0].max_tokens == 64);
     auto ok = corpus_with("64");
     REQUIRE(ok.ok());
     CHECK(ok.value().prompts[0].max_tokens == 64);
