@@ -264,6 +264,109 @@ TEST_CASE("cors: --no-default-cors drops the defaults") {
                 "forbidden_origin");
 }
 
+TEST_CASE("cors: Sec-Fetch-Site blocks Origin-less cross-site and same-site browser GETs") {
+    auto o = Fixture::defaults();
+    o.max_subscribers = 2;
+    o.cors_origins = {"http://127.0.0.1:9999"};
+    Fixture f(o);
+
+    const auto probe_stream = [&](const std::string& target,
+                                  const std::vector<std::pair<std::string, std::string>>& headers) {
+        Conn c(f.port);
+        c.send(build_request("GET", target, f.port, headers));
+        std::string acc;
+        REQUIRE(c.read_until(acc, "\r\n\r\n", std::chrono::milliseconds(3000)));
+        const Reply head = parse_reply(acc);
+        if (head.status != 200) {
+            acc += c.read_all(std::chrono::milliseconds(3000));
+            return parse_reply(acc);
+        }
+        return head;
+    };
+
+    // Browser no-cors GETs (no Origin header) from cross-site or non-allowed same-site pages are refused
+    // before subscribing to telemetry or running GET endpoints.
+    for (int i = 0; i < 4; ++i) {
+        const Reply sse_cross = probe_stream("/v1/telemetry/sse?since=now", {{"Sec-Fetch-Site", "cross-site"}});
+        check_error(sse_cross, 403, "permission_error", "forbidden_origin");
+        CHECK_FALSE(sse_cross.has_header("access-control-allow-origin"));
+
+        const Reply nd_same_site = probe_stream("/v1/telemetry/ndjson?since=now", {{"Sec-Fetch-Site", "same-site"}});
+        check_error(nd_same_site, 403, "permission_error", "forbidden_origin");
+    }
+    check_error(get(f.port, "/v1/sonder/identity", {{"Sec-Fetch-Site", "Cross-Site"}}), 403, "permission_error",
+                "forbidden_origin");
+    check_error(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "same-site"}}), 403, "permission_error",
+                "forbidden_origin");
+
+    // Non-allowed Origin with Sec-Fetch-Site: same-site is still rejected.
+    check_error(probe_stream("/v1/telemetry/sse?since=now",
+                             {{"Origin", "http://127.0.0.1:8080"}, {"Sec-Fetch-Site", "same-site"}}),
+                403, "permission_error", "forbidden_origin");
+
+    // Direct browser navigation (none) and same-origin requests without Origin remain allowed.
+    CHECK(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "none"}}).status == 200);
+    CHECK(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "same-origin"}}).status == 200);
+
+    // Origin-less navigations (link click, <img>) whose Referer names an allowed origin pass; a Referer
+    // from a non-allowed origin, a malformed one, or none at all stays refused.
+    CHECK(get(f.port, "/v1/sonder/health",
+              {{"Sec-Fetch-Site", "same-site"}, {"Referer", "http://localhost:5173/app/page?x=1"}}).status == 200);
+    CHECK(get(f.port, "/v1/sonder/health",
+              {{"Sec-Fetch-Site", "cross-site"}, {"Referer", "http://127.0.0.1:9999/"}}).status == 200);
+    check_error(get(f.port, "/v1/sonder/health",
+                    {{"Sec-Fetch-Site", "cross-site"}, {"Referer", "http://evil.example/page"}}),
+                403, "permission_error", "forbidden_origin");
+    check_error(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "same-site"}, {"Referer", "not a url"}}), 403,
+                "permission_error", "forbidden_origin");
+
+    // Subscriber slots were not consumed: a curl-like client (no Origin, no Sec-Fetch-*) streams normally...
+    Conn curl_stream(f.port);
+    curl_stream.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port));
+    std::string curl_acc;
+    REQUIRE(curl_stream.read_until(curl_acc, "retry: 2000\n\n"));
+    CHECK(parse_reply(curl_acc).status == 200);
+
+    // ...and an allowed Origin (even with Sec-Fetch-Site: cross-site or same-site) still streams in the second slot.
+    {
+        Conn allowed_cross(f.port);
+        allowed_cross.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port,
+                                         {{"Origin", "http://localhost:5173"}, {"Sec-Fetch-Site", "cross-site"}}));
+        std::string allowed_acc;
+        REQUIRE(allowed_cross.read_until(allowed_acc, "retry: 2000\n\n"));
+        const Reply allowed_head = parse_reply(allowed_acc);
+        CHECK(allowed_head.status == 200);
+        CHECK(allowed_head.header("access-control-allow-origin") == "http://localhost:5173");
+    }
+    CHECK(eventually([&] {
+        return get(f.port, "/.well-known/sonder-telemetry").json().find("stats")->find("subscribers")->as_int() == 1;
+    }));
+    {
+        Conn allowed_same_site(f.port);
+        allowed_same_site.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port,
+                                             {{"Origin", "http://127.0.0.1:5173"}, {"Sec-Fetch-Site", "same-site"}}));
+        std::string allowed_acc;
+        REQUIRE(allowed_same_site.read_until(allowed_acc, "retry: 2000\n\n"));
+        const Reply allowed_head = parse_reply(allowed_acc);
+        CHECK(allowed_head.status == 200);
+        CHECK(allowed_head.header("access-control-allow-origin") == "http://127.0.0.1:5173");
+    }
+    CHECK(get(f.port, "/v1/sonder/identity",
+              {{"Origin", "http://127.0.0.1:9999"}, {"Sec-Fetch-Site", "cross-site"}})
+              .status == 200);
+
+    // Token path is unchanged: missing token gets 401 unauthorized, valid token succeeds.
+    auto tok_opts = Fixture::defaults();
+    tok_opts.token = "s3cret-token";
+    Fixture tf(tok_opts);
+    const Reply no_tok = get(tf.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "cross-site"}});
+    check_error(no_tok, 401, "authentication_error", "unauthorized");
+    CHECK(no_tok.header("www-authenticate") == "Bearer");
+    const Reply with_tok = get(tf.port, "/v1/sonder/health",
+                               {{"Authorization", "Bearer s3cret-token"}, {"Sec-Fetch-Site", "cross-site"}});
+    CHECK(with_tok.status == 200);
+}
+
 TEST_CASE("limits: 411, 413, 408 and 431") {
     auto o = Fixture::defaults();
     o.max_body_bytes = 64;

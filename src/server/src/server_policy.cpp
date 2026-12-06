@@ -157,6 +157,49 @@ bool origin_allowed(const ServerOptions& opts, const std::string& origin, bool r
     return read_only || !opts.token.empty();
 }
 
+namespace {
+
+bool has_disallowed_sec_fetch_site(const RequestHead& head) {
+    for (const auto& [k, v] : head.headers) {
+        if (k != "sec-fetch-site") {
+            continue;
+        }
+        std::size_t pos = 0;
+        while (pos <= v.size()) {
+            const std::size_t comma = v.find(',', pos);
+            std::string_view tok =
+                std::string_view(v).substr(pos, comma == std::string::npos ? std::string_view::npos : comma - pos);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+            const auto ieq = [&tok](std::string_view lit) {
+                return tok.size() == lit.size() &&
+                       std::equal(tok.begin(), tok.end(), lit.begin(), [](char a, char b) {
+                           return std::tolower(static_cast<unsigned char>(a)) == b;
+                       });
+            };
+            if (ieq("cross-site") || ieq("same-site")) {
+                return true;
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    return false;
+}
+
+// Origin of an absolute Referer URL ("scheme://authority"), or empty when it has none.
+std::string referer_origin(const std::string& referer) {
+    const std::size_t scheme_end = referer.find("://");
+    if (scheme_end == std::string::npos || scheme_end == 0) {
+        return {};
+    }
+    const std::size_t auth_start = scheme_end + 3;
+    const std::size_t auth_end = referer.find_first_of("/?#", auth_start);
+    return referer.substr(0, auth_end == std::string::npos ? std::string::npos : auth_end);
+}
+
+}  // namespace
+
 double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
@@ -407,6 +450,16 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
     const RouteInfo route = lookup_route(head.path);
     const bool preflight = head.method == "OPTIONS";
     const std::string* origin = head.header("origin");
+    // Origin-less same-site/cross-site browser requests (link clicks, <img>) from an allowed origin
+    // are recognised through Referer; browsers cannot forge it, and a stripped Referer stays refused.
+    bool referer_allowed = false;
+    if (origin == nullptr) {
+        if (const std::string* ref = head.header("referer"); ref != nullptr) {
+            const std::string ref_origin = referer_origin(*ref);
+            referer_allowed = !ref_origin.empty() &&
+                              origin_allowed(opts, ref_origin, head.method == "GET" || head.method == "HEAD");
+        }
+    }
     if (origin != nullptr) {
         std::string requested = head.method;
         if (preflight) {
@@ -423,6 +476,10 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
         ex.cors.emplace_back("Access-Control-Allow-Origin", *origin);
         ex.cors.emplace_back("Vary", "Origin");
         ex.cors.emplace_back("Access-Control-Expose-Headers", kExposeHeaders);
+    } else if (!has_token_digest && has_disallowed_sec_fetch_site(head) && !referer_allowed) {
+        return fail(make_error(403, "forbidden_origin",
+                               "cross-site browser request without an allowed Origin header is not allowed; use CORS "
+                               "from an allowed --cors-origin or configure --token-file"));
     }
     if (preflight) {
         if ((head.content_length && *head.content_length > 0) || head.has_transfer_encoding) {
