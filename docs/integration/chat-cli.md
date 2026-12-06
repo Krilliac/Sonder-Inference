@@ -139,9 +139,9 @@ The CLI reference is now [docs/CLI.md](../CLI.md). Changes to `chat`:
   `NO_COLOR` is unset. With piped stdin there is no input
   prompt, and the output never ends in a dangling prompt. A cancelled turn
   (Ctrl-C) drops the user message and the partial reply; the REPL continues.
-  `run_chat_repl()` keeps its signature, but it now forwards to
-  `run_chat_session()`, so its commands and EOF handling follow that loop:
-  a `/word` line other than the known commands is rejected instead of sent,
+  `run_chat_repl()` no longer exists; `run_chat_session()` is the only chat
+  loop. Its commands and EOF handling: a `/word` line other than the known
+  commands is rejected instead of sent,
   commands match on the first word (`/exit now` exits), and EOF with a
   pending prompt prints a newline.
 - **Stats.** One-shot chat prints

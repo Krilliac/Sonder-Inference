@@ -176,8 +176,10 @@ merging, because the dispatch now exists:
   `serve` as for the other commands because `cmd_serve()` checks for it
   first. Aligning the remaining messages is left to the server module's
   owner; docs/CLI.md "Option syntax" records the difference.
-- `run_chat_repl()` keeps its signature but forwards to `run_chat_session()`,
-  so it inherits that loop's commands and EOF handling: unknown `/word`
+- `TelemetryBus::emit_effective_execution` gained a defaulted trailing parameter, so its mangled C++ symbol changed:
+  source stays compatible, but a prebuilt C++ consumer must be rebuilt. The C ABI is unaffected.
+- `run_chat_repl()` was removed; `run_chat_session()` is the only chat loop.
+  Its commands and EOF handling: unknown `/word`
   lines are rejected instead of sent, commands match on the first word
   (`/exit now` exits), and EOF with a pending prompt prints a newline.
 - The Windows paths of the CLI (`_isatty`, enabling
