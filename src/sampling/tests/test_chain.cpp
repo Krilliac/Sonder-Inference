@@ -170,6 +170,26 @@ TEST_CASE("+inf logit always wins") {
     for (int i = 0; i < 20; ++i) CHECK_EQ(chain.sample(std::vector<float>{100.0f, kInf, 5.0f}).token, 1);
 }
 
+TEST_CASE("-inf logit bias bans a token whose logit is +inf") {
+    for (const bool greedy : {false, true}) {
+        SamplerConfig c = plain(7);
+        c.greedy = greedy;
+        c.logit_bias = {{1, -kInf}};
+        auto chain = build_chain(c);
+        for (int i = 0; i < 20; ++i) {
+            const auto r = chain.sample(std::vector<float>{1.0f, kInf});
+            REQUIRE(r.ok());
+            CHECK_EQ(r.token, 0);
+            CHECK_FALSE(std::isnan(r.probability));
+            CHECK_NEAR(r.probability, 1.0, 1e-6);
+            for (const auto& t : chain.top_candidates(4)) {
+                CHECK_NE(t.id, 1);
+                CHECK_FALSE(std::isnan(t.p));
+            }
+        }
+    }
+}
+
 TEST_CASE("single token vocab always returns it") {
     SamplerConfig c;
     c.seed = 1;

@@ -29,7 +29,10 @@ void LogitBiasSampler::apply(Candidates& c) {
     }
     for (auto& t : c.data) {
         if (auto it = bias_.find(t.id); it != bias_.end()) {
-            t.logit += it->second;
+            // A -inf bias is a ban: assign it, because +inf + -inf is NaN and
+            // would let a banned +inf logit back in.
+            const float b = it->second;
+            t.logit = (b == kNegInf) ? kNegInf : t.logit + b;
         }
     }
     c.sorted = false;
