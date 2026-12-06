@@ -190,6 +190,20 @@ TEST_CASE("-inf logit bias bans a token whose logit is +inf") {
     }
 }
 
+TEST_CASE("tiny positive temperature samples the argmax") {
+    SamplerConfig c = plain(11);
+    c.temperature = std::numeric_limits<float>::denorm_min();
+    auto chain = build_chain(c);
+    for (int i = 0; i < 20; ++i) {
+        const auto pos = chain.sample(std::vector<float>{1.0f, 2.0f});
+        REQUIRE(pos.ok());
+        CHECK_EQ(pos.token, 1);
+        const auto neg = chain.sample(std::vector<float>{-3.0f, -1.0f, -2.0f});
+        REQUIRE(neg.ok());
+        CHECK_EQ(neg.token, 1);
+    }
+}
+
 TEST_CASE("single token vocab always returns it") {
     SamplerConfig c;
     c.seed = 1;
