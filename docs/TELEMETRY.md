@@ -69,7 +69,7 @@ producers **on the same Linux host** (Sonder Runtime and Sonder Inference)
 can be merged by `mono_ns` (ecosystem contract v1, section 6.1). Across hosts,
 and on macOS or Windows where the libraries may use different clocks (after
 sleep, or Python before 3.13 on Windows), `mono_ns` values are not
-comparable; within one producer always order by `sequence`. Values pass 2^53
+comparable; within one producer always order by `sequence` (except `kv.sequence.usage`, which is reconciled by `observed_ms`: its direct and batched deliveries interleave). Values pass 2^53
 after about 104 days of uptime; a JavaScript consumer parsing it as a double
 then loses sub-microsecond precision. Use `mono_ns` differences for
 durations.
@@ -500,7 +500,7 @@ they are dropped at `metrics`.
 | --- | --- | --- |
 | `kv.pool.configured` | standard | a context was created (model load): `n_ctx` int (total cells), `n_ctx_seq` int (cells one sequence may use), `n_seq` int, `kv_unified` bool, `type_k` / `type_v` str (ggml type names such as `f16`, `q8_0`), `bytes_per_token` int (K+V bytes per token over all layers; 0 when unknown), `bytes_per_token_source` str (`estimate`, `upper_bound_hybrid`, `unavailable`), `total_bytes` int (`n_ctx` x `bytes_per_token`), `device` str (`cpu`, `gpu`, or the first pinned device), `observed_ms` int |
 | `kv.usage` | standard | a gauge, rate limited: `cells_used` int, `cells_total` int, `bytes_used` int, `bytes_total` int, `occupancy` num (0..1), `observed_ms` int |
-| `kv.sequence.usage` | standard | who holds each sequence (slot) of the context, a coalesced gauge. Pool fields (repeated, because `kv.pool.configured` is sent once): `n_ctx` int, `n_ctx_seq` int, `n_seq` int, `kv_unified` bool, `shared_possible` bool (unified pool, more than one slot, prefix cache on), `delivery` str (`direct`: emitted on the telemetry bus from the backend; `batched`: delivered by the sampler drain). `sequences` arr, every slot ordered by `seq_id`, at most 64, with `sequences_truncated` true when cut. Each entry: `seq_id` int, `state` str (`active`: a request holds it; `idle`: cells but no request; `empty`), `cells` int (`pos_max - pos_min + 1`, 0 when empty), `pos_min` / `pos_max` int (omitted when empty), `request_id` str (active, known), `last_request_id` str (idle, known), `idle_ms` int (idle, release time known). `observed_ms` int |
+| `kv.sequence.usage` | standard | who holds each sequence (slot) of the context, a coalesced gauge. Pool fields (repeated, because `kv.pool.configured` is sent once): `n_ctx` int, `n_ctx_seq` int, `n_seq` int, `kv_unified` bool, `shared_possible` bool (unified pool, more than one slot, prefix cache on), `delivery` str (`direct`: emitted on the telemetry bus from the backend; `batched`: delivered by the sampler drain). `sequences` arr, every slot ordered by `seq_id`, at most 64, with `sequences_truncated` true when cut. Each entry: `seq_id` int, `state` str (`active`: a request holds it; `idle`: cells but no request; `empty`), `cells` int (`pos_max - pos_min + 1`, 0 when empty or when the range is reversed), `pos_min` / `pos_max` int (omitted when empty), `request_id` str (active and known only, at most 128 bytes; an idle sequence never names a request), `idle_ms` int (idle, release time known). `observed_ms` int |
 | `kv.evicted` | standard | the backend dropped cached sequence tokens (`idle_lru` on unified-pool idle-slot eviction, `slot_reset` on full slot clear, `prefix_trim` on divergent suffix trim): `seq_id` int, `tokens` int, `bytes` int, `reason` str (`idle_lru`, `slot_reset`, `prefix_trim`), `observed_ms` int |
 | `kv.shifted` | standard | positions `[p0, p1)` of a sequence moved by `delta`: `seq_id`, `p0`, `p1`, `delta`, `tokens_discarded`, `bytes_discarded` int, `observed_ms` int. **Reserved: the native backend performs no context shift today, so it never emits this**; the shape is fixed and unit-tested |
 
@@ -515,16 +515,21 @@ How to read them:
   so a request shorter than the sampler interval still shows as an owner. An ownership change (a slot
   becomes active, is released, or changes request) is emitted at once; growth within one owner only
   when the `kv.usage` limiter above allows it; and never more than 4 per second per model (250 ms
-  apart). A state held back by that gap is kept and delivered by the next emission or the next
-  sampler drain (`delivery` `batched`), so the final state always arrives. Without a bus every
+  apart). A state held back by that gap is kept and delivered by the next observation or by the
+  next sampler drain (`delivery` `batched`). With `device_sample_interval` at 0 there is no drain,
+  so a held-back final state (for example the release of a request that ended less than 250 ms
+  after the previous emission) can be lost until the next observation. Direct and batched
+  deliveries interleave, so reconcile this event by `observed_ms`, not by `sequence`. Direct events
+  carry the engine id as `run_id` and `session_id`, like the batched copy. Without a bus every
   snapshot is `batched`. `cells` is a position range, not memory: on a unified pool sequences can
   share cells, so the sum of `cells` over the entries may exceed `n_ctx` and is never clamped. Draft,
-  embedding and rerank contexts are not reported. `request_id` is the opaque request id the
-  scheduler already puts in event envelopes; the session key and token content are never emitted.
+  embedding and rerank contexts are not reported. `request_id` is the opaque request id, reported
+  only while the sequence is `active` (request ids can double as response ids, so an idle slot does
+  not keep one); the session key and token content are never emitted.
   **Attribute allowlist** (nothing else is emitted): top level `scope`, `backend`, `model_id`, `model`,
   `observed_ms`, `n_ctx`, `n_ctx_seq`, `n_seq`, `kv_unified`, `shared_possible`, `delivery`,
   `sequences`, `sequences_truncated`; per entry `seq_id`, `state`, `cells`, `pos_min`, `pos_max`,
-  `request_id`, `last_request_id`, `idle_ms`. `ollama` reports nothing; a `llamaserver` child reports
+  `request_id`, `idle_ms`. `ollama` reports nothing; a `llamaserver` child reports
   no sequence ownership.
 - **`cells_used`** is the sum of the per-sequence lengths (`llama_memory_seq_pos_max + 1`). It is an
   upper bound when sequences share cells (prefix cloning on a unified pool).
@@ -567,7 +572,7 @@ checkpoint found or restore failed).
 `inference.decode.completed` → `request.completed` → `kv.freed`.
 Engine-scoped `scheduler.batch.*`, `kv.evicted`, `kv.pressure`,
 `device.memory.sample` and `telemetry.dropped` are interleaved. Events from
-different threads are ordered by `sequence`, not by `mono_ns`.
+different threads are ordered by `sequence`, not by `mono_ns`. `kv.sequence.usage` is the exception: reconcile it by `observed_ms`.
 
 ## Envelope additions for the ecosystem contract (v1)
 

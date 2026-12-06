@@ -954,6 +954,7 @@ sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, con
         // owns the backend also owns the bus.
         o.telemetry_level = engine->engine->telemetry().options().level;
         o.telemetry_bus = &engine->engine->telemetry();
+        o.telemetry_engine_id = engine->engine->engine_id();
         auto st = engine->engine->register_backend(make_llamacpp_backend(std::move(o)));
         return st.ok() ? ok() : fail(st);
 #else

@@ -120,12 +120,15 @@ struct KvUsageSample {
 inline constexpr std::size_t kKvSequenceMaxEntries = 64;
 // Hard floor between two direct kv.sequence.usage emissions of one model.
 inline constexpr std::uint64_t kKvSequenceMinGapMs = 250;
+inline constexpr std::size_t kKvSequenceMaxRequestIdBytes = 128;
 
 enum class KvSeqState { kActive, kIdle, kEmpty };
 
 // What the backend reads for one slot. `pos_max < 0` means the sequence holds no
 // cells. `owner_tag` is an opaque request id (never a session key or text);
-// `last_active_ms` is the backend's steady clock in ms, 0 when never stamped.
+// `last_active_ms` is the backend's steady clock in ms, 0 when never stamped. Only an
+// active sequence's `owner_tag` is reported (request ids can double as response ids).
+// Emitted `request_id` is cut to kKvSequenceMaxRequestIdBytes on a UTF-8 boundary.
 struct KvSequenceInput {
     std::int64_t seq_id = 0;
     std::int64_t pos_min = -1;
@@ -141,8 +144,7 @@ struct KvSequenceEntry {
     std::uint64_t cells = 0;  // pos_max - pos_min + 1, 0 when empty
     std::optional<std::int64_t> pos_min;
     std::optional<std::int64_t> pos_max;
-    std::string request_id;       // active and known
-    std::string last_request_id;  // idle and known
+    std::string request_id;       // active and known; never kept for an idle sequence
     std::optional<std::uint64_t> idle_ms;  // idle and release time known
 };
 
@@ -288,6 +290,11 @@ private:
 
 class KvTelemetryRegistry {
 public:
+    KvTelemetryRegistry() = default;
+    ~KvTelemetryRegistry();
+    KvTelemetryRegistry(const KvTelemetryRegistry&) = delete;
+    KvTelemetryRegistry& operator=(const KvTelemetryRegistry&) = delete;
+
     // Registers `kv` under unique instance `model_id` and human-readable `model`
     // name. Null `kv` is ignored; re-registering `model_id` replaces its entry.
     void Register(std::uint64_t model_id, std::string model, std::shared_ptr<KvTelemetry> kv);

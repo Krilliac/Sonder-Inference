@@ -2712,16 +2712,10 @@ public:
             // Direct kv.sequence.usage emission from the decode thread: a bounded,
             // non-blocking enqueue (rate limited by KvTelemetry). Without a bus the
             // sampler drain delivers the newest snapshot, labelled "batched".
-            TelemetryContext kctx = options_.telemetry_context;
-            if (!options.model_instance_id.empty()) {
-                kctx.model_instance_id = options.model_instance_id;
-            }
-            if (kctx.session_id.empty()) {
-                kctx.session_id = kLlamaCppBackendName;
-            }
-            if (!kctx.device_id.has_value() && !options.device_id.empty()) {
-                kctx.device_id = options.device_id;
-            }
+            // The envelope matches the batched copy of the event (engine_context(): session_id
+            // and run_id are the engine id), so a consumer grouping by run_id sees one stream.
+            TelemetryContext kctx = lc::MakeKvSequenceContext(options_.telemetry_engine_id,
+                                                              options_.telemetry_context, kLlamaCppBackendName);
             kv_telemetry_handle->SetSequenceSink([bus = options_.telemetry_bus, kctx = std::move(kctx), model_id,
                                                   model_name](const lc::KvSequenceSnapshot& snap) {
                 return lc::EmitKvSequenceUsage(*bus, kctx, snap, model_id, model_name, kLlamaCppBackendName);

@@ -4,7 +4,7 @@
 // Attribute allowlist (nothing else is ever emitted; no session key, no tokens):
 //   top level: scope, backend, model_id, model, observed_ms, n_ctx, n_ctx_seq, n_seq,
 //              kv_unified, shared_possible, delivery, sequences, sequences_truncated
-//   per entry: seq_id, state, cells, pos_min, pos_max, request_id, last_request_id, idle_ms
+//   per entry: seq_id, state, cells, pos_min, pos_max, request_id, idle_ms
 #pragma once
 
 #include <cstdint>
@@ -46,7 +46,6 @@ inline sonder::inference::json::Object BuildKvSequenceUsageAttributes(const KvSe
         if (e.pos_min) o.set("pos_min", *e.pos_min);
         if (e.pos_max) o.set("pos_max", *e.pos_max);
         if (!e.request_id.empty()) o.set("request_id", e.request_id);
-        if (!e.last_request_id.empty()) o.set("last_request_id", e.last_request_id);
         if (e.idle_ms) o.set("idle_ms", KvSeqToI64(*e.idle_ms));
         seqs.emplace_back(std::move(o));
     }
@@ -64,6 +63,24 @@ inline sonder::inference::json::Object BuildKvSequenceUsageAttributes(const KvSe
     if (!backend.empty()) attrs.set("backend", std::string(backend));
     if (!model.empty()) attrs.set("model", std::string(model));
     return attrs;
+}
+
+// Envelope context of a directly emitted event: the engine id as `session_id` and `run_id`,
+// exactly what the engine stamps on the batched copy (Engine::engine_context()). With no engine
+// id (an embedder that did not pass one) the configured context is used, session_id defaulting
+// to `fallback_session`.
+inline sonder::inference::TelemetryContext MakeKvSequenceContext(std::string_view engine_id,
+                                                                 const sonder::inference::TelemetryContext& configured,
+                                                                 std::string_view fallback_session) {
+    sonder::inference::TelemetryContext ctx;
+    if (!engine_id.empty()) {
+        ctx.session_id = std::string(engine_id);
+        ctx.run_id = std::string(engine_id);
+        return ctx;
+    }
+    ctx = configured;
+    if (ctx.session_id.empty()) ctx.session_id = std::string(fallback_session);
+    return ctx;
 }
 
 // Non-blocking enqueue onto `bus` at standard level. False when the bus filtered

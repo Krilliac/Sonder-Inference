@@ -1408,6 +1408,7 @@ struct LlamaCppBackend::Impl {
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].tokens.clear();
             slots[i].session_key.clear();
+            if (!slots[i].active) slots[i].owner_tag.clear();
             slots[i].last_used = 0;
             if (i < slot_mtp_synced.size()) slot_mtp_synced[i] = false;
             if (i < slot_swa_guards.size()) slot_swa_guards[i].Reset();
@@ -1876,15 +1877,21 @@ struct LlamaCppBackend::Impl {
     // Slot ownership stamps for kv.sequence.usage. Only the opaque request id is
     // kept (never the session key). A release or a new owner is an ownership
     // change: observed at once so the event is not left for the next token.
-    void StampSlotActive(std::size_t idx, std::string_view owner_tag) {
+    void StampSlotActive(std::size_t idx, std::string_view owner_tag) noexcept {
         if (idx >= slots.size()) return;
-        slots[idx].owner_tag.assign(owner_tag);
+        try {
+            slots[idx].owner_tag.assign(owner_tag);
+        } catch (...) {
+            slots[idx].owner_tag.clear();  // allocation failure: the owner stays unknown
+            kv_observe_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
         slots[idx].active = true;
         slots[idx].last_active_ms = KvNowMs();
     }
     void StampSlotReleased(std::size_t idx) noexcept {
         if (idx >= slots.size() || !slots[idx].active) return;
         slots[idx].active = false;
+        slots[idx].owner_tag.clear();  // an idle sequence names no request
         slots[idx].last_active_ms = KvNowMs();
     }
     void ReleaseSlotOwner(std::size_t idx) noexcept {
@@ -1895,18 +1902,22 @@ struct LlamaCppBackend::Impl {
         for (std::size_t i = 0; i < slots.size(); ++i) StampSlotReleased(i);
         ObserveAfterOwnerChange();
     }
-    void ObserveAfterOwnerChange() const noexcept {
+    // Telemetry must never fail a request or end a worker thread: an allocation failure
+    // while observing is dropped and counted (`kv_observe_dropped`).
+    void TryObserveKvUsage(bool force) const noexcept {
         try {
-            ObserveKvUsage(/*force=*/true);
+            ObserveKvUsage(force);
         } catch (...) {
-            // Telemetry must never fail a request (an allocation failure here is dropped).
+            kv_observe_dropped.fetch_add(1, std::memory_order_relaxed);
         }
     }
+    void ObserveAfterOwnerChange() const noexcept { TryObserveKvUsage(/*force=*/true); }
+    mutable std::atomic<std::uint64_t> kv_observe_dropped{0};
 
     void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {}) const {
         if (kv_tel && kind != TelemetryKind::kModelLoaded && kind != TelemetryKind::kModelUnloaded) {
             if (tokens > 0) kv_tel->OnTokens(static_cast<std::uint64_t>(tokens));
-            ObserveKvUsage(/*force=*/kind != TelemetryKind::kTokenDecoded);
+            TryObserveKvUsage(/*force=*/kind != TelemetryKind::kTokenDecoded);
         }
         if (telemetry) telemetry(TelemetryEvent{kind, tokens, ms, std::move(detail)});
     }
@@ -3973,7 +3984,11 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             impl_->slots[i].id = static_cast<std::int32_t>(i);
             impl_->slots[i].tokens.clear();
             impl_->slots[i].session_key.clear();
+            if (!impl_->slots[i].active) impl_->slots[i].owner_tag.clear();
             impl_->slots[i].last_used = 0;
+            impl_->slots[i].owner_tag.clear();
+            impl_->slots[i].active = false;
+            impl_->slots[i].last_active_ms = 0;
         }
         impl_->slot_clock = 0;
         PrefixCoalescerConfig coalesce_cfg;
@@ -4565,6 +4580,7 @@ Status LlamaCppBackend::RestoreSequenceState(std::span<const std::uint8_t> bytes
         if (!impl_->slots.empty()) {
             impl_->slots[0].tokens.clear();
             impl_->slots[0].session_key.clear();
+            if (!impl_->slots[0].active) impl_->slots[0].owner_tag.clear();
             impl_->slots[0].last_used = 0;
         }
         return Status::Ok();
@@ -6030,6 +6046,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (slot_idx < slots.size()) {
             slots[slot_idx].tokens.clear();
             slots[slot_idx].session_key.clear();
+            if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
             slots[slot_idx].last_used = 0;
         }
         if (slot_idx < slot_mtp_synced.size()) {
@@ -6542,6 +6559,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                         if (slot_idx < slots.size()) {
                             slots[slot_idx].tokens.clear();
                             slots[slot_idx].session_key.clear();
+                            if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
                         }
                         if (slot_idx < slot_mtp_synced.size()) slot_mtp_synced[slot_idx] = false;
                         ClearSlotCheckpoints(slot_idx);
@@ -7276,6 +7294,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slots.size()) {
             slots[s.slot_idx].tokens.clear();
             slots[s.slot_idx].session_key.clear();
+            if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
             slots[s.slot_idx].last_used = 0;
         }
         if (s.slot_idx < slot_mtp_synced.size()) {
@@ -7456,8 +7475,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         s->enqueue_time_us = task->enqueue_time_us;
         s->last_service_time_us = 0;
         slot_busy[s->slot_idx] = 1u;
+        // Observed after the prefix trim below, so the first event does not show the
+        // previous owner's positions (as on the single path).
         StampSlotActive(s->slot_idx, task->req->owner_tag);
-        ObserveAfterOwnerChange();
 
         const GenerateRequest& req = *task->req;
         const std::uint64_t verify_seed =
@@ -7734,6 +7754,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         slots[s->slot_idx].tokens.resize(lcp);
         slots[s->slot_idx].session_key = req.session_key;
         slots[s->slot_idx].last_used = ++slot_clock;
+        ObserveAfterOwnerChange();
         s->committed_tokens.assign(slots[s->slot_idx].tokens.begin(), slots[s->slot_idx].tokens.end());
 
         const SpeculativeType req_spec = req.spec_override.value_or(active_spec);
@@ -7887,6 +7908,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         ResetSwaSlot(victim);
         slots[victim].tokens.clear();
         slots[victim].session_key.clear();
+        if (!slots[victim].active) slots[victim].owner_tag.clear();
         slots[victim].last_used = 0;
         if (victim < slot_mtp_synced.size()) slot_mtp_synced[victim] = false;
         if (victim < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[victim] = -1;
@@ -8402,6 +8424,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             if (s.slot_idx < slots.size()) {
                                 slots[s.slot_idx].tokens.clear();
                                 slots[s.slot_idx].session_key.clear();
+                                if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
                             }
                             mark_slot_mtp_drifted(s);
                             ClearSlotCheckpoints(s.slot_idx);

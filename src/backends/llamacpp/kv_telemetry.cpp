@@ -23,6 +23,15 @@ std::uint64_t SatMul(std::uint64_t a, std::uint64_t b) noexcept {
 
 std::uint64_t SatAdd(std::uint64_t a, std::uint64_t b) noexcept { return a > kU64Max - b ? kU64Max : a + b; }
 
+// Cuts `s` to at most `max_bytes`, backing up so no UTF-8 sequence is split.
+std::string TruncateUtf8(std::string s, std::size_t max_bytes) {
+    if (s.size() <= max_bytes) return s;
+    std::size_t n = max_bytes;
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) --n;
+    s.resize(n);
+    return s;
+}
+
 KvAttr Attr(std::string key, KvAttrValue v) { return KvAttr{std::move(key), std::move(v)}; }
 
 void AppendObserved(KvEvent& ev, std::uint64_t now_ms) { ev.attrs.push_back(Attr("observed_ms", ToI64(now_ms))); }
@@ -164,14 +173,14 @@ KvSequenceSnapshot BuildKvSequenceSnapshot(const KvPoolConfig& pool, std::vector
             const std::int64_t lo = std::max<std::int64_t>(0, in.pos_min);
             e.pos_min = lo;
             e.pos_max = in.pos_max;
-            e.cells = static_cast<std::uint64_t>(in.pos_max - lo) + 1u;
+            // A reversed range (never produced by llama.cpp) reports 0 cells, not a wrapped count.
+            e.cells = in.pos_max >= lo ? static_cast<std::uint64_t>(in.pos_max - lo) + 1u : std::uint64_t{0};
         }
         if (in.active) {
             e.state = KvSeqState::kActive;
-            e.request_id = std::move(in.owner_tag);
+            e.request_id = TruncateUtf8(std::move(in.owner_tag), kKvSequenceMaxRequestIdBytes);
         } else if (has_cells) {
             e.state = KvSeqState::kIdle;
-            e.last_request_id = std::move(in.owner_tag);
             if (in.last_active_ms != 0) {
                 e.idle_ms = now_ms > in.last_active_ms ? now_ms - in.last_active_ms : std::uint64_t{0};
             }
@@ -299,7 +308,7 @@ void KvTelemetry::ObserveSequences(std::vector<KvSequenceInput> inputs, bool gro
         std::vector<SeqSig> sig;
         sig.reserve(snap.sequences.size());
         for (const auto& e : snap.sequences) {
-            sig.push_back(SeqSig{e.seq_id, e.state, e.state == KvSeqState::kActive ? e.request_id : e.last_request_id});
+            sig.push_back(SeqSig{e.seq_id, e.state, e.request_id});
         }
         const bool changed = !have_seq_sig_ || sig != last_seq_sig_;
         last_seq_sig_ = std::move(sig);
@@ -373,8 +382,18 @@ void KvTelemetryRegistry::Register(std::uint64_t model_id, std::string model, st
     }
 }
 
+KvTelemetryRegistry::~KvTelemetryRegistry() {
+    // The direct sink holds a raw bus pointer: nothing may call it after teardown.
+    for (auto& e : entries_) {
+        if (e.kv) e.kv->SetSequenceSink({});
+    }
+}
+
 void KvTelemetryRegistry::Unregister(std::uint64_t model_id) noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
+    for (auto& e : entries_) {
+        if (e.model_id == model_id && e.kv) e.kv->SetSequenceSink({});
+    }
     entries_.erase(std::remove_if(entries_.begin(), entries_.end(),
                                   [model_id](const Entry& e) noexcept { return e.model_id == model_id; }),
                    entries_.end());
