@@ -54,6 +54,12 @@ struct IdentityResult {
 // non-regular files cleanly.
 bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std::string& error);
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
+// Test seam: `fn` (may be null) runs before every GGUF SHA-256 pass. Not present in builds without
+// SONDER_INFERENCE_TEST_HOOKS.
+void set_gguf_hash_observer_for_test(void (*fn)()) noexcept;
+#endif
+
 // Computes a complete 9-key BackendIdentity for a GGUF-backed model from
 // `gguf_path` (streaming SHA-256 + single-pass GGUF header inspection,
 // cached by `(path, file_size, mtime)`). When `context_tokens` is 0, falls
