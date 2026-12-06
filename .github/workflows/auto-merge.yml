@@ -3,11 +3,20 @@ name: auto-merge
 # Queues squash auto-merge on every ready pull request into main, so it merges
 # once the required checks on main's branch protection pass. Stacked PRs (base
 # other than main) are left alone: their base branch has no required checks,
-# so auto-merge would merge them immediately, before any CI ran.
+# so auto-merge would merge them immediately, before any CI ran. A stacked PR
+# is queued when it is retargeted to main (the `edited` event).
+# Dependabot PRs are left for the owner to read and merge by hand: an action
+# bump that lands on main later runs on the self-hosted runners, which must
+# only run code the owner has reviewed.
+# Fork PRs are skipped: their token is read-only and secrets are withheld, so
+# the merge call would fail, and outside code should not be queued for merge
+# unattended. The owner enables auto-merge or merges them by hand after review.
 
 on:
   pull_request:
-    types: [opened, reopened, ready_for_review]
+    # edited: a stacked PR retargeted to main fires `edited` with
+    # changes.base; other edits (title, body) are filtered out by the job if.
+    types: [opened, reopened, ready_for_review, edited]
 
 permissions:
   contents: write
@@ -15,7 +24,12 @@ permissions:
 
 jobs:
   enable-auto-merge:
-    if: ${{ !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' }}
+    if: >-
+      ${{ !github.event.pull_request.draft
+      && github.event.pull_request.base.ref == 'main'
+      && github.event.pull_request.user.login != 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
+      && (github.event.action != 'edited' || github.event.changes.base != null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
