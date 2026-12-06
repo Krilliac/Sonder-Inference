@@ -2863,6 +2863,7 @@ IdentityResult gguf_backend_identity_with_template(const std::string& backend, c
                                                    const std::vector<GpuDeviceInfo>* gpus,
                                                    const std::string& chat_template_file,
                                                    const std::optional<BackendRuntimeStatus>& runtime_status);
+void set_gguf_hash_observer_for_test(void (*fn)()) noexcept;
 }  // namespace sonder::inference::server::detail
 
 TEST_CASE("identity: effective chat template override updates template_digest or reports incomplete identity") {
@@ -2975,6 +2976,197 @@ TEST_CASE("identity: effective chat template override updates template_digest or
         CHECK(doc.find("reason")->is_string());
         CHECK_FALSE(doc.find("reason")->as_string().empty());
     }
+}
+
+namespace {
+
+struct CoalesceHashProbe {
+    static std::atomic<int>& calls() {
+        static std::atomic<int> v{0};
+        return v;
+    }
+    static std::atomic<int>& active() {
+        static std::atomic<int> v{0};
+        return v;
+    }
+    static std::atomic<int>& max_active() {
+        static std::atomic<int> v{0};
+        return v;
+    }
+    static void reset() {
+        calls().store(0, std::memory_order_relaxed);
+        active().store(0, std::memory_order_relaxed);
+        max_active().store(0, std::memory_order_relaxed);
+    }
+    static void on_hash() {
+        calls().fetch_add(1, std::memory_order_relaxed);
+        const int cur = active().fetch_add(1, std::memory_order_acq_rel) + 1;
+        int prev = max_active().load(std::memory_order_relaxed);
+        while (prev < cur && !max_active().compare_exchange_weak(prev, cur, std::memory_order_relaxed)) {
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        active().fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
+}  // namespace
+
+TEST_CASE("identity: concurrent /v1/sonder/identity requests coalesce cold GGUF hashing per path") {
+    struct FakeMultiGgufBackend final : Backend {
+        std::vector<ModelDescriptor> models;
+
+        FakeMultiGgufBackend() {
+            for (const char* name : {"coalesce-a.gguf", "coalesce-b.gguf"}) {
+                ModelDescriptor d;
+                d.name = name;
+                d.backend = "llamacpp";
+                d.format = "gguf";
+                d.context_length = 4096;
+                models.push_back(std::move(d));
+            }
+        }
+        std::string name() const override { return "llamacpp"; }
+        std::string description() const override { return "fake llamacpp multi-gguf backend"; }
+        BackendCapabilities capabilities() const override {
+            return BackendCapabilities{}.add(Capability::streaming);
+        }
+        Result<std::string> probe() override { return std::string("llama.cpp test"); }
+        Result<std::vector<ModelDescriptor>> list_models() override { return models; }
+        Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions& lo) override {
+            ModelDescriptor d;
+            d.name = lo.model;
+            d.backend = "llamacpp";
+            d.format = "gguf";
+            d.context_length = 4096;
+            return std::static_pointer_cast<BackendModel>(std::make_shared<StubLlamaCppBackendModel>(std::move(d)));
+        }
+    };
+
+    struct ObserverReset {
+        ~ObserverReset() { set_gguf_hash_observer_for_test(nullptr); }
+    } reset_guard;
+
+    TempGgufDir dir;
+    const std::string tpl = "{% for m in messages %}{{ m.content }}{% endfor %}";
+    const std::string bytes_a = build_complete_synthetic_gguf({"<s>", "alpha", "one", "</s>"}, tpl, "payload-alpha-1");
+    const std::string bytes_b = build_complete_synthetic_gguf({"<s>", "beta", "two", "</s>"}, tpl, "payload-beta-22");
+    const std::string bytes_c = build_complete_synthetic_gguf({"<s>", "gamma", "six", "</s>"}, tpl, "payload-gamma-333");
+    (void)dir.write_file("coalesce-a.gguf", bytes_a);
+    (void)dir.write_file("coalesce-b.gguf", bytes_b);
+    const std::string path_c = dir.write_file("coalesce-c.gguf", bytes_c);
+
+    auto be = std::make_shared<FakeMultiGgufBackend>();
+    auto opts = server_test::Fixture::defaults();
+    opts.models = {"coalesce-a.gguf", "coalesce-b.gguf"};
+    opts.backend.backend = "llamacpp";
+    opts.backend.model_dirs = {dir.dir_string()};
+    opts.backend_instance = be;
+    opts.max_connections = 32;
+    server_test::Fixture f(opts);
+
+    CoalesceHashProbe::reset();
+    set_gguf_hash_observer_for_test(&CoalesceHashProbe::on_hash);
+
+    // 1. N parallel HTTP GET /v1/sonder/identity calls on the same cold GGUF trigger exactly 1 SHA-256 hash.
+    constexpr int kParallel = 8;
+    std::vector<server_test::Reply> replies(kParallel);
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int ready = 0;
+    bool go = false;
+    std::vector<std::thread> workers;
+    workers.reserve(kParallel);
+    for (int i = 0; i < kParallel; ++i) {
+        workers.emplace_back([&, i] {
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                ++ready;
+                if (ready == kParallel) {
+                    start_cv.notify_all();
+                }
+                start_cv.wait(lk, [&] { return go; });
+            }
+            replies[static_cast<std::size_t>(i)] =
+                server_test::get(f.port, "/v1/sonder/identity?model=coalesce-a.gguf");
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&] { return ready == kParallel; });
+        go = true;
+    }
+    start_cv.notify_all();
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    const std::string expected_digest_a = sha256_hex(bytes_a);
+    for (int i = 0; i < kParallel; ++i) {
+        REQUIRE_MESSAGE(replies[static_cast<std::size_t>(i)].status == 200, replies[static_cast<std::size_t>(i)].body);
+        const auto doc = replies[static_cast<std::size_t>(i)].json();
+        const json::Value* id = doc.find("backend_identity");
+        REQUIRE(id != nullptr);
+        REQUIRE(id->is_object());
+        CHECK(id->as_object().size() == 9);
+        CHECK(id->find("model_digest")->as_string() == expected_digest_a);
+    }
+    CHECK(CoalesceHashProbe::calls().load() == 1);
+    CHECK(CoalesceHashProbe::max_active().load() == 1);
+
+    // Warm follow-up hits the populated cache without hashing again.
+    const auto warm = server_test::get(f.port, "/v1/sonder/identity?model=coalesce-a.gguf");
+    REQUIRE(warm.status == 200);
+    CHECK(warm.json().find("backend_identity")->find("model_digest")->as_string() == expected_digest_a);
+    CHECK(CoalesceHashProbe::calls().load() == 1);
+
+    // 2. Concurrent requests across two distinct cold GGUFs coalesce independently (1 hash per path).
+    CoalesceHashProbe::reset();
+    constexpr int kPerModel = 4;
+    std::vector<server_test::Reply> replies_b(kPerModel);
+    std::vector<IdentityResult> results_c(kPerModel);
+    const std::vector<GpuDeviceInfo> no_gpus;
+    ready = 0;
+    go = false;
+    workers.clear();
+    for (int i = 0; i < kPerModel * 2; ++i) {
+        workers.emplace_back([&, i] {
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                ++ready;
+                if (ready == kPerModel * 2) {
+                    start_cv.notify_all();
+                }
+                start_cv.wait(lk, [&] { return go; });
+            }
+            if (i < kPerModel) {
+                replies_b[static_cast<std::size_t>(i)] =
+                    server_test::get(f.port, "/v1/sonder/identity?model=coalesce-b.gguf");
+            } else {
+                results_c[static_cast<std::size_t>(i - kPerModel)] =
+                    gguf_backend_identity("llamacpp", "coalesce-c.gguf", path_c, 4096, std::string("llama.cpp test"),
+                                          &no_gpus);
+            }
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&] { return ready == kPerModel * 2; });
+        go = true;
+    }
+    start_cv.notify_all();
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    for (int i = 0; i < kPerModel; ++i) {
+        REQUIRE(replies_b[static_cast<std::size_t>(i)].status == 200);
+        CHECK(replies_b[static_cast<std::size_t>(i)].json().find("backend_identity")->find("model_digest")->as_string() ==
+              sha256_hex(bytes_b));
+        REQUIRE(results_c[static_cast<std::size_t>(i)].backend_identity.is_object());
+        CHECK(results_c[static_cast<std::size_t>(i)].backend_identity.find("model_digest")->as_string() ==
+              sha256_hex(bytes_c));
+    }
+    CHECK(CoalesceHashProbe::calls().load() == 2);
 }
 
 namespace {

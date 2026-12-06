@@ -1,14 +1,18 @@
 #include "identity.hpp"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -207,27 +211,90 @@ struct GgufIdentityCacheEntry {
     std::uint64_t training_context_length = 0;
 };
 
+struct GgufIdentityCacheOutcome {
+    bool ok = false;
+    GgufIdentityCacheEntry entry;
+    std::string error_reason;
+};
+
 class GgufIdentityCache {
 public:
-    bool lookup(const std::string& path, std::uint64_t file_size, std::filesystem::file_time_type mtime,
-                GgufIdentityCacheEntry& out) {
-        std::lock_guard<std::mutex> lock(mu_);
-        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-            if (it->path == path && it->file_size == file_size && it->mtime == mtime) {
-                out = *it;
-                if (std::next(it) != entries_.end()) {
-                    GgufIdentityCacheEntry promoted = std::move(*it);
-                    entries_.erase(it);
-                    entries_.push_back(std::move(promoted));
+    template <typename ComputeFn>
+    GgufIdentityCacheOutcome lookup_or_compute(const std::string& cache_key, std::uint64_t file_size,
+                                               std::filesystem::file_time_type mtime, ComputeFn&& compute_fn) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            std::shared_future<GgufIdentityCacheOutcome> inflight;
+            std::shared_ptr<std::promise<GgufIdentityCacheOutcome>> leader_promise;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                    if (it->path == cache_key && it->file_size == file_size && it->mtime == mtime) {
+                        GgufIdentityCacheEntry hit = *it;
+                        if (std::next(it) != entries_.end()) {
+                            GgufIdentityCacheEntry promoted = std::move(*it);
+                            entries_.erase(it);
+                            entries_.push_back(std::move(promoted));
+                        }
+                        return GgufIdentityCacheOutcome{true, std::move(hit), {}};
+                    }
                 }
-                return true;
+                const auto fit = in_flight_.find(cache_key);
+                if (fit != in_flight_.end()) {
+                    inflight = fit->second;
+                } else {
+                    leader_promise = std::make_shared<std::promise<GgufIdentityCacheOutcome>>();
+                    inflight = leader_promise->get_future().share();
+                    in_flight_.emplace(cache_key, inflight);
+                }
             }
+
+            if (!leader_promise) {
+                GgufIdentityCacheOutcome shared = inflight.get();
+                if (!shared.ok || (shared.entry.file_size == file_size && shared.entry.mtime == mtime)) {
+                    return shared;
+                }
+                continue;
+            }
+
+            struct FlightCleanup {
+                GgufIdentityCache* cache;
+                const std::string& key;
+                std::shared_ptr<std::promise<GgufIdentityCacheOutcome>> promise;
+                bool completed = false;
+                ~FlightCleanup() {
+                    if (!completed) {
+                        {
+                            std::lock_guard<std::mutex> lock(cache->mu_);
+                            cache->in_flight_.erase(key);
+                        }
+                        GgufIdentityCacheOutcome aborted;
+                        aborted.ok = false;
+                        aborted.error_reason = "GGUF identity measurement aborted unexpectedly";
+                        promise->set_value(std::move(aborted));
+                    }
+                }
+            } cleanup{this, cache_key, leader_promise};
+
+            GgufIdentityCacheOutcome computed = compute_fn();
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                if (computed.ok) {
+                    store_locked(computed.entry);
+                }
+                in_flight_.erase(cache_key);
+            }
+            leader_promise->set_value(computed);
+            cleanup.completed = true;
+            return computed;
         }
-        return false;
+        GgufIdentityCacheOutcome changed;
+        changed.ok = false;
+        changed.error_reason = "GGUF file changed while measuring identity";
+        return changed;
     }
 
-    void store(GgufIdentityCacheEntry entry) {
-        std::lock_guard<std::mutex> lock(mu_);
+private:
+    void store_locked(GgufIdentityCacheEntry entry) {
         for (auto it = entries_.begin(); it != entries_.end(); ++it) {
             if (it->path == entry.path) {
                 entries_.erase(it);
@@ -240,9 +307,9 @@ public:
         entries_.push_back(std::move(entry));
     }
 
-private:
     std::mutex mu_;
     std::vector<GgufIdentityCacheEntry> entries_;
+    std::unordered_map<std::string, std::shared_future<GgufIdentityCacheOutcome>> in_flight_;
 };
 
 GgufIdentityCache& gguf_identity_cache() {
@@ -250,7 +317,17 @@ GgufIdentityCache& gguf_identity_cache() {
     return cache;
 }
 
+std::atomic<void (*)()>& gguf_hash_observer_slot() noexcept {
+    static std::atomic<void (*)()> slot{nullptr};
+    return slot;
+}
+
 }  // namespace
+
+void set_gguf_hash_observer_for_test(void (*fn)()) noexcept;
+void set_gguf_hash_observer_for_test(void (*fn)()) noexcept {
+    gguf_hash_observer_slot().store(fn, std::memory_order_release);
+}
 
 bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std::string& error) {
     out_hex.clear();
@@ -274,6 +351,9 @@ bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std
     if (!in) {
         error = "failed to open GGUF file for hashing";
         return false;
+    }
+    if (void (*obs)() = gguf_hash_observer_slot().load(std::memory_order_acquire); obs != nullptr) {
+        obs();
     }
     Sha256 hasher;
     std::vector<char> buf(kHashChunkBytes);
@@ -341,51 +421,59 @@ IdentityResult gguf_backend_identity_with_template(const std::string& backend, c
         return out;
     }
 
-    GgufIdentityCacheEntry facts;
-    const bool cached = gguf_identity_cache().lookup(gguf_path, pre_size, pre_mtime, facts);
-    if (!cached) {
-        const Result<GgufModelInfo> parsed = read_gguf_model_info(gguf_path);
-        if (!parsed.ok()) {
-            out.reason = backend + ": failed to parse GGUF header: " + parsed.status().message();
-            return out;
-        }
-        const GgufModelInfo& info = parsed.value();
-        if (info.tokenizer_digest.empty()) {
-            out.reason = backend + ": tokenizer metadata missing in GGUF, so tokenizer_digest cannot be measured";
-            return out;
-        }
-        if (info.quantization.empty()) {
-            out.reason = backend + ": quantization cannot be measured from GGUF (general.file_type and tensors missing)";
-            return out;
-        }
-        const std::uint64_t resolved_ctx = context_tokens > 0 ? context_tokens : info.training_context_length;
-        if (resolved_ctx == 0) {
-            out.reason = backend + ": context_tokens cannot be measured (no runtime context or GGUF context_length)";
-            return out;
-        }
-        std::string model_digest;
-        std::string hash_error;
-        if (!compute_gguf_file_sha256(gguf_path, model_digest, hash_error)) {
-            out.reason = backend + ": failed to hash GGUF file: " + hash_error;
-            return out;
-        }
-        std::error_code post_size_ec;
-        const std::uint64_t post_size = static_cast<std::uint64_t>(std::filesystem::file_size(fs_path, post_size_ec));
-        std::error_code post_mtime_ec;
-        const std::filesystem::file_time_type post_mtime = std::filesystem::last_write_time(fs_path, post_mtime_ec);
-        if (post_size_ec || post_mtime_ec || post_size != pre_size || post_mtime != pre_mtime) {
-            out.reason = backend + ": GGUF file changed while measuring identity";
-            return out;
-        }
-        facts.path = gguf_path;
-        facts.file_size = pre_size;
-        facts.mtime = pre_mtime;
-        facts.model_digest = std::move(model_digest);
-        facts.tokenizer_digest = info.tokenizer_digest;
-        facts.template_digest = info.template_digest;
-        facts.quantization = info.quantization;
-        facts.training_context_length = info.training_context_length;
-        gguf_identity_cache().store(facts);
+    const std::string cache_key = path_to_utf8(fs_path.lexically_normal());
+    const GgufIdentityCacheOutcome resolved =
+        gguf_identity_cache().lookup_or_compute(cache_key, pre_size, pre_mtime, [&]() -> GgufIdentityCacheOutcome {
+            GgufIdentityCacheOutcome res;
+            const Result<GgufModelInfo> parsed = read_gguf_model_info(gguf_path);
+            if (!parsed.ok()) {
+                res.error_reason = "failed to parse GGUF header: " + parsed.status().message();
+                return res;
+            }
+            const GgufModelInfo& info = parsed.value();
+            if (info.tokenizer_digest.empty()) {
+                res.error_reason = "tokenizer metadata missing in GGUF, so tokenizer_digest cannot be measured";
+                return res;
+            }
+            if (info.quantization.empty()) {
+                res.error_reason =
+                    "quantization cannot be measured from GGUF (general.file_type and tensors missing)";
+                return res;
+            }
+            std::string model_digest;
+            std::string hash_error;
+            if (!compute_gguf_file_sha256(gguf_path, model_digest, hash_error)) {
+                res.error_reason = "failed to hash GGUF file: " + hash_error;
+                return res;
+            }
+            std::error_code post_size_ec;
+            const std::uint64_t post_size = static_cast<std::uint64_t>(std::filesystem::file_size(fs_path, post_size_ec));
+            std::error_code post_mtime_ec;
+            const std::filesystem::file_time_type post_mtime = std::filesystem::last_write_time(fs_path, post_mtime_ec);
+            if (post_size_ec || post_mtime_ec || post_size != pre_size || post_mtime != pre_mtime) {
+                res.error_reason = "GGUF file changed while measuring identity";
+                return res;
+            }
+            res.ok = true;
+            res.entry.path = cache_key;
+            res.entry.file_size = pre_size;
+            res.entry.mtime = pre_mtime;
+            res.entry.model_digest = std::move(model_digest);
+            res.entry.tokenizer_digest = info.tokenizer_digest;
+            res.entry.template_digest = info.template_digest;
+            res.entry.quantization = info.quantization;
+            res.entry.training_context_length = info.training_context_length;
+            return res;
+        });
+    if (!resolved.ok) {
+        out.reason = backend + ": " + resolved.error_reason;
+        return out;
+    }
+    const GgufIdentityCacheEntry& facts = resolved.entry;
+    const std::uint64_t effective_context = context_tokens > 0 ? context_tokens : facts.training_context_length;
+    if (effective_context == 0) {
+        out.reason = backend + ": context_tokens cannot be measured (no runtime context or GGUF context_length)";
+        return out;
     }
 
     bool runtime_overridden = false;
@@ -423,11 +511,6 @@ IdentityResult gguf_backend_identity_with_template(const std::string& backend, c
         effective_template_digest = facts.template_digest;
     }
 
-    const std::uint64_t effective_context = context_tokens > 0 ? context_tokens : facts.training_context_length;
-    if (effective_context == 0) {
-        out.reason = backend + ": context_tokens cannot be measured (no runtime context or GGUF context_length)";
-        return out;
-    }
     if (!is_hex_sha256(facts.model_digest) || !is_hex_sha256(facts.tokenizer_digest) ||
         !is_hex_sha256(effective_template_digest)) {
         out.reason = backend + ": GGUF identity digests are incomplete";
