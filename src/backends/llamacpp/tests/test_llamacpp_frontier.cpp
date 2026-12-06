@@ -646,7 +646,7 @@ TEST_CASE("llamacpp frontier: suffix, cache_ram_mib, moe_cache_mib, mmproj_path,
     // target context"); the main context keeps the configured size.
     const ContextParamsSummary mtp_cs = LlamaCppBackend::MtpContextParamsFor(moe_lo);
     CHECK(mtp_cs.moe_cache_size == 0u);
-    CHECK(LlamaCppBackend::MtpContextParamsFor(moe_lo).n_ctx == cs.n_ctx);
+    CHECK(mtp_cs.n_ctx == cs.n_ctx);
 
     // SamplingParams logprobs validation.
     SamplingParams sparams;
