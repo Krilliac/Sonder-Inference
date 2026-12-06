@@ -20,6 +20,10 @@
 
 #include "server_test_support.hpp"
 #include "sonder/inference/backend_setup.hpp"
+#include "sonder/inference/backends.hpp"
+#if defined(SONDER_HAS_KV_CACHE)
+#include "sonder/inference/cache/kv_cache_manager.hpp"
+#endif
 #include "sonder/inference/launch_profile.hpp"
 #include "src/request_path.hpp"
 #include "src/serve_options.hpp"
@@ -2100,5 +2104,126 @@ TEST_CASE("serve_main: llamacpp chat-template and native-tool flags round-trip, 
             CHECK(err.find(std::string("option ") + flag.front() + " applies only to --backend llamacpp") !=
                   std::string::npos);
         }
+    }
+}
+
+TEST_CASE("serve_main: --kv-eviction-policy priority or lru maps onto SchedulingOptions and KvCacheManager") {
+    std::string out;
+    std::string err;
+    CHECK(run({"--help"}, out, err) == 0);
+    CHECK(out.find("--kv-eviction-policy priority|lru") != std::string::npos);
+
+    // Default: unset on ServerOptions, SchedulingOptions stays priority_aware, KvCacheManager uses priority_lru.
+    det::ServeCliConfig default_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock"}, default_cfg, err) == 0, err);
+    CHECK_FALSE(default_cfg.options.kv_eviction_policy.has_value());
+    si::SchedulingOptions sched_def;
+    det::apply_scheduling(default_cfg.options, sched_def);
+    CHECK(sched_def.kv_eviction_policy == si::EvictionPolicyKind::priority_aware);
+
+    // Explicit --kv-eviction-policy lru (space and inline '=' forms).
+    det::ServeCliConfig lru_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy", "lru"}, lru_cfg, err) == 0, err);
+    CHECK(lru_cfg.options.kv_eviction_policy == std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::lru));
+    si::SchedulingOptions sched_lru;
+    det::apply_scheduling(lru_cfg.options, sched_lru);
+    CHECK(sched_lru.kv_eviction_policy == si::EvictionPolicyKind::lru);
+
+    det::ServeCliConfig eq_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy=lru"}, eq_cfg, err) == 0, err);
+    CHECK(eq_cfg.options.kv_eviction_policy == std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::lru));
+
+    // Explicit --kv-eviction-policy priority.
+    det::ServeCliConfig prio_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy", "priority"}, prio_cfg, err) == 0, err);
+    CHECK(prio_cfg.options.kv_eviction_policy ==
+          std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::priority_aware));
+    si::SchedulingOptions sched_prio;
+    det::apply_scheduling(prio_cfg.options, sched_prio);
+    CHECK(sched_prio.kv_eviction_policy == si::EvictionPolicyKind::priority_aware);
+
+#if defined(SONDER_HAS_KV_CACHE)
+    {
+        si::cache::KvCacheConfig c_def;
+        c_def.block_size_tokens = 4;
+        c_def.num_blocks = 8;
+        CHECK(c_def.eviction_policy == si::EvictionPolicyKind::priority_aware);
+        si::cache::KvCacheManager m_def(c_def);
+        CHECK(m_def.eviction_policy().name() == "priority_lru");
+
+        si::cache::KvCacheConfig c_lru = c_def;
+        c_lru.eviction_policy = sched_lru.kv_eviction_policy;
+        si::cache::KvCacheManager m_lru(c_lru);
+        CHECK(m_lru.eviction_policy().name() == "lru");
+
+        si::cache::KvCacheConfig c_prio = c_def;
+        c_prio.eviction_policy = sched_prio.kv_eviction_policy;
+        si::cache::KvCacheManager m_prio(c_prio);
+        CHECK(m_prio.eviction_policy().name() == "priority_lru");
+    }
+#endif
+
+#if defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+    // End-to-end Engine runtime verification: 3 blocks of 4 tokens, high-priority prompt cached first (older),
+    // low-priority prompt cached second (newer), then a 3rd prompt forces 1 eviction.
+    const auto probe_reuse_after_eviction = [](const srv::ServerOptions& so, const std::string& probe_prompt) {
+        si::EngineOptions eo;
+        eo.telemetry.level = si::TelemetryLevel::off;
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        det::apply_scheduling(so, eo.scheduling);
+        eo.scheduling.kv_block_size_tokens = 4;
+        eo.scheduling.kv_num_blocks = 3;
+        eo.scheduling.admission_watermark_blocks = 0;
+        si::Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(si::make_mock_backend({})).ok());
+        si::ModelLoadOptions mlo;
+        mlo.model = "mock:tiny";
+        auto loaded = engine.load_model(si::kMockBackendName, mlo);
+        REQUIRE(loaded.ok());
+        const auto run_one = [&](const std::string& prompt, si::WorkloadClass wl) {
+            si::SessionOptions sess_opts;
+            sess_opts.sampling = si::SamplingConfig::greedy(1);
+            sess_opts.workload = wl;
+            auto sess = engine.create_session(loaded.value(), sess_opts);
+            REQUIRE(sess.ok());
+            auto gen = sess.value()->generate(prompt);
+            REQUIRE_MESSAGE(gen.ok(), gen.status().to_string());
+            return gen.value().scheduling.reused_prompt_tokens;
+        };
+        (void)run_one("alpha0 alpha1 alpha2 alpha3", si::WorkloadClass::interactive_user);
+        (void)run_one("bravo0 bravo1 bravo2 bravo3", si::WorkloadClass::background_indexing);
+        CHECK(engine.kv_usage().evictions == 0u);
+        (void)run_one("delta0 delta1 delta2 delta3", si::WorkloadClass::implementation_worker);
+        CHECK(engine.kv_usage().evictions == 1u);
+        return run_one(probe_prompt, si::WorkloadClass::implementation_worker);
+    };
+    // Default and explicit priority keep the older high-priority block and evict the newer low-priority block.
+    CHECK(probe_reuse_after_eviction(default_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 4u);
+    CHECK(probe_reuse_after_eviction(default_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 0u);
+    CHECK(probe_reuse_after_eviction(prio_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 4u);
+    CHECK(probe_reuse_after_eviction(prio_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 0u);
+    // Explicit lru evicts the older high-priority block and keeps the newer low-priority block.
+    CHECK(probe_reuse_after_eviction(lru_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 4u);
+    CHECK(probe_reuse_after_eviction(lru_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 0u);
+#endif
+
+    // Invalid and duplicate values exit 2 naming --kv-eviction-policy.
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--kv-eviction-policy", ""}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "fifo"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "priority_aware"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "priority_lru"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "LRU"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "PRIORITY"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "lru", "--kv-eviction-policy", "priority"},
+              "--kv-eviction-policy given more than once"},
+         }) {
+        CAPTURE(bad.first.back());
+        std::vector<std::string> args{"--backend", "mock"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        CHECK(run(args, out, err) == 2);
+        CHECK(err.find(bad.second) != std::string::npos);
     }
 }

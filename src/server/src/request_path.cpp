@@ -70,6 +70,15 @@ Status parse_request_path_flags(const FlagLookup& get, ServerOptions& o) {
         }
         o.kv_pool_tokens = n;
     }
+    if (auto v = get("kv-eviction-policy")) {
+        if (*v == "priority") {
+            o.kv_eviction_policy = EvictionPolicyKind::priority_aware;
+        } else if (*v == "lru") {
+            o.kv_eviction_policy = EvictionPolicyKind::lru;
+        } else {
+            return invalid("--kv-eviction-policy must be priority or lru");
+        }
+    }
     if (auto v = get("pin-enable-thinking")) {
         if (*v == "on" || *v == "true") {
             o.pin_enable_thinking = true;
@@ -131,6 +140,10 @@ Status validate_request_path_options(const ServerOptions& o) {
     if (o.kv_pool_tokens != 0 && (o.kv_pool_tokens < 16 || o.kv_pool_tokens > kMaxKvPoolTokens)) {
         return invalid("--kv-pool-tokens must be an integer from 16 to " + std::to_string(kMaxKvPoolTokens));
     }
+    if (o.kv_eviction_policy && *o.kv_eviction_policy != EvictionPolicyKind::priority_aware &&
+        *o.kv_eviction_policy != EvictionPolicyKind::lru) {
+        return invalid("--kv-eviction-policy must be priority or lru");
+    }
     if (o.pin_reasoning_effort && !effort_ok(*o.pin_reasoning_effort)) {
         return invalid("--pin-reasoning-effort must be 1 to 64 characters of [A-Za-z0-9._-]");
     }
@@ -158,6 +171,7 @@ void apply_scheduling(const ServerOptions& o, SchedulingOptions& scheduling) {
 }
 
 void apply_scheduling_tuning(const ServerOptions& o, SchedulingOptions& scheduling) {
+    if (o.kv_eviction_policy) scheduling.kv_eviction_policy = *o.kv_eviction_policy;
     if (o.spill_preemption) scheduling.enable_spill_preemption = *o.spill_preemption;
     if (o.spill_min_tokens) scheduling.spill_min_tokens = *o.spill_min_tokens;
     if (o.kv_bytes_per_token) scheduling.kv_bytes_per_token = *o.kv_bytes_per_token;
