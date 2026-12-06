@@ -668,6 +668,11 @@ std::vector<std::string> available_backend_names() {
 
 bool is_synthetic_backend(std::string_view name) noexcept { return is_mock_backend(name); }
 
+void attach_engine_telemetry(BackendSetup& setup, Engine& engine) {
+    setup.telemetry_bus = &engine.telemetry();
+    setup.telemetry_engine_id = engine.engine_id();
+}
+
 Result<std::shared_ptr<Backend>> make_backend(const BackendSetup& setup) {
     if (setup.backend == "remote-mock") {
 #if defined(SONDER_HAS_WORKER)

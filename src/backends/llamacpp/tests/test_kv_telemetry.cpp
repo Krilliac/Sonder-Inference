@@ -1166,3 +1166,17 @@ TEST_CASE("kv.sequence.usage: without an engine id the configured context is use
     CHECK(a.run_id == std::optional<std::string>("run-1"));
     CHECK(a.session_id == "llamacpp");
 }
+
+TEST_CASE("kv.sequence.usage: observations lost to allocation failure are counted and readable") {
+    auto kv = std::make_shared<KvTelemetry>();
+    CHECK(kv->ObserveFailed() == 0);
+    LlamaCppBackend backend;
+    CHECK(backend.GetKvObserveDropped() == 0);  // no telemetry attached
+    backend.SetKvTelemetry(kv);
+    CHECK(backend.GetKvObserveDropped() == 0);
+    kv->NoteObserveFailed();
+    kv->NoteObserveFailed();
+    CHECK(kv->ObserveFailed() == 2);
+    CHECK(backend.GetKvObserveDropped() == 2);
+    CHECK(kv->Dropped() == 0);  // separate from the discrete-event queue drops
+}

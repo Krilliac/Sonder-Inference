@@ -18,6 +18,7 @@
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -252,6 +253,12 @@ public:
     [[nodiscard]] std::vector<KvEvent> Drain();
     // Discrete events dropped because the queue was full (cumulative).
     [[nodiscard]] std::uint64_t Dropped() const;
+    // Observations the backend could not complete (an allocation failure while stamping or observing
+    // sequence ownership). Lock-free: safe from the worker and from any reader (cumulative).
+    void NoteObserveFailed() noexcept { observe_failed_.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t ObserveFailed() const noexcept {
+        return observe_failed_.load(std::memory_order_relaxed);
+    }
 
 private:
     void PushLocked(KvEvent ev);
@@ -264,6 +271,7 @@ private:
     std::optional<KvEvent> queued_usage_;   // newest usage already allowed by the limiter
     std::optional<KvEvent> pending_usage_;  // newest usage the limiter suppressed
     std::uint64_t dropped_ = 0;
+    std::atomic<std::uint64_t> observe_failed_{0};
     KvPoolConfig pool_;
     std::shared_ptr<const KvSequenceSink> seq_sink_;
     struct SeqSig {

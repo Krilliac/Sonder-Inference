@@ -540,6 +540,10 @@ How to read them:
   is 0 (`unavailable`). Byte fields follow it, so they are estimates too.
 - **Queue bound.** At most 64 discrete events wait between drains; the newest overflow is dropped
   (the first `kv.pool.configured` survives). Usage is coalesced and never dropped.
+- **Failed observations.** An allocation failure while stamping or observing sequence ownership never
+  fails a request: the observation is skipped and counted. The cumulative count is read with
+  `LlamaCppBackend::GetKvObserveDropped()` (0 when unloaded); it is separate from the queue-overflow
+  count above.
 
 ### Native prefix checkpoints (llama.cpp backend)
 

@@ -1883,7 +1883,7 @@ struct LlamaCppBackend::Impl {
             slots[idx].owner_tag.assign(owner_tag);
         } catch (...) {
             slots[idx].owner_tag.clear();  // allocation failure: the owner stays unknown
-            kv_observe_dropped.fetch_add(1, std::memory_order_relaxed);
+            if (kv_tel) kv_tel->NoteObserveFailed();
         }
         slots[idx].active = true;
         slots[idx].last_active_ms = KvNowMs();
@@ -1903,16 +1903,15 @@ struct LlamaCppBackend::Impl {
         ObserveAfterOwnerChange();
     }
     // Telemetry must never fail a request or end a worker thread: an allocation failure
-    // while observing is dropped and counted (`kv_observe_dropped`).
+    // while observing is dropped and counted (KvTelemetry::ObserveFailed, read via GetKvObserveDropped()).
     void TryObserveKvUsage(bool force) const noexcept {
         try {
             ObserveKvUsage(force);
         } catch (...) {
-            kv_observe_dropped.fetch_add(1, std::memory_order_relaxed);
+            if (kv_tel) kv_tel->NoteObserveFailed();
         }
     }
     void ObserveAfterOwnerChange() const noexcept { TryObserveKvUsage(/*force=*/true); }
-    mutable std::atomic<std::uint64_t> kv_observe_dropped{0};
 
     void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {}) const {
         if (kv_tel && kind != TelemetryKind::kModelLoaded && kind != TelemetryKind::kModelUnloaded) {
@@ -4516,6 +4515,10 @@ PrefixCheckpointCounters LlamaCppBackend::GetPrefixCheckpointStats() const noexc
     out.host_bytes = impl_->stat_ckpt_host_bytes.load(std::memory_order_relaxed);
     out.host_entries = impl_->stat_ckpt_host_entries.load(std::memory_order_relaxed);
     return out;
+}
+
+std::uint64_t LlamaCppBackend::GetKvObserveDropped() const noexcept {
+    return (impl_ && impl_->kv_tel) ? impl_->kv_tel->ObserveFailed() : 0;
 }
 
 QueueStats LlamaCppBackend::GetQueueStats() const noexcept {

@@ -1113,6 +1113,8 @@ public:
     [[nodiscard]] std::shared_ptr<DecodeAwareAuxGate> GetAuxGate() const noexcept;
     [[nodiscard]] std::string GetAuxExecutionDomain() const;
     [[nodiscard]] PrefixCheckpointCounters GetPrefixCheckpointStats() const noexcept;
+    // Cumulative kv.sequence.usage observations lost to an allocation failure (0 when unloaded).
+    [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
 
 private:

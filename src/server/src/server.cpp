@@ -2078,8 +2078,7 @@ struct Server::Impl {
                 // stop() releases `backend` before the Engine.
                 BackendSetup setup = opts.backend;
                 setup.telemetry_level = opts.telemetry_level;
-                setup.telemetry_bus = &engine_ptr()->telemetry();
-                setup.telemetry_engine_id = engine_ptr()->engine_id();
+                attach_engine_telemetry(setup, *engine_ptr());
                 // Forward the engine's caps to physical preemption (carried through, not yet effective:
                 // requeue_count is always 0 and nothing acts on hit_requeue_limit).
                 const SchedulingOptions& engine_sched = engine_ptr()->scheduling_options();

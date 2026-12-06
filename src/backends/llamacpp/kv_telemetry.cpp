@@ -383,7 +383,10 @@ void KvTelemetryRegistry::Register(std::uint64_t model_id, std::string model, st
 }
 
 KvTelemetryRegistry::~KvTelemetryRegistry() {
-    // The direct sink holds a raw bus pointer: nothing may call it after teardown.
+    // The direct sink holds a raw bus pointer. Clearing it is NOT a barrier: ObserveSequences copies the
+    // sink under the mutex and calls it after unlocking, so a call already in flight can still run after
+    // this returns. Safety rests on teardown order: ~LlamaCppModel unregisters (and stops its observing
+    // worker) first, and the Engine destroys its backends before its TelemetryBus.
     for (auto& e : entries_) {
         if (e.kv) e.kv->SetSequenceSink({});
     }

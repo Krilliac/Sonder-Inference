@@ -49,4 +49,25 @@ TEST_CASE("cli --telemetry-level standard/metrics/off keeps llamacpp layer telem
         CHECK_FALSE(layer_telemetry_configured(level));
     }
 }
+
+TEST_CASE("cli backend setup carries the engine's bus and id (kv.sequence.usage run_id/session_id)") {
+    sonder::cli::Args a;
+    a.command = "generate";
+    a.values["telemetry-level"] = "standard";
+    ic::BackendChoice choice;
+    choice.backend = "llamacpp";
+    std::unique_ptr<si::Engine> engine;
+    int rc = 0;
+    REQUIRE(ic::build_engine("generate", a, true, choice, engine, rc));
+    REQUIRE(engine != nullptr);
+    const si::BackendSetup with_bus =
+        ic::make_cli_backend_setup("llamacpp", choice, si::TelemetryLevel::standard, *engine, true);
+    CHECK(with_bus.telemetry_bus == &engine->telemetry());
+    CHECK_FALSE(engine->engine_id().empty());
+    CHECK(with_bus.telemetry_engine_id == engine->engine_id());
+    const si::BackendSetup no_bus =
+        ic::make_cli_backend_setup("llamacpp", choice, si::TelemetryLevel::standard, *engine, false);
+    CHECK(no_bus.telemetry_bus == nullptr);
+    CHECK(no_bus.telemetry_engine_id.empty());
+}
 #endif
