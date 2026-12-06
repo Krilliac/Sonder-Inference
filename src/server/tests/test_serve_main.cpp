@@ -84,23 +84,20 @@ double timeout_scale() {
 // for a server that is alive but stuck; it is long because startup (thread
 // start, bind, antivirus scans of the ready file) can crawl on a loaded host.
 // `err_text` is written by the runner before it completes `finished`.
-bool wait_for_ready_file(const fs::path& ready, std::future<int>& finished, const std::string& err_text,
+void wait_for_ready_file(const fs::path& ready, std::future<int>& finished, const std::string& err_text,
                          std::chrono::milliseconds base = std::chrono::milliseconds(60000)) {
     const auto limit = std::chrono::milliseconds(static_cast<std::int64_t>(static_cast<double>(base.count()) * timeout_scale()));
-    const bool ok = eventually(
+    eventually(
         [&] { return fs::exists(ready) || finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready; },
         limit);
     if (fs::exists(ready)) {
-        return true;
+        return;
     }
     if (finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
-        INFO("serve_main exited with code " << finished.get() << " before writing the ready file; stderr:\n"
+        FAIL("serve_main exited with code " << finished.get() << " before writing the ready file; stderr:\n"
                                             << err_text);
-    } else {
-        INFO("ready file not written within " << limit.count() << " ms and serve_main is still running"
-                                              << (ok ? "" : " (timed out)"));
     }
-    return false;
+    FAIL("ready file not written within " << limit.count() << " ms and serve_main is still running");
 }
 
 // Joins the serve_main thread if a failed REQUIRE unwinds the test first. A
@@ -627,7 +624,7 @@ TEST_CASE("serve_main: ready file, banner, access log and graceful shutdown via 
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(wait_for_ready_file(ready, finished, err_text));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
@@ -719,7 +716,7 @@ TEST_CASE("serve_main: a wildcard bind names the bind address and the local URL"
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(wait_for_ready_file(ready, finished, err_text));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
