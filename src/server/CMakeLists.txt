@@ -39,6 +39,10 @@ sonder_module_sources(
     src/warmup_config.cpp)
 sonder_module_include_directories(include)
 sonder_module_define(SONDER_HAS_SERVER)
+if(WIN32)
+    # BCryptGenRandom for unguessable Responses API ids (responses_handler.cpp).
+    target_link_libraries(sonder_inference PRIVATE bcrypt)
+endif()
 
 sonder_add_module_tests(server
     tests/test_server_anthropic_units.cpp
