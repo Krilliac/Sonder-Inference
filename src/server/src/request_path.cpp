@@ -140,6 +140,7 @@ Status validate_request_path_options(const ServerOptions& o) {
     if (o.kv_pool_tokens != 0 && (o.kv_pool_tokens < 16 || o.kv_pool_tokens > kMaxKvPoolTokens)) {
         return invalid("--kv-pool-tokens must be an integer from 16 to " + std::to_string(kMaxKvPoolTokens));
     }
+    // Guard against an out-of-range enum value from a bad cast; the CLI parser already rejects others.
     if (o.kv_eviction_policy && *o.kv_eviction_policy != EvictionPolicyKind::priority_aware &&
         *o.kv_eviction_policy != EvictionPolicyKind::lru) {
         return invalid("--kv-eviction-policy must be priority or lru");
