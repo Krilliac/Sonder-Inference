@@ -585,6 +585,27 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
     }
     telemetry_->emit("model.load.completed", ctx, std::move(load_attrs), TelemetryLevel::metrics);
     {
+        EffectiveExecutionReport exec_report;
+        std::optional<BackendRuntimeStatus> runtime_status;
+        try {
+            runtime_status = backend->runtime_status();
+        } catch (...) {
+            // Isolate optional snapshot failures so a completed load never fails.
+        }
+        if (runtime_status && runtime_status->effective_execution) {
+            exec_report = *runtime_status->effective_execution;
+        } else if (!backend->capabilities().has(Capability::speculative_decode)) {
+            exec_report.configured_spec_method = "none";
+            exec_report.effective_spec_method = "none";
+            exec_report.fallback_reason = std::string(kSpecReasonNotSupported);
+            exec_report.speculation_observed_active = CapabilityState::no;
+        }
+        if (exec_report.target_identity.empty()) {
+            exec_report.target_identity = d.name;
+        }
+        telemetry_->emit_effective_execution(ctx, exec_report, TelemetryLevel::metrics, backend_name);
+    }
+    {
         std::lock_guard<std::mutex> lock(mutex_);
         models_[instance_id] = model;
     }

@@ -704,11 +704,16 @@ bool TelemetryBus::emit(std::string_view event_type, const TelemetryContext& con
 }
 
 bool TelemetryBus::emit_effective_execution(const TelemetryContext& context, const EffectiveExecutionReport& report,
-                                            TelemetryLevel level) {
+                                            TelemetryLevel level, std::string_view backend) {
     if (!enabled(level)) {
         return false;
     }
-    return emit("inference.effective_execution", context, to_json(report), level);
+    json::Object attrs = to_json(report);
+    std::string clean_backend = sanitize_bounded_evidence_string(backend, 96);
+    if (!clean_backend.empty()) {
+        attrs.set("backend", std::move(clean_backend));
+    }
+    return emit("inference.effective_execution", context, std::move(attrs), level);
 }
 
 bool TelemetryBus::emit_stage_timings(const TelemetryContext& context, const StageTimings& timings,
