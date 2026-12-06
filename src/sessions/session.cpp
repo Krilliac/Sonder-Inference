@@ -2568,8 +2568,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     const bool use_token_logits =
         !backend_chat_call && !request.fim.has_value() && (request.grammar.empty() || request_options.grammar_hooks.has_value()) && backend &&
         backend->capabilities().has(Capability::token_logits);
-    const bool defer_stream_open =
-        (engine_.scheduling_options().strict_priority_admission || checkpoint_candidate) && use_token_logits;
+    // With a scheduler the prefill waits until submit() accepted the request and
+    // admission passed, so a rejected, queued or cancelled request never pays for it.
+    const bool defer_stream_open = (runtime != nullptr || engine_.scheduling_options().strict_priority_admission ||
+                                    checkpoint_candidate) &&
+                                   use_token_logits;
     if (!defer_stream_open && use_token_logits) {
         ScopedStageTimer prefill_timer(stage_profiling ? &session_stages.prefill_ms : nullptr);
         auto opened = backend_model.open_token_stream(request);
