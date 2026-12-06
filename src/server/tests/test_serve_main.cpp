@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -1941,5 +1942,163 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         std::string e;
         CHECK(build_cli(args, c, e) == 2);
         CHECK(e.find("applies only to --backend llamacpp") != std::string::npos);
+    }
+}
+
+TEST_CASE("serve_main: llamacpp chat-template and native-tool flags round-trip, keep legacy default, and reject bad values") {
+    std::string out;
+    std::string err;
+    CHECK(run({"--help"}, out, err) == 0);
+    for (const char* flag : {"--chat-template-engine", "--chat-template-file", "--native-tools",
+                             "--tool-call-format", "--tool-grammar"}) {
+        CAPTURE(flag);
+        CHECK(out.find(flag) != std::string::npos);
+    }
+
+    // Default: none of the flags set -> BackendSetup leaves every option unset so LlamaCppBackendOptions
+    // keeps its existing defaults (chat_template_engine="legacy", native_tools=false, etc.).
+    det::ServeCliConfig default_cfg;
+    REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x"}, default_cfg, err), err);
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_chat_template_engine.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_chat_template_file.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_native_tools.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_tool_call_format.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_tool_grammar.has_value());
+
+    // Round-trip every valid enum choice and inline '=' form.
+    for (const char* engine : {"legacy", "auto", "jinja"}) {
+        CAPTURE(engine);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--chat-template-engine", engine}, c, e),
+            e);
+        CHECK(c.options.backend.llamacpp_chat_template_engine == std::optional<std::string>(engine));
+    }
+    for (const char* fmt : {"auto", "hermes"}) {
+        CAPTURE(fmt);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--tool-call-format", fmt}, c, e), e);
+        CHECK(c.options.backend.llamacpp_tool_call_format == std::optional<std::string>(fmt));
+    }
+    for (const char* grammar : {"lazy", "forced", "off"}) {
+        CAPTURE(grammar);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--tool-grammar", grammar}, c, e), e);
+        CHECK(c.options.backend.llamacpp_tool_grammar == std::optional<std::string>(grammar));
+    }
+
+    det::ServeCliConfig full_cfg;
+    REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--chat-template-engine=jinja",
+                                             "--chat-template-file", "templates/qwen3.jinja", "--native-tools",
+                                             "--tool-call-format=hermes", "--tool-grammar=forced"},
+                                            full_cfg, err),
+                    err);
+    CHECK(full_cfg.options.backend.llamacpp_chat_template_engine == std::optional<std::string>("jinja"));
+    CHECK(full_cfg.options.backend.llamacpp_chat_template_file == std::optional<std::string>("templates/qwen3.jinja"));
+    CHECK(full_cfg.options.backend.llamacpp_native_tools == std::optional<bool>(true));
+    CHECK(full_cfg.options.backend.llamacpp_tool_call_format == std::optional<std::string>("hermes"));
+    CHECK(full_cfg.options.backend.llamacpp_tool_grammar == std::optional<std::string>("forced"));
+
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+    if (std::getenv("SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE") == nullptr &&
+        std::getenv("SONDER_LLAMACPP_NATIVE_TOOLS") == nullptr) {
+        auto def_be = si::make_backend(default_cfg.options.backend);
+        REQUIRE_MESSAGE(def_be.ok(), def_be.status().to_string());
+        CHECK_FALSE(def_be.value()->capabilities().has(si::Capability::tool_calling));
+        bool saw_chat_templates = false;
+        for (const auto& entry : def_be.value()->capability_statuses()) {
+            if (entry.first == "chat_templates") saw_chat_templates = true;
+        }
+        CHECK_FALSE(saw_chat_templates);  // remains on "legacy" default, NOT promoted to "auto"
+    }
+    {
+        auto full_be = si::make_backend(full_cfg.options.backend);
+        REQUIRE_MESSAGE(full_be.ok(), full_be.status().to_string());
+        CHECK(full_be.value()->capabilities().has(si::Capability::tool_calling));
+        const si::CapabilityStatus* tpl_cap = nullptr;
+        for (const auto& entry : full_be.value()->capability_statuses()) {
+            if (entry.first == "chat_templates") tpl_cap = &entry.second;
+        }
+        REQUIRE(tpl_cap != nullptr);
+        CHECK(tpl_cap->configured == si::CapabilityState::yes);
+    }
+    for (const auto& mutate : std::vector<void (*)(si::BackendSetup&)>{
+             +[](si::BackendSetup& s) { s.llamacpp_chat_template_engine = "Jinja"; },
+             +[](si::BackendSetup& s) { s.llamacpp_tool_call_format = "json"; },
+             +[](si::BackendSetup& s) { s.llamacpp_tool_grammar = "strict"; },
+         }) {
+        si::BackendSetup bad_setup = default_cfg.options.backend;
+        mutate(bad_setup);
+        CHECK(si::validate_backend_setup(bad_setup).code() == si::ErrorCode::invalid_argument);
+    }
+#endif
+
+    // Invalid values and duplicate non-repeatable flags exit 2 naming the offending flag.
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--chat-template-engine", ""}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "Jinja"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "AUTO"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "bogus"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "auto", "--chat-template-engine", "jinja"},
+              "--chat-template-engine given more than once"},
+             {{"--chat-template-file", ""}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", std::string("bad\0path.jinja", 14)},
+              "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "bad\npath.jinja"}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "bad\rpath.jinja"}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "a.jinja", "--chat-template-file", "b.jinja"},
+              "--chat-template-file given more than once"},
+             {{"--native-tools=1"}, "--native-tools takes no value"},
+             {{"--native-tools=true"}, "--native-tools takes no value"},
+             {{"--tool-call-format", ""}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "json"}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "Hermes"}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "auto", "--tool-call-format", "hermes"},
+              "--tool-call-format given more than once"},
+             {{"--tool-grammar", ""}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "strict"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "LAZY"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "on"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "lazy", "--tool-grammar", "off"}, "--tool-grammar given more than once"},
+         }) {
+        CAPTURE(bad.second);
+        std::vector<std::string> args{"--backend", "llamacpp", "--model", "x"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        det::ParsedServeArgs parsed;
+        std::string parse_err;
+        if (!det::parse_serve_args(args, parsed, parse_err)) {
+            CHECK(parse_err.find(bad.second) != std::string::npos);
+            continue;
+        }
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli(args, c, e) == 2);
+        CHECK(e.find(bad.second) != std::string::npos);
+    }
+
+    // Refused on every non-llamacpp backend rather than silently ignored.
+    for (const char* backend : {"mock", "ollama", "llamaserver"}) {
+        for (const auto& flag : std::vector<std::vector<std::string>>{
+                 {"--chat-template-engine", "auto"},
+                 {"--chat-template-file", "t.jinja"},
+                 {"--native-tools"},
+                 {"--tool-call-format", "hermes"},
+                 {"--tool-grammar", "forced"},
+             }) {
+            CAPTURE(backend);
+            CAPTURE(flag.front());
+            std::vector<std::string> args{"--backend", backend, "--model", "x"};
+            args.insert(args.end(), flag.begin(), flag.end());
+            args.push_back("--max-connections");
+            args.push_back("0");
+            CHECK(run(args, out, err) == 2);
+            CHECK(err.find(std::string("option ") + flag.front() + " applies only to --backend llamacpp") !=
+                  std::string::npos);
+        }
     }
 }
