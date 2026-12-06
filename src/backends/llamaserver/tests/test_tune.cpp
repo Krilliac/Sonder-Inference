@@ -71,11 +71,12 @@ TEST_CASE("tune default grid and capability gate are bounded") {
     REQUIRE(tune::validate_grid(grid).ok());
     CHECK(grid.ctx.front() == 32768);
     CHECK(grid.ctx.back() == 139264);
-    CHECK(tune::planned_candidates(grid, true).size() == 4212);
+    CHECK(tune::planned_candidates(grid, true).size() == 3159);
     const auto gated = tune::planned_candidates(grid, false);
-    CHECK(gated.size() == 324);
+    CHECK(gated.size() == 243);
     for (const auto &c : gated) { CHECK(c.mtp == 0); CHECK(c.ubatch <= grid.batch); }
-    CHECK(grid.kv[2] == tune::KvPair{"q8_0", "q4_0"});
+    CHECK(grid.kv[1] == tune::KvPair{"q8_0", "q4_0"});
+    for (const auto &pair : grid.kv) CHECK(pair.k != "q4_0");
 }
 TEST_CASE("tune grid rejects typos fractions duplicate contexts and unbounded work") {
     for (const auto *text : {R"({"unknown":1})", R"({"ctx":[]})", R"({"ctx":[32768,32768]})",
@@ -883,7 +884,7 @@ TEST_CASE("tune grid_for_gpu selects vendor VRAM UMA and ternary presets") {
     CHECK(has_kv(rtx_grid, "f8_e4m3", "f8_e4m3"));
     CHECK(has_kv(rtx_grid, "q8_0", "q8_0"));
     CHECK(has_kv(rtx_grid, "q8_0", "q4_0"));
-    CHECK(has_kv(rtx_grid, "q4_0", "q4_0"));
+    for (const auto &pair : rtx_grid.kv) CHECK(pair.k != "q4_0");
     CHECK_FALSE(has_kv(rtx_grid, "q2_0", "q2_0"));
     CHECK(rtx_grid.ctx.front() == 32768);
     CHECK(rtx_grid.ctx.back() == 139264);
@@ -908,7 +909,7 @@ TEST_CASE("tune grid_for_gpu selects vendor VRAM UMA and ternary presets") {
     CHECK_FALSE(has_kv(xt_grid, "f8_e4m3", "f8_e4m3"));
     CHECK(has_kv(xt_grid, "q8_0", "q8_0"));
     CHECK(has_kv(xt_grid, "q8_0", "q4_0"));
-    CHECK(has_kv(xt_grid, "q4_0", "q4_0"));
+    for (const auto &pair : xt_grid.kv) CHECK(pair.k != "q4_0");
     CHECK(has_kv(xt_grid, "f16", "f16"));
     CHECK(xt_grid.ctx.front() == 32768);
     CHECK_FALSE(xt_grid.spill.uma_mode);
@@ -933,7 +934,8 @@ TEST_CASE("tune grid_for_gpu selects vendor VRAM UMA and ternary presets") {
     CHECK(apu_grid.ctx.back() == 65536);
     CHECK(apu_grid.ctx.size() == 15);
     CHECK(apu_grid.ubatch == std::vector<std::uint32_t>{256, 512, 1024});
-    CHECK(apu_grid.kv == std::vector<tune::KvPair>{{"q8_0", "q8_0"}, {"q4_0", "q4_0"}});
+    CHECK(apu_grid.kv == std::vector<tune::KvPair>{{"q8_0", "q8_0"}, {"q8_0", "q4_0"}});
+    for (const auto &pair : apu_grid.kv) CHECK(pair.k != "q4_0");
     CHECK(apu_grid.spill.uma_mode);
     CHECK(apu_grid.spill_mtp.uma_mode);
 
