@@ -8,6 +8,9 @@ name: auto-merge
 # Dependabot PRs are left for the owner to read and merge by hand: an action
 # bump that lands on main later runs on the self-hosted runners, which must
 # only run code the owner has reviewed.
+# Fork PRs are skipped: their token is read-only and secrets are withheld, so
+# the merge call would fail, and outside code should not be queued for merge
+# unattended. The owner enables auto-merge or merges them by hand after review.
 
 on:
   pull_request:
@@ -25,6 +28,7 @@ jobs:
       ${{ !github.event.pull_request.draft
       && github.event.pull_request.base.ref == 'main'
       && github.event.pull_request.user.login != 'dependabot[bot]'
+      && github.event.pull_request.head.repo.full_name == github.repository
       && (github.event.action != 'edited' || github.event.changes.base != null) }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
