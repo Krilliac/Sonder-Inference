@@ -55,8 +55,10 @@ GGUF files are rejected rather than guessing whether another shard has MTP.
 
 ## Search and measurements
 
-The defaults are K/V `q4_0/q4_0`, `q8_0/q8_0`, `q8_0/q4_0` (k8v4), and
-`q5_1/q5_1`; context 32768 through 139264 in 4096-token increments; ubatch
+The defaults are K/V `q8_0/q8_0`, `q8_0/q4_0` (k8v4), and `q5_1/q5_1`.
+No default pair quantizes K to `q4_0` (the K cache is the quantization-
+sensitive side and the direct backend refuses it by default); an explicit
+`--grid` may still list it. Other defaults: context 32768 through 139264 in 4096-token increments; ubatch
 512, 1024, 2048; batch 2048; and MTP draft limits 0, 1, 2, 3. Each nonzero MTP
 limit is crossed with `spec_type` values `draft-mtp` and `draft-mtp,ngram-mod`,
 and draft `p_min` values 0 and 0.5. The no-MTP baseline appears once, without
@@ -148,7 +150,7 @@ Arrays replace defaults. Unknown keys, duplicate entries, fractional integers,
 unsupported KV names and inconsistent batch sizes are rejected. `ctx` must be
 strictly increasing, 4096-aligned and in [16384, 1048576]. At most 4096 base grid
 combinations and 16384 expanded combinations are accepted (the default expanded
-grid has 4212 rows). `mtp` must include 0 for the baseline. `spec_type` accepts
+grid has 3159 rows). `mtp` must include 0 for the baseline. `spec_type` accepts
 the two names above; `p_min` accepts up to four unique finite numbers in [0, 1]. Recommendations
 and their safety probes can use derived contexts outside the explicit `ctx`
 array: the measured edge minus 4096 and the fixed >=64k comparison point.
