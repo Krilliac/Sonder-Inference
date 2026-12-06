@@ -997,6 +997,9 @@ public:
     // Context parameters Load() would use for `options`, and llama.cpp's own
     // llama_context_default_params(). Need no model file.
     [[nodiscard]] static ContextParamsSummary ContextParamsFor(const LoadOptions& options);
+    // Draft (MTP) context parameters InitMtp() would start from for `options`:
+    // ContextParamsFor() with the draft-context overrides applied (no MoE cache).
+    [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options);
     [[nodiscard]] static ContextParamsSummary UpstreamContextDefaults();
 
     Status Load(const LoadOptions& options);
