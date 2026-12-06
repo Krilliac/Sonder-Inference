@@ -227,7 +227,8 @@ private:
 
 inline sonder::inference::json::Object BuildLayerTimingAttributes(const GraphEvalSummary& summary,
                                                                   const GraphLayerSummary& layer,
-                                                                  std::string_view backend_name = "llamacpp") {
+                                                                  std::string_view backend_name = "llamacpp",
+                                                                  std::string_view model_name = {}) {
     namespace json = sonder::inference::json;
     json::Array devices_arr;
     devices_arr.reserve(layer.devices.size());
@@ -245,6 +246,9 @@ inline sonder::inference::json::Object BuildLayerTimingAttributes(const GraphEva
         {"op_count", layer.op_count},
         {"eval_kind", ToString(summary.eval_kind)},
     };
+    if (!model_name.empty()) {
+        attrs.set("model", std::string(model_name));
+    }
     if (summary.batch_tokens > 0) {
         attrs.set("batch_tokens", summary.batch_tokens);
     }
@@ -257,7 +261,8 @@ inline sonder::inference::json::Object BuildLayerTimingAttributes(const GraphEva
 
 inline sonder::inference::json::Object BuildOperatorActivityAttributes(const GraphEvalSummary& summary,
                                                                        const GraphOpSummary& op,
-                                                                       std::string_view backend_name = "llamacpp") {
+                                                                       std::string_view backend_name = "llamacpp",
+                                                                       std::string_view model_name = {}) {
     namespace json = sonder::inference::json;
     json::Array devices_arr;
     devices_arr.reserve(op.devices.size());
@@ -276,6 +281,9 @@ inline sonder::inference::json::Object BuildOperatorActivityAttributes(const Gra
         {"devices", std::move(devices_arr)},
         {"eval_kind", ToString(summary.eval_kind)},
     };
+    if (!model_name.empty()) {
+        attrs.set("model", std::string(model_name));
+    }
     if (summary.batch_tokens > 0) {
         attrs.set("batch_tokens", summary.batch_tokens);
     }
@@ -294,20 +302,21 @@ inline std::size_t EmitGraphTelemetry(sonder::inference::TelemetryBus& bus,
                                       const sonder::inference::TelemetryContext& context,
                                       const GraphEvalSummary& summary,
                                       sonder::inference::TelemetryLevel active_level,
-                                      std::string_view backend_name = "llamacpp") {
+                                      std::string_view backend_name = "llamacpp",
+                                      std::string_view model_name = {}) {
     using sonder::inference::TelemetryLevel;
     if (!ShouldInstallGraphCallback(active_level) || !bus.enabled(TelemetryLevel::deep) || summary.total_nodes == 0) {
         return 0;
     }
     std::size_t emitted = 0;
     for (const auto& layer : summary.layers) {
-        if (bus.emit("backend.layer.timing", context, BuildLayerTimingAttributes(summary, layer, backend_name),
+        if (bus.emit("backend.layer.timing", context, BuildLayerTimingAttributes(summary, layer, backend_name, model_name),
                      TelemetryLevel::deep)) {
             ++emitted;
         }
     }
     for (const auto& op : summary.operators) {
-        if (bus.emit("backend.operator.activity", context, BuildOperatorActivityAttributes(summary, op, backend_name),
+        if (bus.emit("backend.operator.activity", context, BuildOperatorActivityAttributes(summary, op, backend_name, model_name),
                      TelemetryLevel::deep)) {
             ++emitted;
         }

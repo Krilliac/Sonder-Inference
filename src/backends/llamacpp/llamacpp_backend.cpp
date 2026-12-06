@@ -1408,6 +1408,7 @@ struct LlamaCppBackend::Impl {
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].tokens.clear();
             slots[i].session_key.clear();
+            if (!slots[i].active) slots[i].owner_tag.clear();
             slots[i].last_used = 0;
             if (i < slot_mtp_synced.size()) slot_mtp_synced[i] = false;
             if (i < slot_swa_guards.size()) slot_swa_guards[i].Reset();
@@ -1805,6 +1806,7 @@ struct LlamaCppBackend::Impl {
 #endif
         cfg.type_k = ggml_type_name(cp.type_k);
         cfg.type_v = ggml_type_name(cp.type_v);
+        cfg.prefix_cache = options.prefix_cache;
         cfg.device = options.n_gpu_layers == 0 ? "cpu" : (options.devices.empty() ? "gpu" : options.devices.front());
 
         const auto read_u64 = [&](const std::string& key) -> std::uint64_t {
@@ -1848,21 +1850,73 @@ struct LlamaCppBackend::Impl {
     void ObserveKvUsage(bool force) const {
         if (!kv_tel || ctx == nullptr) return;
         const std::uint64_t now = KvNowMs();
-        if (!force && !kv_tel->WantsUsageSample(now)) return;
+        const bool growth_due = kv_tel->WantsUsageSample(now);
+        if (!force && !growth_due) return;
         llama_memory_t mem = llama_get_memory(ctx);
         if (mem == nullptr) return;
         std::uint64_t used = 0;
+        std::vector<KvSequenceInput> seqs;
+        seqs.reserve(slots.size());
         for (const auto& slot : slots) {
-            const int64_t pos_max = llama_memory_seq_pos_max(mem, static_cast<llama_seq_id>(slot.id));
+            const auto sid = static_cast<llama_seq_id>(slot.id);
+            const int64_t pos_max = llama_memory_seq_pos_max(mem, sid);
             if (pos_max >= 0) used += static_cast<std::uint64_t>(pos_max) + 1u;
+            KvSequenceInput in;
+            in.seq_id = slot.id;
+            in.pos_max = pos_max;
+            in.pos_min = pos_max >= 0 ? static_cast<std::int64_t>(llama_memory_seq_pos_min(mem, sid)) : -1;
+            in.active = slot.active;
+            in.owner_tag = slot.owner_tag;
+            in.last_active_ms = slot.last_active_ms;
+            seqs.push_back(std::move(in));
         }
         kv_tel->ObserveUsage(KvUsageSample{used, llama_n_ctx(ctx)}, now);
+        kv_tel->ObserveSequences(std::move(seqs), growth_due, now);
     }
+
+    // Slot ownership stamps for kv.sequence.usage. Only the opaque request id is
+    // kept (never the session key). A release or a new owner is an ownership
+    // change: observed at once so the event is not left for the next token.
+    void StampSlotActive(std::size_t idx, std::string_view owner_tag) noexcept {
+        if (idx >= slots.size()) return;
+        try {
+            slots[idx].owner_tag.assign(owner_tag);
+        } catch (...) {
+            slots[idx].owner_tag.clear();  // allocation failure: the owner stays unknown
+            if (kv_tel) kv_tel->NoteObserveFailed();
+        }
+        slots[idx].active = true;
+        slots[idx].last_active_ms = KvNowMs();
+    }
+    void StampSlotReleased(std::size_t idx) noexcept {
+        if (idx >= slots.size() || !slots[idx].active) return;
+        slots[idx].active = false;
+        slots[idx].owner_tag.clear();  // an idle sequence names no request
+        slots[idx].last_active_ms = KvNowMs();
+    }
+    void ReleaseSlotOwner(std::size_t idx) noexcept {
+        StampSlotReleased(idx);
+        ObserveAfterOwnerChange();
+    }
+    void ReleaseAllSlotOwners() noexcept {
+        for (std::size_t i = 0; i < slots.size(); ++i) StampSlotReleased(i);
+        ObserveAfterOwnerChange();
+    }
+    // Telemetry must never fail a request or end a worker thread: an allocation failure
+    // while observing is dropped and counted (KvTelemetry::ObserveFailed, read via GetKvObserveDropped()).
+    void TryObserveKvUsage(bool force) const noexcept {
+        try {
+            ObserveKvUsage(force);
+        } catch (...) {
+            if (kv_tel) kv_tel->NoteObserveFailed();
+        }
+    }
+    void ObserveAfterOwnerChange() const noexcept { TryObserveKvUsage(/*force=*/true); }
 
     void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {}) const {
         if (kv_tel && kind != TelemetryKind::kModelLoaded && kind != TelemetryKind::kModelUnloaded) {
             if (tokens > 0) kv_tel->OnTokens(static_cast<std::uint64_t>(tokens));
-            ObserveKvUsage(/*force=*/kind != TelemetryKind::kTokenDecoded);
+            TryObserveKvUsage(/*force=*/kind != TelemetryKind::kTokenDecoded);
         }
         if (telemetry) telemetry(TelemetryEvent{kind, tokens, ms, std::move(detail)});
     }
@@ -3929,7 +3983,11 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             impl_->slots[i].id = static_cast<std::int32_t>(i);
             impl_->slots[i].tokens.clear();
             impl_->slots[i].session_key.clear();
+            if (!impl_->slots[i].active) impl_->slots[i].owner_tag.clear();
             impl_->slots[i].last_used = 0;
+            impl_->slots[i].owner_tag.clear();
+            impl_->slots[i].active = false;
+            impl_->slots[i].last_active_ms = 0;
         }
         impl_->slot_clock = 0;
         PrefixCoalescerConfig coalesce_cfg;
@@ -4459,6 +4517,10 @@ PrefixCheckpointCounters LlamaCppBackend::GetPrefixCheckpointStats() const noexc
     return out;
 }
 
+std::uint64_t LlamaCppBackend::GetKvObserveDropped() const noexcept {
+    return (impl_ && impl_->kv_tel) ? impl_->kv_tel->ObserveFailed() : 0;
+}
+
 QueueStats LlamaCppBackend::GetQueueStats() const noexcept {
     QueueStats out;
     if (!impl_) return out;
@@ -4521,6 +4583,7 @@ Status LlamaCppBackend::RestoreSequenceState(std::span<const std::uint8_t> bytes
         if (!impl_->slots.empty()) {
             impl_->slots[0].tokens.clear();
             impl_->slots[0].session_key.clear();
+            if (!impl_->slots[0].active) impl_->slots[0].owner_tag.clear();
             impl_->slots[0].last_used = 0;
         }
         return Status::Ok();
@@ -5787,6 +5850,20 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     }
 
+    // kv.sequence.usage: this request owns slot_idx until the function returns.
+    struct SlotOwnerGuard {
+        Impl* impl;
+        std::size_t idx;
+        bool armed;
+        ~SlotOwnerGuard() noexcept {
+            if (armed) impl->ReleaseSlotOwner(idx);
+        }
+    } owner_guard{this, slot_idx, !slots.empty()};
+    if (owner_guard.armed) {
+        StampSlotActive(slot_idx, request.owner_tag);
+        ObserveAfterOwnerChange();
+    }
+
     if (Status s = ValidateSeqId(slot_id, std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(slots.size())));
         !s.ok()) {
         return fail(s.code, s.message);
@@ -5972,6 +6049,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (slot_idx < slots.size()) {
             slots[slot_idx].tokens.clear();
             slots[slot_idx].session_key.clear();
+            if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
             slots[slot_idx].last_used = 0;
         }
         if (slot_idx < slot_mtp_synced.size()) {
@@ -6484,6 +6562,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                         if (slot_idx < slots.size()) {
                             slots[slot_idx].tokens.clear();
                             slots[slot_idx].session_key.clear();
+                            if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
                         }
                         if (slot_idx < slot_mtp_synced.size()) slot_mtp_synced[slot_idx] = false;
                         ClearSlotCheckpoints(slot_idx);
@@ -7218,6 +7297,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slots.size()) {
             slots[s.slot_idx].tokens.clear();
             slots[s.slot_idx].session_key.clear();
+            if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
             slots[s.slot_idx].last_used = 0;
         }
         if (s.slot_idx < slot_mtp_synced.size()) {
@@ -7325,6 +7405,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slot_busy.size()) {
             slot_busy[s.slot_idx] = 0u;
         }
+        ReleaseSlotOwner(s.slot_idx);
         complete_task(s.task, std::move(s.result));
         s.task = nullptr;
     };
@@ -7397,6 +7478,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         s->enqueue_time_us = task->enqueue_time_us;
         s->last_service_time_us = 0;
         slot_busy[s->slot_idx] = 1u;
+        // Observed after the prefix trim below, so the first event does not show the
+        // previous owner's positions (as on the single path).
+        StampSlotActive(s->slot_idx, task->req->owner_tag);
 
         const GenerateRequest& req = *task->req;
         const std::uint64_t verify_seed =
@@ -7673,6 +7757,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         slots[s->slot_idx].tokens.resize(lcp);
         slots[s->slot_idx].session_key = req.session_key;
         slots[s->slot_idx].last_used = ++slot_clock;
+        ObserveAfterOwnerChange();
         s->committed_tokens.assign(slots[s->slot_idx].tokens.begin(), slots[s->slot_idx].tokens.end());
 
         const SpeculativeType req_spec = req.spec_override.value_or(active_spec);
@@ -7826,6 +7911,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         ResetSwaSlot(victim);
         slots[victim].tokens.clear();
         slots[victim].session_key.clear();
+        if (!slots[victim].active) slots[victim].owner_tag.clear();
         slots[victim].last_used = 0;
         if (victim < slot_mtp_synced.size()) slot_mtp_synced[victim] = false;
         if (victim < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[victim] = -1;
@@ -8341,6 +8427,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             if (s.slot_idx < slots.size()) {
                                 slots[s.slot_idx].tokens.clear();
                                 slots[s.slot_idx].session_key.clear();
+                                if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
                             }
                             mark_slot_mtp_drifted(s);
                             ClearSlotCheckpoints(s.slot_idx);
@@ -9771,6 +9858,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         if (inflight_admit != nullptr) {
             if (inflight_admit_slot < slot_busy.size()) slot_busy[inflight_admit_slot] = 0u;
+            StampSlotReleased(inflight_admit_slot);
             GenerateResult res;
             res.status = Status::Error(ErrorCode::kDecodeFailed, err_msg);
             res.stop_reason = StopReason::kError;
@@ -9787,6 +9875,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         prefix_coalescer.ResetActive();
         SyncCoalescerStats();
         std::fill(slot_busy.begin(), slot_busy.end(), std::uint8_t{0});
+        ReleaseAllSlotOwners();
     } catch (...) {
         batch_abort_fn = nullptr;
         active_cancel = nullptr;
@@ -9799,6 +9888,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         if (inflight_admit != nullptr) {
             if (inflight_admit_slot < slot_busy.size()) slot_busy[inflight_admit_slot] = 0u;
+            StampSlotReleased(inflight_admit_slot);
             GenerateResult res;
             res.status = Status::Error(ErrorCode::kDecodeFailed, "batch worker internal exception");
             res.stop_reason = StopReason::kError;
@@ -9815,6 +9905,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         prefix_coalescer.ResetActive();
         SyncCoalescerStats();
         std::fill(slot_busy.begin(), slot_busy.end(), std::uint8_t{0});
+        ReleaseAllSlotOwners();
     }
 
     // Mark stopped under `queue_mu` BEFORE draining so no new caller can enqueue

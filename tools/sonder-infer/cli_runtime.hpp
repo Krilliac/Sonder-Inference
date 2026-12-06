@@ -80,6 +80,12 @@ bool resolve_backend(std::string_view command, const cli::Args& a, const cli::En
 // (BackendSetup), as `serve` does; at deep the llamacpp backend emits backend.layer.timing and
 // backend.operator.activity onto the bus. The bus is non-owning and must outlive the backends
 // (the Engine owns both). Commands without --telemetry-level keep the defaults.
+#if defined(SONDER_HAS_SERVER)
+// The BackendSetup register_backends() hands make_backend() for `name`: the level, and, when
+// `with_bus`, the engine's bus and id (si::attach_engine_telemetry).
+si::BackendSetup make_cli_backend_setup(const std::string& name, const BackendChoice& choice,
+                                        si::TelemetryLevel telemetry_level, si::Engine& engine, bool with_bus);
+#endif
 void register_backends(si::Engine& engine, const BackendChoice& choice,
                        si::TelemetryLevel telemetry_level = si::TelemetryLevel::standard,
                        si::TelemetryBus* telemetry_bus = nullptr);

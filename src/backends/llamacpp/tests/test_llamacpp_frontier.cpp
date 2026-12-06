@@ -322,9 +322,9 @@ TEST_CASE("llamacpp frontier: RadixPrefixCache strict global LRU eviction BEFORE
 TEST_CASE("llamacpp frontier: continuous batching scheduler & chunked prefill state machine") {
     // 1. Free-slot prefix selection skips busy slots and returns nullopt when saturated.
     std::vector<PrefixSlotMeta> slots(3);
-    slots[0] = {0, {1, 2, 3, 4, 5}, "sess-0", 10};
-    slots[1] = {1, {1, 2, 3, 9}, "sess-1", 20};
-    slots[2] = {2, {8, 9}, "", 5};
+    slots[0] = {0, {1, 2, 3, 4, 5}, "sess-0", 10, {}, false, 0};
+    slots[1] = {1, {1, 2, 3, 9}, "sess-1", 20, {}, false, 0};
+    slots[2] = {2, {8, 9}, "", 5, {}, false, 0};
     std::vector<std::uint8_t> busy{1u, 0u, 0u};
 
     // Slot 0 matches session_key "sess-0", but it's busy -> picks free slot 1 by longest prefix!
@@ -1030,9 +1030,9 @@ TEST_CASE("llamacpp frontier: continuous batching fairness, overflow resilience,
     // 1. Duplicate session_key across free slots picks best LCP (tie-broken by MRU), not slot 0.
     {
         std::vector<PrefixSlotMeta> slots(3);
-        slots[0] = {0, {1, 2}, "dup", 10};
-        slots[1] = {1, {1, 2, 3, 4, 5}, "dup", 20};
-        slots[2] = {2, {1, 2, 3, 4, 5}, "dup", 30};
+        slots[0] = {0, {1, 2}, "dup", 10, {}, false, 0};
+        slots[1] = {1, {1, 2, 3, 4, 5}, "dup", 20, {}, false, 0};
+        slots[2] = {2, {1, 2, 3, 4, 5}, "dup", 30, {}, false, 0};
         const std::vector<std::uint8_t> busy{0u, 0u, 0u};
         const std::vector<Token> prompt{1, 2, 3, 4, 5, 6};
 

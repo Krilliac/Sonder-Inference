@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "sonder/inference/backend.hpp"
+#include "sonder/inference/engine.hpp"
 #include "sonder/inference/error.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/swa_policy.hpp"
@@ -261,6 +262,8 @@ struct BackendSetup {
     // Non-owning; must outlive every backend built from this setup (serve's
     // Engine owns the bus and drops its backends before destroying it).
     TelemetryBus* telemetry_bus = nullptr;
+    // Owning engine's id: run_id/session_id of directly emitted kv.sequence.usage events.
+    std::string telemetry_engine_id;
     // Physical-preemption limits for the llamacpp batch worker. Not read from
     // JSON: `sonder-infer serve` fills them from its engine's SchedulingOptions
     // (max_requeue_count, anti_starvation_preemption_cap). Unset keeps the
@@ -315,6 +318,11 @@ std::vector<std::string> available_backend_names();
 
 // True for backends whose output is synthetic (the MOCK backend).
 bool is_synthetic_backend(std::string_view name) noexcept;
+
+// Points `setup` at the engine that will own the backend: its telemetry bus and its id
+// (run_id/session_id of directly emitted kv.sequence.usage). Every host that builds a
+// backend for an Engine calls this, so the bus and the id cannot be set apart.
+void attach_engine_telemetry(BackendSetup& setup, Engine& engine);
 
 // Builds the named backend. Errors: invalid_argument for an unknown name or
 // invalid backend options, unsupported for a backend this build does not

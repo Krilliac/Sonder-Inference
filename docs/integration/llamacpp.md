@@ -256,8 +256,9 @@ verifies clean patch application.
   under `#if defined(SONDER_HAS_LLAMACPP_BACKEND)`.
 - §4 applied: the dependency record is in `docs/LICENSE_REVIEW.md`
   (approved 2026-09-26).
-- CI: optional job `llamacpp-windows` (windows-latest, MSVC,
-  `SONDER_WITH_LLAMA_CPP=ON`, `GGML_NATIVE=OFF`, `continue-on-error`), with the
+- CI: blocking jobs `llamacpp-windows` (windows-latest, MSVC) and `llamacpp-linux`
+  (ubuntu-latest, GCC, warnings as errors), both `SONDER_WITH_LLAMA_CPP=ON` and
+  `GGML_NATIVE=OFF`, with the
   pinned source tarball cached and passed as a plain local path through
   `SONDER_LLAMACPP_URL`, so FetchContent re-checks the manifest SHA-256. (A
   `file:///D:/...` URL fails on Windows: CMake's verify step looks for

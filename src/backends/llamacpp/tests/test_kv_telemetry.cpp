@@ -1,5 +1,6 @@
 // Pure unit tests for the native backend's physical KV telemetry: byte maths per
 // KV type, the usage rate limiter, event shapes and the bounded queue. No model.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -12,6 +13,7 @@
 #include <utility>
 #include <vector>
 
+#include "kv_sequence_events.hpp"
 #include "kv_telemetry.hpp"
 #include "llamacpp_internal.hpp"
 #include "sonder/inference/backends/llamacpp.hpp"
@@ -740,4 +742,441 @@ TEST_CASE("kv telemetry registry: concurrent Register, Unregister, producers, an
     reg.Unregister(1);
     CHECK(reg.ActiveCount() == 0);
     CHECK(reg.DrainAll().empty());
+}
+
+// ---------------------------------------------------------------------------
+// kv.sequence.usage (the KV sequence owner). A fake clock is the `now_ms` the
+// backend would pass; the direct sink is a recording lambda.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+namespace seqjson = sonder::inference::json;
+
+KvPoolConfig SeqPool(std::uint32_t n_seq, bool unified, bool prefix_cache, std::uint64_t n_ctx = 8192) {
+    KvPoolConfig c = SamplePool();
+    c.n_ctx = n_ctx;
+    c.n_ctx_seq = unified ? n_ctx : n_ctx / std::max<std::uint32_t>(1u, n_seq);
+    c.n_seq = n_seq;
+    c.kv_unified = unified;
+    c.prefix_cache = prefix_cache;
+    return c;
+}
+
+KvSequenceInput SeqIn(std::int64_t id, std::int64_t pmin, std::int64_t pmax, bool active, std::string tag,
+                      std::uint64_t last_active_ms) {
+    KvSequenceInput in;
+    in.seq_id = id;
+    in.pos_min = pmin;
+    in.pos_max = pmax;
+    in.active = active;
+    in.owner_tag = std::move(tag);
+    in.last_active_ms = last_active_ms;
+    return in;
+}
+
+struct SeqRecorder {
+    std::vector<KvSequenceSnapshot> got;
+    bool accept = true;
+    KvSequenceSink Sink() {
+        return [this](const KvSequenceSnapshot& s) {
+            got.push_back(s);
+            return accept;
+        };
+    }
+};
+
+const KvSequenceEntry* FindSeq(const KvSequenceSnapshot& s, std::int64_t id) {
+    for (const auto& e : s.sequences) {
+        if (e.seq_id == id) return &e;
+    }
+    return nullptr;
+}
+
+}  // namespace
+
+TEST_CASE("kv.sequence.usage: shape, order, and an empty sequence omits its positions") {
+    const KvPoolConfig pool = SeqPool(3, /*unified=*/true, /*prefix_cache=*/true);
+    // Deliberately out of order.
+    std::vector<KvSequenceInput> in{SeqIn(2, 0, 99, true, "req-a", 900), SeqIn(1, -1, -1, false, "", 0),
+                                    SeqIn(0, 10, 49, false, "req-old", 700)};
+    const KvSequenceSnapshot snap = BuildKvSequenceSnapshot(pool, std::move(in), 1000);
+    REQUIRE(snap.sequences.size() == 3);
+    CHECK(snap.sequences[0].seq_id == 0);
+    CHECK(snap.sequences[1].seq_id == 1);
+    CHECK(snap.sequences[2].seq_id == 2);
+    CHECK(snap.shared_possible);
+    CHECK_FALSE(snap.sequences_truncated);
+
+    const auto attrs = BuildKvSequenceUsageAttributes(snap, 7, "alpha.gguf", "llamacpp");
+    CHECK(attrs.find("scope")->as_string() == "physical");
+    CHECK(attrs.find("backend")->as_string() == "llamacpp");
+    CHECK(attrs.find("model_id")->as_int() == 7);
+    CHECK(attrs.find("model")->as_string() == "alpha.gguf");
+    CHECK(attrs.find("observed_ms")->as_int() == 1000);
+    CHECK(attrs.find("n_ctx")->as_int() == 8192);
+    CHECK(attrs.find("n_seq")->as_int() == 3);
+    CHECK(attrs.find("kv_unified")->as_bool());
+    CHECK(attrs.find("shared_possible")->as_bool());
+    CHECK(attrs.find("delivery")->as_string() == "batched");
+    CHECK(attrs.find("sequences_truncated") == nullptr);
+    const auto& arr = attrs.find("sequences")->as_array();
+    REQUIRE(arr.size() == 3);
+    // seq 0: idle, no request named (an idle slot never exposes its last request), idle 300 ms.
+    CHECK(arr[0].find("state")->as_string() == "idle");
+    CHECK(arr[0].find("cells")->as_int() == 40);
+    CHECK(arr[0].find("pos_min")->as_int() == 10);
+    CHECK(arr[0].find("pos_max")->as_int() == 49);
+    CHECK(arr[0].find("last_request_id") == nullptr);
+    CHECK(arr[0].find("idle_ms")->as_int() == 300);
+    CHECK(arr[0].find("request_id") == nullptr);
+    CHECK(arr[0].dump().find("req-old") == std::string::npos);
+    // seq 1: empty, no positions and no ids.
+    CHECK(arr[1].find("state")->as_string() == "empty");
+    CHECK(arr[1].find("cells")->as_int() == 0);
+    CHECK(arr[1].find("pos_min") == nullptr);
+    CHECK(arr[1].find("pos_max") == nullptr);
+    CHECK(arr[1].find("request_id") == nullptr);
+    CHECK(arr[1].find("last_request_id") == nullptr);
+    CHECK(arr[1].find("idle_ms") == nullptr);
+    // seq 2: active, request known, no idle time.
+    CHECK(arr[2].find("state")->as_string() == "active");
+    CHECK(arr[2].find("cells")->as_int() == 100);
+    CHECK(arr[2].find("request_id")->as_string() == "req-a");
+    CHECK(arr[2].find("last_request_id") == nullptr);
+    CHECK(arr[2].find("idle_ms") == nullptr);
+}
+
+TEST_CASE("kv.sequence.usage: more than 64 slots are cut and flagged") {
+    std::vector<KvSequenceInput> in;
+    for (std::int64_t i = 70; i-- > 0;) in.push_back(SeqIn(i, 0, 9, false, "", 0));
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(70, false, false), std::move(in), 5);
+    REQUIRE(snap.sequences.size() == kKvSequenceMaxEntries);
+    CHECK(snap.sequences_truncated);
+    CHECK(snap.sequences.front().seq_id == 0);
+    CHECK(snap.sequences.back().seq_id == 63);
+    const auto attrs = BuildKvSequenceUsageAttributes(snap, 1, "", "");
+    CHECK(attrs.find("sequences_truncated")->as_bool());
+    CHECK(attrs.find("model") == nullptr);
+    CHECK(attrs.find("backend") == nullptr);
+}
+
+TEST_CASE("kv.sequence.usage: 100 ownership changes in one second give at most 4 direct events and the last state arrives") {
+    KvTelemetry kv;
+    kv.Configure(SeqPool(2, true, true), 0);
+    SeqRecorder rec;
+    kv.SetSequenceSink(rec.Sink());
+    for (std::uint64_t i = 0; i < 100; ++i) {
+        const std::uint64_t now = 1000 + i * 10;  // 1000 .. 1990 ms
+        kv.ObserveSequences({SeqIn(0, 0, 50, true, "req-" + std::to_string(i), now)}, /*growth_due=*/false, now);
+    }
+    CHECK(rec.got.size() <= 4);
+    CHECK(rec.got.size() >= 1);
+    for (const auto& s : rec.got) CHECK(s.delivery == "direct");
+    // The final state (req-99) was suppressed by the gap: the drain delivers it, labelled batched.
+    const auto last = kv.DrainSequences();
+    REQUIRE(last.has_value());
+    CHECK(last->delivery == "batched");
+    REQUIRE(last->sequences.size() == 1);
+    CHECK(last->sequences[0].request_id == "req-99");
+    CHECK_FALSE(kv.DrainSequences().has_value());
+}
+
+TEST_CASE("kv.sequence.usage: growth waits for the usage limiter, ownership change does not") {
+    KvTelemetry kv;
+    kv.Configure(SeqPool(1, false, true), 0);
+    SeqRecorder rec;
+    kv.SetSequenceSink(rec.Sink());
+    kv.ObserveSequences({SeqIn(0, 0, 10, true, "r", 1)}, false, 1);     // first sight: ownership change
+    REQUIRE(rec.got.size() == 1);
+    kv.ObserveSequences({SeqIn(0, 0, 20, true, "r", 1)}, false, 600);   // growth, limiter not due
+    CHECK(rec.got.size() == 1);
+    kv.ObserveSequences({SeqIn(0, 0, 30, true, "r", 1)}, true, 700);    // growth, due, gap ok
+    REQUIRE(rec.got.size() == 2);
+    CHECK(rec.got.back().sequences[0].pos_max == 30);
+    kv.ObserveSequences({SeqIn(0, 0, 30, false, "r", 800)}, false, 800);  // release, but inside the gap
+    CHECK(rec.got.size() == 2);
+    kv.ObserveSequences({SeqIn(0, 0, 30, false, "r", 800)}, false, 1000);  // gap passed: pending change goes out
+    REQUIRE(rec.got.size() == 3);
+    CHECK(rec.got.back().sequences[0].state == KvSeqState::kIdle);
+}
+
+TEST_CASE("kv.sequence.usage: assign, release, reassign changes the owner and idle_ms follows the clock") {
+    KvTelemetry kv;
+    kv.Configure(SeqPool(1, false, true), 0);
+    SeqRecorder rec;
+    kv.SetSequenceSink(rec.Sink());
+    kv.ObserveSequences({SeqIn(0, 0, 40, true, "req-A", 1000)}, false, 1000);
+    kv.ObserveSequences({SeqIn(0, 0, 90, false, "req-A", 1300)}, false, 1300);  // released at 1300
+    kv.ObserveSequences({SeqIn(0, 0, 90, false, "req-A", 1300)}, true, 1600);   // still idle, 300 ms later
+    kv.ObserveSequences({SeqIn(0, 0, 90, true, "req-B", 1900)}, false, 1900);   // reassigned
+    REQUIRE(rec.got.size() == 4);
+    const auto* a = FindSeq(rec.got[0], 0);
+    REQUIRE(a != nullptr);
+    CHECK(a->state == KvSeqState::kActive);
+    CHECK(a->request_id == "req-A");
+    const auto* released = FindSeq(rec.got[1], 0);
+    CHECK(released->state == KvSeqState::kIdle);
+    CHECK(released->request_id.empty());
+    CHECK(released->request_id.empty());
+    REQUIRE(released->idle_ms.has_value());
+    CHECK(*released->idle_ms == 0);
+    const auto* later = FindSeq(rec.got[2], 0);
+    REQUIRE(later->idle_ms.has_value());
+    CHECK(*later->idle_ms == 300);
+    const auto* b = FindSeq(rec.got[3], 0);
+    CHECK(b->state == KvSeqState::kActive);
+    CHECK(b->request_id == "req-B");
+    CHECK_FALSE(b->idle_ms.has_value());
+}
+
+TEST_CASE("kv.sequence.usage: without an owner tag the id keys are absent") {
+    const auto snap = BuildKvSequenceSnapshot(
+        SeqPool(2, false, false), {SeqIn(0, 0, 5, true, "", 10), SeqIn(1, 0, 5, false, "", 0)}, 100);
+    const auto attrs = BuildKvSequenceUsageAttributes(snap, 1, "m", "llamacpp");
+    const auto& arr = attrs.find("sequences")->as_array();
+    REQUIRE(arr.size() == 2);
+    CHECK(arr[0].find("state")->as_string() == "active");
+    CHECK(arr[0].find("request_id") == nullptr);
+    CHECK(arr[1].find("state")->as_string() == "idle");
+    CHECK(arr[1].find("last_request_id") == nullptr);
+    CHECK(arr[1].find("request_id") == nullptr);
+    CHECK(arr[1].find("idle_ms") == nullptr);  // release time unknown
+}
+
+TEST_CASE("kv.sequence.usage: attribute keys stay inside the allowlist") {
+    const std::set<std::string> top{"scope",     "backend",        "model_id",        "model",
+                                    "observed_ms", "n_ctx",       "n_ctx_seq",       "n_seq",
+                                    "kv_unified", "shared_possible", "delivery",      "sequences",
+                                    "sequences_truncated"};
+    const std::set<std::string> entry{"seq_id", "state",           "cells",   "pos_min",
+                                      "pos_max", "request_id", "idle_ms"};
+    std::vector<KvSequenceInput> in;
+    for (std::int64_t i = 0; i < 66; ++i) in.push_back(SeqIn(i, 0, 9, (i % 2) == 0, "req-" + std::to_string(i), 5));
+    in.push_back(SeqIn(100, -1, -1, false, "", 0));
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(67, true, true), std::move(in), 50);
+    const auto attrs = BuildKvSequenceUsageAttributes(snap, 3, "model.gguf", "llamacpp");
+    std::set<std::string> seen_top;
+    for (const auto& [k, v] : attrs) {
+        CHECK_MESSAGE(top.count(k) == 1, "unexpected top-level key " << k);
+        seen_top.insert(k);
+    }
+    CHECK(seen_top == top);  // every key is exercised by this input
+    for (const auto& e : attrs.find("sequences")->as_array()) {
+        for (const auto& [k, v] : e.as_object()) CHECK_MESSAGE(entry.count(k) == 1, "unexpected entry key " << k);
+    }
+}
+
+TEST_CASE("kv.sequence.usage: the sum of cells is not clamped to n_ctx") {
+    KvTelemetry kv;
+    kv.Configure(SeqPool(2, /*unified=*/true, /*prefix_cache=*/true, /*n_ctx=*/100), 0);
+    // Positions are logical, so a range can be longer than the pool: it is reported as read.
+    kv.ObserveSequences({SeqIn(0, 0, 99, false, "a", 1), SeqIn(1, 0, 149, true, "b", 2)}, false, 10);
+    const auto snap = kv.DrainSequences();
+    REQUIRE(snap.has_value());
+    std::uint64_t sum = 0;
+    for (const auto& e : snap->sequences) sum += e.cells;
+    CHECK(sum == 250);
+    CHECK(snap->sequences[1].cells == 150);
+    CHECK(snap->n_ctx == 100);
+    CHECK(snap->shared_possible);
+}
+
+TEST_CASE("kv.sequence.usage: shared_possible needs a unified pool, several slots and the prefix cache") {
+    const auto make = [](const KvPoolConfig& c) { return BuildKvSequenceSnapshot(c, {}, 0).shared_possible; };
+    CHECK(make(SeqPool(2, true, true)));
+    CHECK_FALSE(make(SeqPool(1, true, true)));
+    CHECK_FALSE(make(SeqPool(2, false, true)));
+    CHECK_FALSE(make(SeqPool(2, true, false)));
+}
+
+TEST_CASE("kv.sequence.usage: two models stay separate") {
+    KvTelemetryRegistry reg;
+    auto kv_a = std::make_shared<KvTelemetry>();
+    auto kv_b = std::make_shared<KvTelemetry>();
+    reg.Register(5, "alpha.gguf", kv_a);
+    reg.Register(2, "beta.gguf", kv_b);
+    kv_a->Configure(SeqPool(1, false, true), 0);
+    kv_b->Configure(SeqPool(2, true, true), 0);
+    kv_a->ObserveSequences({SeqIn(0, 0, 9, true, "req-a", 1)}, false, 1);
+    kv_b->ObserveSequences({SeqIn(0, 0, 4, false, "req-b", 1), SeqIn(1, -1, -1, false, "", 0)}, false, 1);
+    const auto drained = reg.DrainAllSequences();
+    REQUIRE(drained.size() == 2);
+    CHECK(drained[0].model_id == 2);  // ascending model_id
+    CHECK(drained[0].model == "beta.gguf");
+    CHECK(drained[0].snapshot.sequences.size() == 2);
+    CHECK(drained[0].snapshot.sequences[0].request_id.empty());  // idle: no request named
+    CHECK(drained[0].snapshot.sequences[0].state == KvSeqState::kIdle);
+    CHECK(drained[1].model_id == 5);
+    CHECK(drained[1].snapshot.sequences.size() == 1);
+    CHECK(drained[1].snapshot.sequences[0].request_id == "req-a");
+    CHECK(reg.DrainAllSequences().empty());
+}
+
+TEST_CASE("kv.sequence.usage: no sink means batched delivery, and a refused direct emit falls back to the drain") {
+    {
+        KvTelemetry kv;
+        kv.Configure(SeqPool(1, false, true), 0);
+        kv.ObserveSequences({SeqIn(0, 0, 9, true, "r", 1)}, true, 1);
+        const auto snap = kv.DrainSequences();
+        REQUIRE(snap.has_value());
+        CHECK(snap->delivery == "batched");
+    }
+    {
+        KvTelemetry kv;
+        kv.Configure(SeqPool(1, false, true), 0);
+        SeqRecorder rec;
+        rec.accept = false;  // the bus filtered or dropped the event
+        kv.SetSequenceSink(rec.Sink());
+        kv.ObserveSequences({SeqIn(0, 0, 9, true, "r", 1)}, true, 1);
+        REQUIRE(rec.got.size() == 1);
+        CHECK(rec.got[0].delivery == "direct");
+        const auto snap = kv.DrainSequences();
+        REQUIRE(snap.has_value());
+        CHECK(snap->delivery == "batched");
+        CHECK(snap->sequences[0].request_id == "r");
+    }
+}
+
+TEST_CASE("kv.sequence.usage: standard level emits on the bus and metrics level drops") {
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(1, false, true), {SeqIn(0, 0, 9, true, "req-z", 1)}, 10);
+    sonder::inference::TelemetryContext ctx;
+    ctx.session_id = "sess-seq";
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        sonder::inference::TelemetryOptions topts;
+        topts.level = TelemetryLevel::standard;
+        sonder::inference::TelemetryBus bus(topts);
+        bus.add_sink(sink);
+        CHECK(EmitKvSequenceUsage(bus, ctx, snap, 4, "m.gguf", "llamacpp"));
+        bus.flush();
+        const auto lines = sink->lines();
+        REQUIRE(lines.size() == 1);
+        const auto parsed = seqjson::parse(lines[0]);
+        REQUIRE(parsed.ok());
+        CHECK(parsed.value().find("event_type")->as_string() == "kv.sequence.usage");
+        const auto* attrs = parsed.value().find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("model_id")->as_int() == 4);
+        CHECK(attrs->find("sequences")->as_array().size() == 1);
+    }
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        sonder::inference::TelemetryOptions topts;
+        topts.level = TelemetryLevel::metrics;
+        sonder::inference::TelemetryBus bus(topts);
+        bus.add_sink(sink);
+        CHECK_FALSE(EmitKvSequenceUsage(bus, ctx, snap, 4, "m.gguf", "llamacpp"));
+        bus.flush();
+        CHECK(sink->lines().empty());
+    }
+}
+
+TEST_CASE("kv.sequence.usage: last_request_id is never emitted, whatever the slot state") {
+    std::vector<KvSequenceInput> in{SeqIn(0, 0, 9, false, "resp-secret-0", 5), SeqIn(1, 0, 9, true, "req-1", 5),
+                                    SeqIn(2, -1, -1, false, "resp-secret-2", 5)};
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(3, false, true), std::move(in), 50);
+    const auto attrs = BuildKvSequenceUsageAttributes(snap, 1, "m", "llamacpp");
+    const std::string dumped = seqjson::Value(attrs).dump();
+    CHECK(dumped.find("last_request_id") == std::string::npos);
+    CHECK(dumped.find("resp-secret") == std::string::npos);
+    CHECK(dumped.find("req-1") != std::string::npos);
+}
+
+TEST_CASE("kv.sequence.usage: a reversed position range reports 0 cells, not a wrapped count") {
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(1, false, true), {SeqIn(0, 50, 10, false, "", 0)}, 1);
+    REQUIRE(snap.sequences.size() == 1);
+    CHECK(snap.sequences[0].cells == 0);
+}
+
+TEST_CASE("kv.sequence.usage: request_id is cut to 128 bytes on a UTF-8 boundary") {
+    // 127 ASCII bytes then a 3-byte character: byte 128 would split it.
+    std::string id(127, 'a');
+    id += "\xE2\x82\xAC";
+    id += "tail";
+    const auto snap = BuildKvSequenceSnapshot(SeqPool(1, false, true), {SeqIn(0, 0, 4, true, id, 0)}, 1);
+    CHECK(snap.sequences[0].request_id == std::string(127, 'a'));
+    const std::string ascii(300, 'b');
+    const auto snap2 = BuildKvSequenceSnapshot(SeqPool(1, false, true), {SeqIn(0, 0, 4, true, ascii, 0)}, 1);
+    CHECK(snap2.sequences[0].request_id.size() == kKvSequenceMaxRequestIdBytes);
+}
+
+TEST_CASE("kv.sequence.usage: the registry clears the direct sink on unregister") {
+    KvTelemetryRegistry reg;
+    auto kv = std::make_shared<KvTelemetry>();
+    SeqRecorder rec;
+    reg.Register(1, "m", kv);
+    kv->SetSequenceSink(rec.Sink());
+    reg.Unregister(1);
+    kv->ObserveSequences({SeqIn(0, 0, 9, true, "r", 1)}, true, 1);
+    CHECK(rec.got.empty());
+    CHECK(kv->DrainSequences().has_value());
+}
+
+TEST_CASE("kv.sequence.usage: a direct event has the same run_id and session_id as a batched one") {
+    auto sink = std::make_shared<MemoryTelemetrySink>();
+    EngineOptions eo;
+    eo.telemetry.level = TelemetryLevel::standard;
+    eo.telemetry_sinks.push_back(sink);
+    eo.sample_devices_on_start = false;
+    eo.sample_gpu_devices = false;
+    eo.device_sample_interval = std::chrono::milliseconds{10};
+    std::string batched_run;
+    std::string batched_session;
+    std::string direct_run;
+    std::string direct_session;
+    {
+        Engine engine(eo);
+        REQUIRE(engine.register_backend(std::make_shared<EventBackend>()).ok());
+        const auto ctx = MakeKvSequenceContext(engine.engine_id(), sonder::inference::TelemetryContext{}, "llamacpp");
+        const auto snap = BuildKvSequenceSnapshot(SeqPool(1, false, true), {SeqIn(0, 0, 9, true, "req", 1)}, 10);
+        REQUIRE(EmitKvSequenceUsage(engine.telemetry(), ctx, snap, 1, "m", "fake-kv"));
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline && (batched_run.empty() || direct_run.empty())) {
+            engine.telemetry().flush();
+            for (const auto& line : sink->lines()) {
+                const auto parsed = json::parse(line);
+                if (!parsed.ok()) continue;
+                const std::string type = parsed.value().find("event_type")->as_string();
+                const auto* run = parsed.value().find("run_id");
+                const auto* sess = parsed.value().find("session_id");
+                if (run == nullptr || sess == nullptr) continue;
+                // The batched reference: a kv event the engine sampler stamped itself.
+                if (type == "kv.usage") {
+                    batched_run = run->as_string();
+                    batched_session = sess->as_string();
+                } else if (type == "kv.sequence.usage") {
+                    direct_run = run->as_string();
+                    direct_session = sess->as_string();
+                }
+            }
+            if (batched_run.empty() || direct_run.empty()) std::this_thread::sleep_for(std::chrono::milliseconds{10});
+        }
+        CHECK(batched_run == engine.engine_id());
+    }
+    CHECK_FALSE(direct_run.empty());
+    CHECK(direct_run == batched_run);
+    CHECK(direct_session == batched_session);
+}
+
+TEST_CASE("kv.sequence.usage: without an engine id the configured context is used") {
+    sonder::inference::TelemetryContext configured;
+    configured.run_id = "run-1";
+    const auto a = MakeKvSequenceContext("", configured, "llamacpp");
+    CHECK(a.run_id == std::optional<std::string>("run-1"));
+    CHECK(a.session_id == "llamacpp");
+}
+
+TEST_CASE("kv.sequence.usage: observations lost to allocation failure are counted and readable") {
+    auto kv = std::make_shared<KvTelemetry>();
+    CHECK(kv->ObserveFailed() == 0);
+    LlamaCppBackend backend;
+    CHECK(backend.GetKvObserveDropped() == 0);  // no telemetry attached
+    backend.SetKvTelemetry(kv);
+    CHECK(backend.GetKvObserveDropped() == 0);
+    kv->NoteObserveFailed();
+    kv->NoteObserveFailed();
+    CHECK(kv->ObserveFailed() == 2);
+    CHECK(backend.GetKvObserveDropped() == 2);
+    CHECK(kv->Dropped() == 0);  // separate from the discrete-event queue drops
 }
