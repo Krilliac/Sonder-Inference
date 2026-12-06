@@ -197,9 +197,24 @@ typedef struct sonder_llamacpp_options {
     const char* const* devices;         /* backend-wide ggml device allowlist; may be NULL */
     size_t device_count;
     const char* split_mode;             /* "layer" (default), "none" or "row"; NULL = default */
+    /* ---- Appended template/tool options (still ABI version 1). Read only
+     * when struct_size covers these fields; callers built against the original
+     * 64-byte layout (ending after split_mode) keep working with native_tools
+     * disabled and backend defaults. Initialise with
+     * sonder_llamacpp_options_init(). ---- */
+    int32_t native_tools;               /* nonzero: advertise tool_calling and handle tools natively; default 0 */
+    const char* chat_template_engine;   /* "legacy" (default), "auto" or "jinja"; NULL = default */
+    const char* tool_call_format;       /* "auto" (default) or "hermes"; NULL = default */
+    const char* tool_grammar;           /* "lazy" (default), "forced" or "off"; NULL = default */
 } sonder_llamacpp_options;
 
+SONDER_API void sonder_llamacpp_options_init_sized(sonder_llamacpp_options* options, size_t size);
+/* Original entry point, kept for binaries built against the original 64-byte
+ * header: initialises only the original layout so it never writes past a
+ * caller's allocation. Source that includes this header calls the sized form
+ * through the macro below, filling every field. */
 SONDER_API void sonder_llamacpp_options_init(sonder_llamacpp_options* options);
+#define sonder_llamacpp_options_init(options) sonder_llamacpp_options_init_sized((options), sizeof(*(options)))
 /* options may be NULL for the defaults. Returns SONDER_ERROR_UNSUPPORTED when
  * built without the llamacpp module (src/backends/llamacpp) and
  * SONDER_ERROR_INVALID_ARGUMENT for rejected option values. */
@@ -344,9 +359,9 @@ typedef enum sonder_tool_choice_mode {
 } sonder_tool_choice_mode;
 
 /* Tools reach only backends that advertise tool_calling (e.g. mock, remote
- * llama-server). The direct "llamacpp" backend does not, so tools passed here
- * are ignored for it: the HTTP server synthesizes tool prompts itself and the
- * C API does not (yet). */
+ * llama-server, or the direct "llamacpp" backend when registered with
+ * sonder_llamacpp_options.native_tools != 0). When native_tools is 0 (the
+ * default), tools passed here are ignored by the direct "llamacpp" backend. */
 typedef struct sonder_request_metadata {
     uint32_t struct_size;  /* sizeof(sonder_request_metadata) */
     const char* parent_request_id;
