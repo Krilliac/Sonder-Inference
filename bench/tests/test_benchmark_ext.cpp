@@ -175,6 +175,12 @@ TEST_CASE("fillers, shared prefix and fan-out children") {
     CHECK(c->prompts[1].children[1] == "S\n\nXY\n\nb");
     CHECK(c->prompts[1].shared_prefix_bytes == std::string("S\n\nXY").size());
 
+    // corpus.fnv1a is standard 64-bit FNV-1a (offset basis 0xcbf29ce484222325)
+    // of the exact corpus text, so external FNV-1a tools reproduce it.
+    auto hashed = bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[{"id":"x","prompt":"p"}]})");
+    REQUIRE_MESSAGE(hashed.ok(), hashed.status().to_string());
+    CHECK(hashed->fnv1a == "8bfcedaf69c0c7f4");
+
     CHECK_FALSE(bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[
         {"id":"x","prompt":"p","context":{"filler":"missing"}}]})").ok());
     CHECK_FALSE(bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[

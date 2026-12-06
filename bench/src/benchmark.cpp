@@ -37,7 +37,7 @@ double ms_since(Clock::time_point t0) {
 }
 
 std::string fnv1a_hex(std::string_view s) {
-    std::uint64_t h = 1469598103934665603ull;
+    std::uint64_t h = 14695981039346656037ull;  // FNV-1a 64-bit offset basis (0xcbf29ce484222325)
     for (unsigned char c : s) {
         h ^= c;
         h *= 1099511628211ull;
