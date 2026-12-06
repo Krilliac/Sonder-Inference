@@ -288,7 +288,7 @@ Grid grid_for_gpu(const GpuDeviceInfo &gpu, bool is_ternary) {
     if (gpu.is_integrated_uma) {
         grid.ctx = context_ladder(8192, 65536);
         grid.ubatch = {256, 512, 1024};
-        grid.kv = {{"q8_0", "q8_0"}, {"q4_0", "q4_0"}};
+        grid.kv = {{"q8_0", "q8_0"}, {"q8_0", "q4_0"}};
         grid.spill.uma_mode = true;
         grid.spill_mtp.uma_mode = true;
     } else {
@@ -298,11 +298,11 @@ Grid grid_for_gpu(const GpuDeviceInfo &gpu, bool is_ternary) {
             const bool rtx_or_12g =
                 (dedicated_known && dedicated_bytes >= 12ull * kGiB) || icontains_ascii(gpu.name, "rtx");
             if (rtx_or_12g) {
-                grid.kv = {{"f8_e4m3", "f8_e4m3"}, {"q8_0", "q8_0"}, {"q8_0", "q4_0"}, {"q4_0", "q4_0"}};
+                grid.kv = {{"f8_e4m3", "f8_e4m3"}, {"q8_0", "q8_0"}, {"q8_0", "q4_0"}};
             }
         } else if (gpu.vendor == GpuVendor::amd) {
             // Avoid unsupported FP8 KV kernels on RDNA3/4 discrete cards.
-            grid.kv = {{"q8_0", "q8_0"}, {"q8_0", "q4_0"}, {"q4_0", "q4_0"}, {"f16", "f16"}};
+            grid.kv = {{"q8_0", "q8_0"}, {"q8_0", "q4_0"}, {"f16", "f16"}};
             // On RDNA 4 (gfx1200/gfx1201: RX 9060 / RX 9070 XT) or explicit Vulkan/ROCm
             // backend hints, sweep both flash_attn=on and auto so Vulkan VK_KHR_cooperative_matrix
             // and ROCm GGML_HIP_ROCWMMA_FATTN kernels are benchmarked against auto fallback.

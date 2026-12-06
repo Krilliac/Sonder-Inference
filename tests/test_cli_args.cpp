@@ -18,20 +18,13 @@
 using namespace sonder::inference;
 namespace cli = sonder::cli;
 
-namespace {
-
-std::optional<cli::Args> parse(std::vector<const char*> argv, std::string& error) {
-    argv.insert(argv.begin(), "sonder-infer");
-    return cli::parse_args(static_cast<int>(argv.size()), argv.data(), error);
-}
-
-}  // namespace
-
 TEST_CASE("cli: parse chat subcommand with values, stops and flags") {
     std::string error;
-    auto a = parse({"chat", "--backend", "mock", "--model", "mock:tiny", "--messages", "conv.json", "--system",
-                    "be brief", "--stop", "User:", "--stop", "\n\n", "--capture-text", "--max-tokens", "12"},
-                   error);
+    auto a = cli::parse_command_args(
+        cli::chat_command(),
+        {"--backend", "mock", "--model", "mock:tiny", "--messages", "conv.json", "--system", "be brief", "--stop",
+         "User:", "--stop", "\n\n", "--capture-text", "--max-tokens", "12"},
+        error);
     REQUIRE_MESSAGE(a.has_value(), error);
     CHECK(a->command == "chat");
     CHECK(a->get("backend") == std::optional<std::string>("mock"));
@@ -63,34 +56,34 @@ TEST_CASE("cli: parse llamaserver configuration options and verbatim repeatable 
 
 TEST_CASE("cli: bench --markdown is a boolean flag anywhere in the list") {
     std::string error;
-    auto a = parse({"bench", "--markdown", "--backend", "mock", "--out", "r.json"}, error);
+    auto a = cli::parse_command_args(cli::bench_command(), {"--markdown", "--backend", "mock", "--out", "r.json"}, error);
     REQUIRE_MESSAGE(a.has_value(), error);
     CHECK(a->has("markdown"));
     CHECK(a->get("backend") == std::optional<std::string>("mock"));
     CHECK(a->get("out") == std::optional<std::string>("r.json"));
 
-    auto b = parse({"bench", "--backend", "mock", "--markdown"}, error);
+    auto b = cli::parse_command_args(cli::bench_command(), {"--backend", "mock", "--markdown"}, error);
     REQUIRE_MESSAGE(b.has_value(), error);
     CHECK(b->has("markdown"));
-    CHECK(cli::is_boolean_flag("--markdown"));
-    CHECK(cli::is_boolean_flag("--capture-text"));
-    CHECK_FALSE(cli::is_boolean_flag("--messages"));
+    REQUIRE(cli::bench_command().find("markdown") != nullptr);
+    CHECK(cli::bench_command().find("markdown")->kind == cli::OptionKind::flag);
+    REQUIRE(cli::chat_command().find("capture-text") != nullptr);
+    CHECK(cli::chat_command().find("capture-text")->kind == cli::OptionKind::flag);
+    REQUIRE(cli::chat_command().find("messages") != nullptr);
+    CHECK(cli::chat_command().find("messages")->kind != cli::OptionKind::flag);
 }
 
 TEST_CASE("cli: parse errors") {
     std::string error;
-    CHECK_FALSE(parse({}, error).has_value());
-    CHECK(error == "missing command");
-    CHECK_FALSE(parse({"chat", "--messages"}, error).has_value());
+    CHECK(cli::find_command("") == nullptr);
+    CHECK_FALSE(cli::parse_command_args(cli::chat_command(), {"--messages"}, error).has_value());
     CHECK(error == "missing value for --messages");
-    CHECK_FALSE(parse({"chat", "stray"}, error).has_value());
-    CHECK(error == "unexpected argument: stray");
-    CHECK_FALSE(parse({"chat", "--"}, error).has_value());
-    CHECK(error == "unexpected argument: --");
-    // The last value wins for repeated non-repeatable options.
-    auto a = parse({"chat", "--model", "a", "--model", "b"}, error);
-    REQUIRE(a.has_value());
-    CHECK(a->get("model") == std::optional<std::string>("b"));
+    CHECK_FALSE(cli::parse_command_args(cli::chat_command(), {"stray"}, error).has_value());
+    CHECK(error == "unexpected argument 'stray'");
+    CHECK_FALSE(cli::parse_command_args(cli::chat_command(), {"--"}, error).has_value());
+    CHECK(error == "unexpected argument '--'");
+    CHECK_FALSE(cli::parse_command_args(cli::chat_command(), {"--model", "a", "--model", "b"}, error).has_value());
+    CHECK(error == "--model given more than once");
 }
 
 TEST_CASE("cli: chat message files") {
@@ -150,17 +143,20 @@ TEST_CASE("cli: run_chat_turn streams the mock reply") {
 TEST_CASE("cli: interactive chat loop keeps history and handles commands") {
     std::vector<std::vector<ChatMessage>> seen;
     int reply_no = 0;
-    auto turn = [&](const std::vector<ChatMessage>& history) -> Result<std::string> {
+    auto turn = [&](const std::vector<ChatMessage>& history) -> Result<cli::ChatTurnReport> {
         seen.push_back(history);
         if (history.back().content == "fail") return Status(ErrorCode::backend_error, "boom");
-        return "reply" + std::to_string(++reply_no);
+        cli::ChatTurnReport report;
+        report.text = "reply" + std::to_string(++reply_no);
+        report.stats.command = "chat";
+        return report;
     };
     std::istringstream in("first\n\n   \nsecond\r\nfail\n/reset\nthird\n/exit\nnever\n");
     std::ostringstream out;
     std::ostringstream err;
     cli::ChatReplOptions ro;
     ro.system = "sys";
-    const int rc = cli::run_chat_repl(in, out, err, ro, turn);
+    const int rc = cli::run_chat_session(in, out, err, ro, turn);
     CHECK(rc == 1);  // the "fail" turn
     REQUIRE(seen.size() == 4u);
     // Turn 1: system + first.
@@ -192,11 +188,15 @@ TEST_CASE("cli: interactive chat loop with the mock backend ends cleanly at EOF"
     std::ostringstream err;
     cli::ChatReplOptions ro;
     ro.user_prompt.clear();
-    const int rc = cli::run_chat_repl(in, out, err, ro, [&](const std::vector<ChatMessage>& h) -> Result<std::string> {
-        auto t = cli::run_chat_turn(*model, h, SamplingConfig::greedy(3), {}, out);
-        if (!t.ok()) return t.status();
-        return t->text;
-    });
+    const int rc = cli::run_chat_session(
+        in, out, err, ro, [&](const std::vector<ChatMessage>& h) -> Result<cli::ChatTurnReport> {
+            auto t = cli::run_chat_turn(*model, h, SamplingConfig::greedy(3), {}, out);
+            if (!t.ok()) return t.status();
+            cli::ChatTurnReport report;
+            report.text = std::move(t->text);
+            report.stats.command = "chat";
+            return report;
+        });
     CHECK(rc == 0);
     CHECK(err.str().empty());
     // Two replies, each followed by a newline.
@@ -235,12 +235,8 @@ TEST_CASE("cli: parse devices subcommand with optional --json flag") {
     REQUIRE_MESSAGE(as_json.has_value(), error);
     CHECK(as_json->command == "devices");
     CHECK(as_json->has("json"));
-    CHECK(cli::is_boolean_flag("--json"));
-
-    const auto legacy = parse({"devices", "--json"}, error);
-    REQUIRE_MESSAGE(legacy.has_value(), error);
-    CHECK(legacy->command == "devices");
-    CHECK(legacy->has("json"));
+    REQUIRE(cli::devices_command().find("json") != nullptr);
+    CHECK(cli::devices_command().find("json")->kind == cli::OptionKind::flag);
 
     const auto help = cli::parse_command_args(cli::devices_command(), {"--help"}, error);
     REQUIRE_MESSAGE(help.has_value(), error);

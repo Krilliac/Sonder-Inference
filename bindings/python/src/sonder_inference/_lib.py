@@ -97,6 +97,8 @@ def _declare(lib: ctypes.CDLL, path: str) -> None:
     # Additive: older libraries lack the llamacpp registration and load options.
     if hasattr(lib, "sonder_engine_register_llamacpp_backend"):
         fn("sonder_llamacpp_options_init", None, c.POINTER(S.CLlamaCppOptions))
+        if hasattr(lib, "sonder_llamacpp_options_init_sized"):
+            fn("sonder_llamacpp_options_init_sized", None, c.POINTER(S.CLlamaCppOptions), c.c_size_t)
         fn("sonder_engine_register_llamacpp_backend", status, c.c_void_p, c.POINTER(S.CLlamaCppOptions))
     if hasattr(lib, "sonder_model_load_ex"):
         fn("sonder_model_load_options_init", None, c.POINTER(S.CModelLoadOptions))
@@ -182,6 +184,15 @@ class Library:
             self.cdll.sonder_sampling_config_init_sized(ctypes.byref(cfg), ctypes.sizeof(cfg))
         else:
             self.cdll.sonder_sampling_config_init(ctypes.byref(cfg))
+
+    def init_llamacpp_options(self, opts: "S.CLlamaCppOptions") -> None:
+        """Library defaults into ``opts``. Uses the sized initializer when the
+        library exports it so appended template/tool fields are initialized;
+        older libraries fill only the 64-byte base layout."""
+        if self.has_symbol("sonder_llamacpp_options_init_sized"):
+            self.cdll.sonder_llamacpp_options_init_sized(ctypes.byref(opts), ctypes.sizeof(opts))
+        else:
+            self.cdll.sonder_llamacpp_options_init(ctypes.byref(opts))
 
     def has_symbol(self, name: str) -> bool:
         try:

@@ -571,6 +571,20 @@ llama_context_params MakeContextParams(const LoadOptions& options, bool swa_comp
     return cp;
 }
 
+// Parameters the MTP draft context starts from: the main context's parameters
+// with the draft-context overrides applied. Shared by InitMtp() and
+// MtpContextParamsFor() so the test seam cannot drift from what Load() uses.
+llama_context_params MakeMtpContextParams(const LoadOptions& options) {
+    llama_context_params cp = MakeContextParams(options);
+#if defined(SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE)
+    // The MoE cache is only used by the target context. Upstream llama.cpp
+    // zeroes it for its draft context (v1.0.0 common/speculative.cpp:2798,
+    // "result.moe_cache_size = 0;").
+    cp.moe_cache_size = 0;
+#endif
+    return cp;
+}
+
 ContextParamsSummary Summarize(const llama_context_params& cp) {
     ContextParamsSummary s;
     s.n_ctx = cp.n_ctx;
@@ -2885,7 +2899,7 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
     bool InitMtp(const LoadOptions& opts, int32_t n_nextn) {
         if (ctx == nullptr || model == nullptr || n_nextn <= 0) return false;
-        llama_context_params cp_dft = MakeContextParams(opts);
+        llama_context_params cp_dft = MakeMtpContextParams(opts);
         cp_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         cp_dft.n_ctx = llama_n_ctx(ctx);
         cp_dft.abort_callback = &Impl::AbortCallback;
@@ -3388,6 +3402,10 @@ ModelParamsSummary LlamaCppBackend::UpstreamModelDefaults() {
 
 ContextParamsSummary LlamaCppBackend::ContextParamsFor(const LoadOptions& options) {
     return Summarize(MakeContextParams(options));
+}
+
+ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options) {
+    return Summarize(MakeMtpContextParams(options));
 }
 
 ContextParamsSummary LlamaCppBackend::UpstreamContextDefaults() {

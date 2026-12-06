@@ -277,7 +277,7 @@ class CGpuInfo(c.Structure):
 GPU_INFO_SIZE = c.sizeof(CGpuInfo)
 
 
-class CLlamaCppOptions(c.Structure):
+class CLlamaCppOptionsV1(c.Structure):
     _fields_ = [
         ("struct_size", c.c_uint32),
         ("context_length", c.c_uint32),
@@ -293,6 +293,27 @@ class CLlamaCppOptions(c.Structure):
     ]
 
 
+class CLlamaCppOptions(c.Structure):
+    _fields_ = [
+        ("struct_size", c.c_uint32),
+        ("context_length", c.c_uint32),
+        ("batch_size", c.c_uint32),
+        ("threads", c.c_int32),
+        ("gpu_layers", c.c_int32),
+        ("main_gpu", c.c_int32),
+        ("model_dirs", c.POINTER(c.c_char_p)),
+        ("model_dir_count", c.c_size_t),
+        ("devices", c.POINTER(c.c_char_p)),
+        ("device_count", c.c_size_t),
+        ("split_mode", c.c_char_p),
+        ("native_tools", c.c_int32),
+        ("chat_template_engine", c.c_char_p),
+        ("tool_call_format", c.c_char_p),
+        ("tool_grammar", c.c_char_p),
+    ]
+
+
+LLAMACPP_OPTIONS_V1_SIZE = c.sizeof(CLlamaCppOptionsV1)
 LLAMACPP_OPTIONS_SIZE = c.sizeof(CLlamaCppOptions)
 
 

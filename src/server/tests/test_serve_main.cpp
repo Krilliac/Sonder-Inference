@@ -5,6 +5,7 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -61,6 +62,42 @@ std::string read_ready_file(const fs::path& p, std::chrono::milliseconds patienc
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+}
+
+// Multiplier for the generous upper bounds below, from SONDER_TEST_TIMEOUT_SCALE
+// (a positive number; unset, malformed or non-positive means 1). Lets a loaded
+// CI machine stretch the waits without editing the tests.
+double timeout_scale() {
+    const char* raw = std::getenv("SONDER_TEST_TIMEOUT_SCALE");
+    if (raw == nullptr) {
+        return 1.0;
+    }
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    return (end != raw && v > 0.0 && v <= 100.0) ? v : 1.0;
+}
+
+// Waits for the server's ready file, but gives up the moment serve_main()
+// returns without having written it: a server that exited early (bad flag,
+// bind failure, ...) is reported with its exit code and stderr instead of as a
+// bare "ready file missing" timeout. The wall-clock bound is only a backstop
+// for a server that is alive but stuck; it is long because startup (thread
+// start, bind, antivirus scans of the ready file) can crawl on a loaded host.
+// `err_text` is written by the runner before it completes `finished`.
+void wait_for_ready_file(const fs::path& ready, std::future<int>& finished, const std::string& err_text,
+                         std::chrono::milliseconds base = std::chrono::milliseconds(60000)) {
+    const auto limit = std::chrono::milliseconds(static_cast<std::int64_t>(static_cast<double>(base.count()) * timeout_scale()));
+    eventually(
+        [&] { return fs::exists(ready) || finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready; },
+        limit);
+    if (fs::exists(ready)) {
+        return;
+    }
+    if (finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        FAIL("serve_main exited with code " << finished.get() << " before writing the ready file; stderr:\n"
+                                            << err_text);
+    }
+    FAIL("ready file not written within " << limit.count() << " ms and serve_main is still running");
 }
 
 // Joins the serve_main thread if a failed REQUIRE unwinds the test first. A
@@ -587,7 +624,7 @@ TEST_CASE("serve_main: ready file, banner, access log and graceful shutdown via 
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(eventually([&] { return fs::exists(ready); }, std::chrono::milliseconds(10000)));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
@@ -679,7 +716,7 @@ TEST_CASE("serve_main: a wildcard bind names the bind address and the local URL"
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(eventually([&] { return fs::exists(ready); }, std::chrono::milliseconds(10000)));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
