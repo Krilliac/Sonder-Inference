@@ -252,14 +252,14 @@ bool StreamDecoder::feed(std::string_view bytes) {
             buffer_.append(bytes);
             return true;
         }
+        if (buffer_.size() + nl > kMaxNdjsonLineBytes) {
+            error_ = Status(ErrorCode::protocol_error, "ollama_cloud: NDJSON line exceeds 4 MiB");
+            return false;
+        }
         bool keep_going = false;
         if (buffer_.empty()) {
             keep_going = on_line(bytes.substr(0, nl));
         } else {
-            if (buffer_.size() + nl > kMaxNdjsonLineBytes) {
-                error_ = Status(ErrorCode::protocol_error, "ollama_cloud: NDJSON line exceeds 4 MiB");
-                return false;
-            }
             buffer_.append(bytes.substr(0, nl));
             std::string line;
             line.swap(buffer_);

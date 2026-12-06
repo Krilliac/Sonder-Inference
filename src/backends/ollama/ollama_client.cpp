@@ -353,6 +353,10 @@ bool StreamDecoder::feed(std::string_view bytes) {
             buffer_.append(bytes);
             return true;
         }
+        if (buffer_.size() + nl > kMaxLine) {
+            error_ = Status(ErrorCode::protocol_error, "ollama: NDJSON line exceeds 4 MiB");
+            return false;
+        }
         bool keep_going;
         if (buffer_.empty()) {
             keep_going = on_line(bytes.substr(0, nl));
