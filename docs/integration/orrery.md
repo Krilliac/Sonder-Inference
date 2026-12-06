@@ -9,12 +9,29 @@ consumes it.
 
 Dense GQA Orrery presets map exactly to the `qwen3` GGUF architecture
 (`general.architecture = qwen3`, HF `Qwen3ForCausalLM`). llama.cpp loads that architecture natively.
-`logit_softcap` is 0 for these presets; a checkpoint with features that do not map to `qwen3` is refused
-at export, never silently converted. Serve it like any GGUF:
+`logit_softcap` is 0 for these presets. Serve it like any GGUF:
 
 ```
 sonder-infer serve --backend llamacpp --model ./orrery-1b-q8_0.gguf
 ```
+
+### Value residual (ResFormer)
+
+An Orrery preset with a value residual (`v = lam*v + (1-lam)*v_first`, `v_first` being layer 0's V,
+before the mix) is exported on the same `qwen3` architecture with this contract, which stock llama.cpp
+does not know. Sonder Inference carries it as SI patch 0004
+(`third_party/ggml-patches/0004-qwen3-value-residual.patch`); a build without it refuses such files.
+
+- GGUF bool `qwen3.attention.value_residual = true`.
+- One F32 tensor `blk.<i>.attn_v_residual.weight` of shape `[1]` (rank 1) for every layer `i = 1..L-1`
+  (layer 0 has none): the scalar `lam` of that layer. The attention uses
+  `v = lam*v + (1-lam)*v_first`, so `lam = 1` is plain attention.
+- The loader refuses: a missing, extra, wrong-type, wrong-shape, wrong-rank or non-finite coefficient;
+  a V or fused QKV bias; fewer than 2 layers; `nextn_predict_layers > 0`; the flag or the tensors on
+  the qwen3 subclass `vllm-decision2`. The quantizer keeps the scalars F32 and refuses pruning layers,
+  `value_residual` / `block_count` overrides and conflicting duplicate overrides on such a model.
+- Checkpoints with features that do not map to `qwen3` and are not covered by this contract are
+  refused by Orrery's exporter, never silently converted.
 
 ## Tokens
 

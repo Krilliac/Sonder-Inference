@@ -13,6 +13,9 @@
 #                             goldens only with SONDER_UPDATE_GOLDEN=1.
 #  sonder.llamacpp.jinja provenance: * request-input marking through the Jinja
 #                             engine (SI patch 0001, test_jinja_input_provenance.cpp).
+#  sonder.llamacpp.qwen3 value residual* SI patch 0004 (test_qwen3_value_residual.cpp): tiny
+#                             random-weight qwen3 GGUFs, load, lam=1 identity, lam!=1 divergence, refusals,
+#                             and the quantizer cases (`qwen3 value residual quantizer: ...`).
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
 
@@ -45,6 +48,7 @@ sonder_add_module_tests(llamacpp
     test_chat_format_stream.cpp
     test_chat_format_hardening.cpp
     test_jinja_input_provenance.cpp
+    test_qwen3_value_residual.cpp
     test_chat_plan.cpp
     test_fim_prompt.cpp
     test_llamacpp_backend.cpp
