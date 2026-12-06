@@ -995,14 +995,18 @@ class Engine(_Handle):
             context_length: Optional[int] = None, batch_size: Optional[int] = None,
             threads: Optional[int] = None, gpu_layers: Optional[int] = None,
             main_gpu: Optional[int] = None, devices: Optional[Sequence[str]] = None,
-            split_mode: Optional[str] = None) -> None:
+            split_mode: Optional[str] = None, native_tools: Optional[bool] = None,
+            chat_template_engine: Optional[str] = None,
+            tool_call_format: Optional[str] = None,
+            tool_grammar: Optional[str] = None) -> None:
         """Register the direct llama.cpp backend under the name ``"llamacpp"``.
 
         ``None`` keeps the library default (context 4096, batch 512, all
-        layers on GPU, automatic devices). ``devices`` are ggml device names
-        such as ``"CUDA0"`` or ``"Vulkan0"``; models only use a GPU when
-        loaded with ``device_id="gpu:0"`` (see :meth:`load_model`). Raises
-        :class:`UnsupportedError` when the library was built without llama.cpp.
+        layers on GPU, automatic devices, ``native_tools=False``). ``devices``
+        are ggml device names such as ``"CUDA0"`` or ``"Vulkan0"``; models
+        only use a GPU when loaded with ``device_id="gpu:0"`` (see
+        :meth:`load_model`). Raises :class:`UnsupportedError` when the library
+        was built without llama.cpp or predates the appended tool options.
         """
         if not self._lib.has_symbol("sonder_engine_register_llamacpp_backend"):
             raise UnsupportedError("this library does not export sonder_engine_register_llamacpp_backend")
@@ -1010,8 +1014,24 @@ class Engine(_Handle):
             raise TypeError("model_dirs must be a sequence of paths, not a single path")
         if isinstance(devices, (str, bytes)):
             raise TypeError("devices must be a sequence of str, not a single str")
+        if native_tools is not None and not isinstance(native_tools, bool):
+            raise TypeError(f"native_tools must be a bool or None, got {type(native_tools).__name__}")
+        engine_b = _cstr("chat_template_engine", chat_template_engine) if chat_template_engine is not None else None
+        format_b = _cstr("tool_call_format", tool_call_format) if tool_call_format is not None else None
+        grammar_b = _cstr("tool_grammar", tool_grammar) if tool_grammar is not None else None
         opts = S.CLlamaCppOptions()
-        self._lib.cdll.sonder_llamacpp_options_init(ctypes.byref(opts))
+        self._lib.init_llamacpp_options(opts)
+        uses_tool_fields = (
+            bool(native_tools)
+            or chat_template_engine is not None
+            or tool_call_format is not None
+            or tool_grammar is not None
+        )
+        if uses_tool_fields and opts.struct_size < S.LLAMACPP_OPTIONS_SIZE:
+            raise UnsupportedError(
+                f"{self._lib.path} predates sonder_llamacpp_options native_tools/template fields; "
+                "rebuild the library or leave those options unset"
+            )
         for name, value in (("context_length", context_length), ("batch_size", batch_size)):
             if value is not None:
                 v = _int32(name, value)
@@ -1033,9 +1053,14 @@ class Engine(_Handle):
             opts.device_count = len(dev_b)
         split_b = _cstr("split_mode", split_mode) if split_mode is not None else None
         opts.split_mode = split_b
+        if native_tools is not None:
+            opts.native_tools = 1 if native_tools else 0
+        opts.chat_template_engine = engine_b
+        opts.tool_call_format = format_b
+        opts.tool_grammar = grammar_b
         with self._use() as h:
             code = self._lib.cdll.sonder_engine_register_llamacpp_backend(h, ctypes.byref(opts))
-        del dirs_arr, dev_arr, dirs_b, dev_b, split_b  # alive until the call returned
+        del dirs_arr, dev_arr, dirs_b, dev_b, split_b, engine_b, format_b, grammar_b  # alive until return
         _check(self._lib, code)
 
     def load_model(self, backend: str, model: str, *, device_id: Optional[str] = None,

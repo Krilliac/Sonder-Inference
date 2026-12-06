@@ -2471,3 +2471,251 @@ TEST_CASE("engine load_model hands the backend the instance id carried by model.
     CHECK(completed_ids[0] == backend->received[0].model_instance_id);
     CHECK(completed_ids[1] == backend->received[1].model_instance_id);
 }
+
+namespace {
+
+class EffectiveExecLoadBackend final : public Backend {
+public:
+    std::string name() const override { return "exec-report-backend"; }
+    std::string description() const override { return "test backend reporting effective execution on load"; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.add(Capability::speculative_decode);
+        return caps;
+    }
+    Result<std::string> probe() override { return std::string("test"); }
+    Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+    Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions& options) override {
+        if (options.model == "fail:model") {
+            return Status(ErrorCode::backend_error, "simulated load failure");
+        }
+        return std::shared_ptr<BackendModel>(std::make_shared<RecordingLoadModel>());
+    }
+    std::optional<BackendRuntimeStatus> runtime_status() const override {
+        BackendRuntimeStatus st;
+        EffectiveExecutionReport eff;
+        eff.configured_spec_method = "auto";
+        eff.effective_spec_method = "ngram-mod";
+        eff.configured_draft_limit = 8u;
+        eff.effective_draft_limit = 8u;
+        eff.fallback_reason = std::string(kSpecReasonAutoFallbackNgramMod);
+        eff.draft_identity = "ngram-mod";
+        eff.backend_version = "test-runtime 1.0";
+        eff.speculation_observed_active = CapabilityState::unknown;
+        st.effective_execution = std::move(eff);
+        return st;
+    }
+};
+
+}  // namespace
+
+TEST_CASE("engine load_model emits inference.effective_execution for mock and runtime-reporting backends") {
+    // 1. Mock test backend load emits inference.effective_execution with synthetic provenance and not_supported reason.
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(make_mock_backend()).ok());
+
+        ModelLoadOptions lo;
+        lo.model = "mock:tiny";
+        lo.device_id = "cpu:0";
+        auto loaded = engine.load_model(kMockBackendName, lo);
+        REQUIRE_MESSAGE(loaded.ok(), loaded.status().to_string());
+        engine.telemetry().flush();
+
+        std::vector<json::Value> eff_events;
+        bool saw_load_completed_before = false;
+        bool eff_after_completed = false;
+        for (const auto& line : sink->lines()) {
+            auto parsed = json::parse(line);
+            REQUIRE(parsed.ok());
+            check_envelope(parsed.value());
+            const std::string type = parsed->find("event_type")->as_string();
+            if (type == "model.load.completed") {
+                saw_load_completed_before = true;
+            } else if (type == "inference.effective_execution") {
+                eff_after_completed = saw_load_completed_before;
+                eff_events.push_back(parsed.value());
+            }
+        }
+        REQUIRE(eff_events.size() == 1u);
+        CHECK(eff_after_completed);
+        const auto& ev = eff_events[0];
+        CHECK(ev.find("model_instance_id")->as_string() == loaded.value()->instance_id());
+        CHECK(ev.find("device_id")->as_string() == "cpu:0");
+        REQUIRE(ev.find("producer")->find("synthetic") != nullptr);
+        CHECK(ev.find("producer")->find("synthetic")->as_bool());
+        const auto* attrs = ev.find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("backend")->as_string() == kMockBackendName);
+        CHECK(attrs->find("target_identity")->as_string() == "mock:tiny");
+        CHECK(attrs->find("configured_spec_method")->as_string() == "none");
+        CHECK(attrs->find("effective_spec_method")->as_string() == "none");
+        CHECK(attrs->find("fallback_reason")->as_string() == "not_supported");
+        CHECK(attrs->find("speculation_observed_active")->as_string() == "no");
+        CHECK(attrs->find("committed_tokens")->is_null());
+    }
+
+    // 2. Backend reporting runtime_status().effective_execution forwards report fields; failed loads emit none.
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(std::make_shared<EffectiveExecLoadBackend>()).ok());
+
+        ModelLoadOptions bad;
+        bad.model = "fail:model";
+        CHECK_FALSE(engine.load_model("exec-report-backend", bad).ok());
+
+        ModelLoadOptions good;
+        good.model = "ok:model";
+        good.device_id = "gpu:0";
+        auto loaded = engine.load_model("exec-report-backend", good);
+        REQUIRE_MESSAGE(loaded.ok(), loaded.status().to_string());
+        engine.telemetry().flush();
+
+        std::vector<json::Value> eff_events;
+        for (const auto& line : sink->lines()) {
+            auto parsed = json::parse(line);
+            REQUIRE(parsed.ok());
+            if (parsed->find("event_type")->as_string() == "inference.effective_execution") {
+                eff_events.push_back(parsed.value());
+            }
+        }
+        // Only the successful load emits inference.effective_execution.
+        REQUIRE(eff_events.size() == 1u);
+        const auto& ev = eff_events[0];
+        CHECK(ev.find("model_instance_id")->as_string() == loaded.value()->instance_id());
+        CHECK(ev.find("device_id")->as_string() == "gpu:0");
+        CHECK(ev.find("producer")->find("synthetic") == nullptr);
+        const auto* attrs = ev.find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("backend")->as_string() == "exec-report-backend");
+        CHECK(attrs->find("target_identity")->as_string() == "recorded:model");
+        CHECK(attrs->find("configured_spec_method")->as_string() == "auto");
+        CHECK(attrs->find("effective_spec_method")->as_string() == "ngram-mod");
+        CHECK(attrs->find("configured_draft_limit")->as_uint() == 8u);
+        CHECK(attrs->find("effective_draft_limit")->as_uint() == 8u);
+        CHECK(attrs->find("fallback_reason")->as_string() == "auto_fallback_ngram_mod");
+        CHECK(attrs->find("draft_identity")->as_string() == "ngram-mod");
+        CHECK(attrs->find("backend_version")->as_string() == "test-runtime 1.0");
+        CHECK(attrs->find("speculation_observed_active")->as_string() == "unknown");
+    }
+}
+
+namespace {
+
+// Mimics a backend whose runtime report still describes its last request on another model.
+class StaleExecReportBackend final : public Backend {
+public:
+    explicit StaleExecReportBackend(std::string stale_target) : stale_target_(std::move(stale_target)) {}
+    std::string name() const override { return "stale-exec-backend"; }
+    std::string description() const override { return "test backend with a last-request execution report"; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        caps.add(Capability::speculative_decode);
+        return caps;
+    }
+    Result<std::string> probe() override { return std::string("test"); }
+    Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+    Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+        return std::shared_ptr<BackendModel>(std::make_shared<RecordingLoadModel>());
+    }
+    std::optional<BackendRuntimeStatus> runtime_status() const override {
+        BackendRuntimeStatus st;
+        EffectiveExecutionReport eff;
+        eff.configured_spec_method = "auto";
+        eff.effective_spec_method = "ngram-mod";
+        eff.target_identity = stale_target_;
+        eff.committed_tokens = 123u;
+        eff.proposed_draft_tokens = 40u;
+        eff.accepted_draft_tokens = 30u;
+        eff.cache.logical_cache_hit_tokens = 77u;
+        eff.speculation_observed_active = CapabilityState::yes;
+        eff.transitioned_during_request = true;
+        st.effective_execution = std::move(eff);
+        return st;
+    }
+
+private:
+    std::string stale_target_;
+};
+
+std::vector<json::Value> collect_effective_execution_events(const std::shared_ptr<MemoryTelemetrySink>& sink) {
+    std::vector<json::Value> out;
+    for (const auto& line : sink->lines()) {
+        auto parsed = json::parse(line);
+        REQUIRE(parsed.ok());
+        if (parsed->find("event_type")->as_string() == "inference.effective_execution") {
+            out.push_back(parsed.value());
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("engine load_model does not attribute another model's or request's execution report to the new instance") {
+    auto make_engine = [](const std::shared_ptr<MemoryTelemetrySink>& sink) {
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        return std::make_unique<Engine>(std::move(eo));
+    };
+
+    // Report names a different model: dropped entirely, fallback target is this load's model.
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        auto engine = make_engine(sink);
+        REQUIRE(engine->register_backend(std::make_shared<StaleExecReportBackend>("other:model")).ok());
+        ModelLoadOptions lo;
+        lo.model = "ok:model";
+        auto loaded = engine->load_model("stale-exec-backend", lo);
+        REQUIRE_MESSAGE(loaded.ok(), loaded.status().to_string());
+        engine->telemetry().flush();
+        const auto events = collect_effective_execution_events(sink);
+        REQUIRE(events.size() == 1u);
+        const auto* attrs = events[0].find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("target_identity")->as_string() == "recorded:model");
+        CHECK(attrs->find("effective_spec_method")->as_string() != "ngram-mod");
+        CHECK(attrs->find("committed_tokens")->is_null());
+        CHECK(attrs->find("proposed_draft_tokens")->is_null());
+    }
+
+    // Report names this model but carries per-request fields: load-time fields kept, request fields dropped.
+    {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        auto engine = make_engine(sink);
+        REQUIRE(engine->register_backend(std::make_shared<StaleExecReportBackend>("recorded:model")).ok());
+        ModelLoadOptions lo;
+        lo.model = "ok:model";
+        auto loaded = engine->load_model("stale-exec-backend", lo);
+        REQUIRE_MESSAGE(loaded.ok(), loaded.status().to_string());
+        engine->telemetry().flush();
+        const auto events = collect_effective_execution_events(sink);
+        REQUIRE(events.size() == 1u);
+        const auto* attrs = events[0].find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("target_identity")->as_string() == "recorded:model");
+        CHECK(attrs->find("effective_spec_method")->as_string() == "ngram-mod");
+        CHECK(attrs->find("committed_tokens")->is_null());
+        CHECK(attrs->find("proposed_draft_tokens")->is_null());
+        CHECK(attrs->find("accepted_draft_tokens")->is_null());
+        CHECK(attrs->find("speculation_observed_active")->as_string() == "unknown");
+    }
+}

@@ -87,8 +87,10 @@ the same `SamplerConfig` as before.
   an older library leaves `struct_size` below `sizeof(cfg)`; then `stop` and
   `logprobs` would be silently ignored.
 - Tools passed through `sonder_request_metadata` reach only backends that
-  advertise `tool_calling`. The direct `llamacpp` backend does not, so tools
-  are ignored there (the HTTP server synthesizes tool prompts itself).
+  advertise `tool_calling`. The direct `llamacpp` backend advertises it only
+  when registered with `native_tools` set in `sonder_llamacpp_options`
+  (default off); otherwise tools are ignored there (the HTTP server
+  synthesizes tool prompts itself).
 - A C-registered llamacpp backend gets the engine's telemetry level and bus.
 - New backend and device entry points (append-only, `struct_size`-versioned):
   `sonder_engine_register_llamacpp_backend(engine, const sonder_llamacpp_options*)`

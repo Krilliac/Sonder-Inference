@@ -367,13 +367,29 @@ static_assert(sizeof(sonder_request_metadata) > sizeof(sonder_request_metadata_v
 static_assert(offsetof(sonder_request_metadata, workload_class) >= sizeof(sonder_request_metadata_v1));
 static_assert(offsetof(sonder_request_metadata, grammar) >= sizeof(sonder_request_metadata_v1_sched));
 
+constexpr std::size_t kLlamaCppOptionsMinSize =
+    offsetof(sonder_llamacpp_options, split_mode) + sizeof(const char*);
+constexpr std::size_t kLlamaCppOptionsToolsMinSize =
+    offsetof(sonder_llamacpp_options, tool_grammar) + sizeof(const char*);
+static_assert(std::is_standard_layout_v<sonder_llamacpp_options>);
+static_assert(std::is_trivial_v<sonder_llamacpp_options>);
+static_assert(std::is_trivially_copyable_v<sonder_llamacpp_options>);
+static_assert(kLlamaCppOptionsToolsMinSize > kLlamaCppOptionsMinSize);
+static_assert(kLlamaCppOptionsToolsMinSize == sizeof(sonder_llamacpp_options));
+static_assert(offsetof(sonder_llamacpp_options, native_tools) == kLlamaCppOptionsMinSize);
+
 // Layout pins (LP64/LLP64; skipped on 32-bit where pointers are smaller).
 static_assert(offsetof(sonder_chunk_event, has_logprob) == offsetof(sonder_chunk_event, tool_call_name) + sizeof(void*));
 static_assert(offsetof(sonder_sampling_config, stop) ==
               offsetof(sonder_sampling_config, logit_bias_count) + sizeof(std::size_t));
 static_assert(offsetof(sonder_llamacpp_options, model_dirs) == 24 || sizeof(void*) != 8);
+static_assert(offsetof(sonder_llamacpp_options, split_mode) == 56 || sizeof(void*) != 8);
+static_assert(offsetof(sonder_llamacpp_options, native_tools) == 64 || sizeof(void*) != 8);
+static_assert(offsetof(sonder_llamacpp_options, chat_template_engine) == 72 || sizeof(void*) != 8);
+static_assert(offsetof(sonder_llamacpp_options, tool_call_format) == 80 || sizeof(void*) != 8);
+static_assert(offsetof(sonder_llamacpp_options, tool_grammar) == 88 || sizeof(void*) != 8);
 static_assert(sizeof(void*) != 8 || (sizeof(sonder_chunk_event) == 72 && sizeof(sonder_sampling_config) == 104 &&
-                                     sizeof(sonder_llamacpp_options) == 64 &&
+                                     kLlamaCppOptionsMinSize == 64 && sizeof(sonder_llamacpp_options) == 96 &&
                                      sizeof(sonder_model_load_options) == 32 && sizeof(sonder_top_logprob) == 16));
 
 static_assert(std::is_standard_layout_v<sonder_gpu_info>);
@@ -383,9 +399,16 @@ static_assert(std::is_trivially_copyable_v<sonder_gpu_info>);
 constexpr std::size_t kRequestMetadataMinSize = sizeof(sonder_request_metadata_v1);
 constexpr std::size_t kRequestMetadataExtendedMinSize =
     offsetof(sonder_request_metadata, priority) + sizeof(int32_t);
-constexpr std::size_t kRequestMetadataControlsMinSize = sizeof(sonder_request_metadata);
+constexpr std::size_t kRequestMetadataControlsMinSize =
+    offsetof(sonder_request_metadata, tool_count) + sizeof(std::size_t);
 static_assert(kRequestMetadataExtendedMinSize > kRequestMetadataMinSize);
 static_assert(kRequestMetadataControlsMinSize > kRequestMetadataExtendedMinSize);
+static_assert(kRequestMetadataControlsMinSize == sizeof(sonder_request_metadata));
+static_assert(offsetof(sonder_request_metadata, grammar) == kRequestMetadataExtendedMinSize);
+static_assert(sizeof(void*) != 8 ||
+              (offsetof(sonder_request_metadata, tools) == 88 &&
+               offsetof(sonder_request_metadata, tool_count) == 96 &&
+               kRequestMetadataControlsMinSize == 104));
 
 constexpr int32_t kMinRequestPriority = -16;
 constexpr int32_t kMaxRequestPriority = 16;
@@ -908,17 +931,27 @@ sonder_status sonder_engine_register_ollama_backend(sonder_engine* engine, const
     });
 }
 
-void sonder_llamacpp_options_init(sonder_llamacpp_options* options) {
-    if (!options) {
+void sonder_llamacpp_options_init_sized(sonder_llamacpp_options* options, size_t size) {
+    if (!options || size < kLlamaCppOptionsMinSize) {
         return;
     }
-    *options = sonder_llamacpp_options{};
-    options->struct_size = sizeof(sonder_llamacpp_options);
-    options->context_length = 4096;  // LlamaCppBackendOptions defaults
-    options->batch_size = 512;
-    options->threads = 0;
-    options->gpu_layers = -1;
-    options->main_gpu = 0;
+    sonder_llamacpp_options full{};
+    full.struct_size = sizeof(sonder_llamacpp_options);
+    full.context_length = 4096;  // LlamaCppBackendOptions defaults
+    full.batch_size = 512;
+    full.threads = 0;
+    full.gpu_layers = -1;
+    full.main_gpu = 0;
+    if (size >= sizeof(sonder_llamacpp_options)) {
+        *options = full;
+        return;
+    }
+    full.struct_size = static_cast<uint32_t>(kLlamaCppOptionsMinSize);
+    std::memcpy(options, &full, kLlamaCppOptionsMinSize);
+}
+
+void(sonder_llamacpp_options_init)(sonder_llamacpp_options* options) {
+    sonder_llamacpp_options_init_sized(options, kLlamaCppOptionsMinSize);
 }
 
 sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, const sonder_llamacpp_options* options) {
@@ -929,7 +962,7 @@ sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, con
 #if defined(SONDER_HAS_LLAMACPP_BACKEND)
         LlamaCppBackendOptions o;
         if (options) {
-            if (options->struct_size < sizeof(sonder_llamacpp_options)) {
+            if (options->struct_size < kLlamaCppOptionsMinSize) {
                 return fail(SONDER_ERROR_INVALID_ARGUMENT, "sonder_llamacpp_options.struct_size too small");
             }
             o.context_length = options->context_length;
@@ -945,6 +978,18 @@ sonder_status sonder_engine_register_llamacpp_backend(sonder_engine* engine, con
             }
             if (options->split_mode && options->split_mode[0] != '\0') {
                 o.split_mode = options->split_mode;
+            }
+            if (options->struct_size >= kLlamaCppOptionsToolsMinSize) {
+                o.native_tools = options->native_tools != 0;
+                if (options->chat_template_engine != nullptr) {
+                    o.chat_template_engine = options->chat_template_engine;
+                }
+                if (options->tool_call_format != nullptr) {
+                    o.tool_call_format = options->tool_call_format;
+                }
+                if (options->tool_grammar != nullptr) {
+                    o.tool_grammar = options->tool_grammar;
+                }
             }
         }
         if (const Status vst = validate_llamacpp_options(o); !vst.ok()) {
