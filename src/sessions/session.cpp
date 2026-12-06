@@ -2602,6 +2602,12 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         request_options.nonblocking_gate ||
         (backend && (backend->capabilities().has(Capability::selective_preemption) ||
                      backend->capabilities().has(Capability::continuous_batch_decode)));
+    // A requested num_ctx narrows the model's context window (0 = model default).
+    std::uint64_t ctx_limit = model_->descriptor().context_length;
+    if (sampling.num_ctx > 0) {
+        const auto requested = static_cast<std::uint64_t>(sampling.num_ctx);
+        ctx_limit = ctx_limit == 0 ? requested : std::min(ctx_limit, requested);
+    }
     bool use_checkpoints = false;
     std::uint64_t aligned_capture_pos = 0;
     std::vector<TokenId> tracked_prompt_tokens;
@@ -2635,12 +2641,6 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         tracked_prompt_tokens = spec.prompt_tokens;
         tracked_exact_tokens = spec.exact_tokens;
         spec.max_new_tokens = static_cast<std::uint32_t>(sampling.max_tokens);
-        // A requested num_ctx narrows the model's context window (0 = model default).
-        std::uint64_t ctx_limit = model_->descriptor().context_length;
-        if (sampling.num_ctx > 0) {
-            const auto requested = static_cast<std::uint64_t>(sampling.num_ctx);
-            ctx_limit = ctx_limit == 0 ? requested : std::min(ctx_limit, requested);
-        }
         spec.context_limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(ctx_limit, 0xFFFFFFFFull));
         const std::uint64_t block_size =
             std::max<std::uint32_t>(1, engine_.scheduling_options().kv_block_size_tokens);
@@ -2692,6 +2692,23 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             tracked_prompt_tokens = detail::accounting_tokenize(
                 is_fim ? fim_accounting_text(*request_options.fim) : effective_prompt);
             tracked_exact_tokens = false;
+        }
+    }
+
+    // The context window caps generation on every path (no scheduler, a bypassed
+    // ungated prompt, and the scheduled case). Only an exact prompt count
+    // may truncate or reject; an approximate one must not cut a reply short.
+    if (!pre_failed && tracked_exact_tokens && ctx_limit > 0) {
+        const std::uint64_t prompt = tracked_prompt_tokens.size();
+        if (prompt >= ctx_limit) {
+            failure = Status(ErrorCode::invalid_argument, "prompt leaves no room for generation in the context window");
+            pre_failed = true;
+        } else {
+            const auto room = static_cast<std::int32_t>(std::min<std::uint64_t>(ctx_limit - prompt, 0x7FFFFFFFu));
+            if (room < sampling.max_tokens) {
+                sampling.max_tokens = room;
+                request.sampling.max_tokens = room;
+            }
         }
     }
 

@@ -604,6 +604,29 @@ TEST_CASE("prompt larger than the KV pool is rejected up front") {
     CHECK(rig.engine->kv_usage().sequences == 0);
 }
 
+TEST_CASE("num_ctx caps generation and rejects a full prompt when scheduling is off") {
+    for (const bool token_logits : {false, true}) {
+        CAPTURE(token_logits);
+        MockBackendOptions mock;
+        mock.token_logits = token_logits;
+        mock.default_completion_tokens = 100;
+        SchedulingOptions off;
+        off.enabled = false;
+        Rig rig(mock, off);
+        REQUIRE(rig.model);
+        REQUIRE(rig.engine->request_runtime() == nullptr);
+        auto sampling = SamplingConfig::greedy(50);
+        sampling.num_ctx = 10;
+        // The mock tokenizer adds one BOS token: 3 words count as 4 prompt tokens.
+        auto capped = rig.session(sampling)->generate(words(3, "ctx"));
+        REQUIRE(capped.ok());
+        CHECK(capped.value().stats.completion_tokens == 6);
+        auto full = rig.session(sampling)->generate(words(12, "ctx"));
+        REQUIRE_FALSE(full.ok());
+        CHECK(full.status().code() == ErrorCode::invalid_argument);
+    }
+}
+
 TEST_CASE("an exact prompt that fills num_ctx is rejected before generation") {
     for (bool token_logits : {false, true}) {
         MockBackendOptions mock;
