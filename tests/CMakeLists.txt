@@ -33,6 +33,7 @@ sonder_add_module_tests(core
     test_speculation_transition.cpp
     test_execution_state_lifecycle.cpp
     test_grammar_retry.cpp
+    test_sampler_seed.cpp
 )
 
 if(TARGET sonder_core_tests)
