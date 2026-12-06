@@ -79,11 +79,12 @@ bool fill_secure_random(unsigned char* out, std::size_t len) {
 }
 
 // "resp_" + 32 lowercase hex chars (128 bits of CSPRNG output). Called once per response.
-// If the OS CSPRNG fails, aborts: issuing a guessable id would defeat the purpose.
-std::string generate_response_id() {
+// Returns nullopt if the OS CSPRNG fails: the caller refuses that request rather than issue a
+// guessable id, and the server keeps running.
+std::optional<std::string> generate_response_id() {
     std::array<unsigned char, 16> bytes{};
     if (!fill_secure_random(bytes.data(), bytes.size())) {
-        std::abort();
+        return std::nullopt;
     }
     constexpr char hex[] = "0123456789abcdef";
     std::string out = "resp_";
@@ -952,8 +953,13 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
     ro.local_only = corr.local_only;
-    // Unguessable and independent of request_id (which appears in telemetry and may be client-supplied).
-    const std::string response_id = generate_response_id();
+    // Unguessable and independent of request_id (which appears in telemetry and logs).
+    const std::optional<std::string> generated_id = generate_response_id();
+    if (!generated_id) {
+        reject_pre_session(make_error(500, "internal_error", "could not generate a response id"));
+        return;
+    }
+    const std::string& response_id = *generated_id;
     if (!inherited_session_key.empty()) {
         ro.session_key = inherited_session_key;
     } else if (job.session_key) {
