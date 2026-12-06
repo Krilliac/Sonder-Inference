@@ -308,6 +308,18 @@ TEST_CASE("cors: Sec-Fetch-Site blocks Origin-less cross-site and same-site brow
     CHECK(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "none"}}).status == 200);
     CHECK(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "same-origin"}}).status == 200);
 
+    // Origin-less navigations (link click, <img>) whose Referer names an allowed origin pass; a Referer
+    // from a non-allowed origin, a malformed one, or none at all stays refused.
+    CHECK(get(f.port, "/v1/sonder/health",
+              {{"Sec-Fetch-Site", "same-site"}, {"Referer", "http://localhost:5173/app/page?x=1"}}).status == 200);
+    CHECK(get(f.port, "/v1/sonder/health",
+              {{"Sec-Fetch-Site", "cross-site"}, {"Referer", "http://127.0.0.1:9999/"}}).status == 200);
+    check_error(get(f.port, "/v1/sonder/health",
+                    {{"Sec-Fetch-Site", "cross-site"}, {"Referer", "http://evil.example/page"}}),
+                403, "permission_error", "forbidden_origin");
+    check_error(get(f.port, "/v1/sonder/health", {{"Sec-Fetch-Site", "same-site"}, {"Referer", "not a url"}}), 403,
+                "permission_error", "forbidden_origin");
+
     // Subscriber slots were not consumed: a curl-like client (no Origin, no Sec-Fetch-*) streams normally...
     Conn curl_stream(f.port);
     curl_stream.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port));

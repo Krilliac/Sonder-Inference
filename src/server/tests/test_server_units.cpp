@@ -2863,7 +2863,6 @@ IdentityResult gguf_backend_identity_with_template(const std::string& backend, c
                                                    const std::vector<GpuDeviceInfo>* gpus,
                                                    const std::string& chat_template_file,
                                                    const std::optional<BackendRuntimeStatus>& runtime_status);
-void set_gguf_hash_observer_for_test(void (*fn)()) noexcept;
 }  // namespace sonder::inference::server::detail
 
 TEST_CASE("identity: effective chat template override updates template_digest or reports incomplete identity") {
@@ -2978,6 +2977,7 @@ TEST_CASE("identity: effective chat template override updates template_digest or
     }
 }
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
 namespace {
 
 struct CoalesceHashProbe {
@@ -3168,6 +3168,223 @@ TEST_CASE("identity: concurrent /v1/sonder/identity requests coalesce cold GGUF 
     }
     CHECK(CoalesceHashProbe::calls().load() == 2);
 }
+
+namespace {
+
+// Shared state for the observer-driven identity cache tests below (the observer is a plain function
+// pointer, so its state is static; every test resets it and clears the observer on exit).
+struct FlightProbe {
+    static std::atomic<int>& calls() {
+        static std::atomic<int> v{0};
+        return v;
+    }
+    static std::atomic<bool>& in_hash() {
+        static std::atomic<bool> v{false};
+        return v;
+    }
+    static std::atomic<bool>& release() {
+        static std::atomic<bool> v{false};
+        return v;
+    }
+    static std::string& path() {
+        static std::string v;
+        return v;
+    }
+    static void reset(const std::string& file_path) {
+        calls().store(0);
+        in_hash().store(false);
+        release().store(false);
+        path() = file_path;
+    }
+    // Leader (first call) sleeps so every follower queues, then appends a byte to the file.
+    static void change_file_during_first_hash() {
+        if (calls().fetch_add(1) != 0) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        std::ofstream out(path(), std::ios::binary | std::ios::app);
+        out.put('x');
+    }
+    // Leader (first call) sleeps so every follower queues, then throws.
+    static void throw_during_first_hash() {
+        if (calls().fetch_add(1) != 0) {
+            return;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        throw std::runtime_error("injected hash failure");
+    }
+    // Leader (first call) parks until the test releases it.
+    static void park_first_hash() {
+        if (calls().fetch_add(1) != 0) {
+            return;
+        }
+        in_hash().store(true);
+        for (int i = 0; i < 10000 && !release().load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
+};
+
+struct FlightObserverReset {
+    ~FlightObserverReset() { set_gguf_hash_observer_for_test(nullptr); }
+};
+
+IdentityResult flight_identity(const std::string& path) {
+    const std::vector<GpuDeviceInfo> no_gpus;
+    return gguf_backend_identity("llamacpp", "flight.gguf", path, 4096, std::string("llama.cpp test"), &no_gpus);
+}
+
+}  // namespace
+
+TEST_CASE("identity: a failed cold GGUF measurement reaches every concurrent caller and is not cached") {
+    FlightObserverReset reset_guard;
+    const std::string bytes = build_complete_synthetic_gguf({"<s>", "alpha", "one", "</s>"}, "{{ prompt }}", "payload");
+    TempGgufFile file(bytes);
+    FlightProbe::reset(file.path_string());
+    set_gguf_hash_observer_for_test(&FlightProbe::change_file_during_first_hash);
+
+    constexpr int kParallel = 6;
+    std::vector<IdentityResult> results(kParallel);
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int ready = 0;
+    bool go = false;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kParallel; ++i) {
+        workers.emplace_back([&, i] {
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                if (++ready == kParallel) {
+                    start_cv.notify_all();
+                }
+                start_cv.wait(lk, [&] { return go; });
+            }
+            results[static_cast<std::size_t>(i)] = flight_identity(file.path_string());
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&] { return ready == kParallel; });
+        go = true;
+    }
+    start_cv.notify_all();
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    CHECK(FlightProbe::calls().load() == 1);
+    for (const auto& r : results) {
+        CHECK(r.backend_identity.is_null());
+        REQUIRE(r.reason.has_value());
+        CHECK(r.reason->find("GGUF file changed while measuring identity") != std::string::npos);
+    }
+
+    // Nothing was cached from the failure: the next call (file now stable) hashes again and succeeds.
+    const IdentityResult again = flight_identity(file.path_string());
+    CHECK(again.backend_identity.is_object());
+    CHECK(FlightProbe::calls().load() == 2);
+}
+
+TEST_CASE("identity: a follower whose file stat differs from the leader retries and reports the change") {
+    FlightObserverReset reset_guard;
+    const std::string bytes = build_complete_synthetic_gguf({"<s>", "alpha", "one", "</s>"}, "{{ prompt }}", "payload");
+    TempGgufFile file(bytes);
+    FlightProbe::reset(file.path_string());
+    const auto original_mtime = std::filesystem::last_write_time(file.path);
+    set_gguf_hash_observer_for_test(&FlightProbe::park_first_hash);
+
+    IdentityResult leader_result;
+    std::thread leader([&] { leader_result = flight_identity(file.path_string()); });
+    for (int i = 0; i < 10000 && !FlightProbe::in_hash().load(); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    REQUIRE(FlightProbe::in_hash().load());
+
+    // The leader is registered and parked mid-hash. Move the mtime so the follower's stat differs, then put
+    // it back before releasing the leader so the leader's own post-hash check still passes.
+    std::filesystem::last_write_time(file.path, original_mtime + std::chrono::hours(1));
+    IdentityResult follower_result;
+    std::thread follower([&] { follower_result = flight_identity(file.path_string()); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    std::filesystem::last_write_time(file.path, original_mtime);
+    FlightProbe::release().store(true);
+    leader.join();
+    follower.join();
+
+    REQUIRE(leader_result.backend_identity.is_object());
+    CHECK(leader_result.backend_identity.find("model_digest")->as_string() == sha256_hex(bytes));
+    // The follower discarded the leader's outcome (different size/mtime), measured the file itself on its
+    // second attempt (second hash) and found it changed under it.
+    CHECK(follower_result.backend_identity.is_null());
+    REQUIRE(follower_result.reason.has_value());
+    CHECK(follower_result.reason->find("GGUF file changed while measuring identity") != std::string::npos);
+    CHECK(FlightProbe::calls().load() == 2);
+
+    // The leader's entry (original mtime) was cached: a later call does not hash again.
+    CHECK(flight_identity(file.path_string()).backend_identity.is_object());
+    CHECK(FlightProbe::calls().load() == 2);
+}
+
+TEST_CASE("identity: a throwing measurement wakes followers with the aborted reason and clears the flight") {
+    FlightObserverReset reset_guard;
+    const std::string bytes = build_complete_synthetic_gguf({"<s>", "alpha", "one", "</s>"}, "{{ prompt }}", "payload");
+    TempGgufFile file(bytes);
+    FlightProbe::reset(file.path_string());
+    set_gguf_hash_observer_for_test(&FlightProbe::throw_during_first_hash);
+
+    constexpr int kParallel = 6;
+    std::vector<IdentityResult> results(kParallel);
+    std::atomic<int> thrown{0};
+    std::mutex start_mu;
+    std::condition_variable start_cv;
+    int ready = 0;
+    bool go = false;
+    std::vector<std::thread> workers;
+    for (int i = 0; i < kParallel; ++i) {
+        workers.emplace_back([&, i] {
+            {
+                std::unique_lock<std::mutex> lk(start_mu);
+                if (++ready == kParallel) {
+                    start_cv.notify_all();
+                }
+                start_cv.wait(lk, [&] { return go; });
+            }
+            try {
+                results[static_cast<std::size_t>(i)] = flight_identity(file.path_string());
+            } catch (const std::runtime_error&) {
+                thrown.fetch_add(1);
+            }
+        });
+    }
+    {
+        std::unique_lock<std::mutex> lk(start_mu);
+        start_cv.wait(lk, [&] { return ready == kParallel; });
+        go = true;
+    }
+    start_cv.notify_all();
+    for (auto& t : workers) {
+        t.join();
+    }
+
+    CHECK(thrown.load() == 1);
+    CHECK(FlightProbe::calls().load() == 1);
+    int aborted = 0;
+    for (const auto& r : results) {
+        if (r.reason.has_value()) {
+            CHECK(r.backend_identity.is_null());
+            CHECK(r.reason->find("GGUF identity measurement aborted unexpectedly") != std::string::npos);
+            ++aborted;
+        }
+    }
+    CHECK(aborted == kParallel - 1);
+
+    // The aborted flight was removed and nothing was cached: the next call measures afresh and succeeds.
+    const IdentityResult again = flight_identity(file.path_string());
+    CHECK(again.backend_identity.is_object());
+    CHECK(FlightProbe::calls().load() == 2);
+}
+
+#endif  // SONDER_INFERENCE_TEST_HOOKS
 
 namespace {
 

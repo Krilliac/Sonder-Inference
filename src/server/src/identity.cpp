@@ -317,17 +317,20 @@ GgufIdentityCache& gguf_identity_cache() {
     return cache;
 }
 
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
 std::atomic<void (*)()>& gguf_hash_observer_slot() noexcept {
     static std::atomic<void (*)()> slot{nullptr};
     return slot;
 }
+#endif
 
 }  // namespace
 
-void set_gguf_hash_observer_for_test(void (*fn)()) noexcept;
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
 void set_gguf_hash_observer_for_test(void (*fn)()) noexcept {
     gguf_hash_observer_slot().store(fn, std::memory_order_release);
 }
+#endif
 
 bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std::string& error) {
     out_hex.clear();
@@ -352,9 +355,11 @@ bool compute_gguf_file_sha256(const std::string& path, std::string& out_hex, std
         error = "failed to open GGUF file for hashing";
         return false;
     }
+#if defined(SONDER_INFERENCE_TEST_HOOKS)
     if (void (*obs)() = gguf_hash_observer_slot().load(std::memory_order_acquire); obs != nullptr) {
         obs();
     }
+#endif
     Sha256 hasher;
     std::vector<char> buf(kHashChunkBytes);
     while (in) {
