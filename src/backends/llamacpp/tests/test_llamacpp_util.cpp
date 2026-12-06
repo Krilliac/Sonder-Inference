@@ -368,9 +368,9 @@ TEST_CASE("llamacpp wrapper: prefix cache LCP and multi-slot selection") {
     CHECK(LongestCommonPrefix(disjoint, a) == 0u);
 
     std::vector<PrefixSlotMeta> slots(3);
-    slots[0] = {0, {10, 20, 30, 40, 50}, "sess-a", 10};
-    slots[1] = {1, {10, 20, 30, 99}, "sess-b", 20};
-    slots[2] = {2, {7, 8, 9}, "", 5};
+    slots[0] = {0, {10, 20, 30, 40, 50}, "sess-a", 10, {}, false, 0};
+    slots[1] = {1, {10, 20, 30, 99}, "sess-b", 20, {}, false, 0};
+    slots[2] = {2, {7, 8, 9}, "", 5, {}, false, 0};
 
     // Exact session_key match takes precedence even when another slot has a longer prefix.
     {
