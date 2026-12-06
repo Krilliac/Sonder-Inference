@@ -413,6 +413,7 @@ public:
                     incoming_ = std::move(extra);
                     if (ss == SEC_I_CONTEXT_EXPIRED) {
                         eof_ = true;  // close_notify
+                        clean_eof_ = true;
                     } else if (ss == SEC_I_RENEGOTIATE) {
                         // TLS 1.3 post-handshake messages or renegotiation are
                         // not supported (SCHANNEL_CRED negotiates TLS 1.2).
@@ -429,13 +430,16 @@ public:
                 return got.status();
             }
             if (got.value() == 0) {
-                // Peer closed without close_notify; HTTP framing still detects
-                // truncated bodies.
+                // Transport EOF without close_notify: an unclean EOF that the
+                // HTTP layer accepts only for a framed, complete body
+                // (peer_closed_cleanly() stays false).
                 eof_ = true;
                 incoming_.clear();
             }
         }
     }
+
+    bool peer_closed_cleanly() const noexcept override { return clean_eof_; }
 
 private:
     std::unique_ptr<Session> session_;
@@ -444,6 +448,7 @@ private:
     std::string incoming_;  // encrypted bytes not yet decrypted
     std::string plain_;     // decrypted bytes not yet returned
     bool eof_ = false;
+    bool clean_eof_ = false;  // eof_ came from close_notify (SEC_I_CONTEXT_EXPIRED)
 };
 
 }  // namespace
