@@ -2699,12 +2699,13 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     // ungated prompt, and the scheduled case). Only an exact prompt count
     // may truncate or reject; an approximate one must not cut a reply short.
     if (!pre_failed && tracked_exact_tokens && ctx_limit > 0) {
-        const std::uint64_t prompt = tracked_prompt_tokens.size();
-        if (prompt >= ctx_limit) {
+        const std::uint64_t prompt_len = tracked_prompt_tokens.size();
+        if (prompt_len >= ctx_limit) {
             failure = Status(ErrorCode::invalid_argument, "prompt leaves no room for generation in the context window");
             pre_failed = true;
         } else {
-            const auto room = static_cast<std::int32_t>(std::min<std::uint64_t>(ctx_limit - prompt, 0x7FFFFFFFu));
+            const auto room =
+                static_cast<std::int32_t>(std::min<std::uint64_t>(ctx_limit - prompt_len, 0x7FFFFFFFu));
             if (room < sampling.max_tokens) {
                 sampling.max_tokens = room;
                 request.sampling.max_tokens = room;

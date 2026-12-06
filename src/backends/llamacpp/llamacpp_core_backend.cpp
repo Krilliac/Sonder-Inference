@@ -1200,8 +1200,11 @@ public:
 
     [[nodiscard]] std::optional<ModelOffloadSummary> offload_summary() const override { return offload_; }
 
+    // tokenize/detokenize touch only the vocabulary, which is fixed at load and read-only afterwards
+    // (llama.cpp's own server tokenizes on its HTTP threads while the decode loop runs). They take no
+    // model lock: Session::run_request tokenizes a queued request before generate(), and waiting here
+    // behind a running generation would put that request out of reach of its cancellation token.
     Result<std::vector<TokenId>> tokenize(std::string_view text) override {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
         std::vector<lc::Token> tokens;
         if (lc::Status s = runtime_.Tokenize(text, /*add_special=*/true, tokens, /*parse_special=*/false); !s.ok()) {
             return ToStatus(s);
@@ -1210,7 +1213,6 @@ public:
     }
 
     Result<std::string> detokenize(std::span<const TokenId> tokens) override {
-        std::shared_lock<std::shared_mutex> lock(mutex_);
         std::string text;
         if (lc::Status s = runtime_.Detokenize(tokens, text); !s.ok()) {
             return ToStatus(s);
@@ -1255,7 +1257,7 @@ public:
             return Status(ErrorCode::invalid_argument,
                           "llamacpp backend does not support pooling_type 'rank' for dense embeddings");
         }
-        std::unique_lock<std::shared_mutex> lock;
+        std::unique_lock<lc::CancellableSharedMutex> lock;
         if (!lc::LockExclusiveCancellable(mutex_, lock, [&] { return cancel.cancelled(); })) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1304,7 +1306,7 @@ public:
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
         if (Status dh = check_device_health(); !dh.ok()) return dh;
         if (Status st = validate_rerank_request(request); !st.ok()) return st;
-        std::unique_lock<std::shared_mutex> lock;
+        std::unique_lock<lc::CancellableSharedMutex> lock;
         if (!lc::LockExclusiveCancellable(mutex_, lock, [&] { return cancel.cancelled(); })) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1355,7 +1357,7 @@ public:
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
         if (Status dh = check_device_health(); !dh.ok()) return dh;
         if (Status st = validate_score_request(request); !st.ok()) return st;
-        std::unique_lock<std::shared_mutex> lock;
+        std::unique_lock<lc::CancellableSharedMutex> lock;
         if (!lc::LockExclusiveCancellable(mutex_, lock, [&] { return cancel.cancelled(); })) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1414,8 +1416,8 @@ public:
         // simultaneously and are packed by the backend's continuous-batching
         // worker loop. Keep unique_lock for n_slots == 1 or atomic checkpoints.
         const bool concurrent_batch = (slots_ > 1u) && (request.checkpoint == nullptr);
-        std::shared_lock<std::shared_mutex> shared_guard;
-        std::unique_lock<std::shared_mutex> exclusive_guard;
+        std::shared_lock<lc::CancellableSharedMutex> shared_guard;
+        std::unique_lock<lc::CancellableSharedMutex> exclusive_guard;
         if (!acquire_model_lock(concurrent_batch, shared_guard, exclusive_guard, cancel)) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1585,8 +1587,8 @@ private:
             llg_schema = std::move(llg.value());
         }
         const bool concurrent_batch = (slots_ > 1u);
-        std::shared_lock<std::shared_mutex> shared_guard;
-        std::unique_lock<std::shared_mutex> exclusive_guard;
+        std::shared_lock<lc::CancellableSharedMutex> shared_guard;
+        std::unique_lock<lc::CancellableSharedMutex> exclusive_guard;
         if (!acquire_model_lock(concurrent_batch, shared_guard, exclusive_guard, cancel)) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1712,8 +1714,8 @@ private:
             llg_schema = std::move(llg.value());
         }
         const bool concurrent_batch = (slots_ > 1u);
-        std::shared_lock<std::shared_mutex> shared_guard;
-        std::unique_lock<std::shared_mutex> exclusive_guard;
+        std::shared_lock<lc::CancellableSharedMutex> shared_guard;
+        std::unique_lock<lc::CancellableSharedMutex> exclusive_guard;
         if (!acquire_model_lock(concurrent_batch, shared_guard, exclusive_guard, cancel)) {
             return Status(ErrorCode::cancelled, "cancelled while waiting for the model");
         }
@@ -1805,7 +1807,7 @@ public:
         if (token_position == 0) {
             return Status(ErrorCode::invalid_argument, "recurrent checkpoint token_position must be > 0");
         }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<lc::CancellableSharedMutex> lock(mutex_);
         RecurrentStateSnapshot snapshot;
         snapshot.token_position = token_position;
         if (lc::Status s = runtime_.CaptureSequenceState(snapshot.bytes, kMaxRecurrentCheckpointBytes); !s.ok()) {
@@ -1823,7 +1825,7 @@ public:
             return Status(ErrorCode::invalid_argument,
                           "recurrent checkpoint snapshot exceeds kMaxRecurrentCheckpointBytes");
         }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<lc::CancellableSharedMutex> lock(mutex_);
         return ToStatus(runtime_.RestoreSequenceState(bytes, kMaxRecurrentCheckpointBytes));
     }
 
@@ -1835,7 +1837,7 @@ public:
         if (cap == 0) {
             return Status(ErrorCode::invalid_argument, "execution state max_bytes must be > 0");
         }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<lc::CancellableSharedMutex> lock(mutex_);
         std::vector<std::uint8_t> bytes;
         if (lc::Status s = runtime_.CaptureSequenceState(bytes, cap); !s.ok()) {
             return ToStatus(s);
@@ -1853,7 +1855,7 @@ public:
             return Status(ErrorCode::invalid_argument,
                           "execution state snapshot exceeds kMaxRecurrentCheckpointBytes");
         }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
+        std::unique_lock<lc::CancellableSharedMutex> lock(mutex_);
         return ToStatus(runtime_.RestoreSequenceState(bytes, kMaxRecurrentCheckpointBytes));
     }
 
@@ -2297,15 +2299,17 @@ private:
     bool native_chat_ = false;  // set in the constructor, read-only afterwards
     // Waits for the model lock (shared when `shared`, else exclusive) without ignoring `cancel`:
     // a request queued behind a running generation returns as soon as it is cancelled.
-    [[nodiscard]] bool acquire_model_lock(bool shared, std::shared_lock<std::shared_mutex>& shared_guard,
-                                          std::unique_lock<std::shared_mutex>& exclusive_guard,
+    [[nodiscard]] bool acquire_model_lock(bool shared, std::shared_lock<lc::CancellableSharedMutex>& shared_guard,
+                                          std::unique_lock<lc::CancellableSharedMutex>& exclusive_guard,
                                           const CancellationToken& cancel) const {
         const auto cancelled = [&] { return cancel.cancelled(); };
         return shared ? lc::LockSharedCancellable(mutex_, shared_guard, cancelled)
                       : lc::LockExclusiveCancellable(mutex_, exclusive_guard, cancelled);
     }
 
-    mutable std::shared_mutex mutex_;
+    // Held for a whole generation. Writer-preferring and cancellable (cancellable_lock.hpp): a queued
+    // embed/rerank/score or exclusive generation is not starved by overlapping shared generations.
+    mutable lc::CancellableSharedMutex mutex_;
 };
 
 // Live-check switches for the template-aware chat options until the server flags exist (design
