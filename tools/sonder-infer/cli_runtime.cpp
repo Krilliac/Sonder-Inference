@@ -276,6 +276,25 @@ bool resolve_backend(std::string_view command, const cli::Args& a, const cli::En
     return true;
 }
 
+#if defined(SONDER_HAS_SERVER)
+si::BackendSetup make_cli_backend_setup(const std::string& name, const BackendChoice& choice,
+                                        si::TelemetryLevel telemetry_level, si::Engine& engine, bool with_bus) {
+    si::BackendSetup setup;
+    setup.backend = name;
+    setup.telemetry_level = telemetry_level;
+    if (with_bus) si::attach_engine_telemetry(setup, engine);
+    setup.ollama_url = choice.ollama_url;
+    setup.ollama_allow_remote = choice.ollama_allow_remote;
+    setup.mock_token_delay = choice.mock_delay;
+    setup.llamaserver_config = choice.llamaserver_config;
+    setup.llamaserver_url = choice.llamaserver_url;
+    setup.llamaserver_executable = choice.llamaserver_executable;
+    setup.llamaserver_mode = choice.llamaserver_mode;
+    setup.llamaserver_args = choice.llamaserver_args;
+    return setup;
+}
+#endif
+
 void register_backends(si::Engine& engine, const BackendChoice& choice, si::TelemetryLevel telemetry_level,
                        si::TelemetryBus* telemetry_bus) {
 #if defined(SONDER_HAS_SERVER)
@@ -284,18 +303,7 @@ void register_backends(si::Engine& engine, const BackendChoice& choice, si::Tele
         // Opt-in remote provider: configured only by `serve --ollama-cloud-config`.
         if (name == "ollama_cloud") continue;
         if (name == "remote-mock" && choice.backend != name) continue;
-        si::BackendSetup setup;
-        setup.backend = name;
-        setup.telemetry_level = telemetry_level;
-        setup.telemetry_bus = telemetry_bus;
-        setup.ollama_url = choice.ollama_url;
-        setup.ollama_allow_remote = choice.ollama_allow_remote;
-        setup.mock_token_delay = choice.mock_delay;
-        setup.llamaserver_config = choice.llamaserver_config;
-        setup.llamaserver_url = choice.llamaserver_url;
-        setup.llamaserver_executable = choice.llamaserver_executable;
-        setup.llamaserver_mode = choice.llamaserver_mode;
-        setup.llamaserver_args = choice.llamaserver_args;
+        si::BackendSetup setup = make_cli_backend_setup(name, choice, telemetry_level, engine, telemetry_bus != nullptr);
         if (name == "llamaserver" && !setup.llamaserver_config.empty()) {
             if (auto st = si::load_llamaserver_config(setup.llamaserver_config, setup); !st.ok()) {
                 err() << "warning: backend " << name << " config unavailable: " << st.to_string() << "\n";

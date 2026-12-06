@@ -74,6 +74,7 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     // on the level); the bus is non-owning and outlives the backend in serve.
     lo.telemetry_level = setup.telemetry_level;
     lo.telemetry_bus = setup.telemetry_bus;
+    lo.telemetry_engine_id = setup.telemetry_engine_id;
     if (setup.llamacpp_moe_cache_cpu_share.has_value()) {
         return Status(ErrorCode::invalid_argument,
                       "'llamacpp_moe_cache_cpu_share' is not supported by the llamacpp backend "
@@ -666,6 +667,11 @@ std::vector<std::string> available_backend_names() {
 }
 
 bool is_synthetic_backend(std::string_view name) noexcept { return is_mock_backend(name); }
+
+void attach_engine_telemetry(BackendSetup& setup, Engine& engine) {
+    setup.telemetry_bus = &engine.telemetry();
+    setup.telemetry_engine_id = engine.engine_id();
+}
 
 Result<std::shared_ptr<Backend>> make_backend(const BackendSetup& setup) {
     if (setup.backend == "remote-mock") {

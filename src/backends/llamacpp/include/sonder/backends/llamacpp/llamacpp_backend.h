@@ -546,6 +546,9 @@ struct GenerateRequest {
     bool reset_context = true;     // clear KV memory before prefill (ignored when prefix_cache reuses a slot)
     // Optional conversation/slot affinity key for multi-slot KV prefix caching.
     std::string session_key;
+    // Opaque request id of the caller, for kv.sequence.usage ownership only. Never
+    // a session key or content; empty = unknown (the event then omits the id).
+    std::string owner_tag;
     // Optional atomic sequence-state restore before suffix prefill. When
     // non-empty and 0 < restore_tokens < prompt.size(), Generate() clears
     // memory, restores sequence 0 state, and prefills only prompt[restore_tokens..).
@@ -1110,6 +1113,8 @@ public:
     [[nodiscard]] std::shared_ptr<DecodeAwareAuxGate> GetAuxGate() const noexcept;
     [[nodiscard]] std::string GetAuxExecutionDomain() const;
     [[nodiscard]] PrefixCheckpointCounters GetPrefixCheckpointStats() const noexcept;
+    // Cumulative kv.sequence.usage observations lost to an allocation failure (0 when unloaded).
+    [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
 
 private:
@@ -1235,6 +1240,12 @@ struct PrefixSlotMeta {
     std::vector<Token> tokens;
     std::string session_key;
     std::uint64_t last_used = 0;
+    // KV ownership (kv.sequence.usage). `owner_tag` is the request that last held
+    // the slot (it stays after release); `last_active_ms` is the steady clock in ms
+    // when the slot was last chosen or released, 0 = never.
+    std::string owner_tag;
+    bool active = false;
+    std::uint64_t last_active_ms = 0;
 };
 
 struct SlotSelection {

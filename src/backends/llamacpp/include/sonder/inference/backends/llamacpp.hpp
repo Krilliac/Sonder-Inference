@@ -214,9 +214,14 @@ struct LlamaCppBackendOptions {
     std::uint32_t graph_telemetry_sample_every = 1;
     // Collect per-layer / per-op wall timings on sampled evals at deep level.
     bool graph_telemetry_timings = true;
-    // Optional non-owning TelemetryBus receiving backend.layer.timing and
-    // backend.operator.activity events at TelemetryLevel::deep.
+    // Optional non-owning TelemetryBus. It receives backend.layer.timing and
+    // backend.operator.activity events at TelemetryLevel::deep, and the
+    // kv.sequence.usage events the backend emits directly at TelemetryLevel::standard.
     TelemetryBus* telemetry_bus = nullptr;
+    // Id of the owning Engine. kv.sequence.usage emitted directly on the bus uses it as
+    // `run_id` and `session_id`, as the engine does for the same event when batched.
+    // Empty keeps the `telemetry_context` / backend-name defaults.
+    std::string telemetry_engine_id;
     // Optional correlation context for emitted graph telemetry events.
     TelemetryContext telemetry_context{};
 };

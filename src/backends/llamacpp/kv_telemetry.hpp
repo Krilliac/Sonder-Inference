@@ -13,10 +13,14 @@
 //   kv.usage            cells used / total, rate limited, gauge
 //   kv.evicted          cached sequence tokens were dropped
 //   kv.shifted          cached sequence positions were shifted
+//   kv.sequence.usage   which request owns each sequence, as position ranges
+//                       (typed snapshot, not a KvEvent: it carries an array)
 #pragma once
 
 #include <chrono>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -89,6 +93,9 @@ struct KvPoolConfig {
     // "unavailable" (bytes_per_token is 0 and unknown).
     std::string bytes_per_token_source = "unavailable";
     std::string device;  // "cpu", "gpu" or a pinned device name
+    // Whether the prefix cache is on. Not part of kv.pool.configured; it only feeds
+    // kv.sequence.usage's `shared_possible`.
+    bool prefix_cache = false;
 };
 
 struct KvUsageSample {
@@ -105,6 +112,64 @@ struct KvUsageSample {
 // pair of a context shift). `tokens_discarded` is the removed range, if any.
 [[nodiscard]] KvEvent MakeKvShiftedEvent(std::int64_t seq_id, std::int64_t p0, std::int64_t p1, std::int64_t delta,
                                          std::uint64_t tokens_discarded, std::uint64_t bytes_per_token);
+
+// ---------------------------------------------------------------------------
+// kv.sequence.usage: one entry per slot (llama.cpp sequence). Typed because a
+// KvEvent cannot hold an array; the core adapter converts it to JSON.
+// ---------------------------------------------------------------------------
+
+inline constexpr std::size_t kKvSequenceMaxEntries = 64;
+// Hard floor between two direct kv.sequence.usage emissions of one model.
+inline constexpr std::uint64_t kKvSequenceMinGapMs = 250;
+inline constexpr std::size_t kKvSequenceMaxRequestIdBytes = 128;
+
+enum class KvSeqState { kActive, kIdle, kEmpty };
+
+// What the backend reads for one slot. `pos_max < 0` means the sequence holds no
+// cells. `owner_tag` is an opaque request id (never a session key or text);
+// `last_active_ms` is the backend's steady clock in ms, 0 when never stamped. Only an
+// active sequence's `owner_tag` is reported (request ids can double as response ids).
+// Emitted `request_id` is cut to kKvSequenceMaxRequestIdBytes on a UTF-8 boundary.
+struct KvSequenceInput {
+    std::int64_t seq_id = 0;
+    std::int64_t pos_min = -1;
+    std::int64_t pos_max = -1;
+    bool active = false;
+    std::string owner_tag;
+    std::uint64_t last_active_ms = 0;
+};
+
+struct KvSequenceEntry {
+    std::int64_t seq_id = 0;
+    KvSeqState state = KvSeqState::kEmpty;
+    std::uint64_t cells = 0;  // pos_max - pos_min + 1, 0 when empty
+    std::optional<std::int64_t> pos_min;
+    std::optional<std::int64_t> pos_max;
+    std::string request_id;       // active and known; never kept for an idle sequence
+    std::optional<std::uint64_t> idle_ms;  // idle and release time known
+};
+
+struct KvSequenceSnapshot {
+    std::uint64_t n_ctx = 0;
+    std::uint64_t n_ctx_seq = 0;
+    std::uint32_t n_seq = 0;
+    bool kv_unified = false;
+    bool shared_possible = false;
+    std::string delivery = "batched";  // "direct" or "batched"
+    std::vector<KvSequenceEntry> sequences;  // ordered by seq_id, at most kKvSequenceMaxEntries
+    bool sequences_truncated = false;
+    std::uint64_t observed_ms = 0;
+};
+
+// Pure: builds the snapshot for `inputs` (any order) at `now_ms`.
+[[nodiscard]] KvSequenceSnapshot BuildKvSequenceSnapshot(const KvPoolConfig& pool,
+                                                         std::vector<KvSequenceInput> inputs,
+                                                         std::uint64_t now_ms);
+
+// Direct delivery hook (the core adapter emits on the telemetry bus). Returns
+// false when the event was filtered or dropped. Called on the observing thread,
+// never under a KvTelemetry lock; must not block.
+using KvSequenceSink = std::function<bool(const KvSequenceSnapshot&)>;
 
 // ---------------------------------------------------------------------------
 // Rate limiter: at most one usage event per `min_tokens` tokens or per
@@ -169,12 +234,31 @@ public:
     void NoteShifted(std::int64_t seq_id, std::int64_t p0, std::int64_t p1, std::int64_t delta,
                      std::uint64_t tokens_discarded, std::uint64_t now_ms);
 
+    // kv.sequence.usage. `growth_due` is the caller's kv.usage limiter pre-check:
+    // an ownership change (a sequence's state or request changed since the last
+    // observation) emits directly, growth emits only when `growth_due`; either way
+    // at least kKvSequenceMinGapMs after the previous direct emission. Anything not
+    // emitted stays pending and is delivered by DrainSequences(). Without a sink
+    // everything is pending.
+    void ObserveSequences(std::vector<KvSequenceInput> inputs, bool growth_due, std::uint64_t now_ms);
+    // Installs (or, with an empty function, removes) the direct sink. Set before
+    // the model serves requests.
+    void SetSequenceSink(KvSequenceSink sink);
+    // The newest snapshot not yet delivered (delivery "batched"), if any.
+    [[nodiscard]] std::optional<KvSequenceSnapshot> DrainSequences();
+
     // Queued discrete events oldest first, then the newest usage observation (queued or
     // suppressed by the limiter), if any. Every event carries `observed_ms`, the caller's
     // monotonic clock at observation, because the engine drains at its sampler interval.
     [[nodiscard]] std::vector<KvEvent> Drain();
     // Discrete events dropped because the queue was full (cumulative).
     [[nodiscard]] std::uint64_t Dropped() const;
+    // Observations the backend could not complete (an allocation failure while stamping or observing
+    // sequence ownership). Lock-free: safe from the worker and from any reader (cumulative).
+    void NoteObserveFailed() noexcept { observe_failed_.fetch_add(1, std::memory_order_relaxed); }
+    [[nodiscard]] std::uint64_t ObserveFailed() const noexcept {
+        return observe_failed_.load(std::memory_order_relaxed);
+    }
 
 private:
     void PushLocked(KvEvent ev);
@@ -187,6 +271,23 @@ private:
     std::optional<KvEvent> queued_usage_;   // newest usage already allowed by the limiter
     std::optional<KvEvent> pending_usage_;  // newest usage the limiter suppressed
     std::uint64_t dropped_ = 0;
+    std::atomic<std::uint64_t> observe_failed_{0};
+    KvPoolConfig pool_;
+    std::shared_ptr<const KvSequenceSink> seq_sink_;
+    struct SeqSig {
+        std::int64_t seq_id = 0;
+        KvSeqState state = KvSeqState::kEmpty;
+        std::string owner;
+        bool operator==(const SeqSig& o) const noexcept {
+            return seq_id == o.seq_id && state == o.state && owner == o.owner;
+        }
+    };
+    std::vector<SeqSig> last_seq_sig_;  // for ownership-change detection
+    bool have_seq_sig_ = false;
+    std::optional<KvSequenceSnapshot> pending_seq_;        // newest snapshot not yet delivered
+    bool seq_dirty_ = false;                               // pending_seq_ holds an ownership change
+    bool seq_emitted_once_ = false;
+    std::uint64_t seq_last_emit_ms_ = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -197,6 +298,11 @@ private:
 
 class KvTelemetryRegistry {
 public:
+    KvTelemetryRegistry() = default;
+    ~KvTelemetryRegistry();
+    KvTelemetryRegistry(const KvTelemetryRegistry&) = delete;
+    KvTelemetryRegistry& operator=(const KvTelemetryRegistry&) = delete;
+
     // Registers `kv` under unique instance `model_id` and human-readable `model`
     // name. Null `kv` is ignored; re-registering `model_id` replaces its entry.
     void Register(std::uint64_t model_id, std::string model, std::shared_ptr<KvTelemetry> kv);
@@ -210,6 +316,14 @@ public:
     // and appends `model_id` (int64) and, when non-empty, `model` (str) to each
     // emitted event.
     [[nodiscard]] std::vector<KvEvent> DrainAll();
+
+    struct SequenceDrain {
+        std::uint64_t model_id = 0;
+        std::string model;
+        KvSequenceSnapshot snapshot;
+    };
+    // Newest undelivered kv.sequence.usage snapshot of every model, ascending `model_id`.
+    [[nodiscard]] std::vector<SequenceDrain> DrainAllSequences();
 
 private:
     struct Entry {
