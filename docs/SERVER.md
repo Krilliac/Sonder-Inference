@@ -1181,7 +1181,10 @@ Accepted request fields:
   backed by a bounded in-memory LRU chain (up to 256 stored responses) that
   replays prior turn history and maps directly onto the backend `session_key`
   so consecutive turns reuse cached KV prefixes automatically. Unknown or
-  evicted response IDs return 404 `not_found`.
+  evicted response IDs return 404 `not_found`. Response IDs are random
+  (`resp_` plus 32 lowercase hex characters, 128 bits from the OS CSPRNG) and
+  are not derived from the request id, which is visible in telemetry and may be
+  client-supplied. The request id is reported separately as `sonder.request_id`.
 - `tools`, `tool_choice`, `text.format` (`{"type":"text"}`,
   `{"type":"json_object"}`, or `{"type":"json_schema", ...}`),
   `max_output_tokens`, `temperature`, `top_p`, `stream`, and `reasoning`.

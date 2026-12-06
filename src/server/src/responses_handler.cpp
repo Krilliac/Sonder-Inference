@@ -14,6 +14,28 @@
 #include <thread>
 #include <utility>
 
+#include <array>
+#include <cerrno>
+#include <cstdlib>
+#include <string>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+#endif
+
 #include "json_schema_gbnf.hpp"
 #include "reasoning_budget.hpp"
 #include "request_path.hpp"
@@ -26,6 +48,52 @@ namespace sonder::inference::server::detail {
 namespace {
 
 bool present(const json::Value* v) { return v != nullptr && !v->is_null(); }
+
+// Fills `out` from the OS CSPRNG. Returns false on failure (never falls back to a weak source).
+bool fill_secure_random(unsigned char* out, std::size_t len) {
+#if defined(_WIN32)
+    return BCryptGenRandom(nullptr, out, static_cast<ULONG>(len), BCRYPT_USE_SYSTEM_PREFERRED_RNG) >= 0;
+#else
+    std::size_t offset = 0;
+#if defined(__linux__)
+    while (offset < len) {
+        const auto count = getrandom(out + offset, len - offset, 0);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        offset += static_cast<std::size_t>(count);
+    }
+    if (offset == len) return true;
+    offset = 0;
+#endif
+    const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    while (offset < len) {
+        const auto count = ::read(fd, out + offset, len - offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count <= 0) break;
+        offset += static_cast<std::size_t>(count);
+    }
+    ::close(fd);
+    return offset == len;
+#endif
+}
+
+// "resp_" + 32 lowercase hex chars (128 bits of CSPRNG output). Called once per response.
+// If the OS CSPRNG fails, aborts: issuing a guessable id would defeat the purpose.
+std::string generate_response_id() {
+    std::array<unsigned char, 16> bytes{};
+    if (!fill_secure_random(bytes.data(), bytes.size())) {
+        std::abort();
+    }
+    constexpr char hex[] = "0123456789abcdef";
+    std::string out = "resp_";
+    out.reserve(out.size() + bytes.size() * 2);
+    for (const unsigned char b : bytes) {
+        out += hex[b >> 4];
+        out += hex[b & 15];
+    }
+    return out;
+}
 
 ApiError bad(std::string code, std::string message, std::optional<std::string> param = std::nullopt) {
     return make_error(400, std::move(code), std::move(message), std::move(param));
@@ -884,7 +952,8 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
     ro.local_only = corr.local_only;
-    const std::string response_id = "resp_" + *ro.request_id;
+    // Unguessable and independent of request_id (which appears in telemetry and may be client-supplied).
+    const std::string response_id = generate_response_id();
     if (!inherited_session_key.empty()) {
         ro.session_key = inherited_session_key;
     } else if (job.session_key) {
