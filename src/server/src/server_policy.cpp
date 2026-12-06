@@ -157,6 +157,35 @@ bool origin_allowed(const ServerOptions& opts, const std::string& origin, bool r
     return read_only || !opts.token.empty();
 }
 
+namespace {
+
+bool has_disallowed_sec_fetch_site(const RequestHead& head) {
+    for (const auto& [k, v] : head.headers) {
+        if (k != "sec-fetch-site") {
+            continue;
+        }
+        std::size_t pos = 0;
+        while (pos <= v.size()) {
+            const std::size_t comma = v.find(',', pos);
+            std::string_view tok =
+                std::string_view(v).substr(pos, comma == std::string::npos ? std::string_view::npos : comma - pos);
+            while (!tok.empty() && (tok.front() == ' ' || tok.front() == '\t')) tok.remove_prefix(1);
+            while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t')) tok.remove_suffix(1);
+            std::string lowered(tok);
+            std::transform(lowered.begin(), lowered.end(), lowered.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (lowered == "cross-site" || lowered == "same-site") {
+                return true;
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1;
+        }
+    }
+    return false;
+}
+
+}  // namespace
+
 double seconds_since(std::chrono::steady_clock::time_point t) {
     return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
 }
@@ -423,6 +452,10 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
         ex.cors.emplace_back("Access-Control-Allow-Origin", *origin);
         ex.cors.emplace_back("Vary", "Origin");
         ex.cors.emplace_back("Access-Control-Expose-Headers", kExposeHeaders);
+    } else if (!has_token_digest && has_disallowed_sec_fetch_site(head)) {
+        return fail(make_error(403, "forbidden_origin",
+                               "cross-site browser request without an allowed Origin header is not allowed; use CORS "
+                               "from an allowed --cors-origin or configure --token-file"));
     }
     if (preflight) {
         if ((head.content_length && *head.content_length > 0) || head.has_transfer_encoding) {
