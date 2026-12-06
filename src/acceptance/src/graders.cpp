@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <iterator>
 #include <system_error>
 
 #include "common/sha256.hpp"
@@ -172,8 +173,8 @@ std::string format_number(double value) {
     char buffer[64];
     const bool integral = value == std::floor(value) && std::fabs(value) < 9.0e15;
     const std::to_chars_result written = integral
-                                             ? std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 0)
-                                             : std::to_chars(buffer, buffer + sizeof(buffer), value);
+                                             ? std::to_chars(buffer, std::end(buffer), value, std::chars_format::fixed, 0)
+                                             : std::to_chars(buffer, std::end(buffer), value);
     if (written.ec != std::errc{}) return {};  // cannot happen: 64 bytes hold any double in either form
     return {buffer, written.ptr};
 }
