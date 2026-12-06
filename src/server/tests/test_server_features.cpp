@@ -1229,6 +1229,92 @@ TEST_CASE("responses API: POST /v1/responses non-streaming, previous_response_id
     }
 }
 
+namespace {
+bool is_random_resp_id(const std::string& id) {
+    if (id.size() != 5u + 32u || id.rfind("resp_", 0) != 0) return false;
+    for (std::size_t i = 5; i < id.size(); ++i) {
+        const char c = id[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+}  // namespace
+
+TEST_CASE("responses API: response ids are random 128-bit values independent of the request id") {
+    Fixture f;
+
+    const Reply r1 = post(f.port, "/v1/responses", R"({"input":"id one","max_output_tokens":3})");
+    REQUIRE_MESSAGE(r1.status == 200, r1.body);
+    const auto d1 = r1.json();
+    const std::string id1 = d1.find("id")->as_string();
+    const std::string req1 = d1.find("sonder")->find("request_id")->as_string();
+    REQUIRE_FALSE(req1.empty());
+
+    // Format and independence from the request id.
+    CHECK_MESSAGE(is_random_resp_id(id1), id1);
+    CHECK(id1.find(req1) == std::string::npos);
+    CHECK(id1 != "resp_" + req1);
+
+    // Two responses never share an id.
+    const Reply r2 = post(f.port, "/v1/responses", R"({"input":"id two","max_output_tokens":3})");
+    REQUIRE_MESSAGE(r2.status == 200, r2.body);
+    const std::string id2 = r2.json().find("id")->as_string();
+    CHECK(is_random_resp_id(id2));
+    CHECK(id1 != id2);
+
+    // The id derived from the (telemetry-visible) request id is not a valid previous_response_id,
+    // and is rejected exactly like an unknown id.
+    const Reply guess = post(f.port, "/v1/responses",
+                             R"({"previous_response_id":"resp_)" + req1 + R"(","input":"replay","max_output_tokens":3})");
+    const Reply unknown = post(f.port, "/v1/responses",
+                               R"({"previous_response_id":"resp_nonexistent","input":"replay","max_output_tokens":3})");
+    CHECK(guess.status == 404);
+    CHECK(guess.status == unknown.status);
+    CHECK(guess.json().find("error")->find("code")->as_string() == "not_found");
+    CHECK(unknown.json().find("error")->find("code")->as_string() == "not_found");
+    CHECK(guess.json().find("error")->find("param")->as_string() ==
+          unknown.json().find("error")->find("param")->as_string());
+
+    // The real returned id still chains.
+    const Reply chained = post(f.port, "/v1/responses",
+                               R"({"previous_response_id":")" + id1 + R"(","input":"follow","max_output_tokens":3})");
+    REQUIRE_MESSAGE(chained.status == 200, chained.body);
+    CHECK(chained.json().find("previous_response_id")->as_string() == id1);
+    CHECK(is_random_resp_id(chained.json().find("id")->as_string()));
+}
+
+TEST_CASE("responses API: streaming response.created id equals the final response id and is random") {
+    Fixture f;
+    const Reply r = post(f.port, "/v1/responses", R"({"input":"stream id","max_output_tokens":3,"stream":true})");
+    REQUIRE_MESSAGE(r.status == 200, r.body);
+    const auto frames = parse_named_sse(r.body);
+    REQUIRE(frames.size() >= 2u);
+    std::string created_id;
+    std::string final_id;
+    std::string req_id;
+    for (const auto& [ev, data] : frames) {
+        auto p = json::parse(data);
+        REQUIRE(p.ok());
+        if (ev == "response.created") {
+            created_id = p.value().find("response")->find("id")->as_string();
+        } else if (ev == "response.completed" || ev == "response.incomplete") {
+            const auto* resp = p.value().find("response");
+            final_id = resp->find("id")->as_string();
+            if (const auto* s = resp->find("sonder"); s != nullptr && s->find("request_id") != nullptr)
+                req_id = s->find("request_id")->as_string();
+        }
+    }
+    REQUIRE_FALSE(created_id.empty());
+    CHECK(created_id == final_id);
+    CHECK_MESSAGE(is_random_resp_id(created_id), created_id);
+    if (!req_id.empty()) CHECK(created_id.find(req_id) == std::string::npos);
+
+    // The streamed id chains.
+    const Reply chained = post(f.port, "/v1/responses",
+                               R"({"previous_response_id":")" + created_id + R"(","input":"follow","max_output_tokens":3})");
+    CHECK(chained.status == 200);
+}
+
 TEST_CASE("logprobs: chat completions and legacy completions (streaming + non-streaming + validation)") {
     Fixture f;
 
