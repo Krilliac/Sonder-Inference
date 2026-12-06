@@ -4,6 +4,9 @@ name: auto-merge
 # once the required checks on main's branch protection pass. Stacked PRs (base
 # other than main) are left alone: their base branch has no required checks,
 # so auto-merge would merge them immediately, before any CI ran.
+# Dependabot PRs are left for the owner to read and merge by hand: an action
+# bump that lands on main later runs on the self-hosted runners, which must
+# only run code the owner has reviewed.
 
 on:
   pull_request:
@@ -15,7 +18,7 @@ permissions:
 
 jobs:
   enable-auto-merge:
-    if: ${{ !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' }}
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.base.ref == 'main' && github.event.pull_request.user.login != 'dependabot[bot]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
