@@ -2692,9 +2692,11 @@ TEST_CASE("engine load_model does not attribute another model's or request's exe
         const auto* attrs = events[0].find("attributes");
         REQUIRE(attrs != nullptr);
         CHECK(attrs->find("target_identity")->as_string() == "recorded:model");
-        CHECK(attrs->find("effective_spec_method")->as_string() != "ngram-mod");
+        CHECK(attrs->find("effective_spec_method")->as_string() == "unknown");
         CHECK(attrs->find("committed_tokens")->is_null());
         CHECK(attrs->find("proposed_draft_tokens")->is_null());
+        CHECK(attrs->find("transitioned_during_request")->as_bool() == false);
+        CHECK(attrs->find("cache")->find("logical_cache_hit_tokens")->is_null());
     }
 
     // Report names this model but carries per-request fields: load-time fields kept, request fields dropped.
@@ -2717,5 +2719,61 @@ TEST_CASE("engine load_model does not attribute another model's or request's exe
         CHECK(attrs->find("proposed_draft_tokens")->is_null());
         CHECK(attrs->find("accepted_draft_tokens")->is_null());
         CHECK(attrs->find("speculation_observed_active")->as_string() == "unknown");
+        CHECK(attrs->find("transitioned_during_request")->as_bool() == false);
+        CHECK(attrs->find("cache")->find("logical_cache_hit_tokens")->is_null());
+    }
+}
+
+namespace {
+
+// runtime_status() throws: the load must still succeed, and the emitted report must say the probe failed.
+class ThrowingRuntimeStatusBackend final : public Backend {
+public:
+    explicit ThrowingRuntimeStatusBackend(bool speculative) : speculative_(speculative) {}
+    std::string name() const override { return "throwing-status-backend"; }
+    std::string description() const override { return "test backend whose runtime_status() throws"; }
+    BackendCapabilities capabilities() const override {
+        BackendCapabilities caps;
+        if (speculative_) {
+            caps.add(Capability::speculative_decode);
+        }
+        return caps;
+    }
+    Result<std::string> probe() override { return std::string("test"); }
+    Result<std::vector<ModelDescriptor>> list_models() override { return std::vector<ModelDescriptor>{}; }
+    Result<std::shared_ptr<BackendModel>> load_model(const ModelLoadOptions&) override {
+        return std::shared_ptr<BackendModel>(std::make_shared<RecordingLoadModel>());
+    }
+    std::optional<BackendRuntimeStatus> runtime_status() const override { throw std::runtime_error("status probe failed"); }
+
+private:
+    bool speculative_;
+};
+
+}  // namespace
+
+TEST_CASE("engine load_model marks the execution report when runtime_status() throws") {
+    for (const bool speculative : {false, true}) {
+        auto sink = std::make_shared<MemoryTelemetrySink>();
+        EngineOptions eo;
+        eo.telemetry.level = TelemetryLevel::metrics;
+        eo.telemetry_sinks.push_back(sink);
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        auto engine = std::make_unique<Engine>(std::move(eo));
+        REQUIRE(engine->register_backend(std::make_shared<ThrowingRuntimeStatusBackend>(speculative)).ok());
+        ModelLoadOptions lo;
+        lo.model = "ok:model";
+        auto loaded = engine->load_model("throwing-status-backend", lo);
+        REQUIRE_MESSAGE(loaded.ok(), loaded.status().to_string());
+        engine->telemetry().flush();
+        const auto events = collect_effective_execution_events(sink);
+        REQUIRE(events.size() == 1u);
+        const auto* attrs = events[0].find("attributes");
+        REQUIRE(attrs != nullptr);
+        CHECK(attrs->find("target_identity")->as_string() == "recorded:model");
+        CHECK(attrs->find("fallback_reason")->as_string() == "status_unavailable");
+        CHECK(attrs->find("effective_spec_method")->as_string() == "unknown");
     }
 }

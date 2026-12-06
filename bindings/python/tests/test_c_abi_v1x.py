@@ -319,6 +319,56 @@ def _write_tiny_llamacpp_tool_gguf(path: Path) -> Path:
     return path
 
 
+_LLAMACPP_ABSENT_MARKER = "built without the llamacpp module"
+
+
+def _register_tool_llamacpp_or_skip(engine: Any) -> None:
+    """Register llamacpp with native tools; skip only when the library has no llama.cpp module.
+
+    Any other UnsupportedError (a stale library lacking the appended tool options, a missing
+    register symbol) is a real failure and must propagate rather than turn the test into a skip.
+    """
+    try:
+        engine.register_llamacpp_backend(
+            context_length=1024,
+            batch_size=256,
+            gpu_layers=0,
+            native_tools=True,
+            chat_template_engine="auto",
+            tool_call_format="hermes",
+            tool_grammar="forced",
+        )
+    except si.UnsupportedError as err:
+        if _LLAMACPP_ABSENT_MARKER not in str(err):
+            raise
+        pytest.skip("library was built without llama.cpp; tool_call_delta proof needs a llamacpp build")
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "/x/lib.dll predates sonder_llamacpp_options native_tools/template fields; rebuild",
+        "this library does not export sonder_engine_register_llamacpp_backend",
+    ],
+)
+def test_llamacpp_probe_does_not_skip_on_stale_library_errors(message):
+    class StaleEngine:
+        def register_llamacpp_backend(self, **_kwargs):
+            raise si.UnsupportedError(message)
+
+    with pytest.raises(si.UnsupportedError, match="llamacpp|llama"):
+        _register_tool_llamacpp_or_skip(StaleEngine())
+
+
+def test_llamacpp_probe_skips_when_library_has_no_llamacpp_module():
+    class NoLlamaEngine:
+        def register_llamacpp_backend(self, **_kwargs):
+            raise si.UnsupportedError("built without the llamacpp module (src/backends/llamacpp)")
+
+    with pytest.raises(pytest.skip.Exception):
+        _register_tool_llamacpp_or_skip(NoLlamaEngine())
+
+
 def test_llamacpp_tool_options_and_session_tool_call_delta(lib, tmp_path):
     S = si._structs
     if ctypes.sizeof(ctypes.c_void_p) == 8:
@@ -360,19 +410,7 @@ def test_llamacpp_tool_options_and_session_tool_call_delta(lib, tmp_path):
             legacy_engine.register_llamacpp_backend(native_tools=True)
 
     with si.Engine(telemetry_level=si.TelemetryLevel.OFF) as probe_engine:
-        try:
-            probe_engine.register_llamacpp_backend(
-                context_length=1024,
-                batch_size=256,
-                gpu_layers=0,
-                native_tools=True,
-                chat_template_engine="auto",
-                tool_call_format="hermes",
-                tool_grammar="forced",
-            )
-        except si.UnsupportedError as err:
-            assert "llamacpp" in str(err)
-            pytest.skip("library was built without llama.cpp; tool_call_delta proof needs a llamacpp build")
+        _register_tool_llamacpp_or_skip(probe_engine)
 
         gguf = _write_tiny_llamacpp_tool_gguf(tmp_path / "tiny-tools.gguf")
         tool = si.ToolDefinition(
