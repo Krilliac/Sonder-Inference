@@ -836,3 +836,42 @@ Validation: built and tested with `scripts/build.ps1 -Preset msvc-debug
 -Test` on the integration host. A run with native support enabled against a
 real GGUF (`SONDER_TEST_GGUF`) has not been done; the smoke case reports
 Skipped without it.
+
+## `feat/acceptance-library` (module `src/acceptance`)
+
+Quant/config correctness acceptance library, PR-A of the acceptance design: suite schema and
+loader, graders, anchor mask and power rule, tolerance rules (tiers 2 and 3, two-pass determinism),
+verdict, report JSON (`sonder.inference.acceptance/1`) and the grader self-test. Pure: no HTTP, no
+process, no clock, no file access. Nothing calls it yet; `tune`, `sonder-infer accept` and `serve`
+are wired in the later PRs of the same design. Public header:
+`src/acceptance/include/sonder/inference/acceptance.hpp`.
+
+Changes outside the module, for the integrator:
+
+1. Root `CMakeLists.txt`: `src/acceptance` added to `SONDER_MODULE_DIRS` (one line, before
+   `src/server`). The module needs only core code (`json`, `common/sha256`, `error`) and defines
+   `SONDER_HAS_ACCEPTANCE`. No new dependency and no C ABI change.
+2. `bench/corpus/acceptance.json` (new): the probe suite, schema
+   `sonder.inference.acceptance-suite/1`. `src/acceptance/CMakeLists.txt` reads it at configure
+   time and compiles it into the library as a byte array (`CMAKE_CONFIGURE_DEPENDS`, so an edit
+   re-runs configure); the tests compare the embedded bytes with the file. The module's tests also
+   read `bench/corpus/bonsai_head2head.json` (unchanged) for the `quality_probes` shape.
+3. `docs/MODULES.md`: the module row.
+
+Recorded, not decided here:
+
+- `decide()` requires tier 1b and the two-pass determinism result, which only finalists have. The
+  benchmark-phase gate in tune (tier 0 and 1a only, design 5.5 step 2) needs its own predicate; it
+  belongs to the PR that wires tune and is not in this library yet.
+- The tool probe accepts a well-formed call to any offered tool, as the design words it, so a
+  `delete_file` call with the right path passes a "show me the file" request. Narrowing that to the
+  read tool is a suite and design change.
+- The related-work suggestion of an optional multi-step reasoning probe (thinking on, larger cap)
+  is not in the suite: every probe is defined for thinking off, the loader refuses any other
+  `defaults`, and an optional probe needs rules for the mask and the power count first.
+- Tolerant-class determinism needs per-position token ids for both passes and top-2
+  log-probabilities for the first pass of every 1a probe; without them a text difference on an
+  armed probe is `unchecked`. The runner PR has to request them for finalists.
+
+Validation: `scripts/build.ps1 -Preset msvc-debug` plus `ctest -R sonder.acceptance` on the
+integration host. The Linux build and the `/WX` and `-Werror` builds are checked by CI on the PR.
