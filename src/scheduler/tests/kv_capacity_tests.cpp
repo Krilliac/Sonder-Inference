@@ -1,4 +1,5 @@
 // Unit tests for GPU-VRAM-budgeted KV capacity estimation and DynamicKvCapacity.
+#include <ostream>  // MSVC: doctest stringifies string_view and needs the full ostream
 #include <doctest/doctest.h>
 
 #include "sonder/inference/scheduler/kv_capacity.hpp"
