@@ -372,7 +372,7 @@ def test_llamacpp_tool_options_and_session_tool_call_delta(lib, tmp_path):
             )
         except si.UnsupportedError as err:
             assert "llamacpp" in str(err)
-            return
+            pytest.skip("library was built without llama.cpp; tool_call_delta proof needs a llamacpp build")
 
         gguf = _write_tiny_llamacpp_tool_gguf(tmp_path / "tiny-tools.gguf")
         tool = si.ToolDefinition(

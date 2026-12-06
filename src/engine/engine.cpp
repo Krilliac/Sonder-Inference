@@ -592,8 +592,21 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
         } catch (...) {
             // Isolate optional snapshot failures so a completed load never fails.
         }
-        if (runtime_status && runtime_status->effective_execution) {
+        // The runtime report may describe the backend's last request (possibly on another
+        // model). Forward it only when it is about this model, and only its load-time
+        // fields: per-request counters and observations are dropped.
+        const bool runtime_report_matches =
+            runtime_status && runtime_status->effective_execution &&
+            (runtime_status->effective_execution->target_identity.empty() ||
+             runtime_status->effective_execution->target_identity == d.name);
+        if (runtime_report_matches) {
             exec_report = *runtime_status->effective_execution;
+            exec_report.committed_tokens = std::nullopt;
+            exec_report.proposed_draft_tokens = std::nullopt;
+            exec_report.accepted_draft_tokens = std::nullopt;
+            exec_report.cache = CacheTierCounters{};
+            exec_report.speculation_observed_active = CapabilityState::unknown;
+            exec_report.transitioned_during_request = false;
         } else if (!backend->capabilities().has(Capability::speculative_decode)) {
             exec_report.configured_spec_method = "none";
             exec_report.effective_spec_method = "none";

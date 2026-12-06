@@ -1038,20 +1038,20 @@ TEST_CASE("C ABI v1.x generate_ex, chat_ex tool calling, and request controls va
     bad.enable_thinking = 99;
     bad.response_format_type = "invalid";
     bad.tool_count = 99999;
-    // Extended records larger than sonder_request_metadata still apply v1.x controls,
-    // while incomplete v1.x prefixes (< kRequestMetadataControlsMinSize) ignore them.
+    REQUIRE(sonder_session_generate_ex(session.get(), "legacy sched size", &bad, nullptr, nullptr, nullptr) ==
+            SONDER_OK);
+
+    // A v1.x record cut off before the tool fields also ignores the garbage in them.
     static_assert(sizeof(void*) != 8 ||
                   (offsetof(sonder_request_metadata, tools) == 88 &&
                    offsetof(sonder_request_metadata, tool_count) == 96 &&
                    offsetof(sonder_request_metadata, tool_count) + sizeof(size_t) == sizeof(sonder_request_metadata)));
-    struct PartialV1xMeta {
-        sonder_request_metadata full;
-    } partial_v1x{};
-    partial_v1x.full.struct_size = static_cast<uint32_t>(offsetof(sonder_request_metadata, tool_count));
-    partial_v1x.full.response_format_type = "invalid";
-    partial_v1x.full.enable_thinking = 99;
-    partial_v1x.full.tool_count = 99999;
-    REQUIRE(sonder_session_generate_ex(session.get(), "partial v1x prefix", &partial_v1x.full, nullptr, nullptr,
+    sonder_request_metadata partial_v1x{};
+    partial_v1x.struct_size = static_cast<uint32_t>(offsetof(sonder_request_metadata, tool_count));
+    partial_v1x.response_format_type = "invalid";
+    partial_v1x.enable_thinking = 99;
+    partial_v1x.tool_count = 99999;
+    REQUIRE(sonder_session_generate_ex(session.get(), "partial v1x prefix", &partial_v1x, nullptr, nullptr,
                                        nullptr) == SONDER_OK);
 }
 

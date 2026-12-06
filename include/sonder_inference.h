@@ -208,6 +208,11 @@ typedef struct sonder_llamacpp_options {
     const char* tool_grammar;           /* "lazy" (default), "forced" or "off"; NULL = default */
 } sonder_llamacpp_options;
 
+/* Fills `options` with the library defaults, writing at most `size` bytes
+ * (pass sizeof(*options)). A size of 96 or more sets every field and
+ * struct_size = sizeof(sonder_llamacpp_options); 64 up to 95 sets only the
+ * original layout (through split_mode) with struct_size = 64; anything
+ * smaller is left untouched. */
 SONDER_API void sonder_llamacpp_options_init_sized(sonder_llamacpp_options* options, size_t size);
 /* Original entry point, kept for binaries built against the original 64-byte
  * header: initialises only the original layout so it never writes past a

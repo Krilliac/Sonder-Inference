@@ -1022,7 +1022,7 @@ class Engine(_Handle):
         opts = S.CLlamaCppOptions()
         self._lib.init_llamacpp_options(opts)
         uses_tool_fields = (
-            native_tools is not None
+            bool(native_tools)
             or chat_template_engine is not None
             or tool_call_format is not None
             or tool_grammar is not None
