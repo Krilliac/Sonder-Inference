@@ -444,6 +444,7 @@ struct ContextParamsSummary {
     std::uint32_t n_outputs_max_per_seq = 0;
     std::uint32_t n_outputs_max = 0;
     bool has_eval_callback = false;
+    bool mtp_draft = false;  // ctx_type == LLAMA_CONTEXT_TYPE_MTP (MtpContextParamsFor only)
 };
 
 struct SamplingParams {
@@ -998,8 +999,10 @@ public:
     // llama_context_default_params(). Need no model file.
     [[nodiscard]] static ContextParamsSummary ContextParamsFor(const LoadOptions& options);
     // Draft (MTP) context parameters InitMtp() would start from for `options`:
-    // ContextParamsFor() with the draft-context overrides applied (no MoE cache).
-    [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options);
+    // ContextParamsFor() with the draft-context overrides applied (no MoE cache,
+    // MTP ctx_type, n_ctx = main_n_ctx, single-token output limits).
+    [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options,
+                                                                          std::uint32_t main_n_ctx);
     [[nodiscard]] static ContextParamsSummary UpstreamContextDefaults();
 
     Status Load(const LoadOptions& options);

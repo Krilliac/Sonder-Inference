@@ -571,16 +571,28 @@ llama_context_params MakeContextParams(const LoadOptions& options, bool swa_comp
     return cp;
 }
 
-// Parameters the MTP draft context starts from: the main context's parameters
-// with the draft-context overrides applied. Shared by InitMtp() and
-// MtpContextParamsFor() so the test seam cannot drift from what Load() uses.
-llama_context_params MakeMtpContextParams(const LoadOptions& options) {
+// Final parameters of the MTP draft context, minus the two pointers InitMtp()
+// attaches itself (abort callback data, ctx_other): the main context's
+// parameters with every draft-context override applied. `main_n_ctx` is
+// llama_n_ctx() of the live main context. Shared by InitMtp() and
+// MtpContextParamsFor() so the test seam is exactly what Load() uses.
+llama_context_params MakeMtpDraftContextParams(const LoadOptions& options, uint32_t main_n_ctx) {
     llama_context_params cp = MakeContextParams(options);
 #if defined(SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE)
     // The MoE cache is only used by the target context. Upstream llama.cpp
     // zeroes it for its draft context (v1.0.0 common/speculative.cpp:2798,
     // "result.moe_cache_size = 0;").
     cp.moe_cache_size = 0;
+#endif
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+#endif
+    cp.n_ctx = main_n_ctx;
+    // n_rs_seq stays as MakeContextParams() set it so recurrent/hybrid draft
+    // layers can roll back partial speculative tails without silent drift.
+#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
+    cp.n_outputs_max_per_seq = 1;
+    cp.n_outputs_max = std::max<uint32_t>(1u, cp.n_seq_max);
 #endif
     return cp;
 }
@@ -2899,17 +2911,9 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
     bool InitMtp(const LoadOptions& opts, int32_t n_nextn) {
         if (ctx == nullptr || model == nullptr || n_nextn <= 0) return false;
-        llama_context_params cp_dft = MakeMtpContextParams(opts);
-        cp_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-        cp_dft.n_ctx = llama_n_ctx(ctx);
+        llama_context_params cp_dft = MakeMtpDraftContextParams(opts, llama_n_ctx(ctx));
         cp_dft.abort_callback = &Impl::AbortCallback;
         cp_dft.abort_callback_data = this;
-        // Keep cp_dft.n_rs_seq from MakeContextParams(opts) so recurrent/hybrid
-        // draft layers can roll back partial speculative tails without silent drift.
-#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
-        cp_dft.n_outputs_max_per_seq = 1;
-        cp_dft.n_outputs_max = std::max<uint32_t>(1u, cp_dft.n_seq_max);
-#endif
 #if defined(SONDER_LLAMACPP_HAS_CTX_OTHER)
         cp_dft.ctx_other = ctx;
 #endif
@@ -3404,8 +3408,12 @@ ContextParamsSummary LlamaCppBackend::ContextParamsFor(const LoadOptions& option
     return Summarize(MakeContextParams(options));
 }
 
-ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options) {
-    return Summarize(MakeMtpContextParams(options));
+ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options, std::uint32_t main_n_ctx) {
+    ContextParamsSummary s = Summarize(MakeMtpDraftContextParams(options, main_n_ctx));
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    s.mtp_draft = true;
+#endif
+    return s;
 }
 
 ContextParamsSummary LlamaCppBackend::UpstreamContextDefaults() {
