@@ -279,8 +279,27 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
                                      const std::array<std::uint8_t, 32>& token_digest,
                                      const std::atomic<bool>& hard_stop);
 
-// Lingering-close 503 overloaded response sent directly on the accept thread.
-Exchange reject_overloaded_socket(Socket& client, const std::string& reason, const std::atomic<bool>& hard_stop);
+// Non-blocking lingering-close state for a rejected (503 overloaded) socket,
+// stepped on the accept thread without blocking new accepts.
+struct PendingOverloadReject {
+    Socket socket;
+    std::string response;
+    std::size_t sent = 0;
+    bool write_shutdown = false;
+    std::uint64_t drained = 0;
+    std::chrono::steady_clock::time_point deadline{};
+    std::chrono::steady_clock::time_point idle_deadline{};
+};
+
+// Non-blocking 503 overloaded response started directly on the accept thread.
+// When `out_pending` is non-null and lingering is still needed (to let late
+// clients read the 503 without triggering a TCP RST), ownership of `client`
+// moves into `*out_pending` to be stepped by `step_pending_overload_reject`.
+Exchange reject_overloaded_socket(Socket client, const std::string& reason, PendingOverloadReject* out_pending);
+
+// Advances a pending overloaded rejection without blocking. Returns true while
+// the socket should stay in the pending drainer, false once finished/expired.
+bool step_pending_overload_reject(PendingOverloadReject& pending, std::chrono::steady_clock::time_point now);
 
 // Builds the local URL ("http://<host>:<port>") matching the bound listener.
 std::string format_listen_url(const std::string& raw_host, std::uint16_t port, bool ipv6);

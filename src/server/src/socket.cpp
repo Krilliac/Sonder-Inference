@@ -372,6 +372,25 @@ long long recv_some(native_socket s, char* buf, std::size_t len) {
     return would_block(last_error()) ? -2 : -1;
 }
 
+long long send_some(native_socket s, const char* data, std::size_t len) {
+    if (len == 0) {
+        return 0;
+    }
+    const int cap = static_cast<int>(std::min<std::size_t>(len, 1 << 20));
+#if defined(_WIN32)
+    const int n = ::send(raw(s), data, cap, 0);
+#else
+    const auto n = ::send(s, data, static_cast<std::size_t>(cap), send_flags());
+#endif
+    if (n > 0) {
+        return static_cast<long long>(n);
+    }
+    if (n == 0) {
+        return -1;
+    }
+    return would_block(last_error()) ? -2 : -1;
+}
+
 Status send_all(native_socket s, std::string_view data, std::chrono::milliseconds stall_timeout,
                 const std::atomic<bool>* stop) {
     std::size_t sent = 0;
