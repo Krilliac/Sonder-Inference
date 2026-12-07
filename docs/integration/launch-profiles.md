@@ -163,6 +163,8 @@ to about 1 tok/s at 72k. For long context, keep Q3_K_XL at 100k.
 | `ctx_checkpoints` | `--ctx-checkpoints` | rejected | 0-1024 |
 | `checkpoint_min_step` | `--checkpoint-min-step` | rejected | 0 to 16777216 |
 | `cache_ram_mib` | `--cache-ram` | `cache_ram_mib` (0-65536) | -1 (no limit), 0 (off), up to 16777216 (`llamaserver`); 0-65536 (`llamacpp`) |
+| `moe_cache_mib` | `--moe-cache-mib` | `moe_cache_mib` (same as `serve --moe-cache-mib`; one value per serve process, profiles that share it must agree) | 0 to 262144; MoE expert VRAM cache in MiB for experts kept in host memory, 0 = off |
+| `moe_cache_cpu_share` | `--moe-cache-cpu-share` | rejected (the native backend uploads every cache miss) | 0.0 to 1.0 |
 | `context_shift` | `--context-shift` / `--no-context-shift` | rejected | bool |
 | `fit` | `--fit on/off` | rejected | bool |
 | `speculative.types` | `--spec-type a,b` | `spec_type` (single entry) | `none draft-simple draft-eagle3 draft-mtp draft-dflash draft-dspark ngram-simple ngram-map-k ngram-map-k4v ngram-mod ngram-cache suffix` (`llamaserver`); single value from `none auto ngram ngram-mod suffix draft-mtp` (`llamacpp`) |
