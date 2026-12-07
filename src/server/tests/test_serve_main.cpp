@@ -1327,11 +1327,12 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     {
         std::ofstream(profiles) << R"({"profiles":[
             {"name":"rich","backend":"llamacpp","model":")" << g_str << R"(",
-             "n_gpu_layers":0,"parallel":3,"kv_unified":false,"cache_ram_mib":4096,
+             "n_gpu_layers":0,"parallel":3,"kv_unified":false,"cache_ram_mib":4096,"moe_cache_mib":2048,
              "threads":8,"mmproj":"mm.gguf","speculative":{"types":["draft-mtp"],"draft_n_max":4}},
             {"name":"plain","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0},
             {"name":"conflict-slots","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"parallel":5},
-            {"name":"conflict-spec","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"speculative":{"types":["suffix"]}}
+            {"name":"conflict-spec","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"speculative":{"types":["suffix"]}},
+            {"name":"conflict-moe","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"moe_cache_mib":1024}
         ]})";
     }
     const std::string pf = profiles.string();
@@ -1346,6 +1347,13 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(run({"--profiles", pf, "--profile", "rich", "--profile", "conflict-spec"}, out, err) == 2);
     CHECK(err.find("conflicts with 'rich' on shared llamacpp option 'speculative.types'") != std::string::npos);
 
+    // moe_cache_mib is one context-wide setting: a second profile must agree with it or leave it unset.
+    out.clear();
+    err.clear();
+    CHECK(run({"--profiles", pf, "--profile", "rich", "--profile", "conflict-moe"}, out, err) == 2);
+    CHECK(err.find("conflicts with 'rich' on shared llamacpp option 'moe_cache_mib' (1024 vs 2048)") !=
+          std::string::npos);
+
     det::ServeCliConfig cfg;
     const int rc = build_cli({"--profiles", pf, "--profile", "rich", "--profile", "plain", "--max-connections", "0"},
                              cfg, err);
@@ -1354,6 +1362,7 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(cfg.options.backend.llamacpp_slots == 3u);
     CHECK(cfg.options.backend.llamacpp_kv_unified == std::optional<bool>(false));
     CHECK(cfg.options.backend.llamacpp_cache_ram_mib == 4096u);
+    CHECK(cfg.options.backend.llamacpp_moe_cache_mib == std::optional<std::uint32_t>(2048u));
     CHECK(cfg.options.backend.llamacpp_threads == 8);
     CHECK(cfg.options.backend.llamacpp_mmproj_path == std::optional<std::string>("mm.gguf"));
     CHECK(cfg.options.backend.llamacpp_spec_type == std::optional<std::string>("draft-mtp"));
@@ -1364,6 +1373,8 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(plain_meta.find("parallel")->as_uint() == 3u);
     CHECK(plain_meta.find("kv_unified")->as_bool() == false);
     CHECK(plain_meta.find("cache_ram_mib")->as_uint() == 4096u);
+    REQUIRE(plain_meta.find("moe_cache_mib") != nullptr);
+    CHECK(plain_meta.find("moe_cache_mib")->as_uint() == 2048u);
     CHECK(plain_meta.find("threads")->as_uint() == 8u);
     REQUIRE(plain_meta.find("speculative_types") != nullptr);
     CHECK(plain_meta.find("speculative_types")->as_array()[0].as_string() == "draft-mtp");
@@ -1372,7 +1383,8 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     bool has_resolved_note = false;
     for (const auto& note : cfg.profile_notes) {
         if (note.find("llamacpp resolved settings:") != std::string::npos &&
-            note.find("slots=3") != std::string::npos && note.find("spec_type=draft-mtp") != std::string::npos) {
+            note.find("slots=3") != std::string::npos && note.find("spec_type=draft-mtp") != std::string::npos &&
+            note.find("moe_cache_mib=2048") != std::string::npos) {
             has_resolved_note = true;
         }
     }

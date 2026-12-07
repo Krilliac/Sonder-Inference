@@ -80,7 +80,8 @@ No license conclusions from the initial broad web sweep are considered authorita
 - intended use: first native execution backend (`src/backends/llamacpp`), optional,
   `SONDER_WITH_LLAMA_CPP=OFF` by default
 - linkage/process boundary: in-process static linking of `llama` and `ggml` (+ ggml-cpu)
-  libraries built from source; no llama.cpp code copied into this repository
+  libraries built from source; no llama.cpp code copied into this repository, with one
+  ported piece recorded below ("ported MoE cache simulator")
 - subdependencies: only the `llama`, `ggml`, `ggml-base` and `ggml-cpu` archives are built
   and linked (`llama` links `ggml` and the platform thread library). llama.cpp's `vendor/`
   (nlohmann/json MIT,
@@ -106,6 +107,18 @@ No license conclusions from the initial broad web sweep are considered authorita
   closed (update hash after verifying the tag commit)
 - approved: yes, approved by Nate on 2026-09-26 (MIT, compatible with the project's Apache-2.0
   license; notice kept in `NOTICE`)
+- ported MoE cache simulator (2026-12-06): `bench/src/moe_cache_sim.cpp` and
+  `bench/include/sonder/inference/moe_cache_sim.hpp` contain a C++ port of the routing-trace
+  reader and the cache replay (`read_trace`, `n_slots_of`, class `ClassLRU`, `replay`) from
+  `scripts/moe-cache-tune.py` at the pinned tag above, which is itself a copy of the cache
+  logic in `src/llama-moe-cache.cpp`. Both upstream files are under the tree's MIT license
+  ("Copyright (c) 2023-2026 The ggml authors"), read at commit `b1b770d`. The ported parts
+  stay MIT with that notice (kept in `NOTICE` and named in both file headers); the rest of
+  the two files (the adaptive admission rule, the oracle, the locality figures, the verdict
+  and the command line) is SI's own Apache-2.0 code. The code is an offline bench tool; it
+  is compiled into `sonder_inference` with the bench module and is not on any serving path.
+  Owner sign-off for carrying this ported code in-tree: pending (requested with the PR that
+  adds it)
 - SI patch series (`third_party/ggml-patches/`): approved by Nate on 2026-11-29. SI's own patches
   are Apache-2.0, like the rest of this repository; the upstream `llama.cpp`/`ggml` files they
   modify stay MIT, with the upstream notice kept in `NOTICE`. A patch may carry only SI-authored

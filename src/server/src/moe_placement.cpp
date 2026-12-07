@@ -1,7 +1,7 @@
 // MoE tensor placement flag parsing (-ot/--override-tensor, --cpu-moe,
 // --n-cpu-moe, --moe-cache-mib, --moe-cache-cpu-share, --load-mode,
 // --repack/--no-repack), per-tensor placement evaluation against GGUF tensor
-// tables, and dynamic SLRU expert cache sizing.
+// tables, and dynamic ClassLRU expert cache sizing.
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -347,7 +347,7 @@ MoeExpertCacheSizing plan_moe_expert_cache(const GgufModelInfo& model, std::uint
     out.spare_vram_mib = spare_vram_mib;
 
     // Anti-regression rule (a) (llama.cpp PR #29887 / #30966 / #30637):
-    // NEVER enable dynamic SLRU MoE caching when all experts fit in VRAM
+    // NEVER enable dynamic ClassLRU MoE caching when all experts fit in VRAM
     // (avoids ~10% graph-splitting overhead).
     if (host_expert_bytes == 0) {
         out.reason =
@@ -368,7 +368,7 @@ MoeExpertCacheSizing plan_moe_expert_cache(const GgufModelInfo& model, std::uint
     // cache large enough to cover the active expert working set so hit rate
     // stays high enough to avoid <75% hit-rate PCIe thrash.
     if (spare_vram_mib < kMinMoeCacheMib) {
-        out.reason = "skipped dynamic SLRU MoE cache (--moe-cache-mib): only " + std::to_string(spare_vram_mib) +
+        out.reason = "skipped dynamic ClassLRU MoE cache (--moe-cache-mib): only " + std::to_string(spare_vram_mib) +
                      " MiB spare VRAM remaining (< 512 MiB floor)";
         return out;
     }
@@ -385,14 +385,14 @@ MoeExpertCacheSizing plan_moe_expert_cache(const GgufModelInfo& model, std::uint
     usable_cache_mib = std::min(usable_cache_mib, std::min(out.offloaded_expert_mib, kMaxMoeCacheMib));
 
     if (usable_cache_mib < kMinMoeCacheMib) {
-        out.reason = "skipped dynamic SLRU MoE cache (--moe-cache-mib): allocatable cache (" +
+        out.reason = "skipped dynamic ClassLRU MoE cache (--moe-cache-mib): allocatable cache (" +
                      std::to_string(usable_cache_mib) + " MiB from " + std::to_string(spare_vram_mib) +
                      " MiB spare VRAM) is below the 512 MiB floor";
         return out;
     }
 
     if (usable_cache_mib < out.active_working_set_mib) {
-        out.reason = "skipped dynamic SLRU MoE cache (--moe-cache-mib): " + std::to_string(usable_cache_mib) +
+        out.reason = "skipped dynamic ClassLRU MoE cache (--moe-cache-mib): " + std::to_string(usable_cache_mib) +
                      " MiB available cache is below the " + std::to_string(out.active_working_set_mib) +
                      " MiB active CPU-offloaded expert working set (avoids <75% hit-rate PCIe thrash)";
         return out;
@@ -412,15 +412,19 @@ MoeExpertCacheSizing plan_moe_expert_cache(const GgufModelInfo& model, std::uint
         }
     }
 
+    // The share is advisory: the planner does not write it into the profile,
+    // because the native llamacpp loader refuses moe_cache_cpu_share (the
+    // engine then uploads every miss, its default).
     out.eligible = true;
     out.recommended_cache_mib = static_cast<std::uint32_t>(usable_cache_mib);
     out.recommended_cpu_share = cpu_share;
-    out.reason = "enabled dynamic SLRU MoE expert cache (--moe-cache-mib " + std::to_string(out.recommended_cache_mib) +
-                 ", --moe-cache-cpu-share " + format_compact_double(cpu_share, 2) + ") from " +
-                 std::to_string(spare_vram_mib) + " MiB spare VRAM (covers " + format_compact_double(coverage, 2) +
-                 "x of " + std::to_string(out.active_working_set_mib) +
-                 " MiB active CPU-offloaded expert working set" +
-                 (ample_ddr5_host ? " with ample DDR5 host bandwidth" : "") + ")";
+    out.reason = "enabled dynamic ClassLRU MoE expert cache (--moe-cache-mib " +
+                 std::to_string(out.recommended_cache_mib) + ") from " + std::to_string(spare_vram_mib) +
+                 " MiB spare VRAM (covers " + format_compact_double(coverage, 2) + "x of " +
+                 std::to_string(out.active_working_set_mib) + " MiB active CPU-offloaded expert working set" +
+                 (ample_ddr5_host ? " with ample DDR5 host bandwidth" : "") +
+                 "); every miss is uploaded (suggested moe_cache_cpu_share " + format_compact_double(cpu_share, 2) +
+                 " is not emitted: the native llamacpp loader refuses it)";
     return out;
 }
 

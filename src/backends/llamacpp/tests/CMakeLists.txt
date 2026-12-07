@@ -18,6 +18,11 @@
 #                             and the quantizer cases (`qwen3 value residual quantizer: ...`).
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
+#  sonder.llamacpp.moe_cache_trace LLAMA_MOE_CACHE_TRACE from the process environment reaches the
+#                             engine's MoE expert cache through LlamaCppBackend and the file starts
+#                             with MCT1 (test_moe_cache_trace.cpp): tiny random-weight qwen3moe GGUF,
+#                             experts on the host. Needs a discrete GPU device (the engine builds the
+#                             cache only on a GPU backend); reported as Skipped (exit 77) without one.
 
 sonder_add_module_tests(llamacpp
     test_aux_stream_gate.cpp
@@ -89,6 +94,17 @@ sonder_set_warnings(sonder_llamacpp_integration)
 add_test(NAME sonder.llamacpp.integration COMMAND sonder_llamacpp_integration)
 set_tests_properties(sonder.llamacpp.integration PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1")
+
+add_executable(sonder_llamacpp_moe_cache_trace test_moe_cache_trace.cpp)
+target_link_libraries(sonder_llamacpp_moe_cache_trace PRIVATE sonder::inference sonder_backend_llamacpp)
+target_link_libraries(sonder_llamacpp_moe_cache_trace PRIVATE llama ggml)
+target_include_directories(sonder_llamacpp_moe_cache_trace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+sonder_set_warnings(sonder_llamacpp_moe_cache_trace)
+add_test(NAME sonder.llamacpp.moe_cache_trace COMMAND sonder_llamacpp_moe_cache_trace)
+# The variable is set on the test process, the way an operator sets it on `sonder-infer serve`.
+set_tests_properties(sonder.llamacpp.moe_cache_trace PROPERTIES
+    SKIP_RETURN_CODE 77 TIMEOUT 300
+    ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1;LLAMA_MOE_CACHE_TRACE=${CMAKE_CURRENT_BINARY_DIR}/moe-cache-trace.mct")
 
 if(GGML_CUDA AND TARGET ggml-cuda)
     include(SonderCudaCheck)

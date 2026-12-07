@@ -57,6 +57,7 @@ LaunchProfile effective_llamacpp_profile(const LaunchProfile& p, const BackendSe
     if (!eff.cache_ram_mib && backend.llamacpp_cache_ram_mib) {
         eff.cache_ram_mib = static_cast<std::int64_t>(*backend.llamacpp_cache_ram_mib);
     }
+    if (!eff.moe_cache_mib && backend.llamacpp_moe_cache_mib) eff.moe_cache_mib = *backend.llamacpp_moe_cache_mib;
     if (!eff.threads && backend.llamacpp_threads) eff.threads = *backend.llamacpp_threads;
     if (eff.mmproj.empty() && backend.llamacpp_mmproj_path) eff.mmproj = *backend.llamacpp_mmproj_path;
     if (!eff.speculative && backend.llamacpp_spec_type) {
