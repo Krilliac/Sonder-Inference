@@ -471,6 +471,7 @@ struct RuntimeState {
     std::uint64_t chat_relaxed_tool_schemas = 0;
     std::uint64_t chat_budget_dropped = 0;      // reasoning budget not enforceable on the plan's syntax
     std::uint64_t chat_budget_close_rejected = 0;  // trip where the forced grammar refused the closer
+    std::uint64_t chat_token_id_losses = 0;  // an id-matching parser got text without token ids
 
     bool has_sampled = false;
     bool probe_in_flight = false;
@@ -594,7 +595,8 @@ struct RuntimeState {
         kStreamLoss,
         kRelaxedSchema,
         kBudgetDropped,
-        kBudgetCloseRejected
+        kBudgetCloseRejected,
+        kTokenIdLoss
     };
     void CountChatEvent(ChatEvent ev, std::uint64_t n = 1) {
         std::lock_guard<std::mutex> lock(mutex);
@@ -606,6 +608,7 @@ struct RuntimeState {
             case ChatEvent::kRelaxedSchema: chat_relaxed_tool_schemas += n; break;
             case ChatEvent::kBudgetDropped: chat_budget_dropped += n; break;
             case ChatEvent::kBudgetCloseRejected: chat_budget_close_rejected += n; break;
+            case ChatEvent::kTokenIdLoss: chat_token_id_losses += n; break;
         }
     }
 
@@ -615,7 +618,8 @@ struct RuntimeState {
                " stream_losses=" + std::to_string(chat_stream_losses) +
                " relaxed_tool_schemas=" + std::to_string(chat_relaxed_tool_schemas) +
                " budget_dropped=" + std::to_string(chat_budget_dropped) +
-               " budget_close_rejected=" + std::to_string(chat_budget_close_rejected);
+               " budget_close_rejected=" + std::to_string(chat_budget_close_rejected) +
+               " token_id_losses=" + std::to_string(chat_token_id_losses);
     }
 
     std::vector<CapabilityStatusEntry> BuildCapabilityStatusesLocked() const {
@@ -1133,9 +1137,13 @@ struct ChatTemplateConfig {
 // non-lazy grammar, so the resume after a reasoning-budget trip prefills it with grammar_prefill plus
 // the re-fed reasoning and the closer instead of dropping the prefill (PlanBudgetResumePrefill), and
 // `budget_end_tags` (PlanBudgetEndTags) are the plan's other end-of-reasoning markers the budget
-// gate stops at. Empty otherwise.
+// gate stops at. Empty otherwise. `token_track` (not owned; the template adapter's, null without
+// one) receives every sampled token of the run before the budget gate, the budget closer's ids, and
+// a discard of what a trip drops, so the adapter can feed the parser the ids of the bytes it
+// delivers (SI #235); the copy made for the resumed run carries the same pointer.
 struct ChatGenerationPlan {
     bool grammar_lazy = false;
+    llamacpp_detail::ChatTokenTrack* token_track = nullptr;
     bool budget_close_through_grammar = false;
     llamacpp_detail::BudgetEndTags budget_end_tags;
     std::vector<std::string> trigger_patterns;
@@ -1704,6 +1712,8 @@ private:
         if (parse_output && prompt.stream) {
             gen.output_transformed = true;
             adapter.emplace(std::move(prompt.stream), request.request_id, on_chunk);
+            // The adapter stays in place (never moved) until run_tokens returns.
+            gen.token_track = &adapter->token_track();
             deliver_to = [&adapter](const TokenChunk& chunk) { return adapter->OnChunk(chunk); };
         }
         auto result = run_tokens(std::move(prompt_tokens), request.sampling, cancel, deliver_to, request.session_key,
@@ -1724,6 +1734,7 @@ private:
             if (!adapter->Finish()) stats.stop_reason = StopReason::callback;
             if (adapter->parse_fallback()) count_chat(RuntimeState::ChatEvent::kParseFallback);
             if (adapter->stream_loss()) count_chat(RuntimeState::ChatEvent::kStreamLoss);
+            if (adapter->token_id_loss()) count_chat(RuntimeState::ChatEvent::kTokenIdLoss);
         }
         stats.chunks = adapter->chunks();
         if (adapter->saw_tool_call() && (stats.stop_reason == StopReason::end_of_sequence ||
@@ -2054,8 +2065,15 @@ private:
         StopSequenceFilter stop(chat_gen != nullptr && !chat_gen->additional_stops.empty()
                                     ? llamacpp_detail::MergeStopSequences(sampling.stop, chat_gen->additional_stops)
                                     : sampling.stop);
+        // The template adapter's id side channel (SI #235): every event is recorded before the
+        // budget gate, so the adapter can hand the parser the ids of exactly the bytes it gets.
+        llamacpp_detail::ChatTokenTrack* const token_track = chat_gen != nullptr ? chat_gen->token_track : nullptr;
         if (execution_resume != nullptr && !execution_resume->stop_filter_pending.empty()) {
             stop.RestoreState(execution_resume->stop_filter_pending, execution_resume->stop_filter_stopped);
+            // Defensive (chat runs never resume this way): restored bytes are delivered first, with no ids.
+            if (token_track != nullptr) {
+                token_track->AppendInjected(llamacpp_detail::kChatNoToken, execution_resume->stop_filter_pending);
+            }
         }
         ThinkingStreamSplitter thinking_splitter(start_in_thinking);
         bool callback_stopped = false;
@@ -2108,6 +2126,7 @@ private:
         const lc::GenerateResult r = runtime_.Generate(
             req,
             [&](const lc::TokenEvent& ev) {
+                if (token_track != nullptr) token_track->OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
                 using BudgetVerdict = llamacpp_detail::BudgetTokenGate::Verdict;
                 BudgetVerdict budget_verdict = BudgetVerdict::kDeliver;
                 std::string_view event_text = ev.text;
@@ -2217,8 +2236,23 @@ private:
                     const ThinkingSplitResult tail = thinking_splitter.Flush();
                     deliver_split(tail.text, tail.reasoning);
                 }
+                // Everything delivered from phase 1 is out; what the track still holds is what the
+                // trip dropped (the gate's withheld tag, an open character). The closer replaces it.
+                if (token_track != nullptr) token_track->DiscardUndelivered();
                 return llamacpp_detail::BudgetDelivery{!callback_stopped, stats.chunks - before};
             };
+            if (token_track != nullptr) {
+                // The closer reaches the adapter as text: record its ids first, so the parser sees
+                // "</think>" by id. Per token when the pieces spell the segment, else the segment whole.
+                const auto piece_of = [this](std::int32_t tok, std::string& piece) {
+                    return runtime_.TokenToPiece(tok, piece, /*special=*/true).ok();
+                };
+                hooks.on_closer = [token_track, piece_of](std::span<const llamacpp_detail::BudgetCloserSegment> segs) {
+                    for (const llamacpp_detail::BudgetCloserSegment& seg : segs) {
+                        token_track->AppendInjectedTokens(seg.text, seg.tokens, piece_of);
+                    }
+                };
+            }
             hooks.deliver = [&](std::string_view visible, std::string_view reasoning) {
                 const std::uint64_t before = stats.chunks;
                 if (separate_reasoning) {

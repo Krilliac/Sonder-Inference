@@ -44,7 +44,10 @@ using namespace sonder::backends::llamacpp;
 // unverified is never vendored: it is read from a local GGUF by an opt-in test only. Vocab
 // fixtures are the closest bundled tokenizer: "(stand-in)" marks a template whose own tokenizer
 // llama.cpp does not bundle, where token-level assertions only exercise the segment boundaries,
-// not the model's real control tokens.
+// not the model's real control tokens. The qwen35 rows are not marked stand-in, but the bundled
+// qwen35 vocabulary has "[PAD<id>]" placeholders where Qwen has <tool_call>, </tool_call>, <think>
+// and </think>, so on it the parser matches those tags as literals (needs_token_ids=0 in the
+// goldens); MakeQwenTagVocab() below restores the real texts for the token-id tests.
 struct TemplateCase {
     const char* name;
     const char* file;

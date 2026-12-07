@@ -25,6 +25,10 @@
 //     where the grammar no longer allows "</think>") refuses it: the request
 //     also ends as StopReason::max_tokens, the reasoning cap honoured, with
 //     nothing injected, delivered or run.
+//   * When the closer is delivered as text (separate_reasoning off), the optional
+//     on_closer hook sees its segments and their tokens just before: a consumer
+//     that tracks the sampled ids (ChatTokenTrack) records the closer's ids, so a
+//     parser that matches "</think>" by id sees it.
 //   * The flush and closer hooks deliver chunks themselves and report how many
 //     (each took the next chunk index). Those count in `chunks`, and the
 //     resumed phase's indices start after them, so the stream stays contiguous
@@ -106,10 +110,13 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
     }
     std::vector<std::int32_t> closer;
     std::string closer_text;
-    for (const auto& seg : BuildBudgetCloseSegments(args.message)) {
-        std::vector<std::int32_t> piece_tokens;
-        if (Status s = hooks.tokenize(seg.text, seg.parse_special, piece_tokens); !s.ok()) return s;
-        closer.insert(closer.end(), piece_tokens.begin(), piece_tokens.end());
+    // Each segment's own tokens are kept for on_closer (at most two segments).
+    const std::vector<ChatPromptSegment> segments = BuildBudgetCloseSegments(args.message);
+    std::vector<std::vector<std::int32_t>> segment_tokens(segments.size());
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const ChatPromptSegment& seg = segments[i];
+        if (Status s = hooks.tokenize(seg.text, seg.parse_special, segment_tokens[i]); !s.ok()) return s;
+        closer.insert(closer.end(), segment_tokens[i].begin(), segment_tokens[i].end());
         closer_text += seg.text;
     }
     const std::uint64_t prefix =
@@ -144,6 +151,14 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
             closer_delivery = hooks.deliver(std::string_view{}, "\n" + std::string(args.message));
         }
     } else {
+        if (hooks.on_closer) {
+            std::vector<BudgetCloserSegment> views;
+            views.reserve(segments.size());
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                views.push_back(BudgetCloserSegment{segments[i].text, segment_tokens[i]});
+            }
+            hooks.on_closer(std::span<const BudgetCloserSegment>(views));
+        }
         closer_delivery = hooks.deliver(closer_text, std::string_view{});
     }
     stats.chunks += closer_delivery.chunks;

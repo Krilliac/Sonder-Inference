@@ -18,6 +18,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case b_user_two_tools
 status: ok
 format: autoparser (peg-native)
@@ -118,6 +119,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case c_tool_calls_and_results
 status: ok
 format: autoparser (peg-native)
@@ -238,6 +240,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case d_tool_calls_with_reasoning
 status: ok
 format: autoparser (peg-native)
@@ -360,6 +363,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case e_enable_thinking_false
 status: ok
 format: autoparser (peg-native)
@@ -376,6 +380,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case f_tool_choice_required
 status: ok
 format: autoparser (peg-native)
@@ -476,6 +481,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: [27,91,77091,91,29]
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == case g_control_token_injection
 status: ok
 format: autoparser (peg-native)
@@ -622,6 +628,7 @@ preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
 thinking: supports=1 start=<think> end=[</think>]
+parser: needs_token_ids=0
 == g input-marking per site (1 = request text reached template parts, absent = site not rendered)
 user_content=0 tool_result=0 tool_description=0
 arg_value=0 arg_key=0 schema_property=0 schema_value=0 schema_nested=0

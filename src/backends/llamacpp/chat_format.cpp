@@ -1042,8 +1042,8 @@ struct ChatFmtStream::State {
 
     common_chat_session session;
     std::vector<std::string> declared_names;  // the request's tool names
-    std::string raw;      // every byte fed
-    std::string pending;  // fed since the last upstream parse (not yet in session)
+    std::string raw;            // every byte fed
+    common_chat_input pending;  // fed since the last upstream parse (not yet in session), with ids
     std::string sent_content;
     std::string sent_reasoning;
     std::vector<SentCall> sent_calls;
@@ -1058,7 +1058,7 @@ struct ChatFmtStream::State {
     // reach 1/divisor of everything fed. While raw is shorter than the divisor the threshold is 0,
     // so every Feed parses.
     [[nodiscard]] bool ParseDue() const noexcept {
-        return pending.size() >= raw.size() / kChatFmtStreamParseDivisor;
+        return pending.text.size() >= raw.size() / kChatFmtStreamParseDivisor;
     }
 
     // Whether call `i` of `cur` can be announced (id + name): its name can no longer change.
@@ -1144,23 +1144,53 @@ void ClearDelta(ChatFmtDelta& out) noexcept {
 }
 }  // namespace
 
+// SI's Token is llama_token and -1 is LLAMA_TOKEN_NULL, so the ids pass to the parser unchanged
+// (ChatTokenTrack's kChatNoToken relies on the same value).
+static_assert(sizeof(Token) == sizeof(llama_token));
+static_assert(LLAMA_TOKEN_NULL == -1);
+
 Status ChatFmtStream::Feed(std::string_view text, ChatFmtDelta& out) noexcept {
+    return Feed(text, std::span<const Token>{}, out);
+}
+
+Status ChatFmtStream::Feed(std::string_view text, std::span<const Token> token_ids, ChatFmtDelta& out) noexcept {
     ClearDelta(out);
     if (!state_) return Status::Error(ErrorCode::kInvalidArgument, "chat stream is empty (moved from)");
     if (state_->finished) return Status::Error(ErrorCode::kInvalidArgument, "chat stream: Feed after Finish");
+    if (!token_ids.empty() && token_ids.size() != text.size()) {
+        return Status::Error(ErrorCode::kInvalidArgument, "chat stream: token_ids must be empty or one per byte of text");
+    }
     if (text.empty()) return Status::Ok();
     return RunGuarded(ErrorCode::kDecodeFailed, "chat_stream_feed", [&]() -> Status {
         State& st = *state_;
-        st.raw.append(text);
-        st.pending.append(text);
+        // pending.text and pending.tokens must stay the same length (upstream indexes one by the
+        // other): an allocation failure part way rolls all three buffers back (shrinking never throws).
+        const std::size_t raw_size = st.raw.size();
+        const std::size_t text_size = st.pending.text.size();
+        const std::size_t tokens_size = st.pending.tokens.size();
+        try {
+            if (token_ids.empty()) {
+                st.pending.tokens.resize(tokens_size + text.size(), LLAMA_TOKEN_NULL);
+            } else {
+                st.pending.tokens.insert(st.pending.tokens.end(), token_ids.begin(), token_ids.end());
+            }
+            st.pending.text.append(text);
+            st.raw.append(text);
+        } catch (...) {
+            st.pending.tokens.resize(tokens_size);
+            st.pending.text.resize(text_size);
+            st.raw.resize(raw_size);
+            throw;
+        }
+        if (token_ids.empty() && st.needs_token_ids) st.token_ids_missing = true;
         if (!st.ParseDue()) return Status::Ok();
         // The bytes leave `pending` before the call: session.feed() appends them to its own input
         // before parsing, so they are kept for Finish even when the partial parse throws.
-        std::string chunk;
-        chunk.swap(st.pending);
+        common_chat_input chunk;
+        std::swap(chunk, st.pending);
         ++st.parses;
         try {
-            const common_chat_msg& cur = st.session.feed(common_chat_input(std::move(chunk)));
+            const common_chat_msg& cur = st.session.feed(chunk);
             st.Emit(cur, State::Pass::kPartial, out);
         } catch (const std::bad_alloc&) {
             throw;
@@ -1172,11 +1202,6 @@ Status ChatFmtStream::Feed(std::string_view text, ChatFmtDelta& out) noexcept {
     });
 }
 
-Status ChatFmtStream::Feed(std::string_view text, std::span<const Token> token_ids, ChatFmtDelta& out) noexcept {
-    (void)token_ids;
-    return Feed(text, out);
-}
-
 Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept {
     ClearDelta(out);
     if (!state_) return Status::Error(ErrorCode::kInvalidArgument, "chat stream is empty (moved from)");
@@ -1185,11 +1210,11 @@ Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept {
     state_->finished = true;
     return RunGuarded(ErrorCode::kDecodeFailed, "chat_stream_finish", [&]() -> Status {
         State& st = *state_;
-        std::string chunk;
-        chunk.swap(st.pending);
+        common_chat_input chunk;
+        std::swap(chunk, st.pending);
         ++st.parses;
         try {
-            const common_chat_msg& cur = st.session.finish(common_chat_input(std::move(chunk)));
+            const common_chat_msg& cur = st.session.finish(chunk);
             st.Emit(cur, State::Pass::kComplete, out);
         } catch (const std::bad_alloc&) {
             throw;
@@ -1222,7 +1247,7 @@ const std::string& ChatFmtStream::raw_text() const noexcept {
 ChatFmtStreamLoss ChatFmtStream::loss() const noexcept { return state_ ? state_->loss : ChatFmtStreamLoss{}; }
 std::size_t ChatFmtStream::upstream_parse_count() const noexcept { return state_ ? state_->parses : 0; }
 bool ChatFmtStream::needs_token_ids() const noexcept { return state_ && state_->needs_token_ids; }
-bool ChatFmtStream::token_ids_missing() const noexcept { return false; }
+bool ChatFmtStream::token_ids_missing() const noexcept { return state_ && state_->token_ids_missing; }
 
 // ---------------------------------------------------------------------------------------------
 // ChatTemplateSet

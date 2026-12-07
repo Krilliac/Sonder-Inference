@@ -381,9 +381,13 @@ bool ChatStreamChunkAdapter::OnChunk(const TokenChunk& chunk) {
     if (stopped_ || finished_ || !stream_) return !stopped_;
     if (chunk.text.empty()) return true;
     lc::ChatFmtDelta delta;
-    // Feed fails only after Finish (which cannot have happened here) or for a moved-from stream;
-    // a failed or backwards partial parse is Ok with an empty delta.
-    if (!stream_->Feed(chunk.text, delta).ok()) return true;
+    // The sampled ids of exactly these bytes, or none when the track was not fed or lost sync (the
+    // chunk then goes in as plain text, as before, and token_id_loss() reports it).
+    const std::span<const std::int32_t> ids = track_.Take(chunk.text);
+    // Feed fails only after Finish (which cannot have happened here), for a moved-from stream, or
+    // for ids of the wrong size (Take returns none or exactly one per byte); a failed or backwards
+    // partial parse is Ok with an empty delta.
+    if (!stream_->Feed(chunk.text, ids, delta).ok()) return true;
     if (!delta.empty()) raw_mark_ = stream_->raw_text().size();
     return Deliver(delta, &chunk);
 }

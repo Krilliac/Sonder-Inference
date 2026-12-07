@@ -302,6 +302,7 @@ void WritePlan(std::ostringstream& os, const Status& s, const ChatFmtPlan& plan)
     os << "additional_stops: " << JoinEscaped(plan.additional_stops) << "\n";
     os << "thinking: supports=" << (plan.supports_thinking ? 1 : 0) << " start=" << Escape(plan.thinking_start_tag)
        << " end=" << JoinEscaped(plan.thinking_end_tags) << "\n";
+    os << "parser: needs_token_ids=" << (plan.parser_needs_token_ids ? 1 : 0) << "\n";
 }
 
 // Trailing spaces on a golden line (template text ending in a space, an empty value) become
