@@ -35,6 +35,7 @@
 #include "sonder/inference/coopmat_canary.hpp"
 #include "device_health.hpp"
 #include "grammar_retry.hpp"
+#include "sampler_seed.hpp"
 #include "embed_batch_planner.hpp"
 #include "embeddings.hpp"
 #include "gguf_compat.hpp"
@@ -572,16 +573,28 @@ llama_context_params MakeContextParams(const LoadOptions& options, bool swa_comp
     return cp;
 }
 
-// Parameters the MTP draft context starts from: the main context's parameters
-// with the draft-context overrides applied. Shared by InitMtp() and
-// MtpContextParamsFor() so the test seam cannot drift from what Load() uses.
-llama_context_params MakeMtpContextParams(const LoadOptions& options) {
+// Final parameters of the MTP draft context, minus the two pointers InitMtp()
+// attaches itself (abort callback data, ctx_other): the main context's
+// parameters with every draft-context override applied. `main_n_ctx` is
+// llama_n_ctx() of the live main context. Shared by InitMtp() and
+// MtpContextParamsFor() so the test seam is exactly what Load() uses.
+llama_context_params MakeMtpDraftContextParams(const LoadOptions& options, uint32_t main_n_ctx) {
     llama_context_params cp = MakeContextParams(options);
 #if defined(SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE)
     // The MoE cache is only used by the target context. Upstream llama.cpp
     // zeroes it for its draft context (v1.0.0 common/speculative.cpp:2798,
     // "result.moe_cache_size = 0;").
     cp.moe_cache_size = 0;
+#endif
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    cp.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+#endif
+    cp.n_ctx = main_n_ctx;
+    // n_rs_seq stays as MakeContextParams() set it so recurrent/hybrid draft
+    // layers can roll back partial speculative tails without silent drift.
+#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
+    cp.n_outputs_max_per_seq = 1;
+    cp.n_outputs_max = std::max<uint32_t>(1u, cp.n_seq_max);
 #endif
     return cp;
 }
@@ -617,6 +630,9 @@ ContextParamsSummary Summarize(const llama_context_params& cp) {
 #if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
     s.n_outputs_max_per_seq = cp.n_outputs_max_per_seq;
     s.n_outputs_max = cp.n_outputs_max;
+#endif
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    s.mtp_draft = (cp.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
 #endif
     s.has_eval_callback = (cp.cb_eval != nullptr);
     return s;
@@ -912,6 +928,22 @@ Status BuildSampler(const SamplingParams& p, const llama_vocab* vocab, int32_t n
         grammar_out.reset();
     }
     return status;
+}
+
+// llama-server accepts every prompt token into the sampler (grammar excluded) before the first
+// sample, so the penalties stage already knows the prompt. The chain built by BuildSampler starts
+// empty, hence this step after it, once per request, in both the single-slot and batch paths.
+Status SeedSamplerFromPrompt(llama_sampler* sampler, const SamplingParams& p,
+                             std::span<const llama_token> prompt, int32_t n_ctx) {
+    if (sampler == nullptr ||
+        !PenaltiesActive(p.repeat_penalty, p.presence_penalty, p.frequency_penalty, p.repeat_last_n, n_ctx)) {
+        return Status::Ok();
+    }
+    if (!SeedPenaltyHistory(prompt, p.repeat_last_n, n_ctx,
+                            [&](llama_token t) { return TryAcceptSampler(sampler, t); })) {
+        return Status::Error(ErrorCode::kDecodeFailed, "failed to seed sampler penalties with prompt tokens");
+    }
+    return Status::Ok();
 }
 
 }  // namespace
@@ -2900,17 +2932,9 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
     bool InitMtp(const LoadOptions& opts, int32_t n_nextn) {
         if (ctx == nullptr || model == nullptr || n_nextn <= 0) return false;
-        llama_context_params cp_dft = MakeMtpContextParams(opts);
-        cp_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
-        cp_dft.n_ctx = llama_n_ctx(ctx);
+        llama_context_params cp_dft = MakeMtpDraftContextParams(opts, llama_n_ctx(ctx));
         cp_dft.abort_callback = &Impl::AbortCallback;
         cp_dft.abort_callback_data = this;
-        // Keep cp_dft.n_rs_seq from MakeContextParams(opts) so recurrent/hybrid
-        // draft layers can roll back partial speculative tails without silent drift.
-#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
-        cp_dft.n_outputs_max_per_seq = 1;
-        cp_dft.n_outputs_max = std::max<uint32_t>(1u, cp_dft.n_seq_max);
-#endif
 #if defined(SONDER_LLAMACPP_HAS_CTX_OTHER)
         cp_dft.ctx_other = ctx;
 #endif
@@ -3405,8 +3429,8 @@ ContextParamsSummary LlamaCppBackend::ContextParamsFor(const LoadOptions& option
     return Summarize(MakeContextParams(options));
 }
 
-ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options) {
-    return Summarize(MakeMtpContextParams(options));
+ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options, std::uint32_t main_n_ctx) {
+    return Summarize(MakeMtpDraftContextParams(options, main_n_ctx));
 }
 
 ContextParamsSummary LlamaCppBackend::UpstreamContextDefaults() {
@@ -3671,6 +3695,27 @@ std::uint32_t ScopedSmokeDecodeFaultInjectorForTest::CallsObserved() noexcept {
 }
 
 }  // namespace detail
+
+Status SelectGreedyWithPromptSeedForTest(const SamplingParams& params, std::span<const std::int32_t> prompt,
+                                         std::span<const float> logits, std::int32_t n_ctx,
+                                         std::int32_t& selected) {
+    selected = -1;
+    const auto n_vocab = static_cast<int32_t>(logits.size());
+    SamplerPtr sampler;
+    SamplerPtr grammar;
+    if (Status s = BuildSampler(params, nullptr, n_vocab, n_ctx, sampler, grammar); !s.ok()) return s;
+    if (Status s = SeedSamplerFromPrompt(sampler.get(), params, prompt, n_ctx); !s.ok()) return s;
+    std::vector<llama_token_data> data(logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        data[i] = llama_token_data{static_cast<llama_token>(i), logits[i], 0.0F};
+    }
+    llama_token_data_array arr{data.data(), data.size(), -1, false};
+    if (!TryApplySampler(sampler.get(), &arr) || arr.selected < 0) {
+        return Status::Error(ErrorCode::kDecodeFailed, "sampler apply failed");
+    }
+    selected = data[static_cast<std::size_t>(arr.selected)].id;
+    return Status::Ok();
+}
 
 Status ReadGgufKeys(const std::string& path, std::vector<std::string>& keys) {
     keys.clear();
@@ -5648,6 +5693,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         !s.ok()) {
         return fail(s.code, s.message);
     }
+    if (Status s = SeedSamplerFromPrompt(sampler.get(), request.sampling,
+                                         std::span<const llama_token>(request.prompt.data(), request.prompt.size()),
+                                         static_cast<int32_t>(n_ctx));
+        !s.ok()) {
+        return fail(s.code, s.message);
+    }
 
     abort_requested.store(false, std::memory_order_relaxed);
     active_cancel = &should_cancel;
@@ -7530,6 +7581,14 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         s->verify_rng.seed(verify_seed ^ 0x517CC1B727220A95ULL);
         if (Status st = BuildSampler(req.sampling, vocab, n_vocab, static_cast<int32_t>(n_ctx), s->sampler,
                                      s->grammar_sampler, /*already_validated=*/true);
+            !st.ok()) {
+            s->result.status = std::move(st);
+            finish_slot(*s, StopReason::kError);
+            return nullptr;
+        }
+        if (Status st = SeedSamplerFromPrompt(s->sampler.get(), req.sampling,
+                                              std::span<const llama_token>(req.prompt.data(), req.prompt.size()),
+                                              static_cast<int32_t>(n_ctx));
             !st.ok()) {
             s->result.status = std::move(st);
             finish_slot(*s, StopReason::kError);

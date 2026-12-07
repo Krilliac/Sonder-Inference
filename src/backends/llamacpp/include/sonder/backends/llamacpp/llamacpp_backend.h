@@ -444,6 +444,7 @@ struct ContextParamsSummary {
     std::uint32_t n_outputs_max_per_seq = 0;
     std::uint32_t n_outputs_max = 0;
     bool has_eval_callback = false;
+    bool mtp_draft = false;  // read from the built params: ctx_type == LLAMA_CONTEXT_TYPE_MTP (always false without SONDER_LLAMACPP_HAS_MTP)
 };
 
 struct SamplingParams {
@@ -998,8 +999,10 @@ public:
     // llama_context_default_params(). Need no model file.
     [[nodiscard]] static ContextParamsSummary ContextParamsFor(const LoadOptions& options);
     // Draft (MTP) context parameters InitMtp() would start from for `options`:
-    // ContextParamsFor() with the draft-context overrides applied (no MoE cache).
-    [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options);
+    // ContextParamsFor() with the draft-context overrides applied (no MoE cache,
+    // MTP ctx_type, n_ctx = main_n_ctx, single-token output limits).
+    [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options,
+                                                                  std::uint32_t main_n_ctx);
     [[nodiscard]] static ContextParamsSummary UpstreamContextDefaults();
 
     Status Load(const LoadOptions& options);
@@ -1381,5 +1384,13 @@ private:
     std::int32_t total_drafted_ = 0;
     double acceptance_ema_ = 0.5;
 };
+
+// Test seam: builds the request's sampler chain exactly as Generate() does (no model needed; the
+// grammar stages are not reachable without a vocab), seeds it with `prompt`, applies it to `logits`
+// and reports the chosen token id. Intended for greedy params (temperature <= 0).
+[[nodiscard]] Status SelectGreedyWithPromptSeedForTest(const SamplingParams& params,
+                                                       std::span<const std::int32_t> prompt,
+                                                       std::span<const float> logits, std::int32_t n_ctx,
+                                                       std::int32_t& selected);
 
 }  // namespace sonder::backends::llamacpp

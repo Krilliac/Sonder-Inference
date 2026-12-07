@@ -12,6 +12,7 @@
 #include <fstream>
 #include <future>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -2036,11 +2037,14 @@ TEST_CASE("serve_main: llamacpp chat-template and native-tool flags round-trip, 
         auto full_be = si::make_backend(full_cfg.options.backend);
         REQUIRE_MESSAGE(full_be.ok(), full_be.status().to_string());
         CHECK(full_be.value()->capabilities().has(si::Capability::tool_calling));
-        const si::CapabilityStatus* tpl_cap = nullptr;
-        for (const auto& entry : full_be.value()->capability_statuses()) {
-            if (entry.first == "chat_templates") tpl_cap = &entry.second;
+        // capability_statuses() returns by value: keep the vector alive (and copy the
+        // entry) so nothing reads through a pointer into a destroyed temporary.
+        const auto statuses = full_be.value()->capability_statuses();
+        std::optional<si::CapabilityStatus> tpl_cap;
+        for (const auto& entry : statuses) {
+            if (entry.first == "chat_templates") tpl_cap = entry.second;
         }
-        REQUIRE(tpl_cap != nullptr);
+        REQUIRE(tpl_cap.has_value());
         CHECK(tpl_cap->configured == si::CapabilityState::yes);
     }
     for (const auto& mutate : std::vector<void (*)(si::BackendSetup&)>{

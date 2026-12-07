@@ -2247,8 +2247,12 @@ Server::Server(ServerOptions options) : impl_(std::make_unique<Impl>(std::move(o
 Server::~Server() { stop(); }
 
 Status Server::start(const std::function<void()>& on_listening) {
+    // A repeated start() is rejected by Impl::start; only a start that failed
+    // after this call made the server "started" is torn down, never a server
+    // that was already running.
+    const bool was_started = impl_->started.load();
     Status st = impl_->start(on_listening);
-    if (!st.ok() && impl_->started.load()) {
+    if (!st.ok() && !was_started && impl_->started.load()) {
         stop();
     }
     return st;

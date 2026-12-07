@@ -587,10 +587,13 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
     {
         EffectiveExecutionReport exec_report;
         std::optional<BackendRuntimeStatus> runtime_status;
+        bool runtime_status_failed = false;
         try {
             runtime_status = backend->runtime_status();
         } catch (...) {
-            // Isolate optional snapshot failures so a completed load never fails.
+            // Isolate optional snapshot failures so a completed load never fails, but record that the
+            // probe failed so the report is not mistaken for "the backend reported nothing".
+            runtime_status_failed = true;
         }
         // The runtime report may describe the backend's last request (possibly on another
         // model). Forward it only when it is about this model, and only its load-time
@@ -607,6 +610,8 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
             exec_report.cache = CacheTierCounters{};
             exec_report.speculation_observed_active = CapabilityState::unknown;
             exec_report.transitioned_during_request = false;
+        } else if (runtime_status_failed) {
+            exec_report.fallback_reason = std::string(kSpecReasonStatusUnavailable);
         } else if (!backend->capabilities().has(Capability::speculative_decode)) {
             exec_report.configured_spec_method = "none";
             exec_report.effective_spec_method = "none";

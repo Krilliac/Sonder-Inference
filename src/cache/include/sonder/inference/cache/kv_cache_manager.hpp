@@ -180,11 +180,17 @@ public:
                                                ModelArchitecture::attention_only) const;
     /// Worst-case new blocks needed to append `n` tokens (ignores cache hits).
     [[nodiscard]] std::size_t blocks_needed(SequenceId id, std::size_t n) const noexcept;
+    /// Like blocks_needed(id, n), but discounts leading full blocks of `tokens` that
+    /// would resolve to prefix-index blocks already pinned by another sequence
+    /// (acquiring those allocates nothing). Evictable hits are not discounted: they
+    /// are already counted in available_blocks().
+    [[nodiscard]] std::size_t blocks_needed(SequenceId id, std::span<const TokenId> tokens) const;
     /// Blocks needed for a fresh sequence of `n` tokens.
     [[nodiscard]] std::size_t blocks_for_tokens(std::size_t n) const noexcept;
     /// Blocks obtainable right now (free + evictable).
     [[nodiscard]] std::size_t available_blocks() const noexcept;
     [[nodiscard]] bool can_append(SequenceId id, std::size_t n) const noexcept;
+    [[nodiscard]] bool can_append(SequenceId id, std::span<const TokenId> tokens) const;
 
     [[nodiscard]] PressureLevel pressure() const noexcept;
     [[nodiscard]] KvCacheStats stats() const;

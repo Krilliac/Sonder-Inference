@@ -226,6 +226,19 @@ TEST_CASE("temperature <= 0 keeps only the argmax (lowest id on ties)") {
     CHECK_EQ(all_neg.size(), std::size_t{2});
 }
 
+TEST_CASE("tiny positive temperature does not overflow distinct logits to equal infinities") {
+    const float t = std::numeric_limits<float>::denorm_min();
+    auto pos = make({1.0f, 2.0f});
+    TemperatureSampler(t).apply(pos);
+    CHECK(std::isfinite(logit_of(pos, 1)));
+    CHECK(logit_of(pos, 0) < logit_of(pos, 1));
+    auto neg = make({-2.0f, -1.0f, -kInf});
+    TemperatureSampler(t).apply(neg);
+    CHECK(std::isfinite(logit_of(neg, 1)));
+    CHECK(logit_of(neg, 0) < logit_of(neg, 1));
+    CHECK(logit_of(neg, 2) == -kInf);
+}
+
 // --------------------------------------------------------------- penalties
 TEST_CASE("repeat penalty divides positive and multiplies negative logits") {
     PenaltiesSampler s(64, 2.0f, 0.0f, 0.0f);

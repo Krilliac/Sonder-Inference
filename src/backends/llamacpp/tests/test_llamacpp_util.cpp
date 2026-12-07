@@ -18,6 +18,32 @@
 
 using namespace sonder::backends::llamacpp;
 
+TEST_CASE("llamacpp wrapper: prompt-only tokens are penalized on the first sample") {
+    // Logits favour token 2 slightly over token 1; token 2 appears only in the prompt.
+    const std::vector<float> logits{0.0F, 1.0F, 1.2F, 0.5F};
+    const std::vector<std::int32_t> prompt{3, 2};
+    SamplingParams p;
+    p.temperature = 0.0F;
+    p.repeat_penalty = 2.0F;
+    p.repeat_last_n = 64;
+    std::int32_t picked = -1;
+    REQUIRE(SelectGreedyWithPromptSeedForTest(p, prompt, logits, 4096, picked).ok());
+    CHECK(picked == 1);
+
+    // Without the penalty the prompt token wins, so the seeding is what changed the choice.
+    SamplingParams plain = p;
+    plain.repeat_penalty = 1.0F;
+    REQUIRE(SelectGreedyWithPromptSeedForTest(plain, prompt, logits, 4096, picked).ok());
+    CHECK(picked == 2);
+
+    // A prompt token outside the repeat_last_n window is not penalized.
+    SamplingParams narrow = p;
+    narrow.repeat_last_n = 1;
+    const std::vector<std::int32_t> older{2, 3};
+    REQUIRE(SelectGreedyWithPromptSeedForTest(narrow, older, logits, 4096, picked).ok());
+    CHECK(picked == 2);
+}
+
 TEST_CASE("llamacpp wrapper: CompleteUtf8Prefix finds the last complete code point") {
     CHECK(CompleteUtf8Prefix("") == 0u);
     CHECK(CompleteUtf8Prefix("abc") == 3u);

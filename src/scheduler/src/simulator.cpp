@@ -62,7 +62,7 @@ SimulationResult Simulator::run(std::vector<Arrival> arrivals,
 
     while (result.steps < max_steps) {
         while (next_arrival < arrivals.size() && arrivals[next_arrival].at <= clock.now()) {
-            if (!sched.submit(arrivals[next_arrival].spec).accepted) result.rejected_submissions++;
+            if (!sched.submit(arrivals[next_arrival].spec, arrivals[next_arrival].at).accepted) result.rejected_submissions++;
             ++next_arrival;
         }
         while (next_cancel < cancellations.size() &&

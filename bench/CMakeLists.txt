@@ -52,3 +52,12 @@ if(SONDER_BUILD_TESTS)
                 --warmup 0 --runs 1 --hardware "CI runner")
     set_tests_properties(sonder.bench.tool_mock PROPERTIES TIMEOUT 60 ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1")
 endif()
+
+if(SONDER_BUILD_TESTS AND SONDER_BUILD_LLAMASERVER)
+    # --dry-run prints the plan without contacting the backend: it must succeed
+    # (exit 0) even though nothing listens on the loopback discard port.
+    add_test(NAME sonder.bench.tool_dry_run_no_probe
+        COMMAND sonder-bench --backend llamaserver --llamaserver-url http://127.0.0.1:9 --model dry-run-model
+                --corpus "${CMAKE_CURRENT_SOURCE_DIR}/corpus/smoke.json" --dry-run)
+    set_tests_properties(sonder.bench.tool_dry_run_no_probe PROPERTIES TIMEOUT 60)
+endif()

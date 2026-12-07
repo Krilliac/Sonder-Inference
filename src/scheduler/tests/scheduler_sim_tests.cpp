@@ -1,5 +1,6 @@
 // Deterministic simulation tests: mixed interactive / agent fan-out /
 // background workloads with latency, throughput, and safety invariants.
+#include <ostream>  // MSVC: doctest stringifies string_view and needs the full ostream
 #include <doctest/doctest.h>
 
 #include "sonder/inference/scheduler/simulator.hpp"
@@ -244,3 +245,22 @@ TEST_CASE("swap_preemption_completes_all_requests_in_simulator") {
     CHECK_EQ(r.timelines[0].generated_tokens, 2u);
     CHECK_EQ(r.timelines[1].generated_tokens, 3u);
 }
+
+TEST_CASE("simulator: mid-step arrivals keep their arrival timestamp") {
+    SchedulerConfig cfg = mixed_config();
+    StepCostModel cost;
+    Simulator sim(cfg, 1024, 16, cost);
+    std::vector<Arrival> a;
+    a.push_back({0, spec(1, WorkloadClass::BackgroundIndexing, 512, 4)});
+    a.push_back({1 * kMs, spec(2, WorkloadClass::BackgroundIndexing, 64, 4)});
+    const SimulationResult r = sim.run(a, {});
+    bool found = false;
+    for (const auto& tl : r.timelines) {
+        if (tl.id == 2) {
+            found = true;
+            CHECK(tl.arrival == 1 * kMs);
+        }
+    }
+    CHECK(found);
+}
+

@@ -63,7 +63,11 @@ Scheduler::Scheduler(SchedulerConfig config, const Clock& clock, KvCapacity& kv)
 // ---------------------------------------------------------------- submission
 
 SubmitResult Scheduler::submit(RequestSpec spec) {
-    const TimeUs now = clock_.now();
+    return submit(std::move(spec), clock_.now());
+}
+
+SubmitResult Scheduler::submit(RequestSpec spec, TimeUs arrived_at) {
+    const TimeUs now = std::min(arrived_at, clock_.now());
     const auto cls = index_of(spec.workload);
     if (cls >= kWorkloadClassCount) {
         return SubmitResult{false, FailureReason::InvalidRequest};
