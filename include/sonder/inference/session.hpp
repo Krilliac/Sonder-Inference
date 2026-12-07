@@ -517,7 +517,8 @@ private:
                                          const std::optional<SamplingConfig>& sampling_override,
                                          const RequestOptions& request_options,
                                          const ExecutionCheckpointRecord* exact_resume = nullptr,
-                                         std::optional<std::int32_t> max_additional_tokens = std::nullopt);
+                                         std::optional<std::int32_t> max_additional_tokens = std::nullopt,
+                                         bool* caller_holds_mutating = nullptr);
 
     Engine& engine_;
     std::shared_ptr<Model> model_;
@@ -525,6 +526,7 @@ private:
 
     mutable std::mutex mutex_;
     SessionState state_ = SessionState::idle;
+    bool mutating_ = false;
     RequestOutcome last_outcome_ = RequestOutcome::none;
     bool last_scheduler_rejected_ = false;
     std::optional<CancellationSource> active_cancel_;
