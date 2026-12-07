@@ -2277,7 +2277,8 @@ private:
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
 
-        // No trip: a partial "</think>" the budget gate still withholds (generation ended or was
+        // No trip: a partial "</think>" or partial plan end tag (e.g. "<tool_call>") the budget gate
+        // still withholds (generation ended or was
         // suspended mid-tag) is ordinary text. It goes through the stop filter now, as it would have
         // at its own token without a budget, so a stop match, a suspension's stop_filter_pending and
         // the final flush all see it.
