@@ -956,6 +956,13 @@ ranges are 400 `invalid_sampling` naming the field.
   `"required"` or names a specific function, a matching GBNF tool-call grammar
   is generated automatically. On `llamaserver`, `tools`, `tool_choice`,
   `tool_calls`, and `tool_call_id` are forwarded natively.
+- On direct `llamacpp`, `tool_choice: "required"` and a named function are
+  calls only, as on OpenAI and vLLM: the model may reason first (thinking
+  blocks stay allowed), then only whitespace may come before the first tool
+  call, so no free-text answer is possible. This holds for the model's own
+  template grammar (SI patch `0005-tool-choice-required-calls-only.patch` over
+  the pinned llama.cpp chat handlers) and for SI's forced `<tool_call>` grammar
+  alike. `"auto"` still lets the model answer in text or call a tool.
 
 #### Token logprobs (`logprobs` / `top_logprobs`)
 

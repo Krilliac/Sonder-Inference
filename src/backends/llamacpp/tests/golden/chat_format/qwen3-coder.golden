@@ -328,7 +328,7 @@ T|\n
 U|What's the weather in Paris, and find news about it.
 T|<|im_end|>\n<|im_start|>assistant\n
 generation_prompt: <|im_start|>assistant\n
-grammar: bytes=12931 fnv1a64=9f50ad7dc298678f lazy=0
+grammar: bytes=2504 fnv1a64=80139f6639134911 lazy=0
 trigger_patterns: []
 trigger_tokens: []
 preserved_tokens: [] ids=[]

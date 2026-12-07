@@ -474,7 +474,7 @@ T|"]}}}\n</tools>\n\nFor each function call, output the function name and argume
 U|What's the weather in Paris, and find news about it.
 T|<|assistant|><think>
 generation_prompt: <|assistant|><think>
-grammar: bytes=5452 fnv1a64=3c067ccb2cdfde1c lazy=0
+grammar: bytes=4772 fnv1a64=638ad47762a31556 lazy=0
 trigger_patterns: []
 trigger_tokens: []
 preserved_tokens: [] ids=[]

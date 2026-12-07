@@ -1,0 +1,389 @@
+diff --git a/common/chat-auto-parser-generator.cpp b/common/chat-auto-parser-generator.cpp
+index d3e0a7f..4ca9496 100644
+--- a/common/chat-auto-parser-generator.cpp
++++ b/common/chat-auto-parser-generator.cpp
+@@ -190,6 +190,25 @@ common_peg_parser analyze_content::build_optional_wrapped(parser_build_context &
+     return p.eps();
+ }
+ 
++// tool_choice=required is calls only: after the reasoning only whitespace may come before the first
++// call. A reasoning block that is not extracted is kept in the content, so the model may still think
++// first; everything else the tool builders allow before the calls is content and is dropped.
++static common_peg_parser build_required_calls_prefix(parser_build_context & ctx) {
++    auto & p = ctx.p;
++    if (ctx.extracting_reasoning || ctx.reasoning == nullptr) {
++        return ctx.reasoning_parser + p.space();
++    }
++    const auto & reasoning = *ctx.reasoning;
++    if ((reasoning.mode == reasoning_mode::TAG_BASED || reasoning.mode == reasoning_mode::TOOLS_ONLY) &&
++        !reasoning.end.empty()) {
++        // analyze_reasoning::build_parser's block, untagged, as content
++        auto body  = p.until(trim_whitespace(reasoning.end)) + p.optspace(reasoning.end);
++        auto block = reasoning.start.empty() ? body : p.optspace(reasoning.start) + body;
++        return p.optional(p.content(block)) + p.space();
++    }
++    return p.space();
++}
++
+ common_peg_parser analyze_tools::build_parser(parser_build_context & ctx) const {
+     switch (format.mode) {
+         case tool_format::JSON_NATIVE:
+@@ -234,6 +253,10 @@ common_peg_parser analyze_tools::build_tool_parser_json_native(parser_build_cont
+             format.fun_name_is_key, format.id_field, format.gen_id_field, format.parameter_order, format.openai_wrapper_trigger, inputs.tool_choice);
+     }
+ 
++    if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++        return build_required_calls_prefix(ctx) + tools_parser + p.end();
++    }
++
+     // Handle content wrappers if present
+     if (ctx.content && ctx.content->is_always_wrapped()) {
+         auto wrapped_content = ctx.content->build_optional_wrapped(ctx);
+@@ -362,6 +385,8 @@ common_peg_parser analyze_tools::build_tool_parser_tag_json(parser_build_context
+ 
+     if (!require_calls) {
+         tool_calls = p.optional(tool_calls);
++    } else {
++        return build_required_calls_prefix(ctx) + tool_calls + p.end();
+     }
+ 
+     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
+@@ -483,6 +508,8 @@ common_peg_parser analyze_tools::build_tool_parser_tag_tagged(parser_build_conte
+ 
+     if (!require_tools) {
+         tool_calls = p.optional(tool_calls);
++    } else {
++        return build_required_calls_prefix(ctx) + tool_calls + p.end();
+     }
+ 
+     std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
+diff --git a/common/parsers/apertus.cpp b/common/parsers/apertus.cpp
+index 974d968..95d352a 100644
+--- a/common/parsers/apertus.cpp
++++ b/common/parsers/apertus.cpp
+@@ -150,7 +150,17 @@ common_chat_params common_chat_params_init_apertus_1_5(
+ 
+         auto content_before = p.content(p.until(TOOLS_START));
+         auto content_after  = p.content(p.rest());
+-        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tool_section : p.optional(tool_section);
++        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the first call. A reasoning block that is not extracted stays in the content.
++            auto required_reasoning = reasoning;
++            if (!extract_reasoning) {
++                required_reasoning = p.optional(
++                    p.content(p.literal(INNER_START) + p.until(INNER_END) + p.literal(INNER_END)));
++            }
++            return generation_prompt + required_reasoning + p.space() + tool_section + content_after + end;
++        }
++        auto tools = p.optional(tool_section);
+         return generation_prompt + reasoning + content_before + tools + content_after + end;
+     });
+ 
+diff --git a/common/parsers/deepseek.cpp b/common/parsers/deepseek.cpp
+index e5f1034..c2b6fac 100644
+--- a/common/parsers/deepseek.cpp
++++ b/common/parsers/deepseek.cpp
+@@ -295,6 +295,20 @@ common_chat_params common_chat_params_init_deepseek_v3_2(const common_chat_templ
+         auto content_before_tools = p.negate(p.literal(THINK_START)) +
+             p.content(p.until_one_of({ TC_SEPARATOR + FC_START, FC_START })) +
+             p.space();
++        if (require_tools) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the first call. A reasoning block that is not extracted stays in the content,
++            // in the shapes the extracting parser above accepts.
++            content_before_tools = p.space();
++            if (!extract_reasoning) {
++                auto block = p.literal(THINK_START) + p.until(THINK_END) + p.literal(THINK_END);
++                if (inputs.enable_thinking) {
++                    reasoning = is_v41 ? p.optional(p.content(block | p.literal(THINK_END))) : p.optional(p.content(block));
++                } else {
++                    reasoning = is_v4 ? p.optional(p.content(p.literal(THINK_END))) : p.optional(p.content(block));
++                }
++            }
++        }
+         return allow_reasoning_with_tc ? generation_prompt + (reasoning_with_tc | (reasoning + content_before_tools + tool_calls)) + end :
+             generation_prompt + reasoning + content_before_tools + tool_calls + end;
+     });
+diff --git a/common/parsers/functionary-v3-2.cpp b/common/parsers/functionary-v3-2.cpp
+index 2d7b43b..a41495c 100644
+--- a/common/parsers/functionary-v3-2.cpp
++++ b/common/parsers/functionary-v3-2.cpp
+@@ -62,11 +62,8 @@ common_chat_params common_chat_params_init_functionary_v3_2(const common_chat_te
+ 
+         auto ret = p.eps();
+         if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-            if (inputs.parallel_tool_calls) {
+-                ret = p.choice({ content_and_tools, tools_only }) + p.end();
+-            } else {
+-                ret = p.choice({ content_until_tool + tool_choice, tools_only }) + p.end();
+-            }
++            // tool_choice=required is calls only: the ">>>all" content recipient is not allowed
++            ret = tools_only + p.end();
+         } else if (inputs.parallel_tool_calls) {
+             ret = p.choice({ content_and_tools, content_only, tools_only }) + p.end();
+         } else {
+diff --git a/common/parsers/gigachat-v3.cpp b/common/parsers/gigachat-v3.cpp
+index b4ead1d..39c0956 100644
+--- a/common/parsers/gigachat-v3.cpp
++++ b/common/parsers/gigachat-v3.cpp
+@@ -50,7 +50,12 @@ common_chat_params common_chat_params_init_gigachat_v3(
+             auto tool_call = p.rule("tool-call", p.literal(tool_call_start_prefix) + tool_choice);
+             auto tool_calls = p.trigger_rule("tool-call-root", p.repeat(tool_call, /* min = */ min_calls, /* max = */ max_calls));
+ 
+-            ret = p.content(p.until("<|message_sep|>\n\n")) << tool_calls;
++            if (min_calls == 1) {
++                // tool_choice=required is calls only: only whitespace may come before the call
++                ret = p.space() + tool_calls;
++            } else {
++                ret = p.content(p.until("<|message_sep|>\n\n")) << tool_calls;
++            }
+         } else {
+             // Content only parser
+             include_grammar = false;
+diff --git a/common/parsers/gpt-oss.cpp b/common/parsers/gpt-oss.cpp
+index fbc388c..41354ef 100644
+--- a/common/parsers/gpt-oss.cpp
++++ b/common/parsers/gpt-oss.cpp
+@@ -132,7 +132,9 @@ common_chat_params common_chat_params_init_gpt_oss(const common_chat_template &
+             });
+ 
+             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + any) + tool_call;
++                // tool_choice=required is calls only: analysis (reasoning) messages may come before
++                // the call, commentary preambles (user-visible content) may not
++                return p.zero_or_more(start + analysis) + tool_call;
+             }
+ 
+             return p.zero_or_more(start + any) + (tool_call | (start + final_msg));
+diff --git a/common/parsers/inkling.cpp b/common/parsers/inkling.cpp
+index 082bd86..c42eb64 100644
+--- a/common/parsers/inkling.cpp
++++ b/common/parsers/inkling.cpp
+@@ -140,7 +140,9 @@ common_chat_params common_chat_params_init_inkling(const common_chat_template &
+             });
+ 
+             auto calls = inputs.parallel_tool_calls ? tool_choice + p.zero_or_more(header + tool_choice) : tool_choice;
+-            return blocks + header + calls;
++            // tool_choice=required is calls only: thinking blocks may come before the call, text
++            // blocks may not
++            return p.zero_or_more(header + thinking) + header + calls;
+         }
+ 
+         auto name  = p.until(tool_json);
+diff --git a/common/parsers/kimi-k2.cpp b/common/parsers/kimi-k2.cpp
+index aa69051..8ff3d57 100644
+--- a/common/parsers/kimi-k2.cpp
++++ b/common/parsers/kimi-k2.cpp
+@@ -108,6 +108,18 @@ common_chat_params common_chat_params_init_kimi_k2(const common_chat_template &
+ 
+         auto content_before_tools = p.content(p.until_one_of({ SECTION_BEGIN, CALL_BEGIN }));
+ 
++        if (min_calls == 1) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the first call. A reasoning block that is not extracted stays in the content.
++            auto required_reasoning = reasoning;
++            if (!extract_reasoning) {
++                required_reasoning = p.optional(p.content(THINK_START +
++                    p.until_one_of({ THINK_END, "<|tool_calls_section_begin|>", "<|tool_call_begin|>" }) +
++                    p.optional(p.literal(THINK_END))));
++            }
++            return generation_prompt + required_reasoning + p.space() + tool_calls + end;
++        }
++
+         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
+     });
+ 
+diff --git a/common/parsers/kimi-k3.cpp b/common/parsers/kimi-k3.cpp
+index d2d1f3b..d220ab5 100644
+--- a/common/parsers/kimi-k3.cpp
++++ b/common/parsers/kimi-k3.cpp
+@@ -145,10 +145,13 @@ common_chat_params common_chat_params_init_kimi_k3(const common_chat_template &
+                                                     p.literal(TOOLS_END) + p.optional(p.literal(MSG_END)) +
+                                                     p.optional(p.literal(EOM_TOKEN)));
+ 
+-        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :
+-                                                                              p.optional(tools_section);
++        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the tools section, no response
++            return start + reasoning + p.space() + tools_section + trailer + end;
++        }
+ 
+-        return start + reasoning + response + tools + trailer + end;
++        return start + reasoning + response + p.optional(tools_section) + trailer + end;
+     });
+ 
+     if (include_grammar) {
+diff --git a/common/parsers/lfm2.cpp b/common/parsers/lfm2.cpp
+index 3ecd957..de2d370 100644
+--- a/common/parsers/lfm2.cpp
++++ b/common/parsers/lfm2.cpp
+@@ -91,6 +91,16 @@ common_chat_params common_chat_params_init_lfm2(const common_chat_template &
+ 
+         auto content = p.content(p.until(TOOL_CALL_START));
+ 
++        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the call. A reasoning block that is not extracted stays in the content.
++            auto required_reasoning = reasoning;
++            if (!extract_reasoning && tmpl.source().find(THINK_START) != std::string::npos) {
++                required_reasoning = p.optional(p.content(THINK_START + p.until(THINK_END) + THINK_END));
++            }
++            return generation_prompt + required_reasoning + p.space() + tool_calls + end;
++        }
++
+         return generation_prompt + reasoning + content + tool_calls + end;
+     });
+ 
+diff --git a/common/parsers/ling3.cpp b/common/parsers/ling3.cpp
+index a6c7240..f156a44 100644
+--- a/common/parsers/ling3.cpp
++++ b/common/parsers/ling3.cpp
+@@ -179,10 +179,13 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &
+         auto tools_section = p.trigger_rule("ling3-tool-call", calls + p.space() +
+                                         p.optional(p.content(p.until(ROLE_END))) + p.optional(p.literal(ROLE_END)));
+ 
+-        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :
+-                                                                             p.optional(tools_section);
++        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the first call
++            return opener + reasoning + p.space() + tools_section + tail + end;
++        }
+ 
+-        return opener + reasoning + content + tools + tail + end;
++        return opener + reasoning + content + p.optional(tools_section) + tail + end;
+     });
+ 
+     if (include_grammar) {
+diff --git a/common/parsers/llm-jp-harmony.cpp b/common/parsers/llm-jp-harmony.cpp
+index 93154a8..d772ca6 100644
+--- a/common/parsers/llm-jp-harmony.cpp
++++ b/common/parsers/llm-jp-harmony.cpp
+@@ -132,7 +132,9 @@ common_chat_params common_chat_params_init_llm_jp_harmony(const common_chat_temp
+             auto tool_call  = p.trigger_rule("tool-call", tool_calls);
+ 
+             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + any) + start + tool_call;
++                // tool_choice=required is calls only: analysis (reasoning) messages may come before
++                // the call, commentary preambles (user-visible content) may not
++                return p.zero_or_more(start + analysis) + start + tool_call;
+             }
+ 
+             return p.zero_or_more(start + any) + start + (tool_call | final_msg);
+diff --git a/common/parsers/minicpm5.cpp b/common/parsers/minicpm5.cpp
+index ef0fed7..8bfd46c 100644
+--- a/common/parsers/minicpm5.cpp
++++ b/common/parsers/minicpm5.cpp
+@@ -107,6 +107,16 @@ common_chat_params common_chat_params_init_minicpm5(const common_chat_template &
+ 
+             auto content = p.content(p.until("<function"));
+ 
++            if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++                // tool_choice=required is calls only: after the reasoning only whitespace may come
++                // before the first call. A reasoning block that is not extracted stays in the content.
++                auto required_reasoning = reasoning;
++                if (!extract_reasoning) {
++                    required_reasoning = p.optional(p.content("<think>" << p.until("</think>") << "</think>"));
++                }
++                return generation_prompt + required_reasoning + p.space() + tool_calls + p.end();
++            }
++
+             return generation_prompt + reasoning + content + tool_calls + p.end();
+         }
+ 
+diff --git a/common/parsers/minimax-m3.cpp b/common/parsers/minimax-m3.cpp
+index dba02b2..b3839d9 100644
+--- a/common/parsers/minimax-m3.cpp
++++ b/common/parsers/minimax-m3.cpp
+@@ -210,6 +210,16 @@ common_chat_params common_chat_params_init_minimax_m3(const common_chat_template
+         }
+ 
+         auto content_before_tools = p.content(p.until(FC_START));
++        if (require_tools) {
++            // tool_choice=required is calls only: after the reasoning only whitespace may come
++            // before the first call. A reasoning block that is not extracted stays in the content.
++            auto required_reasoning = reasoning;
++            if (!extract_reasoning) {
++                auto block = p.literal(THINK_START) + p.through(p.until(THINK_END), THINK_END);
++                required_reasoning = p.optional(p.content(p.choice({ block, p.literal(THINK_END) })));
++            }
++            return generation_prompt + required_reasoning + p.space() + tool_calls + end;
++        }
+         return generation_prompt + reasoning + content_before_tools + tool_calls + end;
+     });
+ 
+diff --git a/common/parsers/ministral3.cpp b/common/parsers/ministral3.cpp
+index 9a37d02..3a4a768 100644
+--- a/common/parsers/ministral3.cpp
++++ b/common/parsers/ministral3.cpp
+@@ -100,6 +100,17 @@ common_chat_params common_chat_params_init_ministral_3(const common_chat_templat
+             auto max_calls  = inputs.parallel_tool_calls ? -1 : 1;
+             auto tool_calls = p.trigger_rule("tool-call", p.repeat("[TOOL_CALLS]" + tool_choice, min_calls, max_calls));
+ 
++            if (min_calls == 1) {
++                // tool_choice=required is calls only: after the reasoning only whitespace may come
++                // before the first call. A reasoning block that is not extracted stays in the content.
++                auto required_reasoning = reasoning;
++                if (!extract_reasoning) {
++                    required_reasoning = p.optional(p.content("[THINK]" + p.until_one_of({"[/THINK]", "[TOOL_CALLS]"}) +
++                                                              p.choice({p.literal("[/THINK]"), p.peek(p.literal("[TOOL_CALLS]"))})));
++                }
++                return generation_prompt + (required_reasoning << tool_calls);
++            }
++
+             return generation_prompt + (reasoning << p.content(p.until("[TOOL_CALLS]")) << tool_calls);
+         }
+ 
+diff --git a/common/parsers/muse-spark.cpp b/common/parsers/muse-spark.cpp
+index 74a393f..07d75fb 100644
+--- a/common/parsers/muse-spark.cpp
++++ b/common/parsers/muse-spark.cpp
+@@ -131,7 +131,9 @@ common_chat_params common_chat_params_init_muse_spark(const common_chat_template
+ 
+ 
+             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return p.zero_or_more(start + aside) + start + tool_calls;
++                // tool_choice=required is calls only: analysis (reasoning) messages may come before
++                // the call, commentary preambles (user-visible content) may not
++                return p.zero_or_more(start + analysis) + start + tool_calls;
+             }
+             auto trailing_calls = p.optional(p.literal("<|eom|>") + start + tool_calls);
+             return p.zero_or_more(start + aside) + start + (tool_calls | (final_msg + trailing_calls));
+diff --git a/common/parsers/olala.cpp b/common/parsers/olala.cpp
+index 63ef052..bfd9215 100644
+--- a/common/parsers/olala.cpp
++++ b/common/parsers/olala.cpp
+@@ -88,7 +88,9 @@ common_chat_params common_chat_params_init_olala(const common_chat_template &
+                 p.literal("</toolcalls>") + p.space() + channel_end);
+ 
+             if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
+-                return start + analysis + p.optional(final_msg) + tools;
++                // tool_choice=required is calls only: the analysis channel may come before the
++                // tools channel, a final answer may not
++                return start + analysis + tools;
+             }
+             return start + analysis + (tools | (final_msg + p.optional(tools)));
+         }
+diff --git a/common/parsers/qwen3-coder.cpp b/common/parsers/qwen3-coder.cpp
+index 3256660..b3908c9 100644
+--- a/common/parsers/qwen3-coder.cpp
++++ b/common/parsers/qwen3-coder.cpp
+@@ -191,6 +191,16 @@ common_chat_params common_chat_params_init_qwen3_coder(const common_chat_templat
+             // stop the content before them
+             auto content_end = (p.literal("\n\n") + starts) | (p.literal("\n") + starts) | starts;
+ 
++            if (min_calls == 1) {
++                // tool_choice=required is calls only: after the reasoning only whitespace may come
++                // before the first call. A think block that is not extracted stays in the content.
++                auto required_reasoning = reasoning;
++                if (supports_reasoning && !extract_reasoning) {
++                    required_reasoning = p.content(reasoning_skipped);
++                }
++                return generation_prompt + (required_reasoning << tool_calls);
++            }
++
+             return generation_prompt + (reasoning << p.content(p.until(content_end)) << p.repeat(tool_calls, min_calls, 1));
+         }
+ 

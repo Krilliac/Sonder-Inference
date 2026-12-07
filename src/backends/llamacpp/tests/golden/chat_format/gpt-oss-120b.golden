@@ -214,7 +214,7 @@ T|?: number,\n}) => any;\n\n} // namespace functions<|end|><|start|>user<|messag
 U|What's the weather in Paris, and find news about it.
 T|<|end|><|start|>assistant
 generation_prompt: <|start|>assistant
-grammar: bytes=2825 fnv1a64=69620081691e3a96 lazy=0
+grammar: bytes=2728 fnv1a64=840b11e9407b5ebf lazy=0
 trigger_patterns: []
 trigger_tokens: []
 preserved_tokens: [] ids=[]

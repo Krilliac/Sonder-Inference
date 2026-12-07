@@ -730,6 +730,15 @@ void CheckSequenceAllowed(const LlamaCppBackend& be, const ChatFmtPlan& plan, co
     CHECK(GrammarAccepts(be, plan, Concat(prefill, seq)));
 }
 
+// `seq` may not follow `prefill`: its first token is masked and the grammar rejects it.
+void CheckSequenceRejected(const LlamaCppBackend& be, const ChatFmtPlan& plan, const std::vector<Token>& prefill,
+                           const std::vector<std::uint8_t>& mask, const std::vector<Token>& seq) {
+    REQUIRE_FALSE(seq.empty());
+    REQUIRE(static_cast<std::size_t>(seq[0]) < mask.size());
+    CHECK(mask[static_cast<std::size_t>(seq[0])] == 0);
+    CHECK_FALSE(GrammarAccepts(be, plan, Concat(prefill, seq)));
+}
+
 // The plan's grammar, triggers and preserved tokens compile in SI's own sampler. A lazy grammar is
 // dormant, so nothing is masked yet. A non-lazy one (the v1.1.1 qwen3-coder handler's auto plans)
 // runs from the first token: its prefill (the generation prompt, ending inside <think>) is accepted
@@ -931,10 +940,12 @@ namespace {
 // counting kBudgetDropped), and the closer goes through the grammar: both prefills the backend
 // builds, budget 0 (plan prefill + closer) and the resume after a trip (plan prefill + re-fed
 // reasoning + closer), are accepted as a production grammar_prefill without the rebuild fallback,
-// and afterwards content and a tool call are allowed (end-of-turn only where no call is required).
-// For the required plan the grammar from its root (what a resume without the carried prefill
-// would get) rejects that continuation. Each full-vocab mask is slow in Debug, so the mask checks
-// run for the closer with a message only; the decision runs for both closers.
+// and afterwards a tool call is allowed. tool_choice=auto also allows content and end-of-turn;
+// tool_choice=required is calls only (SI patch 0005): after the closer only whitespace and the call
+// opener are allowed, content and end-of-turn are masked. For the required plan the grammar from
+// its root (what a resume without the carried prefill would get) rejects that continuation. Each
+// full-vocab mask is slow in Debug, so the mask checks run for the closer with a message only; the
+// decision runs for both closers.
 void CheckBudgetClosesThroughGrammar(const char* fixture) {
     for (const bool required : {false, true}) {
         CAPTURE(required);
@@ -982,7 +993,16 @@ void CheckBudgetClosesThroughGrammar(const char* fixture) {
             CAPTURE(prefill == &resumed);
             const std::vector<std::uint8_t> mask = PrefilledMask(be, plan, *prefill, required);
             REQUIRE_FALSE(mask.empty());
-            CheckSequenceAllowed(be, plan, *prefill, mask, Toks(be, "Paris is sunny today.", false));
+            const std::vector<Token> text = Toks(be, "Paris is sunny today.", false);
+            if (required) {
+                CheckSequenceRejected(be, plan, *prefill, mask, text);
+                // Whitespace before the call is still allowed, and content after it is not.
+                // (The closer already ends in "\n\n", the most newlines the grammar's space rule takes.)
+                CheckSequenceAllowed(be, plan, *prefill, mask, Toks(be, " <tool_call>\n<function=get_weather>", true));
+                CHECK_FALSE(GrammarAccepts(be, plan, Concat(*prefill, Concat(Toks(be, "\n", false), text))));
+            } else {
+                CheckSequenceAllowed(be, plan, *prefill, mask, text);
+            }
             CheckSequenceAllowed(be, plan, *prefill, mask, call);
             CHECK(mask[static_cast<std::size_t>(eot)] == (required ? 0 : 1));
         }
@@ -1039,11 +1059,12 @@ GateRun DriveRealTokens(const LlamaCppBackend& be, ld::BudgetTokenGate& gate, co
 // grammar no longer allows it: rejected (the request then failed with an internal error after
 // streaming), or, inside a string argument, silently accepted as argument text. With the plan's end
 // tags (PlanBudgetEndTags) the gate stops counting at "<tool_call>", so it never trips inside the
-// call. Measured, not assumed: the tool_choice=required grammar of the same handler does NOT end
-// the think block at "<tool_call>" (it is reasoning text there until "</think>", then the call is
-// mandatory), so for required plans the closer after "<tool_call>..." is accepted and the old trip
-// was harmless; the gate still stops counting at the plan's end tag (upstream parity:
-// common/reasoning-budget.cpp matches every thinking end tag whatever the grammar).
+// call. The tool_choice=required grammar of the same handler is calls only since SI patch 0005: it
+// takes "<tool_call>..." after the reasoning as the call too and refuses the closer there, like the
+// auto grammar (before 0005 the content it allowed before the call took that text, so the closer
+// was accepted and the old trip was harmless there). The gate stops counting at the plan's end tag
+// on both (upstream parity: common/reasoning-budget.cpp matches every thinking end tag whatever the
+// grammar).
 void CheckBudgetEndsAtToolCall(const char* fixture) {
     for (const bool required : {false, true}) {
         CAPTURE(required);
@@ -1077,15 +1098,13 @@ void CheckBudgetEndsAtToolCall(const char* fixture) {
         CHECK((std::find(setup.end_tags.token_ids.begin(), setup.end_tags.token_ids.end(), tag_ids[0]) !=
                setup.end_tags.token_ids.end()) == tag_is_one_token);
 
-        // (15) The grammar takes "<tool_call>..." straight from the reasoning block. The auto
-        // grammar is then inside a call and refuses the closer; the required grammar still reads it
-        // as reasoning text and takes the closer.
+        // (15) The grammar takes "<tool_call>..." straight from the reasoning block. Both grammars
+        // are then inside a call and refuse the closer.
         const std::vector<Token> call_head = Toks(be, "<tool_call>\n<function=get_weather>", true);
         CHECK(GrammarAccepts(be, plan, Concat(prefill, call_head)));
-        CHECK(GrammarAccepts(be, plan, Concat(Concat(prefill, call_head), closer)) == required);
-        // (16) Inside a string argument (auto) the closer is just argument text: accepted, and it
-        // would have corrupted the call. Documents why the gate must not trip there at all. (For
-        // required it is accepted as reasoning text, as in (15).)
+        CHECK_FALSE(GrammarAccepts(be, plan, Concat(Concat(prefill, call_head), closer)));
+        // (16) Inside a string argument the closer is just argument text: accepted, and it would
+        // have corrupted the call. Documents why the gate must not trip there at all.
         const std::vector<Token> in_string =
             Toks(be, "<tool_call>\n<function=get_weather>\n<parameter=location>\n", true);
         CHECK(GrammarAccepts(be, plan, Concat(Concat(prefill, in_string), closer)));
@@ -1134,10 +1153,9 @@ void CheckBudgetEndsAtToolCall(const char* fixture) {
             CHECK(run.consumed == tokens.size());
             CHECK(run.stream == expected_text);
         }
-        // "</think>" only (the bug): it trips inside the call. On the auto plan the close cannot go
-        // through the grammar there, so the backend now refuses it (admit_close ->
-        // StopReason::max_tokens) instead of failing after streaming; on the required plan the
-        // grammar still takes it (see (15)).
+        // "</think>" only (the bug): it trips inside the call. The close cannot go through the
+        // grammar there (see (15)), so the backend now refuses it (admit_close ->
+        // StopReason::max_tokens) instead of failing after streaming.
         ld::BudgetTokenGate old_gate(budget, true, 256, {});
         DriveRealTokens(be, old_gate, tokens);
         REQUIRE(old_gate.tripped());
@@ -1149,8 +1167,7 @@ void CheckBudgetEndsAtToolCall(const char* fixture) {
         const ld::BudgetResumePrefill resume =
             ld::PlanBudgetResumePrefill(true, prefill, Concat(generated, closer),
                                         [&](const std::vector<Token>& t) { return GrammarAccepts(be, plan, t); });
-        CHECK(resume.outcome ==
-              (required ? ld::BudgetResumeOutcome::kCarried : ld::BudgetResumeOutcome::kRejected));
+        CHECK(resume.outcome == ld::BudgetResumeOutcome::kRejected);
     }
 }
 
@@ -1174,6 +1191,146 @@ TEST_CASE("chat_format golden: reasoning budget closes through a forced tool pla
 }
 TEST_CASE("chat_format golden: reasoning budget closes through a forced tool plan grammar, stand-in") {
     CheckBudgetClosesThroughGrammar("sonder-reasoning-standin");
+}
+
+namespace {
+
+// One template per handler that SI patch 0005 makes calls-only for tool_choice=required, written in
+// that handler's own output syntax. `reasoning` is what the model writes before the call after the
+// plan's generation prompt (closing the think block the prompt opened, or a whole block, "" for a
+// handler without reasoning); `text` is free text in the place a call has to start (in the
+// handler's content channel where content needs a header); `call` is one complete call.
+struct RequiredCallsCase {
+    const char* label;
+    const char* fixture;   // Templates() name, or nullptr: `file` from the pinned tree on the qwen2 vocab
+    const char* file;
+    const char* handler;   // ChatTemplateInfo::handler
+    const char* reasoning;
+    const char* text;
+    const char* call;
+};
+
+const std::vector<RequiredCallsCase>& RequiredCallsCases() {
+    static const std::vector<RequiredCallsCase> kCases = {
+        {"qwen3-coder (Qwen3.5)", "qwen3.5-4b", nullptr, "qwen3-coder", "I will check the weather.\n</think>\n\n",
+         "Paris is sunny today.",
+         "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>"},
+        {"qwen3-coder (Qwen3-Coder)", "qwen3-coder", nullptr, "qwen3-coder", "", "Paris is sunny today.",
+         "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>"},
+        {"autoparser tagged (GLM-4.6)", "glm-4.6", nullptr, "autoparser", "<think>I will check the weather.</think>\n",
+         "Paris is sunny today.",
+         "<tool_call>get_weather\n<arg_key>location</arg_key>\n<arg_value>Paris</arg_value>\n</tool_call>"},
+        {"autoparser tagged (GLM-4.7-Flash)", "glm-4.7-flash", nullptr, "autoparser", "I will check the weather.</think>",
+         "Paris is sunny today.", "<tool_call>get_weather<arg_key>location</arg_key><arg_value>Paris</arg_value></tool_call>"},
+        {"autoparser json, call marker (Hermes 3)", "hermes-3-tool-use", nullptr, "autoparser", "", "Paris is sunny today.",
+         "<tool_call>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}\n</tool_call>"},
+        {"autoparser json, bare (Llama 3.1)", "llama-3.1-8b", nullptr, "autoparser", "", "Paris is sunny today.",
+         "{\"name\": \"get_weather\", \"parameters\": {\"location\": \"Paris\"}}"},
+        {"autoparser json, section marker (Mistral Nemo)", "mistral-nemo", nullptr, "autoparser", "", "Paris is sunny today.",
+         "[TOOL_CALLS][{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}, \"id\": \"abc123def\"}]"},
+        {"autoparser with reasoning (R1 distill)", "r1-distill-qwen-32b", nullptr, "autoparser",
+         "I will check the weather.</think>\n\n", "Paris is sunny today.",
+         "<\xEF\xBD\x9Ctool\xE2\x96\x81" "calls\xE2\x96\x81" "begin\xEF\xBD\x9C><\xEF\xBD\x9Ctool\xE2\x96\x81" "call\xE2\x96\x81"
+         "begin\xEF\xBD\x9C>function<\xEF\xBD\x9Ctool\xE2\x96\x81sep\xEF\xBD\x9C>get_weather\n```json\n{\"location\": \"Paris\"}\n```"
+         "<\xEF\xBD\x9Ctool\xE2\x96\x81" "call\xE2\x96\x81" "end\xEF\xBD\x9C><\xEF\xBD\x9Ctool\xE2\x96\x81" "calls\xE2\x96\x81"
+         "end\xEF\xBD\x9C>"},
+        // On the qwen2 vocab, not the ministral-3 fixture's llama-spm: SPM prefixes every tokenized
+        // string with a space, and the reasoning block may not start with one.
+        {"ministral3", nullptr, "mistralai-Ministral-3-14B-Reasoning-2512.jinja", "ministral3",
+         "[THINK]I will check the weather.[/THINK]",
+         "Paris is sunny today.", "[TOOL_CALLS]get_weather[ARGS]{\"location\": \"Paris\"}"},
+        {"gpt-oss", "gpt-oss-120b", nullptr, "gpt-oss", "<|channel|>analysis<|message|>I will check the weather.<|end|>",
+         "<|start|>assistant<|channel|>commentary<|message|>Paris is sunny today.",
+         "<|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>{\"location\": \"Paris\"}"},
+        {"apertus", nullptr, "swiss-ai-Apertus-v1.5.jinja", "specialized",
+         "<|inner_prefix|>I will check the weather.<|inner_suffix|>", "Paris is sunny today.",
+         "<|tools_prefix|>[{\"get_weather\": {\"location\": \"Paris\"}}]<|tools_suffix|>"},
+        {"deepseek-v3.2", nullptr, "deepseek-ai-DeepSeek-V3.2.jinja", "deepseek-v3.2", "I will check the weather.</think>",
+         "Paris is sunny today.",
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>\n<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke name=\"get_weather\">\n"
+         "<\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "parameter name=\"location\" string=\"true\">Paris</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C"
+         "parameter>\n</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "invoke>\n</\xEF\xBD\x9C" "DSML\xEF\xBD\x9C" "function_calls>"},
+        {"functionary-v3.2", nullptr, "meetkai-functionary-medium-v3.2.jinja", "functionary-v3.2", "",
+         "all\nParis is sunny today.", "get_weather\n{\"location\": \"Paris\"}"},
+        {"gigachat-v3", nullptr, "GigaChat3-10B-A1.8B.jinja", "gigachat-v3", "", "Paris is sunny today.",
+         "<|message_sep|>\n\nfunction call<|role_sep|>\n{\"name\": \"get_weather\", \"arguments\": {\"location\": \"Paris\"}}"},
+        {"inkling", nullptr, "thinkingmachines-Inkling.jinja", "specialized",
+         "<|content_thinking|>I will check the weather.<|end_message|>", "<|message_model|><|content_text|>Paris is sunny today.",
+         "<|message_model|><|content_invoke_tool_json|>{\"name\": \"get_weather\", \"args\": {\"location\": \"Paris\"}}"
+         "<|end_message|>"},
+        {"kimi-k2", nullptr, "Kimi-K2-Thinking.jinja", "kimi-k2", "<think>I will check the weather.</think>",
+         "Paris is sunny today.",
+         "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0<|tool_call_argument_begin|>"
+         "{\"location\": \"Paris\"}<|tool_call_end|><|tool_calls_section_end|>"},
+        {"kimi-k3", nullptr, "Kimi-K3.jinja", "kimi-k3", "I will check the weather.<|close|>think<|sep|>",
+         "<|open|>response<|sep|>Paris is sunny today.",
+         "<|open|>tools<|sep|><|open|>call tool=\"get_weather\" index=\"0\"<|sep|><|open|>argument key=\"location\" "
+         "type=\"string\"<|sep|>Paris<|close|>argument<|sep|><|close|>call<|sep|><|close|>tools<|sep|>"},
+        {"lfm2", nullptr, "LFM2.5-8B-A1B.jinja", "specialized", "<think>I will check the weather.</think>",
+         "Paris is sunny today.", "<|tool_call_start|>[get_weather(location=\"Paris\")]<|tool_call_end|>"},
+        {"ling3", nullptr, "inclusionai-ling-3.0-flash.jinja", "ling3", "I will check the weather.</think>",
+         "Paris is sunny today.",
+         "<tool_call>get_weather<arg_key>location</arg_key><arg_value>Paris</arg_value></tool_call>"},
+        {"llm-jp-harmony", nullptr, "llm-jp-llm-jp-4.1-8b-thinking.jinja", "llm-jp-harmony",
+         "<|channel|>analysis<|message|>I will check the weather.<|end|>",
+         "<|start|>assistant<|channel|>commentary<|message|>Paris is sunny today.",
+         "<|start|>assistant to=functions.get_weather<|channel|>commentary<|message|>{\"location\": \"Paris\"}"},
+        {"minicpm5", nullptr, "openbmb-MiniCPM5-1B.jinja", "minicpm5", "<think>I will check the weather.</think>\n",
+         "Paris is sunny today.", "<function name=\"get_weather\"><param name=\"location\">Paris</param></function>"},
+        {"minimax-m3", nullptr, "MiniMax-M3.jinja", "minimax-m3", "<mm:think>I will check the weather.</mm:think>",
+         "Paris is sunny today.",
+         "]<]minimax[>[<tool_call>]<]minimax[>[<invoke name=\"get_weather\">]<]minimax[>[<location>Paris"
+         "]<]minimax[>[</location>]<]minimax[>[</invoke>]<]minimax[>[</tool_call>"},
+        {"muse-spark", nullptr, "muse-spark.jinja", "muse-spark", " to=self<|message|>I will check the weather.<|eom|>",
+         "<|start|>assistant to=commentary<|message|>Paris is sunny today.",
+         "<|start|>assistant to=get_weather<|message|><atem:function_calls><atem:invoke name=\"get_weather\">"
+         "<atem:parameter name=\"location\">Paris</atem:parameter></atem:invoke></atem:function_calls>"},
+        {"olala", nullptr, "OVHaiLLM-Olala-v1.0-mini.jinja", "specialized", "I will check the weather.<|channel_end|>",
+         "<|channel_start|>final<|content|>Paris is sunny today.",
+         "<|channel_start|>tools<|content|><toolcalls><call id=\"c1\"><name>get_weather</name><arguments>"
+         "{\"location\": \"Paris\"}</arguments></call></toolcalls><|channel_end|>"},
+    };
+    return kCases;
+}
+
+}  // namespace
+
+// tool_choice=required is calls only (SI patch 0005, OpenAI and vLLM semantics): after the
+// reasoning only whitespace may come before the first call, on every handler. Upstream let content
+// come first and only masked end-of-turn until a call, so a model could answer from memory and then
+// pad until max_tokens. The reasoning before the call stays allowed, extracted or not (not
+// extracted it is content, as before). Checked on the production prefill (the generation prompt):
+// the call after the reasoning is accepted (the case strings are valid in the handler's syntax),
+// free text in the place of the call is rejected. tool_choice=auto is unchanged (its grammars are
+// pinned by the goldens' case b).
+TEST_CASE("chat_format golden: tool_choice=required is calls only after the reasoning, every handler") {
+    for (const RequiredCallsCase& rc : RequiredCallsCases()) {
+        for (const bool extract : {true, false}) {
+            const std::string label(rc.label);
+            CAPTURE(label);
+            CAPTURE(extract);
+            LlamaCppBackend be;
+            std::string src;
+            const std::string err =
+                rc.fixture != nullptr
+                    ? LoadCase(Find(rc.fixture), be, src)
+                    : LoadVocabAndTemplate(std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-qwen2.gguf",
+                                           std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/" + rc.file, be, src);
+            REQUIRE_MESSAGE(err.empty(), err);
+            CHECK(be.GetChatTemplateInfo().handler == rc.handler);
+            ChatFmtRequest req = CaseF();
+            req.extract_reasoning = extract;
+            ChatFmtPlan plan;
+            std::unique_ptr<ChatFmtStream> stream;
+            REQUIRE(be.PlanChat(req, plan, stream).ok());
+            REQUIRE_FALSE(plan.grammar.empty());
+            REQUIRE_FALSE(plan.grammar_lazy);
+            const std::vector<Token> head =
+                Concat(plan.grammar_prefill, rc.reasoning[0] != '\0' ? Toks(be, rc.reasoning, true) : std::vector<Token>{});
+            CHECK(GrammarAccepts(be, plan, Concat(head, Toks(be, rc.call, true))));
+            CHECK_FALSE(GrammarAccepts(be, plan, Concat(head, Toks(be, rc.text, true))));
+        }
+    }
 }
 
 TEST_CASE("chat_format golden: malformed requests and templates fail closed") {

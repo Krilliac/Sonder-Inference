@@ -476,7 +476,7 @@ T|"]}}}][/AVAILABLE_TOOLS][INST]
 U|What's the weather in Paris, and find news about it.
 T|[/INST]
 generation_prompt:\x20
-grammar: bytes=3460 fnv1a64=000e610d8830ace3 lazy=0
+grammar: bytes=2679 fnv1a64=efb13631e7b3527e lazy=0
 trigger_patterns: [\\[TOOL_CALLS\\]]
 trigger_tokens: []
 preserved_tokens: [] ids=[]
