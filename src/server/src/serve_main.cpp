@@ -2,24 +2,39 @@
 // graceful shutdown around sonder::inference::server::Server.
 // CLI flag parsing and ServerOptions assembly live in serve_options.cpp;
 // launch-profile catalog wiring lives in serve_profile_catalog.cpp.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <memory>
+#include <random>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
 
 #if defined(_WIN32)
+#  ifndef WIN32_LEAN_AND_MEAN
+#    define WIN32_LEAN_AND_MEAN
+#  endif
+#  ifndef NOMINMAX
+#    define NOMINMAX
+#  endif
+#  include <windows.h>
+#  include <bcrypt.h>
 #  include <process.h>
 #else
+#  include <cerrno>
+#  include <fcntl.h>
 #  include <unistd.h>
 #endif
 
+#include "identity.hpp"
 #include "request_path.hpp"
 #include "serve_options.hpp"
 #include "sonder/inference/backend_setup.hpp"
@@ -73,36 +88,144 @@ struct SignalGuard {
 
 // Removes the ready file when serve_main() returns (error or shutdown), so
 // discovery never points at a dead server.
+// `path` is UTF-8, converted the same way write_ready_file() does.
 struct ReadyFileGuard {
     std::string path;
     bool written = false;
     ~ReadyFileGuard() {
         if (written) {
-            std::remove(path.c_str());
+            std::error_code ec;
+            (void)std::filesystem::remove(detail::path_from_utf8(path), ec);
         }
     }
 };
 
+std::string make_ready_temp_suffix() {
+    std::uint8_t bytes[8]{};
+    bool seeded = false;
+#if defined(_WIN32)
+    seeded = BCryptGenRandom(nullptr, bytes, static_cast<ULONG>(sizeof(bytes)), BCRYPT_USE_SYSTEM_PREFERRED_RNG) == 0;
+#endif
+    if (!seeded) {
+        std::random_device rd;
+        for (std::size_t i = 0; i < sizeof(bytes); i += 4) {
+            const std::uint32_t w = rd();
+            bytes[i] = static_cast<std::uint8_t>(w & 0xFFu);
+            bytes[i + 1] = static_cast<std::uint8_t>((w >> 8) & 0xFFu);
+            bytes[i + 2] = static_cast<std::uint8_t>((w >> 16) & 0xFFu);
+            bytes[i + 3] = static_cast<std::uint8_t>((w >> 24) & 0xFFu);
+        }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(sizeof(bytes) * 2);
+    for (const std::uint8_t b : bytes) {
+        out.push_back(kHex[(b >> 4) & 0x0Fu]);
+        out.push_back(kHex[b & 0x0Fu]);
+    }
+    return out;
+}
+
 bool write_ready_file(const std::string& path, const std::string& content, std::string& error) {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
+    const std::string payload = content + "\n";
+    const std::filesystem::path dst_path = detail::path_from_utf8(path);
+
+    for (int attempt = 0; attempt < 8; ++attempt) {
+        const std::string tmp = path + ".tmp." + make_ready_temp_suffix();
+        const std::filesystem::path tmp_path = detail::path_from_utf8(tmp);
+#if defined(_WIN32)
+        const HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                     FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            if (GetLastError() == ERROR_FILE_EXISTS) {
+                continue;
+            }
             error = "cannot write ready file " + tmp;
             return false;
         }
-        out << content << "\n";
-        if (!out) {
+        bool write_ok = true;
+        std::size_t written_total = 0;
+        while (written_total < payload.size()) {
+            const DWORD chunk = static_cast<DWORD>(std::min<std::size_t>(payload.size() - written_total, 1u << 20));
+            DWORD wrote = 0;
+            if (!WriteFile(h, payload.data() + written_total, chunk, &wrote, nullptr) || wrote == 0) {
+                write_ok = false;
+                break;
+            }
+            written_total += wrote;
+        }
+        const bool close_ok = CloseHandle(h) != 0;
+        if (!write_ok || !close_ok) {
+            DeleteFileW(tmp_path.c_str());
             error = "cannot write ready file " + tmp;
             return false;
         }
+        // A reader (discovery, AV scanner, indexer) holding the destination open without
+        // FILE_SHARE_DELETE makes the replace fail transiently; retry briefly (<= ~200 ms).
+        BOOL moved = MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        for (int retry = 0; moved == 0 && retry < 10; ++retry) {
+            const DWORD move_err = GetLastError();
+            if (move_err != ERROR_ACCESS_DENIED && move_err != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            moved = MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (moved == 0) {
+            DeleteFileW(tmp_path.c_str());
+            error = "cannot move ready file into place: " + path;
+            return false;
+        }
+        return true;
+#else
+        int flags = O_WRONLY | O_CREAT | O_EXCL;
+#  ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#  endif
+#  ifdef O_CLOEXEC
+        flags |= O_CLOEXEC;
+#  endif
+        const int fd = ::open(tmp.c_str(), flags, 0600);
+        if (fd < 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            error = "cannot write ready file " + tmp;
+            return false;
+        }
+        bool write_ok = true;
+        std::size_t written_total = 0;
+        while (written_total < payload.size()) {
+            const ssize_t wrote = ::write(fd, payload.data() + written_total, payload.size() - written_total);
+            if (wrote < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                write_ok = false;
+                break;
+            }
+            if (wrote == 0) {
+                write_ok = false;
+                break;
+            }
+            written_total += static_cast<std::size_t>(wrote);
+        }
+        const bool close_ok = (::close(fd) == 0);
+        if (!write_ok || !close_ok) {
+            ::unlink(tmp.c_str());
+            error = "cannot write ready file " + tmp;
+            return false;
+        }
+        if (::rename(tmp.c_str(), path.c_str()) != 0) {
+            ::unlink(tmp.c_str());
+            error = "cannot move ready file into place: " + path;
+            return false;
+        }
+        return true;
+#endif
     }
-    std::remove(path.c_str());
-    if (std::rename(tmp.c_str(), path.c_str()) != 0) {
-        error = "cannot move ready file into place: " + path;
-        return false;
-    }
-    return true;
+    error = "cannot allocate unique temporary ready file for " + path;
+    return false;
 }
 
 }  // namespace

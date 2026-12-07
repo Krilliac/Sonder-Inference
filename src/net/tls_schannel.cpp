@@ -31,8 +31,13 @@
 
 #include "tls_stream.hpp"
 
+// fdwChecks values for SSL_EXTRA_CERT_CHAIN_POLICY_PARA (wincrypt.h: "fdwChecks flags
+// are defined in wininet.h"); same values as wininet.h/winhttp.h, which are not included.
 #ifndef SECURITY_FLAG_IGNORE_UNKNOWN_CA
 #  define SECURITY_FLAG_IGNORE_UNKNOWN_CA 0x00000100
+#endif
+#ifndef SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+#  define SECURITY_FLAG_IGNORE_CERT_CN_INVALID 0x00001000
 #endif
 #ifndef SP_PROT_TLS1_2_CLIENT
 #  define SP_PROT_TLS1_2_CLIENT 0x00000800
@@ -247,19 +252,22 @@ Status verify_server_cert(const CERT_CONTEXT* cert, const std::string& name, HCE
         return Status(ErrorCode::protocol_error, "TLS certificate verification failed for " + name +
                                                      ": chain trust error " + hex32(static_cast<long>(errors)));
     }
-    if (is_ip_literal(name)) {
-        if (!cert_matches_ip(cert, name)) {
-            return Status(ErrorCode::protocol_error,
-                          "TLS certificate verification failed for " + name + ": IP address mismatch");
-        }
-        return Status::success();
+    const bool is_ip = is_ip_literal(name);
+    if (is_ip && !cert_matches_ip(cert, name)) {
+        return Status(ErrorCode::protocol_error,
+                      "TLS certificate verification failed for " + name + ": IP address mismatch");
     }
-    std::wstring wname = widen(name);
+    std::wstring wname = is_ip ? std::wstring() : widen(name);
     SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl{};
     ssl.cbSize = sizeof(ssl);
     ssl.dwAuthType = AUTHTYPE_SERVER;
     ssl.fdwChecks = bundle != nullptr ? SECURITY_FLAG_IGNORE_UNKNOWN_CA : 0;
-    ssl.pwszServerName = wname.data();
+    if (is_ip) {
+        // The IP SAN was matched by cert_matches_ip() above; the SSL policy only adds the
+        // OS chain/usage checks here, so its DNS-name check is explicitly switched off.
+        ssl.fdwChecks |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+    }
+    ssl.pwszServerName = is_ip ? nullptr : wname.data();
     CERT_CHAIN_POLICY_PARA policy{};
     policy.cbSize = sizeof(policy);
     policy.pvExtraPolicyPara = &ssl;
@@ -524,7 +532,11 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
         return st;
     };
 
+    // Bounds both the buffered handshake bytes (narrowed to unsigned long for SecBuffer)
+    // and the cumulative bytes read before the handshake completes.
+    constexpr std::size_t kMaxHandshakeBytes = 256u * 1024u;
     std::string incoming;
+    std::size_t total_handshake_bytes = 0;
     bool first = true;
     bool need_read = false;
     while (true) {
@@ -535,6 +547,11 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
             }
             if (got.value() == 0) {
                 return Status(ErrorCode::protocol_error, "TLS handshake with " + host + " failed: connection closed");
+            }
+            total_handshake_bytes += got.value();
+            if (incoming.size() > kMaxHandshakeBytes || total_handshake_bytes > kMaxHandshakeBytes) {
+                return Status(ErrorCode::protocol_error,
+                              "TLS handshake with " + host + " failed: handshake buffer limit exceeded");
             }
         }
         SecBuffer in_bufs[2];
