@@ -29,7 +29,10 @@ void LogitBiasSampler::apply(Candidates& c) {
     }
     for (auto& t : c.data) {
         if (auto it = bias_.find(t.id); it != bias_.end()) {
-            t.logit += it->second;
+            // A -inf bias is a ban: assign it, because +inf + -inf is NaN and
+            // would let a banned +inf logit back in.
+            const float b = it->second;
+            t.logit = (b == kNegInf) ? kNegInf : t.logit + b;
         }
     }
     c.sorted = false;
@@ -224,8 +227,26 @@ void TemperatureSampler::apply(Candidates& c) {
     if (t_ == 1.0f) {
         return;
     }
+    // A tiny positive temperature can overflow finite logits to +/-inf, which
+    // makes distinct logits tie (or leaves no viable candidate). Softmax is
+    // shift-invariant, so in that case subtract the largest finite logit first:
+    // the argmax becomes 0 and the rest go to <= 0. When no overflow is
+    // possible the shift is 0 and the result is the plain division.
+    float max_finite = kNegInf;
+    float max_abs = 0.0f;
+    for (const auto& t : c.data) {
+        if (std::isfinite(t.logit)) {
+            max_finite = std::max(max_finite, t.logit);
+            max_abs = std::max(max_abs, std::fabs(t.logit));
+        }
+    }
+    const float shift = (max_finite != kNegInf && std::isinf(max_abs / t_)) ? max_finite : 0.0f;
     for (auto& t : c.data) {
-        t.logit /= t_;
+        if (std::isfinite(t.logit)) {
+            t.logit = (t.logit - shift) / t_;
+        } else {
+            t.logit /= t_;
+        }
     }
     c.sorted = false;
 }

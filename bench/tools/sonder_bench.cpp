@@ -67,6 +67,9 @@ int main(int argc, char** argv) {
     const std::string& telemetry_path = parsed.telemetry_path;
     const bool list_models = parsed.list_models;
     const bool dry_run = parsed.dry_run;
+    // A plain --dry-run prints the plan without contacting the backend (no
+    // probe, no --require-idle check); --list-models always needs the probe.
+    const bool contacts_backend = list_models || !dry_run;
     const si::bench::Options& opts = parsed.options;
     if (backend_name == "mock") {
         std::cerr << "[sonder-bench] MOCK BACKEND - synthetic output, not a quality or performance signal\n";
@@ -106,7 +109,7 @@ int main(int argc, char** argv) {
     else if (backend_name == "ollama") {
         si::OllamaBackendOptions oo;
         if (!parsed.ollama_url.empty()) oo.base_url = parsed.ollama_url;
-        if (parsed.require_idle && !model_name.empty()) {
+        if (contacts_backend && parsed.require_idle && !model_name.empty()) {
             si::ollama::OllamaClient client(oo);
             auto running = client.running_models();
             if (!running.ok()) {
@@ -143,16 +146,18 @@ int main(int argc, char** argv) {
         std::cerr << "error: backend '" << backend_name << "' was not registered\n";
         return kExitBackend;
     }
-    auto version = backend->probe();
-    if (!version.ok()) {
-        std::cerr << "error: " << backend_name << " probe failed: " << version.status().to_string() << "\n";
-        if (backend_name == "ollama") {
-            std::cerr << "hint: start Ollama with 'ollama serve', or pass --ollama-url URL\n";
-        } else if (backend_name == "llamaserver") {
-            std::cerr << "hint: start llama-server on loopback, or pass --llamaserver-url URL / --llamaserver-config "
-                         "PATH\n";
+    if (contacts_backend) {
+        auto version = backend->probe();
+        if (!version.ok()) {
+            std::cerr << "error: " << backend_name << " probe failed: " << version.status().to_string() << "\n";
+            if (backend_name == "ollama") {
+                std::cerr << "hint: start Ollama with 'ollama serve', or pass --ollama-url URL\n";
+            } else if (backend_name == "llamaserver") {
+                std::cerr << "hint: start llama-server on loopback, or pass --llamaserver-url URL / "
+                             "--llamaserver-config PATH\n";
+            }
+            return kExitBackend;
         }
-        return kExitBackend;
     }
     if (list_models) {
         auto models = backend->list_models();
@@ -175,7 +180,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     if (dry_run) {
-        std::cout << backend_name << " " << version.value() << ", model " << model_name << ", corpus "
+        std::cout << backend_name << ", model " << model_name << ", corpus "
                   << corpus.value().name << " v" << corpus.value().version << "\n";
         for (const auto& p : corpus.value().prompts) {
             if (!opts.prompt_ids.empty() &&

@@ -221,7 +221,8 @@ SamplerChain build_chain(const SamplerConfig& config, std::shared_ptr<Constraint
     if (!v.ok()) {
         throw std::invalid_argument(v.to_string());
     }
-    const std::uint64_t seed = config.seed.value_or(Rng::entropy_seed());
+    // Not value_or: its argument is evaluated eagerly, and a fixed seed must not touch std::random_device.
+    const std::uint64_t seed = config.seed ? *config.seed : Rng::entropy_seed();
     SamplerChain chain(seed, config.greedy ? Selector::Greedy : Selector::Distribution);
     chain.set_constraint(std::move(constraint));
     chain.set_stop_tokens(config.stop_tokens);

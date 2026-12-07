@@ -78,15 +78,14 @@ The blocking findings, verified against the PR-1 source at `df2fb11`, are:
   The native loader rejects both
   (`src/server/src/launch_profile.cpp:797`,
   `src/server/src/launch_profile.cpp:798`).
-- **MoE placement and cache:** the planner emits `--n-cpu-moe` in
-  `extra_args` and sets `moe_cache_mib` / `moe_cache_cpu_share`
-  (`src/server/src/placement_planner.cpp:916`,
-  `src/server/src/placement_planner.cpp:2210`,
-  `src/server/src/placement_planner.cpp:2211`).
-  The native loader rejects the cache fields and non-empty `extra_args`
-  (`src/server/src/launch_profile.cpp:799`,
-  `src/server/src/launch_profile.cpp:800`,
-  `src/server/src/launch_profile.cpp:836`).
+- **MoE placement:** the planner emits `--n-cpu-moe` in `extra_args`
+  (`src/server/src/placement_planner.cpp:916`). The native loader rejects
+  non-empty `extra_args` (`apply_llamacpp_profile` in
+  `src/server/src/launch_profile.cpp`).
+- **MoE cache (resolved 2026-12-06):** the planner now sets only
+  `moe_cache_mib`, and the native loader maps it onto the same option as
+  `serve --moe-cache-mib`. The planner no longer sets `moe_cache_cpu_share`,
+  which the native loader still refuses (the engine uploads every miss).
 
 Before changing the default, implement equivalent native mappings or make
 profile generation backend-aware without silently dropping placement or

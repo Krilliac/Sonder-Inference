@@ -1002,6 +1002,18 @@ Result<HttpResponseInfo> http_request(const HttpRequest& request, const std::fun
             if (has_length && body_received < content_length) {
                 return Status(ErrorCode::protocol_error, "connection closed before full body");
             }
+#if defined(SONDER_HAS_TLS)
+            // A close-delimited body is complete only if the EOF is
+            // authenticated: a bare TCP FIN can be injected on path, so over
+            // TLS it must come with close_notify. Responses that carry no
+            // body (HEAD, 1xx, 204, 304) have nothing to truncate.
+            const bool may_have_body = request.method != "HEAD" && !(info.status >= 100 && info.status < 200) &&
+                                       info.status != 204 && info.status != 304;
+            if (tls && !chunked && !has_length && may_have_body && !tls->peer_closed_cleanly()) {
+                return Status(ErrorCode::protocol_error,
+                              "TLS connection closed without close_notify before the end of a close-delimited body");
+            }
+#endif
             return info;
         }
         std::string_view data(buf, static_cast<std::size_t>(n));

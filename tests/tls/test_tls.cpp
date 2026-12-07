@@ -108,6 +108,41 @@ TEST_CASE("trusted CA succeeds") {
     CHECK(contains(body2, "POST /api/generate"));
 }
 
+TEST_CASE("close-delimited body: an EOF without close_notify is rejected, a clean close is accepted") {
+    tls_test::Pki pki;
+    tls_test::Server server(pki.server_cert, pki.server_key);
+    server.set_close_delimited(true);
+    auto req = tls_get(server.port());
+    req.tls.ca_bundle_path = pki.ca;
+
+    std::string body;
+    auto clean = fetch(req, body);
+    REQUIRE_MESSAGE(clean.ok(), clean.status().to_string());
+    CHECK(body == R"({"version":"0.0.0-tls-test"})");
+
+    // A bare TCP FIN can be injected by anyone on path: without close_notify
+    // there is no proof the close-delimited body is complete.
+    server.set_close_notify(false);
+    std::string cut;
+    auto unclean = fetch(req, cut);
+    REQUIRE_FALSE(unclean.ok());
+    CHECK(unclean.status().code() == ErrorCode::protocol_error);
+    CHECK(contains(unclean.status().message(), "close_notify"));
+    CHECK(server.requests_served() == 2);
+}
+
+TEST_CASE("a complete Content-Length body still tolerates an EOF without close_notify") {
+    tls_test::Pki pki;
+    tls_test::Server server(pki.server_cert, pki.server_key);
+    server.set_close_notify(false);
+    auto req = tls_get(server.port());
+    req.tls.ca_bundle_path = pki.ca;
+    std::string body;
+    auto res = fetch(req, body);
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    CHECK(body == R"({"version":"0.0.0-tls-test"})");
+}
+
 TEST_CASE("untrusted server fails against the system trust store") {
     tls_test::Pki pki;
     tls_test::Server server(pki.server_cert, pki.server_key);
