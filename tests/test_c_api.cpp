@@ -1629,16 +1629,20 @@ TEST_CASE("llamacpp session streams tool_call_delta chunk when native_tools is e
         opts.context_length = 1024;
         opts.batch_size = 256;
         opts.gpu_layers = 0;
+        // Same template/format/grammar settings as case 2: only native_tools differs, so a zero delta
+        // count here is attributable to the opt-in being off, not to a short generation.
+        opts.native_tools = 0;
+        opts.chat_template_engine = "auto";
+        opts.tool_call_format = "hermes";
+        opts.tool_grammar = "forced";
         REQUIRE(sonder_engine_register_llamacpp_backend(engine.get(), &opts) == SONDER_OK);
 
         sonder_model* raw_model = nullptr;
         REQUIRE(sonder_model_load(engine.get(), "llamacpp", gguf_str.c_str(), &raw_model) == SONDER_OK);
         const std::unique_ptr<sonder_model, decltype(&sonder_model_release)> model(raw_model, &sonder_model_release);
 
-        sonder_sampling_config short_sampling = sampling;
-        short_sampling.max_tokens = 4;
         sonder_session* raw_session = nullptr;
-        REQUIRE(sonder_session_create(engine.get(), model.get(), &short_sampling, &raw_session) == SONDER_OK);
+        REQUIRE(sonder_session_create(engine.get(), model.get(), &sampling, &raw_session) == SONDER_OK);
         const std::unique_ptr<sonder_session, decltype(&sonder_session_destroy)> session(raw_session,
                                                                                          &sonder_session_destroy);
 
@@ -1648,6 +1652,7 @@ TEST_CASE("llamacpp session streams tool_call_delta chunk when native_tools is e
         REQUIRE(sonder_session_chat_ex(session.get(), messages, 1, &tool_meta, on_llamacpp_tool_chunk, &col, &stats) ==
                 SONDER_OK);
         CHECK(col.tool_events == 0);
+        CHECK(stats.stop_reason != SONDER_STOP_TOOL_CALLS);
     }
 
     // 2. Opt-in native_tools == 1 advertises tool_calling and streams SONDER_CHUNK_TOOL_CALL_DELTA.
