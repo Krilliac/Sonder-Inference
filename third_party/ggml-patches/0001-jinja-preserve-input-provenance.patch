@@ -1,5 +1,5 @@
 diff --git a/common/jinja/runtime.cpp b/common/jinja/runtime.cpp
-index efec2de..f69185c 100644
+index efec2de..323ff91 100644
 --- a/common/jinja/runtime.cpp
 +++ b/common/jinja/runtime.cpp
 @@ -104,7 +104,9 @@ value identifier::execute_impl(context & ctx) const {
@@ -278,7 +278,7 @@ index efec2de..f69185c 100644
              } else {
                  throw std::runtime_error("Not enough arguments provided to '" + name + "'");
              }
-@@ -942,13 +1032,16 @@ value member_expression::execute_impl(context & ctx) const {
+@@ -942,29 +1032,33 @@ value member_expression::execute_impl(context & ctx) const {
  
          value val = find_builtin_func(ctx, prop, object);
          if (val) {
@@ -297,7 +297,18 @@ index efec2de..f69185c 100644
  
      if (property->is_undefined()) {
          JJ_DEBUG("%s", "Member expression property is undefined, returning undefined");
-@@ -965,6 +1058,7 @@ value member_expression::execute_impl(context & ctx) const {
+-        return mk_val<value_undefined>("object_property");
++        return val;
+     }
+ 
+     ensure_key_type_allowed(property);
+ 
+     if (is_val<value_undefined>(object)) {
+         JJ_DEBUG("%s", "Accessing property on undefined object, returning undefined");
+-        return mk_val<value_undefined>("object_property");
++        return val;
+ 
+     } else if (is_val<value_object>(object)) {
          val = object->find(property);
          if (!val || is_val<value_undefined>(val)) {
              val = try_builtin_func(ctx, property->as_string().str(), object, true);
