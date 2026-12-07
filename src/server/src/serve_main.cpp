@@ -34,6 +34,7 @@
 #  include <unistd.h>
 #endif
 
+#include "identity.hpp"
 #include "request_path.hpp"
 #include "serve_options.hpp"
 #include "sonder/inference/backend_setup.hpp"
@@ -87,20 +88,17 @@ struct SignalGuard {
 
 // Removes the ready file when serve_main() returns (error or shutdown), so
 // discovery never points at a dead server.
+// `path` is UTF-8, converted the same way write_ready_file() does.
 struct ReadyFileGuard {
     std::string path;
     bool written = false;
     ~ReadyFileGuard() {
         if (written) {
-            std::remove(path.c_str());
+            std::error_code ec;
+            (void)std::filesystem::remove(detail::path_from_utf8(path), ec);
         }
     }
 };
-
-std::filesystem::path ready_path_from_utf8(std::string_view utf8) {
-    return std::filesystem::path(
-        std::u8string_view(reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
-}
 
 std::string make_ready_temp_suffix() {
     std::uint8_t bytes[8]{};
@@ -130,11 +128,11 @@ std::string make_ready_temp_suffix() {
 
 bool write_ready_file(const std::string& path, const std::string& content, std::string& error) {
     const std::string payload = content + "\n";
-    const std::filesystem::path dst_path = ready_path_from_utf8(path);
+    const std::filesystem::path dst_path = detail::path_from_utf8(path);
 
     for (int attempt = 0; attempt < 8; ++attempt) {
         const std::string tmp = path + ".tmp." + make_ready_temp_suffix();
-        const std::filesystem::path tmp_path = ready_path_from_utf8(tmp);
+        const std::filesystem::path tmp_path = detail::path_from_utf8(tmp);
 #if defined(_WIN32)
         const HANDLE h = CreateFileW(tmp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                                      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -162,7 +160,18 @@ bool write_ready_file(const std::string& path, const std::string& content, std::
             error = "cannot write ready file " + tmp;
             return false;
         }
-        if (MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING) == 0) {
+        // A reader (discovery, AV scanner, indexer) holding the destination open without
+        // FILE_SHARE_DELETE makes the replace fail transiently; retry briefly (<= ~200 ms).
+        BOOL moved = MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        for (int retry = 0; moved == 0 && retry < 10; ++retry) {
+            const DWORD move_err = GetLastError();
+            if (move_err != ERROR_ACCESS_DENIED && move_err != ERROR_SHARING_VIOLATION) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            moved = MoveFileExW(tmp_path.c_str(), dst_path.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        if (moved == 0) {
             DeleteFileW(tmp_path.c_str());
             error = "cannot move ready file into place: " + path;
             return false;

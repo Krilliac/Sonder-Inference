@@ -31,8 +31,13 @@
 
 #include "tls_stream.hpp"
 
+// fdwChecks values for SSL_EXTRA_CERT_CHAIN_POLICY_PARA (wincrypt.h: "fdwChecks flags
+// are defined in wininet.h"); same values as wininet.h/winhttp.h, which are not included.
 #ifndef SECURITY_FLAG_IGNORE_UNKNOWN_CA
 #  define SECURITY_FLAG_IGNORE_UNKNOWN_CA 0x00000100
+#endif
+#ifndef SECURITY_FLAG_IGNORE_CERT_CN_INVALID
+#  define SECURITY_FLAG_IGNORE_CERT_CN_INVALID 0x00001000
 #endif
 #ifndef SP_PROT_TLS1_2_CLIENT
 #  define SP_PROT_TLS1_2_CLIENT 0x00000800
@@ -257,6 +262,11 @@ Status verify_server_cert(const CERT_CONTEXT* cert, const std::string& name, HCE
     ssl.cbSize = sizeof(ssl);
     ssl.dwAuthType = AUTHTYPE_SERVER;
     ssl.fdwChecks = bundle != nullptr ? SECURITY_FLAG_IGNORE_UNKNOWN_CA : 0;
+    if (is_ip) {
+        // The IP SAN was matched by cert_matches_ip() above; the SSL policy only adds the
+        // OS chain/usage checks here, so its DNS-name check is explicitly switched off.
+        ssl.fdwChecks |= SECURITY_FLAG_IGNORE_CERT_CN_INVALID;
+    }
     ssl.pwszServerName = is_ip ? nullptr : wname.data();
     CERT_CHAIN_POLICY_PARA policy{};
     policy.cbSize = sizeof(policy);
@@ -522,8 +532,9 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
         return st;
     };
 
-    constexpr std::size_t kMaxHandshakeBufferBytes = 256u * 1024u;
-    constexpr std::size_t kMaxHandshakeTotalBytes = 256u * 1024u;
+    // Bounds both the buffered handshake bytes (narrowed to unsigned long for SecBuffer)
+    // and the cumulative bytes read before the handshake completes.
+    constexpr std::size_t kMaxHandshakeBytes = 256u * 1024u;
     std::string incoming;
     std::size_t total_handshake_bytes = 0;
     bool first = true;
@@ -538,7 +549,7 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
                 return Status(ErrorCode::protocol_error, "TLS handshake with " + host + " failed: connection closed");
             }
             total_handshake_bytes += got.value();
-            if (incoming.size() > kMaxHandshakeBufferBytes || total_handshake_bytes > kMaxHandshakeTotalBytes) {
+            if (incoming.size() > kMaxHandshakeBytes || total_handshake_bytes > kMaxHandshakeBytes) {
                 return Status(ErrorCode::protocol_error,
                               "TLS handshake with " + host + " failed: handshake buffer limit exceeded");
             }

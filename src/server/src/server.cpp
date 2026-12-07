@@ -1941,9 +1941,6 @@ struct Server::Impl {
                 failure_reported = false;
                 (void)reserve.acquire();
                 Socket client = std::move(a.socket);
-                if (active.load() >= opts.max_connections) {
-                    reap_finished();
-                }
                 if (active.load() >= opts.max_connections && !evict_slow_head()) {
                     reject_overloaded(std::move(client),
                                       "connection limit reached (" + std::to_string(opts.max_connections) + ")");
