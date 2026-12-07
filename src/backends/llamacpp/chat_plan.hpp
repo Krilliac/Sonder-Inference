@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "chat/tool_format_hermes.hpp"
+#include "chat_token_track.hpp"
 #include "reasoning_budget_end_tags.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/backend.hpp"
@@ -268,8 +269,15 @@ struct BudgetResumePrefill {
 // (its markup was parsed). Bytes a successful partial parse held back before that point (a
 // possible tag prefix) are not recovered: a documented limit, counted by parse_fallback().
 //
-// Ownership: owns the stream and a copy of the downstream callback. Thread affinity: the
-// generation callback thread only (not synchronised). Move-only by its members.
+// Token ids (SI #235): the adapter owns a ChatTokenTrack. The backend records every sampled token
+// in it (token_track()) and OnChunk feeds the stream each chunk's text with the ids the track has
+// for exactly those bytes, so parsers that match tags by id see them. When the track has none for
+// a chunk (not fed, or desynced), the chunk goes in as plain text, as before; on a plan that needs
+// ids, token_id_loss() then reports it after Finish.
+//
+// Ownership: owns the stream, the track and a copy of the downstream callback. Thread affinity:
+// the generation callback thread only (not synchronised). Move-only by its members; the backend
+// holds a raw pointer to token_track(), so the adapter must not move while a generation runs.
 class ChatStreamChunkAdapter {
 public:
     ChatStreamChunkAdapter(std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream> stream, std::string request_id,
@@ -287,11 +295,18 @@ public:
     [[nodiscard]] bool stream_loss() const noexcept { return stream_loss_; }
     [[nodiscard]] bool stopped() const noexcept { return stopped_; }
     [[nodiscard]] std::uint64_t chunks() const noexcept { return chunks_; }
+    // The id side channel the backend feeds (see the class comment).
+    [[nodiscard]] ChatTokenTrack& token_track() noexcept { return track_; }
+    // The plan's parser matches tags by id and some text reached it without ids.
+    [[nodiscard]] bool token_id_loss() const noexcept {
+        return stream_ && stream_->needs_token_ids() && stream_->token_ids_missing();
+    }
 
 private:
     bool Deliver(sonder::backends::llamacpp::ChatFmtDelta& delta, const TokenChunk* source);
 
     std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream> stream_;
+    ChatTokenTrack track_;
     std::string request_id_;
     TokenCallback downstream_;
     std::size_t raw_mark_ = 0;  // raw bytes fed when the last non-empty delta was produced

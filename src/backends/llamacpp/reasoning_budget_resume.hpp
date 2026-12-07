@@ -47,6 +47,13 @@
 
 namespace sonder::inference::llamacpp_detail {
 
+// One segment of the budget closer as BudgetResumeHooks::on_closer sees it: its text and the
+// tokens hooks.tokenize produced for it. Views, valid only during the on_closer call.
+struct BudgetCloserSegment {
+    std::string_view text;
+    std::span<const std::int32_t> tokens;
+};
+
 // What a delivery hook did: whether the consumer wants more, and how many
 // chunks it delivered (each one used the next chunk index).
 struct BudgetDelivery {
@@ -66,6 +73,11 @@ struct BudgetResumeHooks {
     // the resumed prompt appends to the phase-1 prompt; valid only during the call). False refuses
     // the close: the request ends as StopReason::max_tokens without delivering or running anything.
     std::function<bool(std::span<const std::int32_t> continuation)> admit_close;
+    // Optional. Called once with the closer's segments, immediately before `deliver` gets the
+    // closer text (separate_reasoning off only: that is the only branch that delivers the closer
+    // as text), so a consumer that tracks token ids can record the closer's ids first. Not called
+    // when the close is refused or nothing is left (no closer is delivered then).
+    std::function<void(std::span<const BudgetCloserSegment> segments)> on_closer;
     // Decode the resumed prompt with the given max_tokens, forwarding chunks to `on_chunk`.
     std::function<Result<GenerateStats>(std::vector<std::int32_t> prompt, std::int32_t max_tokens,
                                         const TokenCallback& on_chunk)>

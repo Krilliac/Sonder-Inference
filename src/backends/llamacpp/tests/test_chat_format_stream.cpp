@@ -14,7 +14,9 @@
 #include <algorithm>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -510,6 +512,385 @@ TEST_CASE("chat_format stream: moved-from and empty feeds") {
     be.Unload();
     CHECK(moved.Feed("</think>\n\ndone", d).ok());
     CHECK(moved.Finish(d).ok());
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token ids (SI #235). Upstream's parsers match the tags of a vocabulary that has them as special
+// tokens by id, so the stream must be fed the sampled ids, as upstream's server does. The bundled
+// qwen35 vocabulary lacks the tags (placeholders): MakeQwenTagVocab() restores them, and Gemma 4's
+// bundled vocabulary has its own. Output is tokenized as the model would sample it.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+const char* const kQwenToolOutput =
+    "Let me check.\n</think>\n\n<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n"
+    "</function>\n</tool_call>";
+
+std::string LoadQwenTagCase(LlamaCppBackend& be, std::string& src) {
+    const QwenTagVocab& vocab = MakeQwenTagVocab();
+    if (!vocab.error.empty()) return vocab.error;
+    return LoadVocabAndTemplate(vocab.path, TemplatePath(Find("qwen3.5-4b")), be, src);
+}
+
+ChatFmtRequest QwenToolTurn(ChatFmtToolChoice choice = ChatFmtToolChoice::kAuto, std::optional<bool> thinking = {}) {
+    ChatFmtRequest r;
+    r.messages = {{"user", "Weather in Paris?", "", {}, "", ""}};
+    r.tools = TwoTools();
+    r.tool_choice = choice;
+    r.enable_thinking = thinking;
+    r.extract_reasoning = true;
+    return r;
+}
+
+Token OneToken(const LlamaCppBackend& be, std::string_view text) {
+    std::vector<Token> ids;
+    REQUIRE(be.Tokenize(text, false, ids, true).ok());
+    REQUIRE_MESSAGE(ids.size() == 1u, std::string(text) << " is " << ids.size() << " tokens");
+    return ids[0];
+}
+
+// The fixture is what the test claims: the tags are single tokens at their ids, the plan preserves
+// them, and its parser matches by id.
+void RequireQwenTagPlan(const LlamaCppBackend& be, const ChatFmtPlan& plan) {
+    for (const auto& entry : kQwenTagTokens) {
+        const Token id = entry.first;
+        const std::string tag = entry.second;
+        CAPTURE(tag);
+        CHECK(OneToken(be, tag) == id);
+        CHECK(std::find(plan.preserved_token_ids.begin(), plan.preserved_token_ids.end(), id) !=
+              plan.preserved_token_ids.end());
+    }
+    REQUIRE(plan.parser_needs_token_ids);
+}
+
+TokenizedOutput Tokenized(const LlamaCppBackend& be, std::string_view text) {
+    TokenizedOutput out;
+    const std::string err = AppendTokenized(be, text, true, out);
+    REQUIRE_MESSAGE(err.empty(), err);
+    REQUIRE(out.text == text);
+    REQUIRE(out.byte_ids.size() == out.text.size());
+    return out;
+}
+
+// Feeds `out` with its ids in chunks ending at `cuts` (byte offsets, ascending), then Finish.
+Collected FeedWithIds(ChatFmtStream& stream, const TokenizedOutput& out, const std::vector<std::size_t>& cuts) {
+    Collected c;
+    ChatFmtDelta d;
+    std::size_t pos = 0;
+    std::vector<std::size_t> ends = cuts;
+    ends.push_back(out.text.size());
+    for (const std::size_t end : ends) {
+        const std::string_view text = std::string_view(out.text).substr(pos, end - pos);
+        const std::span<const Token> ids(out.byte_ids.data() + pos, end - pos);
+        REQUIRE(stream.Feed(text, ids, d).ok());
+        Absorb(d, c);
+        pos = end;
+    }
+    c.finish_status = stream.Finish(d);
+    Absorb(d, c);
+    return c;
+}
+
+// One chunk per sampled token, as run_tokens delivers them.
+std::vector<std::size_t> TokenCuts(const TokenizedOutput& out) {
+    std::vector<std::size_t> cuts;
+    std::size_t pos = 0;
+    for (std::size_t i = 0; i + 1 < out.pieces.size(); ++i) {
+        pos += out.pieces[i].size();
+        cuts.push_back(pos);
+    }
+    return cuts;
+}
+
+void CheckNoMarkup(const Collected& got) {
+    for (const std::string& frag : got.content_fragments) {
+        for (const char* m : {"<tool_call>", "</tool_call>", "<function=", "<parameter=", "<think>", "</think>"}) {
+            CHECK_MESSAGE(frag.find(m) == std::string::npos, "markup " << std::string(m) << " in content fragment");
+        }
+    }
+}
+
+void CheckWeatherCall(const Collected& got) {
+    CHECK_MESSAGE(got.finish_status.ok(), got.finish_status.message);
+    REQUIRE(got.calls.size() == 1u);
+    CHECK(got.calls.at(0).name == "get_weather");
+    std::string have;
+    std::string want;
+    REQUIRE(CanonicalJson(R"({"location":"Paris"})", want));
+    CHECK_MESSAGE(CanonicalJson(got.calls.at(0).arguments_json, have), got.calls.at(0).arguments_json);
+    CHECK(have == want);
+    CHECK(got.headers_out_of_order == 0);
+    CHECK(got.duplicate_headers == 0);
+    CheckNoMarkup(got);
+}
+
+}  // namespace
+
+TEST_CASE("chat_format token ids: qwen3.5 real-vocab tool call, one Feed per token") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(QwenToolTurn(), plan, stream).ok());
+    RequireQwenTagPlan(be, plan);
+    const TokenizedOutput out = Tokenized(be, kQwenToolOutput);
+    const Collected got = FeedWithIds(*stream, out, TokenCuts(out));
+    CHECK(Trim(got.reasoning) == "Let me check.");
+    CHECK(Trim(got.content).empty());
+    CheckWeatherCall(got);
+    CHECK(stream->saw_tool_call());
+    CHECK_FALSE(stream->token_ids_missing());
+    CHECK_FALSE(stream->loss().any());
+}
+
+TEST_CASE("chat_format token ids: qwen3.5 real-vocab tool call, whole output in one Feed") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(QwenToolTurn(), plan, stream).ok());
+    RequireQwenTagPlan(be, plan);
+    const TokenizedOutput out = Tokenized(be, kQwenToolOutput);
+    const Collected got = FeedWithIds(*stream, out, {});
+    CHECK(Trim(got.reasoning) == "Let me check.");
+    CHECK(Trim(got.content).empty());
+    CheckWeatherCall(got);
+}
+
+TEST_CASE("chat_format token ids: qwen3.5 real-vocab tool call, per byte and split inside tags") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    const TokenizedOutput out = Tokenized(be, kQwenToolOutput);
+    std::vector<std::size_t> per_byte;
+    for (std::size_t i = 1; i < out.text.size(); ++i) per_byte.push_back(i);
+    const std::size_t think_end = out.text.find("</think>");
+    const std::size_t call_open = out.text.find("<tool_call>");
+    REQUIRE(think_end != std::string::npos);
+    REQUIRE(call_open != std::string::npos);
+    const std::vector<std::size_t> inside_tags = {think_end + 3, call_open + 5};
+    const char* names[] = {"per_byte", "inside_tags"};
+    const std::vector<std::size_t>* chunkings[] = {&per_byte, &inside_tags};
+    for (int k = 0; k < 2; ++k) {
+        const std::string chunking = names[k];
+        CAPTURE(chunking);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(QwenToolTurn(), plan, stream).ok());
+        RequireQwenTagPlan(be, plan);
+        const Collected got = FeedWithIds(*stream, out, *chunkings[k]);
+        CHECK(Trim(got.reasoning) == "Let me check.");
+        CHECK(Trim(got.content).empty());
+        CheckWeatherCall(got);
+    }
+}
+
+TEST_CASE("chat_format token ids: qwen3.5 real-vocab reasoning then content without tools") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtRequest req;
+    req.messages = {{"user", "Capital of France?", "", {}, "", ""}};
+    req.extract_reasoning = true;
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+    RequireQwenTagPlan(be, plan);
+    const TokenizedOutput out = Tokenized(be, "thinking\n</think>\n\nParis.");
+    const Collected got = FeedWithIds(*stream, out, TokenCuts(out));
+    CHECK_MESSAGE(got.finish_status.ok(), got.finish_status.message);
+    CHECK(Trim(got.reasoning) == "thinking");
+    CHECK(Trim(got.content) == "Paris.");
+    CHECK(got.calls.empty());
+    CheckNoMarkup(got);
+}
+
+TEST_CASE("chat_format token ids: qwen3.5 real-vocab tool_choice required and thinking off leave no XML in content") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    const char* const call_only =
+        "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n</function>\n</tool_call>";
+    struct Variant {
+        const char* name;
+        ChatFmtRequest request;
+        const char* output;
+        const char* reasoning;
+    };
+    const Variant variants[] = {
+        {"required", QwenToolTurn(ChatFmtToolChoice::kRequired), kQwenToolOutput, "Let me check."},
+        {"thinking_off", QwenToolTurn(ChatFmtToolChoice::kAuto, false), call_only, ""},
+    };
+    for (const Variant& v : variants) {
+        const std::string variant = v.name;
+        CAPTURE(variant);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(v.request, plan, stream).ok());
+        RequireQwenTagPlan(be, plan);
+        const TokenizedOutput out = Tokenized(be, v.output);
+        const Collected got = FeedWithIds(*stream, out, TokenCuts(out));
+        CHECK(Trim(got.reasoning) == v.reasoning);
+        CHECK(Trim(got.content).empty());
+        CheckWeatherCall(got);
+    }
+}
+
+TEST_CASE("chat_format token ids: a tag spelled as plain text stays text (upstream parity)") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtRequest req;
+    req.messages = {{"user", "Capital of France?", "", {}, "", ""}};
+    req.extract_reasoning = true;
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+    RequireQwenTagPlan(be, plan);
+    // "</" and "think>" sampled as ordinary tokens: the bytes spell the tag, the ids do not.
+    TokenizedOutput out;
+    for (const char* part : {"Let me check.", "</", "think>", "\n\nParis."}) {
+        const std::string e = AppendTokenized(be, part, false, out);
+        REQUIRE_MESSAGE(e.empty(), e);
+    }
+    REQUIRE(out.text == "Let me check.</think>\n\nParis.");
+    REQUIRE(std::find(out.tokens.begin(), out.tokens.end(), OneToken(be, "</think>")) == out.tokens.end());
+    const Collected got = FeedWithIds(*stream, out, TokenCuts(out));
+    CHECK(got.content.empty());
+    CHECK(got.reasoning.find("Paris.") != std::string::npos);
+    CHECK(got.reasoning.find("</think>") != std::string::npos);
+}
+
+TEST_CASE("chat_format token ids: text without ids is reported on a plan that needs them") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err = LoadQwenTagCase(be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    ChatFmtDelta d;
+    {
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(QwenToolTurn(), plan, stream).ok());
+        RequireQwenTagPlan(be, plan);
+        CHECK(stream->needs_token_ids());
+        CHECK_FALSE(stream->token_ids_missing());
+        CHECK(stream->Feed("", d).ok());  // nothing fed: nothing missing
+        CHECK_FALSE(stream->token_ids_missing());
+        CHECK(stream->Feed("Let me", d).ok());
+        CHECK(stream->token_ids_missing());
+    }
+    {
+        // Fed with ids only: nothing missing. A size mismatch feeds nothing.
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(QwenToolTurn(), plan, stream).ok());
+        const TokenizedOutput out = Tokenized(be, "Let me");
+        const std::vector<Token> short_ids(out.byte_ids.begin(), out.byte_ids.end() - 1);
+        CHECK(stream->Feed(out.text, short_ids, d).code == ErrorCode::kInvalidArgument);
+        CHECK(stream->raw_text().empty());
+        CHECK(stream->Feed(out.text, out.byte_ids, d).ok());
+        CHECK(stream->raw_text() == out.text);
+        CHECK_FALSE(stream->token_ids_missing());
+    }
+    {
+        // The bundled vocabulary has placeholders at the tag ids: literal matching, ids not needed.
+        LlamaCppBackend standin;
+        std::string standin_src;
+        const std::string e = LoadCase(Find("qwen3.5-4b"), standin, standin_src);
+        REQUIRE_MESSAGE(e.empty(), e);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(standin.PlanChat(QwenToolTurn(), plan, stream).ok());
+        CHECK_FALSE(plan.parser_needs_token_ids);
+        CHECK_FALSE(stream->needs_token_ids());
+        CHECK(stream->Feed("Let me", d).ok());
+        CHECK_FALSE(stream->token_ids_missing());
+    }
+}
+
+TEST_CASE("chat_format token ids: gemma 4 real-vocab tool call round trip") {
+    LlamaCppBackend be;
+    std::string src;
+    const std::string err =
+        LoadVocabAndTemplate(std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-gemma-4.gguf",
+                             std::string(SONDER_LLAMACPP_TEMPLATES_DIR) + "/google-gemma-4-31B-it.jinja", be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    CHECK(be.GetChatTemplateInfo().handler == "gemma4");
+    CHECK(OneToken(be, "<|tool_call>") == 48);
+    CHECK(OneToken(be, "<tool_call|>") == 49);
+    CHECK(OneToken(be, "<|channel>") == 100);
+    CHECK(OneToken(be, "<channel|>") == 101);
+    CHECK(OneToken(be, "<|turn>") == 105);
+
+    ChatFmtRequest req;
+    req.messages = {{"user", "Weather in Paris?", "", {}, "", ""}};
+    req.tools = TwoTools();
+    req.extract_reasoning = true;
+    ChatFmtPlan base;
+    std::unique_ptr<ChatFmtStream> unused;
+    REQUIRE(be.PlanChat(req, base, unused).ok());
+    REQUIRE(base.parser_needs_token_ids);
+    for (const Token id : {Token{48}, Token{49}}) {
+        CHECK(std::find(base.preserved_token_ids.begin(), base.preserved_token_ids.end(), id) !=
+              base.preserved_token_ids.end());
+    }
+
+    // The model's own serialisation of the call: history render minus the generation prompt.
+    ChatFmtRequest hist = req;
+    ChatFmtMessage assistant;
+    assistant.role = "assistant";
+    assistant.tool_calls = {{"abc123def", "get_weather", R"({"location":"Paris"})"}};
+    hist.messages.push_back(assistant);
+    hist.add_generation_prompt = false;
+    ChatFmtPlan rendered;
+    REQUIRE(be.PlanChat(hist, rendered, unused).ok());
+    const std::string a = JoinParts(base);
+    const std::string b = JoinParts(rendered);
+    REQUIRE_MESSAGE(b.compare(0, a.size(), a) == 0, "history does not extend the generation prompt");
+    std::string output = b.substr(a.size());
+    for (bool changed = true; changed;) {
+        changed = false;
+        while (!output.empty() && (output.back() == '\n' || output.back() == ' ')) output.pop_back();
+        // The model stops on <|tool_response> (an end-of-generation token) after a call.
+        for (const std::string end : {"<turn|>", "<eos>", "<|tool_response>"}) {
+            if (output.size() >= end.size() && output.compare(output.size() - end.size(), end.size(), end) == 0) {
+                output.resize(output.size() - end.size());
+                changed = true;
+            }
+        }
+    }
+    const std::string escaped_output = Escape(output);
+    CAPTURE(escaped_output);
+    REQUIRE(output.find("<|tool_call>") != std::string::npos);
+
+    const TokenizedOutput out = Tokenized(be, output);
+    REQUIRE(std::find(out.tokens.begin(), out.tokens.end(), Token{48}) != out.tokens.end());
+    ChatFmtPlan plan;
+    std::unique_ptr<ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+    const Collected got = FeedWithIds(*stream, out, TokenCuts(out));
+    CHECK_MESSAGE(got.finish_status.ok(), got.finish_status.message);
+    CHECK(Trim(got.content).empty());
+    REQUIRE(got.calls.size() == 1u);
+    CHECK(got.calls.at(0).name == "get_weather");
+    std::string have;
+    std::string want;
+    REQUIRE(CanonicalJson(R"({"location":"Paris"})", want));
+    CHECK_MESSAGE(CanonicalJson(got.calls.at(0).arguments_json, have), got.calls.at(0).arguments_json);
+    CHECK(have == want);
+    for (const std::string& frag : got.content_fragments) {
+        CHECK(frag.find("<|tool_call>") == std::string::npos);
+        CHECK(frag.find("call:") == std::string::npos);
+    }
 }
 
 #endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

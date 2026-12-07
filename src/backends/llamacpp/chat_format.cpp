@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "request_guards.hpp"
@@ -1050,6 +1051,8 @@ struct ChatFmtStream::State {
     ChatFmtStreamLoss loss;
     bool finished = false;
     bool saw_tool_call = false;
+    bool needs_token_ids = false;    // ChatFmtPlan::parser_needs_token_ids
+    bool token_ids_missing = false;  // text without ids reached a parser that needs them
 
     // Feed's parse gate (chat_format.h, kChatFmtStreamParseDivisor): parse once the unparsed bytes
     // reach 1/divisor of everything fed. While raw is shorter than the divisor the threshold is 0,
@@ -1169,6 +1172,11 @@ Status ChatFmtStream::Feed(std::string_view text, ChatFmtDelta& out) noexcept {
     });
 }
 
+Status ChatFmtStream::Feed(std::string_view text, std::span<const Token> token_ids, ChatFmtDelta& out) noexcept {
+    (void)token_ids;
+    return Feed(text, out);
+}
+
 Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept {
     ClearDelta(out);
     if (!state_) return Status::Error(ErrorCode::kInvalidArgument, "chat stream is empty (moved from)");
@@ -1213,6 +1221,8 @@ const std::string& ChatFmtStream::raw_text() const noexcept {
 }
 ChatFmtStreamLoss ChatFmtStream::loss() const noexcept { return state_ ? state_->loss : ChatFmtStreamLoss{}; }
 std::size_t ChatFmtStream::upstream_parse_count() const noexcept { return state_ ? state_->parses : 0; }
+bool ChatFmtStream::needs_token_ids() const noexcept { return state_ && state_->needs_token_ids; }
+bool ChatFmtStream::token_ids_missing() const noexcept { return false; }
 
 // ---------------------------------------------------------------------------------------------
 // ChatTemplateSet
@@ -1266,6 +1276,20 @@ std::vector<std::string_view> HandlerPromptLiterals(const std::string& handler) 
     if (handler == "gemma4") return {"<|turn>model\n"};
     if (handler == "gpt-oss" || handler == "llm-jp-harmony") return {"<|end|>"};
     return {};
+}
+
+// True when the arena holds a parser that matches by token id: common_peg_parser_builder::token()
+// builds one when the vocabulary has the piece as a CONTROL or USER_DEFINED token (else it falls
+// back to a literal), and token(pieces, negate) builds the token-not form. until() delimiters are
+// parser ids into the same arena, so a token delimiter shows up here as well.
+bool ParserMatchesTokenIds(const common_peg_arena& arena) {
+    for (common_peg_parser_id i = 0; i < arena.size(); ++i) {
+        const common_peg_parser_variant& v = arena.get(i);
+        if (std::holds_alternative<common_peg_token_parser>(v) || std::holds_alternative<common_peg_token_not_parser>(v)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace
@@ -1437,6 +1461,7 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
                 }
             }
 
+            plan.parser_needs_token_ids = ParserMatchesTokenIds(session.parser());
             plan.additional_stops = session.additional_stops();
             plan.thinking_start_tag = session.thinking_start_tag();
             plan.thinking_end_tags = session.thinking_end_tags();
@@ -1459,8 +1484,9 @@ Status ChatTemplateSet::Plan(const ChatFmtRequest& request, ChatFmtPlan& plan,
             std::vector<std::string> names;
             names.reserve(request.tools.size());
             for (const ChatFmtTool& t : request.tools) names.push_back(t.name);
-            stream = std::unique_ptr<ChatFmtStream>(new ChatFmtStream(
-                std::make_unique<ChatFmtStream::State>(std::move(session), std::move(names))));
+            auto state = std::make_unique<ChatFmtStream::State>(std::move(session), std::move(names));
+            state->needs_token_ids = plan.parser_needs_token_ids;
+            stream = std::unique_ptr<ChatFmtStream>(new ChatFmtStream(std::move(state)));
             return Status::Ok();
         },
         ErrorCode::kDecodeFailed);
@@ -1486,7 +1512,10 @@ Status ChatFmtStream::Feed(std::string_view, ChatFmtDelta& out) noexcept {
     out.tool_calls.clear();
     return NotBuilt();
 }
-Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept { return Feed({}, out); }
+Status ChatFmtStream::Feed(std::string_view, std::span<const Token>, ChatFmtDelta& out) noexcept {
+    return Feed(std::string_view{}, out);
+}
+Status ChatFmtStream::Finish(ChatFmtDelta& out) noexcept { return Feed(std::string_view{}, out); }
 bool ChatFmtStream::saw_tool_call() const noexcept { return false; }
 bool ChatFmtStream::finished() const noexcept { return true; }
 const std::string& ChatFmtStream::raw_text() const noexcept {
@@ -1495,6 +1524,8 @@ const std::string& ChatFmtStream::raw_text() const noexcept {
 }
 ChatFmtStreamLoss ChatFmtStream::loss() const noexcept { return {}; }
 std::size_t ChatFmtStream::upstream_parse_count() const noexcept { return 0; }
+bool ChatFmtStream::needs_token_ids() const noexcept { return false; }
+bool ChatFmtStream::token_ids_missing() const noexcept { return false; }
 
 struct ChatTemplateSet::Impl {
     ChatTemplateInfo info;

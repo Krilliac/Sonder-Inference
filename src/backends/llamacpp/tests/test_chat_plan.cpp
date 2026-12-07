@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -20,6 +21,8 @@
 #include "chat_format_test_util.hpp"
 #include "chat_plan.hpp"
 #include "llamacpp_internal.hpp"
+#include "reasoning_budget_controller.hpp"
+#include "reasoning_budget_resume.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/backend.hpp"
 #include "tool_grammar_preflight.hpp"
@@ -1001,6 +1004,202 @@ TEST_CASE("chat plan: BuildJinjaChatPrompt keeps media sentinels in input parts 
     ld::JinjaChatPrompt fp = ld::BuildJinjaChatPrompt(UserRequest(), {}, ld::ToolGrammarMode::kLazy, failing);
     CHECK(fp.plan_failed);
     CHECK(fp.status.code() == si::ErrorCode::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token ids through the reasoning-budget pipeline (SI #235), composed from the same parts
+// run_tokens wires: ChatTokenTrack fed every event before the BudgetTokenGate, the gate, the stop
+// filter, the template adapter, and ResumeAfterReasoningBudget with hooks that mirror the core's
+// (flush_pending discards the undelivered tail, on_closer records the closer's ids). This does NOT
+// execute run_tokens: it covers the parts and their contract, not the core wiring itself.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+std::string Trim(const std::string& s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+struct BudgetComposition {
+    Downstream down;
+    bool finished = false;
+    bool token_id_loss = false;
+    bool desynced = false;
+    bool tool_call = false;
+    std::string phase1_visible;  // what phase 1 and the flush delivered (reasoning text)
+    int run_calls = 0;
+};
+
+BudgetComposition RunBudgetComposition(bool with_on_closer) {
+    BudgetComposition out;
+    lc::LlamaCppBackend be;
+    std::string src;
+    const chat_format_test::QwenTagVocab& vocab = chat_format_test::MakeQwenTagVocab();
+    REQUIRE_MESSAGE(vocab.error.empty(), vocab.error);
+    const std::string err = chat_format_test::LoadVocabAndTemplate(
+        vocab.path, chat_format_test::TemplatePath(TemplateNamed("qwen3.5-4b")), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    lc::ChatFmtRequest req;
+    req.messages = {{"user", "Weather in Paris?", "", {}, "", ""}};
+    req.tools = chat_format_test::TwoTools();
+    req.extract_reasoning = true;
+    lc::ChatFmtPlan plan;
+    std::unique_ptr<lc::ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+    REQUIRE(plan.parser_needs_token_ids);
+    REQUIRE(ld::PromptEndsInsideThink(ld::SegmentsFromPlanParts(plan.parts)));
+
+    ld::ChatStreamChunkAdapter adapter(std::move(stream), "req-7", out.down.Callback());
+    ld::ChatTokenTrack& track = adapter.token_track();
+    std::uint64_t chunk_index = 0;
+    const auto to_adapter = [&](std::string_view visible) {
+        if (visible.empty()) return std::uint64_t{0};
+        si::TokenChunk c;
+        c.text = visible;
+        c.index = chunk_index++;
+        CHECK(adapter.OnChunk(c));
+        return std::uint64_t{1};
+    };
+
+    // Phase 1: reasoning tokens; budget 3 trips inside them.
+    std::vector<lc::Token> reasoning_tokens;
+    REQUIRE(be.Tokenize("Let me check the weather in Paris before answering.", false, reasoning_tokens, false).ok());
+    ld::BudgetTokenGate gate(3, /*start_in_thinking=*/true, 64, {});
+    ld::StopSequenceFilter stop(ld::MergeStopSequences({}, plan.additional_stops));
+    lc::Utf8StreamBuffer utf8;
+    std::int32_t index = 0;
+    for (const lc::Token t : reasoning_tokens) {
+        std::string piece;
+        REQUIRE(be.TokenToPiece(t, piece, true).ok());
+        lc::TokenEvent ev;
+        ev.token = t;
+        ev.index = index++;
+        lc::PushTokenPiece(utf8, piece, ev);
+        track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);  // first, before the gate
+        const ld::BudgetTokenGate::Step step = gate.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDrop) break;
+        const std::string visible = stop.Push(step.text);
+        out.phase1_visible += visible;
+        to_adapter(visible);
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDeliverThenStop) break;
+    }
+    REQUIRE(gate.tripped());
+
+    ld::BudgetResumeArgs args;
+    args.prompt = {1, 2, 3};
+    args.generated = gate.TakeResumeTokens();
+    args.dropped_tail_tokens = gate.dropped_tail_tokens();
+    args.max_tokens = 256;
+    args.separate_reasoning = false;
+    args.stats.chunks = chunk_index;
+    args.on_chunk = [&](const si::TokenChunk& c) { return adapter.OnChunk(c); };
+
+    ld::BudgetResumeHooks hooks;
+    hooks.tokenize = [&be](std::string_view text, bool parse_special, std::vector<std::int32_t>& toks) {
+        return be.Tokenize(text, false, toks, parse_special).ok() ? si::Status::success()
+                                                                   : si::Status(si::ErrorCode::internal, "tokenize");
+    };
+    hooks.flush_pending = [&] {
+        const std::string tail = stop.Flush();
+        out.phase1_visible += tail;
+        const std::uint64_t n = to_adapter(tail);
+        track.DiscardUndelivered();
+        return ld::BudgetDelivery{true, n};
+    };
+    if (with_on_closer) {
+        hooks.on_closer = [&](std::span<const ld::BudgetCloserSegment> segments) {
+            for (const ld::BudgetCloserSegment& seg : segments) {
+                track.AppendInjectedTokens(seg.text, seg.tokens, [&be](std::int32_t tok, std::string& piece) {
+                    return be.TokenToPiece(tok, piece, true).ok();
+                });
+            }
+        };
+    }
+    hooks.deliver = [&](std::string_view visible, std::string_view) { return ld::BudgetDelivery{true, to_adapter(visible)}; };
+    hooks.run = [&](std::vector<std::int32_t>, std::int32_t, const si::TokenCallback& cb) {
+        ++out.run_calls;
+        // Phase 2: a fresh Generate (fresh UTF-8 buffer and stop filter), the same track.
+        std::vector<lc::Token> answer;
+        REQUIRE(be.Tokenize("<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n"
+                            "</function>\n</tool_call>",
+                            false, answer, true)
+                    .ok());
+        ld::StopSequenceFilter stop2(ld::MergeStopSequences({}, plan.additional_stops));
+        lc::Utf8StreamBuffer utf8_2;
+        si::GenerateStats st;
+        std::uint64_t i = 0;
+        const auto emit = [&](std::string_view visible) {
+            if (visible.empty()) return;
+            si::TokenChunk c;
+            c.text = visible;
+            c.index = i++;
+            cb(c);
+            ++st.chunks;
+        };
+        std::int32_t k = 0;
+        for (const lc::Token t : answer) {
+            std::string piece;
+            REQUIRE(be.TokenToPiece(t, piece, true).ok());
+            lc::TokenEvent ev;
+            ev.token = t;
+            ev.index = k++;
+            lc::PushTokenPiece(utf8_2, piece, ev);
+            track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+            emit(stop2.Push(ev.text));
+            ++st.completion_tokens;
+        }
+        const lc::TokenCallback on_tail = [&](const lc::TokenEvent& ev) {
+            track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+            emit(stop2.Push(ev.text));
+            return true;
+        };
+        lc::FlushUtf8Tail(utf8_2, &on_tail, k);
+        emit(stop2.Flush());
+        st.stop_reason = si::StopReason::end_of_sequence;
+        return si::Result<si::GenerateStats>(st);
+    };
+    const si::Result<si::GenerateStats> r = ld::ResumeAfterReasoningBudget(std::move(args), hooks);
+    REQUIRE(r.ok());
+    out.finished = adapter.Finish();
+    out.token_id_loss = adapter.token_id_loss();
+    out.desynced = track.desynced();
+    out.tool_call = adapter.saw_tool_call();
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("chat plan: token ids survive a reasoning-budget trip (track, gate, stop, adapter, resume)") {
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/true);
+    CHECK(c.run_calls == 1);
+    CHECK(c.finished);
+    CHECK_FALSE(c.desynced);
+    CHECK_FALSE(c.token_id_loss);
+    REQUIRE_FALSE(c.phase1_visible.empty());
+    CHECK(Trim(c.down.reasoning) == Trim(c.phase1_visible));
+    CHECK(c.down.reasoning.find("</think>") == std::string::npos);
+    CHECK(Trim(c.down.content).empty());
+    CHECK(c.tool_call);
+    REQUIRE(c.down.calls.size() == 1u);
+    CHECK(c.down.calls.at(0).name == "get_weather");
+    CHECK(Canonical(c.down.calls.at(0).arguments_json) == Canonical(R"({"location":"Paris"})"));
+    for (const std::string& frag : c.down.content_fragments) {
+        CHECK(frag.find("<tool_call>") == std::string::npos);
+        CHECK(frag.find("</think>") == std::string::npos);
+    }
+}
+
+TEST_CASE("chat plan: without on_closer the injected closer desyncs the track and the loss is reported") {
+    // The closer reaches the adapter as text the track never recorded: from there on the chunks go
+    // in without ids, the parser never sees </think> or <tool_call>, and token_id_loss() says so.
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/false);
+    CHECK(c.run_calls == 1);
+    CHECK(c.desynced);
+    CHECK(c.token_id_loss);
+    CHECK(c.down.calls.empty());
 }
 
 #endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

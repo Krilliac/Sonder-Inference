@@ -1042,3 +1042,115 @@ TEST_CASE("reasoning budget resume: an unset admit_close resumes exactly as befo
     CHECK(rb.value().stop_reason == ra.value().stop_reason);
     CHECK(rb.value().completion_tokens == ra.value().completion_tokens);
 }
+
+TEST_CASE("reasoning budget resume: on_closer gets the closer segments once, just before the closer is delivered") {
+    FakeResume fake;
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    a.message = "wrap up";
+    fake.sink = a.on_chunk;
+    BudgetResumeHooks h = fake.hooks();
+    std::vector<std::string> order;
+    const auto inner_deliver = h.deliver;
+    h.deliver = [&](std::string_view visible, std::string_view reasoning) {
+        order.emplace_back("deliver");
+        return inner_deliver(visible, reasoning);
+    };
+    std::vector<std::string> seg_texts;
+    std::vector<std::vector<std::int32_t>> seg_tokens;
+    h.on_closer = [&](std::span<const BudgetCloserSegment> segments) {
+        order.emplace_back("on_closer");
+        for (const BudgetCloserSegment& s : segments) {
+            seg_texts.emplace_back(s.text);
+            seg_tokens.emplace_back(s.tokens.begin(), s.tokens.end());
+        }
+    };
+    REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+    CHECK(order == std::vector<std::string>{"on_closer", "deliver"});
+    // The segments are BuildBudgetCloseSegments' texts with the tokens hooks.tokenize gave each.
+    REQUIRE(seg_texts.size() == 2u);
+    CHECK(seg_texts[0] == "\nwrap up");
+    CHECK(seg_texts[1] == kCloser);
+    REQUIRE(seg_tokens.size() == 2u);
+    for (std::size_t i = 0; i < 2u; ++i) {
+        std::vector<std::int32_t> want;
+        for (const char c : seg_texts[i]) want.push_back(static_cast<unsigned char>(c));
+        CHECK(seg_tokens[i] == want);
+    }
+    REQUIRE(fake.delivered_visible.size() == 1u);
+    CHECK(fake.delivered_visible[0] == "\nwrap up" + kCloser);
+}
+
+TEST_CASE("reasoning budget resume: on_closer is not called when no closer is delivered") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    {
+        // A refused close: neither the closer hook nor deliver runs.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        fake.sink = a.on_chunk;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        h.admit_close = [](std::span<const std::int32_t>) { return false; };
+        auto r = ResumeAfterReasoningBudget(std::move(a), h);
+        REQUIRE(r.ok());
+        CHECK(r.value().stop_reason == StopReason::max_tokens);
+        CHECK(closer_calls == 0);
+        CHECK(fake.delivered_visible.empty());
+        CHECK(fake.run_calls == 0);
+    }
+    {
+        // max_tokens already spent.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        a.max_tokens = 4;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+        CHECK(closer_calls == 0);
+    }
+    {
+        // separate_reasoning delivers only the message as reasoning, never the closer text.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        a.message = "wrap up";
+        a.separate_reasoning = true;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+        CHECK(closer_calls == 0);
+        CHECK(fake.run_calls == 1);
+    }
+}
+
+TEST_CASE("reasoning budget resume: an unset on_closer resumes exactly as before") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    FakeResume with_hook;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    BudgetResumeHooks ha = with_hook.hooks();
+    int closer_calls = 0;
+    ha.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+    auto ra = ResumeAfterReasoningBudget(std::move(a), ha);
+
+    FakeResume without;
+    BudgetResumeArgs b = make_args(&chunks, &index);
+    BudgetResumeHooks hb = without.hooks();
+    REQUIRE_FALSE(static_cast<bool>(hb.on_closer));
+    auto rb = ResumeAfterReasoningBudget(std::move(b), hb);
+
+    REQUIRE(ra.ok());
+    REQUIRE(rb.ok());
+    CHECK(closer_calls == 1);
+    CHECK(without.run_calls == 1);
+    CHECK(without.resumed_prompt == with_hook.resumed_prompt);
+    CHECK(without.resumed_max_tokens == with_hook.resumed_max_tokens);
+    CHECK(without.delivered_visible == with_hook.delivered_visible);
+    CHECK(rb.value().stop_reason == ra.value().stop_reason);
+    CHECK(rb.value().chunks == ra.value().chunks);
+    CHECK(rb.value().completion_tokens == ra.value().completion_tokens);
+}

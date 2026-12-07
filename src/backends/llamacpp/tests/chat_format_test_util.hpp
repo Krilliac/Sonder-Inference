@@ -4,17 +4,23 @@
 // the vocab-only GGUFs llama.cpp bundles (models/ggml-vocab-*.gguf).
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <regex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
+#include "gguf.h"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 
@@ -102,15 +108,142 @@ inline std::string VocabPath(const TemplateCase& tc) {
     return std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-" + tc.vocab + ".gguf";
 }
 
-// Loads the vocab fixture and initialises the template as an override. Returns the reason on
+// Loads a vocab-only GGUF and initialises `template_path` as an override. Returns the reason on
 // failure, "" on success.
-inline std::string LoadCase(const TemplateCase& tc, LlamaCppBackend& be, std::string& template_src) {
-    if (!ReadFileLf(TemplatePath(tc), template_src)) return "cannot read template " + TemplatePath(tc);
+inline std::string LoadVocabAndTemplate(const std::string& vocab_path, const std::string& template_path,
+                                        LlamaCppBackend& be, std::string& template_src) {
+    if (!ReadFileLf(template_path, template_src)) return "cannot read template " + template_path;
     LoadOptions opts;
-    opts.model_path = VocabPath(tc);
+    opts.model_path = vocab_path;
     opts.vocab_only = true;
     if (Status s = be.Load(opts); !s.ok()) return "cannot load vocab " + opts.model_path + ": " + s.message;
     if (Status s = be.InitChatTemplates(template_src); !s.ok()) return "InitChatTemplates: " + s.message;
+    return {};
+}
+
+// Loads the vocab fixture and initialises the template as an override. Returns the reason on
+// failure, "" on success.
+inline std::string LoadCase(const TemplateCase& tc, LlamaCppBackend& be, std::string& template_src) {
+    return LoadVocabAndTemplate(VocabPath(tc), TemplatePath(tc), be, template_src);
+}
+
+// The qwen35 fixture as the real Qwen3.5 vocabulary has it (SI #235). The bundled
+// ggml-vocab-qwen35.gguf carries "[PAD<id>]" placeholders (USER_DEFINED, type 4) at the ids of
+// <tool_call> (151657), </tool_call> (151658), <think> (151667) and </think> (151668), so upstream's
+// p.token() falls back to literals there and plain-text feeding parses. This copy renames those
+// four tokens to the real tag texts (gguf_set_arr_str on tokenizer.ggml.tokens; nothing else
+// changes), so parsers match the tags by id, as with a real model. Built once per process into a
+// unique temp file that is removed at exit. `error` is non-empty when it could not be built.
+struct QwenTagVocab {
+    std::string path;
+    std::string error;
+    QwenTagVocab() = default;
+    QwenTagVocab(const QwenTagVocab&) = delete;
+    QwenTagVocab& operator=(const QwenTagVocab&) = delete;
+    ~QwenTagVocab() {
+        if (!path.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(std::filesystem::path(path), ec);
+        }
+    }
+};
+
+inline constexpr std::pair<std::int32_t, const char*> kQwenTagTokens[] = {
+    {151657, "<tool_call>"}, {151658, "</tool_call>"}, {151667, "<think>"}, {151668, "</think>"}};
+
+inline void BuildQwenTagVocab(QwenTagVocab& out) {
+    const std::string src = std::string(SONDER_LLAMACPP_VOCAB_DIR) + "/ggml-vocab-qwen35.gguf";
+    gguf_init_params params{};
+    params.no_alloc = true;
+    params.ctx = nullptr;
+    gguf_context* ctx = gguf_init_from_file(src.c_str(), params);
+    if (ctx == nullptr) {
+        out.error = "cannot read " + src;
+        return;
+    }
+    struct Free {
+        gguf_context* c;
+        ~Free() { gguf_free(c); }
+    } guard{ctx};
+    const std::int64_t tokens_key = gguf_find_key(ctx, "tokenizer.ggml.tokens");
+    const std::int64_t types_key = gguf_find_key(ctx, "tokenizer.ggml.token_type");
+    if (tokens_key < 0 || types_key < 0 || gguf_get_arr_type(ctx, types_key) != GGUF_TYPE_INT32) {
+        out.error = "unexpected token arrays in " + src;
+        return;
+    }
+    const std::size_t n = gguf_get_arr_n(ctx, tokens_key);
+    if (gguf_get_arr_n(ctx, types_key) != n) {
+        out.error = "token and type arrays differ in size in " + src;
+        return;
+    }
+    const auto* types = static_cast<const std::int32_t*>(gguf_get_arr_data(ctx, types_key));
+    std::vector<std::string> texts(n);
+    for (std::size_t i = 0; i < n; ++i) texts[i] = gguf_get_arr_str(ctx, tokens_key, i);
+    for (const auto& [id, tag] : kQwenTagTokens) {
+        const auto i = static_cast<std::size_t>(id);
+        const std::string placeholder = "[PAD" + std::to_string(id) + "]";
+        if (i >= n || texts[i] != placeholder || types[i] != 4) {
+            out.error = "ggml-vocab-qwen35.gguf no longer has " + placeholder + " (USER_DEFINED) at id " + std::to_string(id);
+            return;
+        }
+        texts[i] = tag;
+    }
+    std::vector<const char*> ptrs;
+    ptrs.reserve(n);
+    for (const std::string& t : texts) ptrs.push_back(t.c_str());
+    gguf_set_arr_str(ctx, "tokenizer.ggml.tokens", ptrs.data(), n);
+
+    std::random_device rd;
+    const auto salt = (static_cast<std::uint64_t>(rd()) << 32) ^ static_cast<std::uint64_t>(rd()) ^
+                      static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    char name[64];
+    std::snprintf(name, sizeof(name), "sonder-qwen-tag-vocab-%016llx.gguf", static_cast<unsigned long long>(salt));
+    std::error_code ec;
+    const std::filesystem::path dir = std::filesystem::temp_directory_path(ec);
+    if (ec) {
+        out.error = "no temp directory: " + ec.message();
+        return;
+    }
+    const std::string path = (dir / name).string();
+    if (!gguf_write_to_file(ctx, path.c_str(), /*only_meta=*/false)) {
+        out.error = "cannot write " + path;
+        return;
+    }
+    out.path = path;
+}
+
+inline const QwenTagVocab& MakeQwenTagVocab() {
+    static QwenTagVocab vocab;
+    static const bool built = (BuildQwenTagVocab(vocab), true);
+    (void)built;
+    return vocab;
+}
+
+// Generated output as the runtime would sample it: `text` tokenized (parse_special as given), each
+// token rendered with TokenToPiece(special=true), and per byte the id upstream's server feeds the
+// chat parser (the token's id on its piece's first byte, -1 on the rest). Appends to the fields;
+// returns "" or the reason it failed.
+struct TokenizedOutput {
+    std::string text;                 // the concatenated pieces
+    std::vector<std::string> pieces;  // one per token
+    std::vector<Token> tokens;
+    std::vector<Token> byte_ids;      // text.size() entries
+};
+
+inline std::string AppendTokenized(const LlamaCppBackend& be, std::string_view text, bool parse_special,
+                                   TokenizedOutput& out) {
+    std::vector<Token> toks;
+    if (Status s = be.Tokenize(text, false, toks, parse_special); !s.ok()) return "Tokenize: " + s.message;
+    for (const Token t : toks) {
+        std::string piece;
+        if (Status s = be.TokenToPiece(t, piece, true); !s.ok()) return "TokenToPiece: " + s.message;
+        if (piece.empty()) continue;
+        out.byte_ids.push_back(t);
+        out.byte_ids.insert(out.byte_ids.end(), piece.size() - 1, Token{-1});
+        out.text += piece;
+        out.pieces.push_back(std::move(piece));
+        out.tokens.push_back(t);
+    }
     return {};
 }
 
