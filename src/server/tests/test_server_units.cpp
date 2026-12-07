@@ -290,6 +290,30 @@ TEST_CASE("openai: rejected and invalid requests name the field") {
     CHECK(body.find("sonder")->find("api_version")->as_int() == 1);
 }
 
+TEST_CASE("openai: logit_bias rejects out-of-range doubles before float narrowing") {
+    const std::string msgs = R"("messages":[{"role":"user","content":"hi"}])";
+    // -1e300 would overflow double->float to -inf (UB + bypasses [-100, 100] as a ban).
+    for (const char* bad_val : {"-1e300", "1e300", "-100.5", "100.5"}) {
+        const auto chat = parse_chat_request("{" + msgs + R"(,"logit_bias":{"1":)" + bad_val + "}}");
+        REQUIRE_MESSAGE(std::holds_alternative<ApiError>(chat), "chat accepted logit_bias=" << std::string(bad_val));
+        CHECK(std::get<ApiError>(chat).code == "invalid_sampling");
+        CHECK(std::get<ApiError>(chat).param == std::optional<std::string>("logit_bias"));
+
+        const auto comp = parse_completion_request(std::string(R"({"prompt":"hi","logit_bias":{"1":)") + bad_val + "}}");
+        REQUIRE_MESSAGE(std::holds_alternative<ApiError>(comp), "completion accepted logit_bias=" << std::string(bad_val));
+        CHECK(std::get<ApiError>(comp).code == "invalid_sampling");
+
+        const auto infill = parse_infill_request(
+            std::string(R"({"input_prefix":"a","input_suffix":"b","logit_bias":{"1":)") + bad_val + "}}");
+        REQUIRE_MESSAGE(std::holds_alternative<ApiError>(infill), "infill accepted logit_bias=" << std::string(bad_val));
+        CHECK(std::get<ApiError>(infill).code == "invalid_sampling");
+    }
+    // Boundary values [-100, 100] remain accepted.
+    const auto ok = parse_chat_request("{" + msgs + R"(,"logit_bias":{"1":-100,"2":100}})");
+    REQUIRE(std::holds_alternative<ChatJob>(ok));
+    REQUIRE(std::get<ChatJob>(ok).sampling.logit_bias.size() == 2u);
+}
+
 TEST_CASE("openai: correlation headers") {
     RequestHead head;
     head.headers = {{"x-sonder-run-id", "rt-1"},

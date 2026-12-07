@@ -157,6 +157,14 @@ TEST_CASE("launch profile: schema and range violations are rejected") {
     CHECK(parse_single("{" + base + R"(,"kv_unified":true})").kv_unified == true);
 }
 
+TEST_CASE("launch profile: out-of-range float sampling values are rejected before narrowing") {
+    const std::string base = R"("name":"p","backend":"llamaserver","model":"m.gguf")";
+    CHECK(contains(parse_error("{" + base + R"(,"sampling":{"temperature":1e300}})"),
+                   "'temperature' is out of range"));
+    CHECK(contains(parse_error("{" + base + R"(,"sampling":{"presence_penalty":-1e300}})"),
+                   "'presence_penalty' is out of range"));
+}
+
 TEST_CASE("launch profile: a quantized V cache requires flash attention") {
     const std::string base = R"("name":"p","backend":"llamaserver","model":"m.gguf")";
     CHECK(contains(parse_error("{" + base + R"(,"cache_type_v":"q5_1","flash_attn":"off"})"),
