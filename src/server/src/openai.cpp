@@ -336,9 +336,14 @@ std::optional<ApiError> read_sampling(const json::Object& body, SamplingConfig& 
             if (!value.is_number() || !std::isfinite(value.as_double())) {
                 return bad("invalid_sampling", "logit_bias values must be numbers", "logit_bias");
             }
+            const double bias_val = value.as_double();
+            if (bias_val < -static_cast<double>(SamplingConfig::kMaxLogitBiasMagnitude) ||
+                bias_val > static_cast<double>(SamplingConfig::kMaxLogitBiasMagnitude)) {
+                return bad("invalid_sampling", "logit_bias values must be within [-100, 100]", "logit_bias");
+            }
             TokenLogitBias b;
             b.token = static_cast<std::int32_t>(token);
-            b.bias = static_cast<float>(value.as_double());
+            b.bias = static_cast<float>(bias_val);
             s.logit_bias.push_back(b);
         }
     }

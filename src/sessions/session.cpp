@@ -60,6 +60,27 @@ const char* to_string(CheckpointMode mode) noexcept {
 }
 
 namespace {
+// Holds Session::mutating_ while a Session method works with mutex_ dropped
+// (KV sequence ensure/fork/truncate, detokenize). Every other mutating entry
+// point checks the flag under mutex_ and fails with invalid_state, so only the
+// holder may install logical_kv_seq_id_ / context state at the end. Not
+// movable or copyable; used only on the thread that armed it. The destructor
+// clears the flag under mutex_ when still armed (early-return paths).
+struct MutatingGuard {
+    std::mutex& mu;
+    bool& flag;
+    bool armed = false;
+    MutatingGuard(std::mutex& m, bool& f, bool a) noexcept : mu(m), flag(f), armed(a) {}
+    MutatingGuard(const MutatingGuard&) = delete;
+    MutatingGuard& operator=(const MutatingGuard&) = delete;
+    ~MutatingGuard() noexcept {
+        if (armed) {
+            std::lock_guard<std::mutex> lock(mu);
+            flag = false;
+        }
+    }
+};
+
 // These are backend observations. Keep their names distinct from Sonder's
 // logical reused_prompt_tokens, which do not prove physical KV reuse.
 void backend_observations(json::Object& attrs, const GenerateStats& stats) {
@@ -709,14 +730,20 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
     bool parent_exact = false;
     std::uint64_t parent_seq_id = 0;
     std::vector<std::uint8_t> parent_recurrent_blob;
+    // Held until fork() returns: mutex_ is dropped around ensure/fork_logical_sequence and
+    // detokenize, and a generate()/rewind() starting in that window would snapshot the
+    // pre-install logical_kv_seq_id_ and later overwrite the id installed below, leaking it.
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "cannot fork a closed session");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "cannot fork while a request is in flight");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
         parent_prompt = context_prompt_;
         parent_tokens = context_tokens_;
         parent_pieces = context_token_pieces_;
@@ -761,16 +788,25 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
                 return ensured.status();
             }
             parent_seq_id = ensured.value().sequence_id;
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (state_ == SessionState::closed) {
-                runtime->release_logical_sequence(parent_seq_id);
-                return Status(ErrorCode::invalid_state, "parent session closed during fork");
+            std::uint64_t release_dup = 0;
+            bool closed_during_fork = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (state_ == SessionState::closed) {
+                    release_dup = parent_seq_id;
+                    closed_during_fork = true;
+                } else if (logical_kv_seq_id_ == 0) {
+                    logical_kv_seq_id_ = parent_seq_id;
+                } else {
+                    release_dup = parent_seq_id;
+                    parent_seq_id = logical_kv_seq_id_;
+                }
             }
-            if (logical_kv_seq_id_ == 0) {
-                logical_kv_seq_id_ = parent_seq_id;
-            } else {
-                runtime->release_logical_sequence(parent_seq_id);
-                parent_seq_id = logical_kv_seq_id_;
+            if (release_dup != 0) {
+                runtime->release_logical_sequence(release_dup);
+            }
+            if (closed_during_fork) {
+                return Status(ErrorCode::invalid_state, "parent session closed during fork");
             }
         }
         const std::int32_t child_rank = static_cast<std::int32_t>(child_opts.workload) - child_opts.priority;
@@ -819,17 +855,20 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
 }
 
 Status Session::rewind(std::size_t token_offset) {
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
+
     std::string cur_prompt;
     std::vector<TokenId> cur_tokens;
     std::vector<std::string> cur_pieces;
     std::uint64_t seq_id = 0;
+    bool created_seq = false;
     std::vector<std::uint8_t> recurrent_blob;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "cannot rewind a closed session");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "cannot rewind while a request is in flight");
         }
         if (token_offset > context_tokens_.size()) {
@@ -837,10 +876,13 @@ Status Session::rewind(std::size_t token_offset) {
                           "rewind token_offset (" + std::to_string(token_offset) +
                               ") exceeds session context length (" + std::to_string(context_tokens_.size()) + ")");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
         cur_prompt = context_prompt_;
         cur_tokens = context_tokens_;
         cur_pieces = context_token_pieces_;
         seq_id = logical_kv_seq_id_;
+        created_seq = (seq_id == 0);
         recurrent_blob = last_recurrent_state_blob_;
     }
 
@@ -859,7 +901,7 @@ Status Session::rewind(std::size_t token_offset) {
         }
         auto truncated = runtime->truncate_logical_sequence(seq_id, token_offset);
         if (!truncated.ok()) {
-            if (logical_kv_sequence_id() == 0) {
+            if (created_seq && seq_id != 0) {
                 runtime->release_logical_sequence(seq_id);
             }
             return truncated.status();
@@ -868,24 +910,31 @@ Status Session::rewind(std::size_t token_offset) {
 
     const std::string rewound_prompt =
         reconstruct_prefix_text(model_->backend_model(), cur_tokens, cur_pieces, token_offset, cur_prompt);
+    bool closed_during_rewind = false;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        mutating_ = false;
+        mutating_guard.armed = false;
         if (state_ == SessionState::closed) {
-            if (seq_id != 0 && runtime != nullptr) {
-                runtime->release_logical_sequence(seq_id);
-            }
-            return Status(ErrorCode::invalid_state, "session closed during rewind");
-        }
-        context_tokens_.resize(token_offset);
-        if (context_token_pieces_.size() >= token_offset) {
-            context_token_pieces_.resize(token_offset);
+            closed_during_rewind = true;
         } else {
-            context_token_pieces_.clear();
+            context_tokens_.resize(token_offset);
+            if (context_token_pieces_.size() >= token_offset) {
+                context_token_pieces_.resize(token_offset);
+            } else {
+                context_token_pieces_.clear();
+            }
+            context_prompt_ = rewound_prompt;
+            logical_kv_seq_id_ = seq_id;
+            branched_context_ = true;
+            last_continuation_.reset();
         }
-        context_prompt_ = rewound_prompt;
-        logical_kv_seq_id_ = seq_id;
-        branched_context_ = true;
-        last_continuation_.reset();
+    }
+    if (closed_during_rewind) {
+        if (seq_id != 0 && runtime != nullptr) {
+            runtime->release_logical_sequence(seq_id);
+        }
+        return Status(ErrorCode::invalid_state, "session closed during rewind");
     }
 
     engine_.telemetry().emit("session.rewound", telemetry_context(),
@@ -904,14 +953,20 @@ Result<ExecutionCheckpointHandle> Session::export_checkpoint(const CheckpointExp
     std::uint64_t cur_seq_id = 0;
     std::optional<ExecutionCheckpointRecord> cur_cont;
     std::vector<std::uint8_t> cur_recurrent_blob;
+    // Held until export_checkpoint() returns, for the same reason as in fork(): the
+    // logical_kv_seq_id_ installed after the unlocked ensure must not be overwritten by a
+    // generate()/rewind() that started in that window.
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "cannot export checkpoint from a closed session");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "cannot export checkpoint while a request is in flight");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
         cur_prompt = context_prompt_;
         cur_tokens = context_tokens_;
         cur_pieces = context_token_pieces_;
@@ -949,12 +1004,25 @@ Result<ExecutionCheckpointHandle> Session::export_checkpoint(const CheckpointExp
                     return ensured.status();
                 }
                 cur_seq_id = ensured.value().sequence_id;
-                std::lock_guard<std::mutex> lock(mutex_);
-                if (logical_kv_seq_id_ == 0 && state_ != SessionState::closed) {
-                    logical_kv_seq_id_ = cur_seq_id;
-                } else {
-                    runtime->release_logical_sequence(cur_seq_id);
-                    cur_seq_id = logical_kv_seq_id_;
+                std::uint64_t release_dup = 0;
+                bool closed_during_export = false;
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+                    if (state_ == SessionState::closed) {
+                        release_dup = cur_seq_id;
+                        closed_during_export = true;
+                    } else if (logical_kv_seq_id_ == 0) {
+                        logical_kv_seq_id_ = cur_seq_id;
+                    } else {
+                        release_dup = cur_seq_id;
+                        cur_seq_id = logical_kv_seq_id_;
+                    }
+                }
+                if (release_dup != 0) {
+                    runtime->release_logical_sequence(release_dup);
+                }
+                if (closed_during_export) {
+                    return Status(ErrorCode::invalid_state, "session closed during export_checkpoint");
                 }
             }
             std::optional<std::size_t> rewind_opt =
@@ -1040,14 +1108,17 @@ Result<GenerationResult> Session::resume_from_checkpoint(const ExecutionCheckpoi
         return Status(ErrorCode::invalid_argument,
                       "cross-process/cross-host execution checkpoints are not supported");
     }
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "session is closed");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
     }
     const ModelCompatibilityFingerprint live_fp = compatibility_fingerprint();
     if (!handle.compatibility.compatible_with(live_fp)) {
@@ -1090,16 +1161,31 @@ Result<GenerationResult> Session::resume_from_checkpoint(const ExecutionCheckpoi
             }
         }
         std::uint64_t old_seq_id = 0;
+        bool closed_during_resume = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            old_seq_id = logical_kv_seq_id_;
-            logical_kv_seq_id_ = new_seq_id;
-            context_prompt_ = rec.prompt;
-            context_tokens_ = rec.prompt_tokens;
-            context_token_pieces_ = rec.context_token_pieces;
-            exact_context_tokens_ = rec.exact_tokens;
-            branched_context_ = false;  // `prompt` already includes the branched prefix.
-            last_continuation_.reset();
+            if (state_ == SessionState::closed) {
+                closed_during_resume = true;
+                mutating_ = false;
+                mutating_guard.armed = false;
+            } else {
+                old_seq_id = logical_kv_seq_id_;
+                logical_kv_seq_id_ = new_seq_id;
+                context_prompt_ = rec.prompt;
+                context_tokens_ = rec.prompt_tokens;
+                context_token_pieces_ = rec.context_token_pieces;
+                exact_context_tokens_ = rec.exact_tokens;
+                branched_context_ = false;  // `prompt` already includes the branched prefix.
+                last_continuation_.reset();
+            }
+        }
+        if (closed_during_resume) {
+            if (new_seq_id != 0) {
+                if (detail::RequestRuntime* rt = engine_.request_runtime()) {
+                    rt->release_logical_sequence(new_seq_id);
+                }
+            }
+            return Status(ErrorCode::invalid_state, "session is closed");
         }
         if (old_seq_id != 0) {
             if (detail::RequestRuntime* rt = engine_.request_runtime()) {
@@ -1110,7 +1196,7 @@ Result<GenerationResult> Session::resume_from_checkpoint(const ExecutionCheckpoi
             (void)engine_.checkpoint_store().release(handle.checkpoint_id);
         }
         return run_request("generate", prompt, nullptr, on_chunk, resume_options.sampling_override,
-                           resume_options.request_options);
+                           resume_options.request_options, nullptr, std::nullopt, &mutating_guard.armed);
     }
 
     // ExactResume semantics: must continue from exact interrupted boundary.
@@ -1134,7 +1220,7 @@ Result<GenerationResult> Session::resume_from_checkpoint(const ExecutionCheckpoi
         effective_ro.grammar = rec.grammar;
     }
     return run_request("generate", rec.prompt, nullptr, on_chunk, rec.sampling, effective_ro, &rec,
-                       resume_options.max_additional_tokens);
+                       resume_options.max_additional_tokens, &mutating_guard.armed);
 }
 
 bool Session::release_checkpoint(const ExecutionCheckpointHandle& handle) {
@@ -1685,7 +1771,7 @@ Result<EmbedResult> Session::embed_request(const EmbedRequest& request, const Re
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "session is closed");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
         active_cancel_.emplace();
@@ -1911,7 +1997,7 @@ Result<RerankResult> Session::rerank(const RerankRequest& request, const Request
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "session is closed");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
         active_cancel_.emplace();
@@ -2130,7 +2216,7 @@ Result<ScoreResult> Session::score(const ScoreRequest& request, const RequestOpt
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "session is closed");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
         active_cancel_.emplace();
@@ -2260,7 +2346,8 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                                               const std::optional<SamplingConfig>& sampling_override,
                                               const RequestOptions& request_options,
                                               const ExecutionCheckpointRecord* exact_resume,
-                                              std::optional<std::int32_t> max_additional_tokens) {
+                                              std::optional<std::int32_t> max_additional_tokens,
+                                              bool* caller_holds_mutating) {
     SamplingConfig sampling = sampling_override.value_or(options_.sampling);
     if (auto st = validate(sampling); !st.ok()) {
         return st;
@@ -2300,6 +2387,8 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         return RequestPriority::background;
     }();
 
+    MutatingGuard local_mutating{mutex_, mutating_, false};
+
     // For forked/rewound sessions, prepend the active branched context prefix
     // on ordinary generate() calls (unless caller already passed the full prefix).
     std::string effective_prompt = prompt;
@@ -2308,10 +2397,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     std::size_t branch_prefix_tokens = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
+        const bool owns_mutating = (caller_holds_mutating != nullptr && *caller_holds_mutating);
         if (state_ == SessionState::closed) {
             return Status(ErrorCode::invalid_state, "session is closed");
         }
-        if (state_ == SessionState::running) {
+        if (state_ == SessionState::running || (mutating_ && !owns_mutating)) {
             return Status(ErrorCode::invalid_state, "session already has a request in flight");
         }
         if (is_fim && (branched_context_ || logical_kv_seq_id_ != 0)) {
@@ -2319,6 +2409,10 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             // backend's KV for the assembled FIM prompt does not extend the branch's logical sequence.
             return Status(ErrorCode::invalid_state,
                           "fill-in-the-middle is not supported on a branched session");
+        }
+        if (!owns_mutating) {
+            mutating_ = true;
+            local_mutating.armed = true;
         }
         existing_branch_seq_id = logical_kv_seq_id_;
         if (exact_resume == nullptr && messages == nullptr && branched_context_ && !context_prompt_.empty()) {
@@ -2465,6 +2559,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         }
         active_cancel_.emplace();  // Allocation may throw while still idle.
         token = active_cancel_->token();
+        mutating_ = false;
+        local_mutating.armed = false;
+        if (caller_holds_mutating != nullptr) {
+            *caller_holds_mutating = false;
+        }
         state_ = SessionState::running;
         cancel_requested_ns_.store(0);
         suspend_requested_.store(0, std::memory_order_release);
@@ -3475,17 +3574,34 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             full_prompt_text += total_delivered_text;
         }
 
-        // If this session already owns a forked logical KV sequence, append only
-        // the newly added suffix tokens onto it (exercising real COW isolation!).
-        std::uint64_t updated_branch_seq = existing_branch_seq_id;
-        if (existing_branch_seq_id != 0 && runtime != nullptr && !full_tokens.empty()) {
-            const std::size_t existing_len = using_branch_prefix ? branch_prefix_tokens : 0;
-            if (using_branch_prefix && full_tokens.size() >= existing_len) {
-                auto appended = runtime->append_logical_sequence(
-                    existing_branch_seq_id,
-                    std::span<const TokenId>(full_tokens.data() + existing_len, full_tokens.size() - existing_len));
-                if (!appended.ok()) {
-                    // Sequence length diverged; re-materialize cleanly.
+        bool closed_before_commit = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            closed_before_commit = (state_ == SessionState::closed);
+        }
+
+        if (!closed_before_commit) {
+            // If this session already owns a forked logical KV sequence, append only
+            // the newly added suffix tokens onto it (exercising real COW isolation!).
+            std::uint64_t updated_branch_seq = existing_branch_seq_id;
+            if (existing_branch_seq_id != 0 && runtime != nullptr && !full_tokens.empty()) {
+                const std::size_t existing_len = using_branch_prefix ? branch_prefix_tokens : 0;
+                if (using_branch_prefix && full_tokens.size() >= existing_len) {
+                    auto appended = runtime->append_logical_sequence(
+                        existing_branch_seq_id,
+                        std::span<const TokenId>(full_tokens.data() + existing_len,
+                                                 full_tokens.size() - existing_len));
+                    if (!appended.ok()) {
+                        // Sequence length diverged; re-materialize cleanly.
+                        const std::int32_t rank = static_cast<std::int32_t>(options_.workload) - options_.priority;
+                        auto ensured = runtime->ensure_logical_sequence(
+                            existing_branch_seq_id, full_tokens, model_fingerprint(*model_), arch,
+                            std::clamp(6 - rank, 0, 255), captured_recurrent_blob);
+                        if (ensured.ok()) {
+                            updated_branch_seq = ensured.value().sequence_id;
+                        }
+                    }
+                } else {
                     const std::int32_t rank = static_cast<std::int32_t>(options_.workload) - options_.priority;
                     auto ensured = runtime->ensure_logical_sequence(
                         existing_branch_seq_id, full_tokens, model_fingerprint(*model_), arch,
@@ -3494,63 +3610,72 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                         updated_branch_seq = ensured.value().sequence_id;
                     }
                 }
-            } else {
-                const std::int32_t rank = static_cast<std::int32_t>(options_.workload) - options_.priority;
-                auto ensured = runtime->ensure_logical_sequence(
-                    existing_branch_seq_id, full_tokens, model_fingerprint(*model_), arch,
-                    std::clamp(6 - rank, 0, 255), captured_recurrent_blob);
-                if (ensured.ok()) {
-                    updated_branch_seq = ensured.value().sequence_id;
-                }
             }
-        }
 
-        if (has_captured_continuation) {
-            captured_continuation.handle.owner_session_id = options_.session_id;
-            captured_continuation.handle.mode = CheckpointMode::ExactResume;
-            captured_continuation.handle.compatibility = compatibility_fingerprint();
-            captured_continuation.handle.same_process_only = true;
-            captured_continuation.handle.delivered_offset_bytes = static_cast<std::uint64_t>(delivered_bytes);
-            captured_continuation.delivered_offset_bytes = static_cast<std::uint64_t>(delivered_bytes);
-            captured_continuation.prompt = effective_prompt;
-            captured_continuation.exact_tokens = tracked_exact_tokens;
-            captured_continuation.delivered_text =
-                (exact_resume != nullptr ? exact_resume->delivered_text : std::string()) + result.text;
-            if (!captured_recurrent_blob.empty() && captured_continuation.backend_state_blob.empty()) {
-                captured_continuation.backend_state_blob = captured_recurrent_blob;
-            }
-        }
-
-        if (was_suspended && has_captured_continuation && request_options.auto_checkpoint_on_suspend) {
-            ExecutionCheckpointRecord store_rec = captured_continuation;
-            store_rec.logical_kv_sequence_id = 0;
-            if (updated_branch_seq != 0 && runtime != nullptr) {
-                auto forked = runtime->fork_logical_sequence(updated_branch_seq);
-                if (forked.ok()) {
-                    store_rec.logical_kv_sequence_id = forked.value().sequence_id;
-                }
-            }
-            const std::uint64_t store_kv_seq = store_rec.logical_kv_sequence_id;
-            auto stored = engine_.checkpoint_store().put(std::move(store_rec), request_options.suspend_checkpoint_ttl);
-            if (stored.ok()) {
-                result.suspended_checkpoint = stored.value();
-            } else if (store_kv_seq != 0 && runtime != nullptr) {
-                runtime->release_logical_sequence(store_kv_seq);
-            }
-        }
-
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            context_prompt_ = std::move(full_prompt_text);
-            context_tokens_ = std::move(full_tokens);
-            context_token_pieces_ = std::move(full_pieces);
-            exact_context_tokens_ = tracked_exact_tokens;
-            logical_kv_seq_id_ = updated_branch_seq;
-            if (!captured_recurrent_blob.empty()) {
-                last_recurrent_state_blob_ = std::move(captured_recurrent_blob);
-            }
             if (has_captured_continuation) {
-                last_continuation_ = std::move(captured_continuation);
+                captured_continuation.handle.owner_session_id = options_.session_id;
+                captured_continuation.handle.mode = CheckpointMode::ExactResume;
+                captured_continuation.handle.compatibility = compatibility_fingerprint();
+                captured_continuation.handle.same_process_only = true;
+                captured_continuation.handle.delivered_offset_bytes = static_cast<std::uint64_t>(delivered_bytes);
+                captured_continuation.delivered_offset_bytes = static_cast<std::uint64_t>(delivered_bytes);
+                captured_continuation.prompt = effective_prompt;
+                captured_continuation.exact_tokens = tracked_exact_tokens;
+                captured_continuation.delivered_text =
+                    (exact_resume != nullptr ? exact_resume->delivered_text : std::string()) + result.text;
+                if (!captured_recurrent_blob.empty() && captured_continuation.backend_state_blob.empty()) {
+                    captured_continuation.backend_state_blob = captured_recurrent_blob;
+                }
+            }
+
+            std::optional<std::string> stored_checkpoint_id;
+            if (was_suspended && has_captured_continuation && request_options.auto_checkpoint_on_suspend) {
+                ExecutionCheckpointRecord store_rec = captured_continuation;
+                store_rec.logical_kv_sequence_id = 0;
+                if (updated_branch_seq != 0 && runtime != nullptr) {
+                    auto forked = runtime->fork_logical_sequence(updated_branch_seq);
+                    if (forked.ok()) {
+                        store_rec.logical_kv_sequence_id = forked.value().sequence_id;
+                    }
+                }
+                const std::uint64_t store_kv_seq = store_rec.logical_kv_sequence_id;
+                auto stored =
+                    engine_.checkpoint_store().put(std::move(store_rec), request_options.suspend_checkpoint_ttl);
+                if (stored.ok()) {
+                    stored_checkpoint_id = stored.value().checkpoint_id;
+                    result.suspended_checkpoint = stored.value();
+                } else if (store_kv_seq != 0 && runtime != nullptr) {
+                    runtime->release_logical_sequence(store_kv_seq);
+                }
+            }
+
+            std::uint64_t seq_to_release_on_close = 0;
+            std::optional<std::string> ckpt_to_release_on_close;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (state_ == SessionState::closed) {
+                    seq_to_release_on_close = updated_branch_seq;
+                    ckpt_to_release_on_close = std::move(stored_checkpoint_id);
+                    result.suspended_checkpoint.reset();
+                } else {
+                    context_prompt_ = std::move(full_prompt_text);
+                    context_tokens_ = std::move(full_tokens);
+                    context_token_pieces_ = std::move(full_pieces);
+                    exact_context_tokens_ = tracked_exact_tokens;
+                    logical_kv_seq_id_ = updated_branch_seq;
+                    if (!captured_recurrent_blob.empty()) {
+                        last_recurrent_state_blob_ = std::move(captured_recurrent_blob);
+                    }
+                    if (has_captured_continuation) {
+                        last_continuation_ = std::move(captured_continuation);
+                    }
+                }
+            }
+            if (seq_to_release_on_close != 0 && runtime != nullptr) {
+                runtime->release_logical_sequence(seq_to_release_on_close);
+            }
+            if (ckpt_to_release_on_close.has_value()) {
+                (void)engine_.checkpoint_store().release(*ckpt_to_release_on_close);
             }
         }
     }

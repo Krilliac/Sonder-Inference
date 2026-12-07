@@ -487,7 +487,10 @@ public:
     // Creates an isolated child Session branched from this session's current
     // context (or `options.prefix_token_offset`) using CheckpointMode::Branch
     // semantics: fresh sampler/stop/grammar state and isolated forked logical KV
-    // via KvCacheManager::fork_sequence (+ truncate on rewind).
+    // via KvCacheManager::fork_sequence (+ truncate on rewind). fork(), rewind(),
+    // export_checkpoint(), resume_from_checkpoint() and requests on one session
+    // exclude each other: a call made while another is in flight fails with
+    // invalid_state (two concurrent fork() calls on one parent included).
     Result<std::shared_ptr<Session>> fork(const ForkOptions& options = {});
 
     // Rewinds this session's tracked context and logical KV sequence to
@@ -517,7 +520,8 @@ private:
                                          const std::optional<SamplingConfig>& sampling_override,
                                          const RequestOptions& request_options,
                                          const ExecutionCheckpointRecord* exact_resume = nullptr,
-                                         std::optional<std::int32_t> max_additional_tokens = std::nullopt);
+                                         std::optional<std::int32_t> max_additional_tokens = std::nullopt,
+                                         bool* caller_holds_mutating = nullptr);
 
     Engine& engine_;
     std::shared_ptr<Model> model_;
@@ -525,6 +529,7 @@ private:
 
     mutable std::mutex mutex_;
     SessionState state_ = SessionState::idle;
+    bool mutating_ = false;
     RequestOutcome last_outcome_ = RequestOutcome::none;
     bool last_scheduler_rejected_ = false;
     std::optional<CancellationSource> active_cancel_;
