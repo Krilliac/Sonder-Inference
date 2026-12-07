@@ -116,6 +116,11 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
         lo.graph_telemetry_sample_every = *setup.llamacpp_graph_telemetry_sample_every;
     }
     if (setup.llamacpp_graph_telemetry_timings) lo.graph_telemetry_timings = *setup.llamacpp_graph_telemetry_timings;
+    if (setup.llamacpp_chat_template_engine) lo.chat_template_engine = *setup.llamacpp_chat_template_engine;
+    if (setup.llamacpp_chat_template_file) lo.chat_template_file = *setup.llamacpp_chat_template_file;
+    if (setup.llamacpp_native_tools) lo.native_tools = *setup.llamacpp_native_tools;
+    if (setup.llamacpp_tool_call_format) lo.tool_call_format = *setup.llamacpp_tool_call_format;
+    if (setup.llamacpp_tool_grammar) lo.tool_grammar = *setup.llamacpp_tool_grammar;
     lo.lora_roots = setup.llamacpp_lora_roots;
     for (const auto& alias : setup.llamacpp_lora_aliases) {
         LlamaCppLoraAliasOption opt;

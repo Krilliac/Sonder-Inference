@@ -45,6 +45,7 @@ kvc::KvCacheConfig make_cache_config(const SchedulingOptions& o, const Checkpoin
     c.block_size_tokens = at_least_one(o.kv_block_size_tokens);
     c.num_blocks = at_least_one(o.kv_num_blocks);
     c.enable_prefix_caching = o.prefix_caching;
+    c.eviction_policy = o.kv_eviction_policy;
     c.max_checkpoint_bytes = cp.max_bytes;
     c.max_checkpoints = cp.max_checkpoints;
     return c;
