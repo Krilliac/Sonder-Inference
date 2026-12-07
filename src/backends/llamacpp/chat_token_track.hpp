@@ -74,41 +74,81 @@ public:
     }
 
     // Bytes delivered without a sampled event (the budget closer, restored stop-filter text): the
-    // first byte carries `token`, the rest kChatNoToken. Call only on a character boundary (no
-    // UTF-8 bytes pending), as the backend does.
+    // first byte carries `token`, the rest kChatNoToken. Precondition: a character boundary (no
+    // UTF-8 bytes pending, no token start waiting for its byte), as the backend calls it; a call
+    // anywhere else would put the bytes before the held ones, so it desyncs the track instead.
     void AppendInjected(std::int32_t token, std::string_view piece) {
         if (desynced_ || piece.empty()) return;
+        if (!AtCharBoundary()) {
+            Desync();
+            return;
+        }
         const std::size_t at = bytes_.size();
         Append(piece);
         ids_[at] = token;
         raw_total_ += piece.size();
     }
 
-    // A token sequence injected as text (the budget closer's segments): when the pieces `piece`
-    // renders for `tokens` spell `text` exactly, each token is recorded as AppendInjected(token,
-    // piece); otherwise `text` goes in whole with the first token's id (kChatNoToken if none) on
-    // its first byte. `piece(token, out)` returns false when it has no piece for the token.
+    // A token sequence injected as text (the budget closer's segments). `text` always goes in as
+    // is; the ids are placed per token wherever the pieces `piece(token, out)` renders line up with
+    // it (false = no piece for that token):
+    //   * from the front, piece by piece, then from the back over the tokens the front pass did not
+    //     reach, so one bad piece in the middle costs only the ids it covers ("</think>" keeps its
+    //     id when the "\n" before it has no piece);
+    //   * a piece with a leading space the text lacks matches without it: the space a tokenizer with
+    //     add_space_prefix (SPM) puts before every raw-text fragment (the first one, and each one
+    //     after a special token) is not in the text. A piece that is only that space, like an
+    //     empty piece, carries no id.
+    // When the pieces do not cover `text` exactly (a token without a piece, or pieces that spell
+    // something else), the bytes they do not cover get kChatNoToken and ids_lost() turns true, so
+    // the adapter can report it on a parser that matches by id instead of the miss being silent.
+    // Precondition as AppendInjected (desyncs otherwise).
     template <class PieceFn>
     void AppendInjectedTokens(std::string_view text, std::span<const std::int32_t> tokens, PieceFn&& piece) {
         if (desynced_ || text.empty()) return;
-        std::vector<std::string> pieces;
-        pieces.reserve(tokens.size());
-        std::size_t pos = 0;
-        bool spelled = !tokens.empty();
-        for (const std::int32_t tok : tokens) {
-            std::string p;
-            if (!piece(tok, p) || p.size() > text.size() - pos || text.compare(pos, p.size(), p) != 0) {
-                spelled = false;
-                break;
-            }
-            pos += p.size();
-            pieces.push_back(std::move(p));
-        }
-        if (spelled && pos == text.size()) {
-            for (std::size_t i = 0; i < pieces.size(); ++i) AppendInjected(tokens[i], pieces[i]);
+        if (!AtCharBoundary()) {
+            Desync();
             return;
         }
-        AppendInjected(tokens.empty() ? kChatNoToken : tokens.front(), text);
+        const std::size_t n = tokens.size();
+        std::vector<std::string> pieces(n);
+        std::vector<char> have(n, 0);
+        for (std::size_t i = 0; i < n; ++i) have[i] = piece(tokens[i], pieces[i]) ? 1 : 0;
+        // Offsets within `text` of each placed id. Front marks lie below `lo`, back marks at or
+        // above it, so no two land on the same byte.
+        std::vector<std::pair<std::size_t, std::int32_t>> marks;
+        marks.reserve(n);
+        std::size_t lo = 0;
+        std::size_t hi = text.size();
+        const auto fits = [&](std::string_view p, std::size_t at) {
+            return p.size() <= hi - at && text.compare(at, p.size(), p) == 0;
+        };
+        std::size_t i = 0;
+        for (; i < n && have[i] != 0; ++i) {
+            std::string_view p = pieces[i];
+            if (!fits(p, lo)) {
+                if (p.empty() || p.front() != ' ' || !fits(p.substr(1), lo)) break;
+                p.remove_prefix(1);
+            }
+            if (!p.empty()) marks.emplace_back(lo, tokens[i]);
+            lo += p.size();
+        }
+        std::size_t j = n;
+        for (; j > i && have[j - 1] != 0; --j) {
+            std::string_view p = pieces[j - 1];
+            if (p.size() > hi - lo || !fits(p, hi - p.size())) {
+                if (p.empty() || p.front() != ' ') break;
+                p.remove_prefix(1);
+                if (p.size() > hi - lo || !fits(p, hi - p.size())) break;
+            }
+            hi -= p.size();
+            if (!p.empty()) marks.emplace_back(hi, tokens[j - 1]);
+        }
+        const std::size_t at = bytes_.size();
+        Append(text);
+        for (const auto& [offset, id] : marks) ids_[at + offset] = id;
+        raw_total_ += text.size();
+        if (i != j || lo != hi) ids_lost_ = true;
     }
 
     // Drops everything recorded and not yet taken (the bytes a budget trip discards) and starts
@@ -146,11 +186,24 @@ public:
     }
 
     [[nodiscard]] bool desynced() const noexcept { return desynced_; }
+    // Some injected bytes went in without the ids of the tokens behind them (AppendInjectedTokens
+    // could not line every piece up). Sticky, like a desync: the parser already got those bytes.
+    [[nodiscard]] bool ids_lost() const noexcept { return ids_lost_; }
 
 private:
+    [[nodiscard]] bool AtCharBoundary() const noexcept { return prev_pending_ == 0 && open_marks_.empty(); }
+
+    // Strong guarantee: bytes_ and ids_ keep equal sizes if either growth throws (std::string's
+    // append has no effect when it throws; shrinking ids_ back does not reallocate).
     void Append(std::string_view text) {
-        bytes_.append(text.data(), text.size());
-        ids_.resize(ids_.size() + text.size(), kChatNoToken);
+        const std::size_t old_ids = ids_.size();
+        ids_.resize(old_ids + text.size(), kChatNoToken);
+        try {
+            bytes_.append(text.data(), text.size());
+        } catch (...) {
+            ids_.resize(old_ids);
+            throw;
+        }
         released_total_ += text.size();
     }
 
@@ -203,6 +256,7 @@ private:
     std::size_t prev_pending_ = 0;     // utf8_pending_bytes after the previous event
     std::vector<std::int32_t> out_;    // backing store of Take's span
     bool desynced_ = false;
+    bool ids_lost_ = false;            // see ids_lost()
 };
 
 }  // namespace sonder::inference::llamacpp_detail

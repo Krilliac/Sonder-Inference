@@ -1033,7 +1033,9 @@ struct BudgetComposition {
     int run_calls = 0;
 };
 
-BudgetComposition RunBudgetComposition(bool with_on_closer) {
+// `fail_first_closer_piece`: on_closer's piece lookup fails for the first token of each closer
+// segment, as a TokenToPiece failure would.
+BudgetComposition RunBudgetComposition(bool with_on_closer, bool fail_first_closer_piece = false) {
     BudgetComposition out;
     lc::LlamaCppBackend be;
     std::string src;
@@ -1112,8 +1114,9 @@ BudgetComposition RunBudgetComposition(bool with_on_closer) {
     if (with_on_closer) {
         hooks.on_closer = [&](std::span<const ld::BudgetCloserSegment> segments) {
             for (const ld::BudgetCloserSegment& seg : segments) {
-                track.AppendInjectedTokens(seg.text, seg.tokens, [&be](std::int32_t tok, std::string& piece) {
-                    return be.TokenToPiece(tok, piece, true).ok();
+                const std::int32_t failing = fail_first_closer_piece && !seg.tokens.empty() ? seg.tokens.front() : -1;
+                track.AppendInjectedTokens(seg.text, seg.tokens, [&be, failing](std::int32_t tok, std::string& piece) {
+                    return tok != failing && be.TokenToPiece(tok, piece, true).ok();
                 });
             }
         };
@@ -1190,6 +1193,21 @@ TEST_CASE("chat plan: token ids survive a reasoning-budget trip (track, gate, st
         CHECK(frag.find("<tool_call>") == std::string::npos);
         CHECK(frag.find("</think>") == std::string::npos);
     }
+}
+
+TEST_CASE("chat plan: a closer token without a piece keeps </think>'s id and the loss is reported") {
+    // The closer "\n</think>\n\n" with the "\n" token's piece missing: the ids that do line up are
+    // still placed (so the parser closes reasoning and parses the call), and the uncovered byte is
+    // reported through token_id_loss() instead of passing silently.
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/true, /*fail_first_closer_piece=*/true);
+    CHECK(c.run_calls == 1);
+    CHECK(c.finished);
+    CHECK_FALSE(c.desynced);
+    CHECK(c.token_id_loss);
+    CHECK(c.down.reasoning.find("</think>") == std::string::npos);
+    CHECK(c.tool_call);
+    REQUIRE(c.down.calls.size() == 1u);
+    CHECK(c.down.calls.at(0).name == "get_weather");
 }
 
 TEST_CASE("chat plan: without on_closer the injected closer desyncs the track and the loss is reported") {

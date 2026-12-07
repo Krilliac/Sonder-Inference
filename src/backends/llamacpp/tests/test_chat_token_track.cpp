@@ -143,7 +143,7 @@ TEST_CASE("chat token track: a budget trip discards the undelivered tail and inj
     CHECK_FALSE(track.desynced());
 }
 
-TEST_CASE("chat token track: a closer that cannot be split per token still carries its first id") {
+TEST_CASE("chat token track: AppendInjected puts its id on the first byte only") {
     ChatTokenTrack track;
     track.AppendInjected(kChatNoToken, "restored ");
     track.AppendInjected(77, "\n</think>\n\n");
@@ -167,19 +167,126 @@ TEST_CASE("chat token track: per-token closer pieces are recorded when they spel
         CHECK(ToVector(track.Take("\n</think>\n\n")) == std::vector<std::int32_t>{1, 2, N, N, N, N, N, N, N, 3, N});
     }
     {
-        // Pieces that do not spell the segment (or a token without a piece): the segment goes in
-        // whole with its first token's id on its first byte.
+        // A token without a piece in the middle: the ids before it (front pass) and after it (back
+        // pass) are still placed, only its own bytes go without, and the loss is reported.
         ChatTokenTrack track;
         const std::int32_t toks[] = {1, 9, 3};
         track.AppendInjectedTokens("\n</think>\n\n", toks, piece_of);
-        std::vector<std::int32_t> want(11, N);
-        want[0] = 1;
-        CHECK(ToVector(track.Take("\n</think>\n\n")) == want);
+        CHECK(ToVector(track.Take("\n</think>\n\n")) == std::vector<std::int32_t>{1, N, N, N, N, N, N, N, N, 3, N});
+        CHECK(track.ids_lost());
+        CHECK_FALSE(track.desynced());
     }
     {
+        // No tokens at all: the bytes go in without ids, which is a loss.
         ChatTokenTrack track;
         track.AppendInjectedTokens("abc", std::span<const std::int32_t>{}, piece_of);
         CHECK(ToVector(track.Take("abc")) == std::vector<std::int32_t>{N, N, N});
+        CHECK(track.ids_lost());
+    }
+    {
+        ChatTokenTrack track;
+        const std::int32_t toks[] = {1, 2, 3};
+        track.AppendInjectedTokens("\n</think>\n\n", toks, piece_of);
+        CHECK_FALSE(track.ids_lost());
+    }
+}
+
+TEST_CASE("chat token track: closer pieces with an SPM space prefix or a failed piece still place </think>") {
+    // An add_space_prefix (SPM) tokenizer puts a space before every raw-text fragment, the first
+    // and each one after a special token: "\n</think>\n\n" comes back as " \n", "</think>",
+    // " \n\n" (or as a lone " " token before byte tokens). The text has no such space.
+    constexpr std::int32_t kTh = 151668;
+    {
+        const auto piece_of = [](std::int32_t tok, std::string& out) {
+            switch (tok) {
+                case 1: out = " \n"; return true;
+                case kTh: out = "</think>"; return true;
+                case 3: out = " \n\n"; return true;
+                default: return false;
+            }
+        };
+        ChatTokenTrack track;
+        const std::int32_t toks[] = {1, kTh, 3};
+        track.AppendInjectedTokens("\n</think>\n\n", toks, piece_of);
+        CHECK(ToVector(track.Take("\n</think>\n\n")) == std::vector<std::int32_t>{1, kTh, N, N, N, N, N, N, N, 3, N});
+        CHECK_FALSE(track.ids_lost());
+        CHECK_FALSE(track.desynced());
+    }
+    {
+        // A lone prefix-space token renders as nothing the text has: no id, no loss.
+        const auto piece_of = [](std::int32_t tok, std::string& out) {
+            switch (tok) {
+                case 29871: out = " "; return true;
+                case 13: out = "\n"; return true;
+                case kTh: out = "</think>"; return true;
+                default: return false;
+            }
+        };
+        ChatTokenTrack track;
+        const std::int32_t toks[] = {29871, 13, kTh, 29871, 13, 13};
+        track.AppendInjectedTokens("\n</think>\n\n", toks, piece_of);
+        CHECK(ToVector(track.Take("\n</think>\n\n")) == std::vector<std::int32_t>{13, kTh, N, N, N, N, N, N, N, 13, 13});
+        CHECK_FALSE(track.ids_lost());
+    }
+    {
+        // TokenToPiece fails for the first token: the back pass still gives "</think>" its id (it
+        // used to get none, the whole segment carrying only the first token's id), and the bytes
+        // nobody covers are a reported loss rather than a silent one.
+        const auto piece_of = [](std::int32_t tok, std::string& out) {
+            switch (tok) {
+                case kTh: out = "</think>"; return true;
+                case 3: out = " \n\n"; return true;
+                default: return false;
+            }
+        };
+        ChatTokenTrack track;
+        const std::int32_t toks[] = {1, kTh, 3};
+        track.AppendInjectedTokens("\n</think>\n\n", toks, piece_of);
+        CHECK(ToVector(track.Take("\n</think>\n\n")) == std::vector<std::int32_t>{N, kTh, N, N, N, N, N, N, N, 3, N});
+        CHECK(track.ids_lost());
+        CHECK_FALSE(track.desynced());
+    }
+    {
+        // Pieces that spell something else entirely: no id is guessed, the loss is reported.
+        const auto piece_of = [](std::int32_t, std::string& out) {
+            out = "zz";
+            return true;
+        };
+        ChatTokenTrack track;
+        const std::int32_t toks[] = {1, 2};
+        track.AppendInjectedTokens("\n</think>", toks, piece_of);
+        CHECK(ToVector(track.Take("\n</think>")) == std::vector<std::int32_t>(9, N));
+        CHECK(track.ids_lost());
+    }
+}
+
+TEST_CASE("chat token track: injecting while a character is held desyncs instead of misplacing bytes") {
+    {
+        ChatTokenTrack track;
+        track.OnEvent(1, "a", 0);
+        track.OnEvent(2, "", 1);  // one byte of a character held
+        track.AppendInjected(3, "x");
+        CHECK(track.desynced());
+        CHECK(track.Take("a").empty());
+    }
+    {
+        ChatTokenTrack track;
+        track.OnEvent(1, "", 2);
+        const std::int32_t toks[] = {5};
+        track.AppendInjectedTokens("y", toks, [](std::int32_t, std::string& out) {
+            out = "y";
+            return true;
+        });
+        CHECK(track.desynced());
+    }
+    {
+        // After a discard (the trip) the counters are on a boundary again.
+        ChatTokenTrack track;
+        track.OnEvent(1, "", 1);
+        track.DiscardUndelivered();
+        track.AppendInjected(3, "x");
+        CHECK_FALSE(track.desynced());
+        CHECK(ToVector(track.Take("x")) == std::vector<std::int32_t>{3});
     }
 }
 

@@ -1734,8 +1734,10 @@ private:
             if (!adapter->Finish()) stats.stop_reason = StopReason::callback;
             if (adapter->parse_fallback()) count_chat(RuntimeState::ChatEvent::kParseFallback);
             if (adapter->stream_loss()) count_chat(RuntimeState::ChatEvent::kStreamLoss);
-            if (adapter->token_id_loss()) count_chat(RuntimeState::ChatEvent::kTokenIdLoss);
         }
+        // Whatever ended the request (Finish, a callback stop, a suspension, the adapter's own
+        // downstream stop): text the parser already got without ids is a loss either way.
+        if (adapter->token_id_loss()) count_chat(RuntimeState::ChatEvent::kTokenIdLoss);
         stats.chunks = adapter->chunks();
         if (adapter->saw_tool_call() && (stats.stop_reason == StopReason::end_of_sequence ||
                                          stats.stop_reason == StopReason::stop_sequence)) {
@@ -2243,7 +2245,8 @@ private:
             };
             if (token_track != nullptr) {
                 // The closer reaches the adapter as text: record its ids first, so the parser sees
-                // "</think>" by id. Per token when the pieces spell the segment, else the segment whole.
+                // "</think>" by id, per token where the pieces line up with the segment (a miss is
+                // counted through the adapter's token_id_loss()).
                 const auto piece_of = [this](std::int32_t tok, std::string& piece) {
                     return runtime_.TokenToPiece(tok, piece, /*special=*/true).ok();
                 };

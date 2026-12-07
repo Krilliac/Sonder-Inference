@@ -273,7 +273,8 @@ struct BudgetResumePrefill {
 // in it (token_track()) and OnChunk feeds the stream each chunk's text with the ids the track has
 // for exactly those bytes, so parsers that match tags by id see them. When the track has none for
 // a chunk (not fed, or desynced), the chunk goes in as plain text, as before; on a plan that needs
-// ids, token_id_loss() then reports it after Finish.
+// ids, token_id_loss() then reports it, as it does when injected text (the budget closer) went in
+// without some of its tokens' ids (ChatTokenTrack::ids_lost()). It holds whether or not Finish ran.
 //
 // Ownership: owns the stream, the track and a copy of the downstream callback. Thread affinity:
 // the generation callback thread only (not synchronised). Move-only by its members; the backend
@@ -297,9 +298,10 @@ public:
     [[nodiscard]] std::uint64_t chunks() const noexcept { return chunks_; }
     // The id side channel the backend feeds (see the class comment).
     [[nodiscard]] ChatTokenTrack& token_track() noexcept { return track_; }
-    // The plan's parser matches tags by id and some text reached it without ids.
+    // The plan's parser matches tags by id and some text reached it without ids: a chunk without
+    // any (the track was not fed or lost sync), or injected bytes whose ids could not be placed.
     [[nodiscard]] bool token_id_loss() const noexcept {
-        return stream_ && stream_->needs_token_ids() && stream_->token_ids_missing();
+        return stream_ && stream_->needs_token_ids() && (stream_->token_ids_missing() || track_.ids_lost());
     }
 
 private:
