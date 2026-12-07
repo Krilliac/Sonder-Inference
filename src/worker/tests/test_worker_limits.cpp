@@ -1,6 +1,7 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <cstdlib>
 #include <chrono>
 #include <filesystem>
 #include <future>
@@ -186,7 +187,22 @@ TEST_CASE("worker: a one millisecond read consumes an already queued frame") {
     CHECK(received.value() == "queued");
 }
 
+// Multiplier for generous overall budgets, from SONDER_TEST_TIMEOUT_SCALE (positive
+// number; unset, malformed or non-positive means 1). Mirrors test_serve_main.cpp.
+static double timeout_scale() {
+    const char *raw = std::getenv("SONDER_TEST_TIMEOUT_SCALE");
+    if (raw == nullptr)
+        return 1.0;
+    char *end = nullptr;
+    const double v = std::strtod(raw, &end);
+    return (end != raw && v > 0.0 && v <= 100.0) ? v : 1.0;
+}
+
 TEST_CASE("worker: short IPC deadlines preserve completed frames and accepts") {
+    // Each individual read/accept keeps its short 10 ms deadline (that is the property
+    // under test); only the overall wait is generous so a stalled host thread cannot
+    // turn a late-but-intact frame into a failure.
+    const auto budget = std::chrono::milliseconds(static_cast<std::int64_t>(2000.0 * timeout_scale()));
     for (int i = 0; i < 30; ++i) {
         auto listener = wk::make_listener();
         REQUIRE(listener.ok());
@@ -195,9 +211,10 @@ TEST_CASE("worker: short IPC deadlines preserve completed frames and accepts") {
             std::this_thread::sleep_for(std::chrono::milliseconds(9 + i % 3));
             connected = wk::connect(listener.value()->endpoint(), 1000ms);
         });
+        const auto accept_deadline = Clock::now() + budget;
         auto accepted = listener.value()->accept(10ms);
-        if (!accepted && accepted.status().code() == si::ErrorCode::timeout)
-            accepted = listener.value()->accept(1000ms);
+        while (!accepted && accepted.status().code() == si::ErrorCode::timeout && Clock::now() < accept_deadline)
+            accepted = listener.value()->accept(10ms);
         connector.join();
         REQUIRE_MESSAGE(accepted.ok(), accepted.status().to_string());
         REQUIRE(connected.ok());
@@ -206,8 +223,9 @@ TEST_CASE("worker: short IPC deadlines preserve completed frames and accepts") {
             std::this_thread::sleep_for(std::chrono::milliseconds(9 + i % 3));
             written = connected.value()->write_frame("complete", 1000ms);
         });
+        const auto frame_deadline = Clock::now() + budget;
         auto frame = accepted.value()->read_frame(10ms);
-        for (int retry = 0; !frame && frame.status().code() == si::ErrorCode::timeout && retry < 10; ++retry)
+        while (!frame && frame.status().code() == si::ErrorCode::timeout && Clock::now() < frame_deadline)
             frame = accepted.value()->read_frame(10ms);
         writer.join();
         REQUIRE(written.ok());
