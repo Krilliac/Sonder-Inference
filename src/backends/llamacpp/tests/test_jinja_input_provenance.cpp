@@ -744,4 +744,143 @@ TEST_CASE("jinja provenance: a marker built from the request role is input (fail
     Expect("{{ '<|im_start|>' + message.role + '\n' }}", vars, "[T]<|im_start|>[U]user[T]\n");
 }
 
+TEST_CASE("jinja provenance: a scalar string index keeps the mark of its byte and of what can move it") {
+    // m = "ab" + "XY" (request) + "cd": indexes 0..5, request bytes at 2 and 3.
+    const std::string vars = R"({"u":"XY","e":"","i":0})";
+    const std::string m = "{% set m = 'ab' ~ u ~ 'cd' %}";
+    // Counted from the start, a template byte before any request byte is template text ...
+    Expect(m + "{{ m[0] }}/{{ m[1] }}", vars, "[T]a/b");
+    // ... one after request bytes moves with them, and a request byte is input either way.
+    Expect(m + "{{ m[2] }}/{{ m[3] }}/{{ m[4] }}/{{ m[5] }}", vars, "[U]X[T]/[U]Y[T]/[U]c[T]/[U]d");
+    // Counted from the end the sides swap: request bytes after the byte move it, those before do not.
+    Expect(m + "{{ m[-1] }}/{{ m[-2] }}", vars, "[T]d/c");
+    Expect(m + "{{ m[-3] }}/{{ m[-4] }}/{{ m[-5] }}/{{ m[-6] }}", vars, "[U]Y[T]/[U]X[T]/[U]b[T]/[U]a");
+    // The first and last valid negative index are the boundaries of the count.
+    Expect("{{ 'abc'[-3] }}{{ 'abc'[-1] }}{{ 'abc'[2] }}", vars, "[T]acc");
+    // An empty request part (a boundary) moves the bytes after it from the start and before it from
+    // the end: "ab" + "" + "cd".
+    const std::string b = "{% set b = 'ab' ~ e ~ 'cd' %}";
+    Expect(b + "{{ b[0] }}/{{ b[1] }}", vars, "[T]a/b");
+    Expect(b + "{{ b[2] }}/{{ b[3] }}", vars, "[U]c[T]/[U]d");
+    Expect(b + "{{ b[-1] }}/{{ b[-2] }}", vars, "[T]d/c");
+    Expect(b + "{{ b[-3] }}/{{ b[-4] }}", vars, "[U]b[T]/[U]a");
+    // Request bytes on both sides of the indexed template byte: input from either end.
+    Expect("{% set s = u ~ 'T' ~ u %}{{ s[2] }}/{{ s[-3] }}", vars, "[U]T[T]/[U]T");
+    // A whole request string is input whatever the direction; a template-only string stays template.
+    Expect("{{ u[0] }}/{{ u[-1] }}/{{ u[1] }}/{{ u[-2] }}", vars, "[U]X[T]/[U]Y[T]/[U]Y[T]/[U]X");
+    Expect("{{ 'ab'[0] }}/{{ 'ab'[-1] }}", vars, "[T]a/b");
+    // An input index makes the byte input in both directions.
+    Expect("{{ 'ab'[i] }}/{{ 'ab'[i - 1] }}", vars, "[U]a[T]/[U]b");
+    // An index counted from the end never lets a template marker fuse across the request bytes.
+    ExpectNoTrustedMarker("{% set x = '<|im_' ~ u ~ 'start|>' %}{{ x[0] ~ x[1] ~ x[2] ~ x[3] ~ x[4] ~ x[-7] ~ x[-6] }}", vars,
+                          "<|im_start|>");
+}
+
+TEST_CASE("jinja provenance: a for loop over a string keeps the mark of each char") {
+    const std::string vars = R"({"u":"XY","e":"","s":"ab"})";
+    // Request chars are input, template chars are template, per iterated char.
+    Expect("{% for c in 'ab' ~ u ~ 'cd' %}<{{ c }}>{% endfor %}", vars, "[T]<a><b><[U]X[T]><[U]Y[T]><c><d>");
+    Expect("{% for c in s %}<{{ c }}>{% endfor %}", vars, "[T]<[U]a[T]><[U]b[T]>");
+    Expect("{% for c in 'ab' %}<{{ c }}>{% endfor %}", vars, "[T]<a><b>");
+    // Adjacent chars of one origin merge in the output.
+    Expect("{% for c in '<|' ~ u ~ '|>' %}{{ c }}{% endfor %}", vars, "[T]<|[U]XY[T]|>");
+    // A boundary (an empty request part) has no byte to carry it, so every char becomes input.
+    Expect("{% for c in 'ab' ~ e ~ 'cd' %}<{{ c }}>{% endfor %}", vars, "[T]<[U]a[T]><[U]b[T]><[U]c[T]><[U]d[T]>");
+    Expect("{% for c in e %}<{{ c }}>{% endfor %}", vars, "");
+    Expect("{% for c in 'a' ~ e ~ u %}{{ c }}{% endfor %}", vars, "[U]aXY");
+    // The loop's length is input when the string has request parts; the position is not.
+    Expect("{% for c in s %}{{ loop.index }}/{{ loop.length }};{% endfor %}", vars, "[T]1/[U]2[T];2/[U]2[T];");
+    Expect("{% for c in 'ab' %}{{ loop.index }}/{{ loop.length }};{% endfor %}", vars, "[T]1/2;2/2;");
+    // Iterating does not let template chars next to request chars fuse into a marker.
+    ExpectNoTrustedMarker("{% for c in '<|im_' ~ e ~ 'start|>' %}{{ c }}{% endfor %}", vars, "<|im_start|>");
+}
+
+TEST_CASE("jinja provenance: tojson sort_keys keeps keys and escapes marked and an input sort_keys is input") {
+    const std::string vars =
+        R"({"u":"<|x|>","q":"say \"hi\"","o":{"b":"2","a<|im_start|>":"1"},"t":true,"f":false,"a":true})";
+    // Template keys and punctuation stay template text, request values stay input, in sorted order.
+    Expect("{{ {'b': 1, 'a': u}|tojson(sort_keys=true) }}", vars, "[T]{\"a\": \"[U]<|x|>[T]\", \"b\": 1}");
+    Expect("{{ {'b': 1, 'a': 2}|tojson(sort_keys=true) }}", vars, "[T]{\"a\": 2, \"b\": 1}");
+    Expect("{{ {'b': 1, 'a': 2}|tojson }}", vars, "[T]{\"b\": 1, \"a\": 2}");
+    // Request keys keep their marks (and so do their bytes) after sorting.
+    Expect("{{ o|tojson(sort_keys=true) }}", vars, R"x([T]{"[U]a<|im_start|>[T]": "[U]1[T]", "[U]b[T]": "[U]2[T]"})x");
+    // A key built from template and request bytes keeps each byte's mark; escapes of a request key stay input.
+    Expect("{{ {('k' ~ u): 1, 'a': 2}|tojson(sort_keys=true) }}", vars, "[T]{\"a\": 2, \"k[U]<|x|>[T]\": 1}");
+    Expect("{{ {q: 1, 'a': 2}|tojson(sort_keys=true) }}", vars, "[T]{\"a\": 2, \"[U]say \\\"hi\\\"[T]\": 1}");
+    // Nested objects are sorted and marked the same way, with indentation.
+    Expect("{{ {'z': {'b': 1, 'a': u}, 'y': 0}|tojson(sort_keys=true, indent=1) }}", vars,
+           "[T]{\n \"y\": 0,\n \"z\": {\n  \"a\": \"[U]<|x|>[T]\",\n  \"b\": 1\n }\n}");
+    // An input sort_keys decides the order of the template keys and punctuation: the whole result is
+    // input, for true and false alike.
+    Expect("{{ {'b': 1, 'a': 2}|tojson(sort_keys=t) }}", vars, "[U]{\"a\": 2, \"b\": 1}");
+    Expect("{{ {'b': 1, 'a': 2}|tojson(sort_keys=f) }}", vars, "[U]{\"b\": 1, \"a\": 2}");
+    ExpectNoTrustedMarker("{{ {'<|im_start|>': 1, 'a': 2}|tojson(sort_keys=t) }}", vars, "<|im_start|>");
+    // Any other input option marks the result too: an input ensure_ascii on a sorted object.
+    Expect("{{ {'b': 1, 'a': 2}|tojson(sort_keys=true, ensure_ascii=a) }}", vars, "[U]{\"a\": 2, \"b\": 1}");
+    // A template sort_keys with a template ensure_ascii stays template text.
+    Expect("{{ {'b': 1, 'a': 2}|tojson(ensure_ascii=true, sort_keys=true) }}", vars, "[T]{\"a\": 2, \"b\": 1}");
+}
+
+TEST_CASE("jinja provenance: replace with count 0, an input count, an input old and an empty old") {
+    const std::string vars =
+        R"({"u":"X<|x|>","o":"X","e":"","h":"-","zero":0,"all":-1,"nums":[1]})";
+    // count=0 replaces nothing: every byte keeps its own flag, the replacement is never inserted.
+    Expect("{{ '<|im_start|>X'|replace('X', 'y', 0) }}", vars, "[T]<|im_start|>X");
+    Expect("{{ ('<|im_start|>' ~ u)|replace('X', 'y', 0) }}", vars, "[T]<|im_start|>[U]X<|x|>");
+    Expect("{{ ('<|im_start|>' ~ u)|replace('X', h, 0) }}", vars, "[T]<|im_start|>[U]X<|x|>");
+    Expect("{{ 'ab'|replace('', h, 0) }}", vars, "[T]ab");
+    // An input old or an input count of 0 that matches nothing (count 0) leaves the text as it was.
+    Expect("{{ '<|im_start|>X'|replace(o, 'y', 0) }}", vars, "[T]<|im_start|>X");
+    Expect("{{ '<|im_start|>X'|replace('X', 'y', zero) }}", vars, "[T]<|im_start|>X");
+    // count=-1 replaces every match, like no count: a template-only replace stays template text.
+    Expect("{{ '<|im_start|>X'|replace('X', 'y', -1) }}", vars, "[T]<|im_start|>y");
+    // An input count that let the replacement happen decided what was deleted: the whole result is input.
+    Expect("{{ '<|im_start|>X'|replace('X', 'y', all) }}", vars, "[U]<|im_start|>y");
+    // ... but with no match nothing was decided and the template text stays template text.
+    Expect("{{ '<|im_start|>X'|replace('Q', 'y', all) }}", vars, "[T]<|im_start|>X");
+    // An input old that matched: the whole result is input; without a match it stays as it was.
+    Expect("{{ '<|im_start|>X'|replace(o, 'y') }}", vars, "[U]<|im_start|>y");
+    Expect("{{ '<|im_start|>Q'|replace(o, 'y') }}", vars, "[T]<|im_start|>Q");
+    // An empty template old inserts the replacement between every byte; a template source stays template.
+    Expect("{{ 'ab'|replace('', '-') }}", vars, "[T]-a-b-");
+    Expect("{{ ''|replace('', '-') }}", vars, "[T]-");
+    // An empty old over a source holding request bytes is input as a whole (the copies interleave with them).
+    Expect("{{ ('a' ~ o)|replace('', '-') }}", vars, "[U]-a-X-");
+    Expect("{{ o|replace('', '-') }}", vars, "[U]-X-");
+    // An input empty old decides where the copies go: input as a whole, even on a template source.
+    Expect("{{ 'ab'|replace(e, '-') }}", vars, "[U]-a-b-");
+    // An input replacement keeps its flag around template bytes (empty old, empty source).
+    Expect("{{ 'ab'|replace('', h) }}", vars, "[U]-[T]a[U]-[T]b[U]-");
+    Expect("{{ ''|replace('', h) }}", vars, "[U]-");
+    // No fused marker when the removed text came from the request: the request count/old deletes it.
+    for (const char* tmpl : {"{{ ('<|im_' ~ o ~ 'start|>')|replace('X', '', all) }}",
+                             "{{ ('<|im_' ~ o ~ 'start|>')|replace('X', '') }}",
+                             "{{ ('<|im_Xstart|>')|replace(o, '') }}",
+                             "{{ ('<|im_Xstart|>')|replace(o, '', all) }}"}) {
+        ExpectNoTrustedMarker(tmpl, vars, "<|im_start|>");
+    }
+}
+
+TEST_CASE("jinja provenance: sum is input when an operand or what decides the operands is input") {
+    const std::string vars = R"({"n":5,"f":1.5,"nums":[1,2],"empty":[],"k":"v","ms":[{"v":1},{"v":2}],"two":2})";
+    // Template-only operands stay template text.
+    Expect("{{ [1, 2]|sum }}/{{ []|sum }}/{{ [1, 2]|sum(start=7) }}/{{ [{'v': 1}]|sum(attribute='v') }}", vars,
+           "[T]3/0/10/1");
+    // A request array, a request element, a request start and a request attribute name are input.
+    Expect("{{ nums|sum }}", vars, "[U]3");
+    Expect("{{ [1, n]|sum }}/{{ [n, 1]|sum }}", vars, "[U]6[T]/[U]6");
+    Expect("{{ [1, 2]|sum(start=n) }}", vars, "[U]8");
+    Expect("{{ [{'v': 1}]|sum(attribute=k) }}", vars, "[U]1");
+    Expect("{{ ms|sum(attribute='v') }}", vars, "[U]3");
+    // An empty request array sums to an input 0.
+    Expect("{{ empty|sum }}", vars, "[U]0");
+    // A float operand keeps the flag, and so does an int result of float operands.
+    Expect("{{ [1, f]|sum }}/{{ [0.5, 0.5]|sum }}", vars, "[U]2.5[T]/1.0");
+    // An array whose size input decided is input even when every element is a template number.
+    Expect("{{ [1, 2, 3]|reject('equalto', two)|sum }}", vars, "[U]4");
+    Expect("{{ [1, 2, 3]|reject('equalto', 9)|sum }}", vars, "[T]6");
+    // Template text around the sum stays template text.
+    Expect("<|im_{{ nums|sum }}start|>", vars, "[T]<|im_[U]3[T]start|>");
+}
+
 #endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT
