@@ -5,12 +5,11 @@ name: auto-merge
 # other than main) are left alone: their base branch has no required checks,
 # so auto-merge would merge them immediately, before any CI ran. A stacked PR
 # is queued when it is retargeted to main (the `edited` event).
-# Dependabot PRs are left for the owner to read and merge by hand: an action
-# bump that lands on main later runs on the self-hosted runners, which must
+# Only the repository owner's own same-repo PRs (triggered by the owner) are
+# queued automatically. Bot PRs (Dependabot or any other bot/app) and PRs from
+# collaborators or forks are left for the owner to review and merge by hand:
+# code that lands on main later runs on the self-hosted runners, which must
 # only run code the owner has reviewed.
-# Fork PRs are skipped: their token is read-only and secrets are withheld, so
-# the merge call would fail, and outside code should not be queued for merge
-# unattended. The owner enables auto-merge or merges them by hand after review.
 
 on:
   pull_request:
@@ -27,7 +26,9 @@ jobs:
     if: >-
       ${{ !github.event.pull_request.draft
       && github.event.pull_request.base.ref == 'main'
-      && github.event.pull_request.user.login != 'dependabot[bot]'
+      && github.actor == github.repository_owner
+      && github.triggering_actor == github.repository_owner
+      && github.event.pull_request.user.login == github.repository_owner
       && github.event.pull_request.head.repo.full_name == github.repository
       && (github.event.action != 'edited' || github.event.changes.base != null) }}
     runs-on: ubuntu-latest
