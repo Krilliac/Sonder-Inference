@@ -117,8 +117,8 @@ No license conclusions from the initial broad web sweep are considered authorita
   the two files (the adaptive admission rule, the oracle, the locality figures, the verdict
   and the command line) is SI's own Apache-2.0 code. The code is an offline bench tool; it
   is compiled into `sonder_inference` with the bench module and is not on any serving path.
-  Owner sign-off for carrying this ported code in-tree: pending (requested with the PR that
-  adds it)
+  Owner sign-off for carrying this ported code in-tree: approved by Nate on 2026-12-06
+  (PR #233).
 - SI patch series (`third_party/ggml-patches/`): approved by Nate on 2026-11-29. SI's own patches
   are Apache-2.0, like the rest of this repository; the upstream `llama.cpp`/`ggml` files they
   modify stay MIT, with the upstream notice kept in `NOTICE`. A patch may carry only SI-authored
