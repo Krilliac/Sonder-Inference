@@ -1072,6 +1072,17 @@ struct LlamaCppBackend::Impl {
         (void)checkpoint_host_tier.Put(ckpt.tokens, std::move(ckpt.tgt_state), std::move(ckpt.pending_h));
         SyncCheckpointStats();
     }
+
+    // Invalidates both host-RAM prefix tiers together (`checkpoint_host_tier`
+    // and `radix_cache`) and refreshes the atomic checkpoint telemetry gauges.
+    // Must be called on every whole-cache invalidation (LoRA adapter change,
+    // fatal device/decode fault) so stale recurrent checkpoints cannot survive
+    // a weight change or corrupt device state.
+    void ClearHostPrefixCaches() {
+        checkpoint_host_tier.Clear();
+        SyncCheckpointStats();
+        radix_cache.Clear();
+    }
     std::vector<std::uint8_t> spec_ckpt_buf;
     std::size_t spec_ckpt_size = 0;
     std::uint64_t slot_clock = 0;
@@ -1143,7 +1154,7 @@ struct LlamaCppBackend::Impl {
                     });
                 }
                 self->ResetAllSlots();
-                self->radix_cache.Clear();
+                self->ClearHostPrefixCaches();
             },
             [](void* p) noexcept -> std::unique_ptr<LoraRuntimeOps>& { return static_cast<Impl*>(p)->lora_ops; },
             [](void* p) noexcept -> std::unique_ptr<LoraAdapterManager>& {
@@ -6321,7 +6332,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 if (!RecoverOrInvalidateAfterDecodeFailure(
                         owner.load(std::memory_order_acquire), rc,
                         [&] { return llama_memory_seq_rm(mem, slot_id, static_cast<llama_pos>(cur_pos), -1); },
-                        [&] { radix_cache.Clear(); })) {
+                        [&] { ClearHostPrefixCaches(); })) {
                     invalidate_slot();
                 }
                 if (!decode_err.ok()) return fail(decode_err.code, decode_err.message);
@@ -6329,6 +6340,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                             "llama_decode failed during prefill (rc=" + std::to_string(rc) + ")");
             }
             if (!mtp_prefill_ok) {
+                if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                 invalidate_slot();
                 if (cancelled()) {
                     result.stop_reason = StopReason::kCancelled;
@@ -6641,6 +6653,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                             step_prio_guard.reset();
                             step_gpu_guard.Release();
                             step_aux_guard.Release();
+                            ClearHostPrefixCaches();
                             invalidate_slot();
                             result.status = Status::Error(ErrorCode::kDecodeFailed, "MTP draft decode device fault");
                             return finish(StopReason::kError);
@@ -6774,7 +6787,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
 #endif
                     return ok;
                 },
-                [&] { radix_cache.Clear(); });
+                [&] { ClearHostPrefixCaches(); });
             if (!rolled_back) {
                 invalidate_slot();
             }
@@ -6791,6 +6804,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (draft_tokens.empty()) {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
             if (use_mtp && !MtpCommitVerified(batch, slot_id, 0)) {
+                if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                 invalidate_slot();
                 result.status = Status::Error(ErrorCode::kDecodeFailed, "MTP draft context sync failed");
                 return finish(StopReason::kError);
@@ -6904,6 +6918,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             };
 #if defined(SONDER_LLAMACPP_HAS_MTP)
             if (use_mtp && !MtpCommitVerified(batch, slot_id, static_cast<int32_t>(keep_drafts))) {
+                if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                 invalidate_slot();
                 return finish_rb(false);
             }
@@ -6951,6 +6966,9 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                         rb_step_guard.Release();
                         rb_slice_guard.Release();
                         if (rb_rc != 0) {
+                            if (HasBoundDeviceFault() && (ClassifyDecodeStatus(rb_rc) != DeviceFaultReason::kNone)) {
+                                ClearHostPrefixCaches();
+                            }
                             invalidate_slot();
                             return finish_rb(false);
                         }
@@ -8249,7 +8267,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     if (!RecoverOrInvalidateAfterDecodeFailure(
                             owner.load(std::memory_order_acquire), rc,
                             [&] { return llama_memory_seq_rm(mem, s.slot_id, static_cast<llama_pos>(s.pos), -1); },
-                            [&] { radix_cache.Clear(); })) {
+                            [&] { ClearHostPrefixCaches(); })) {
                         invalidate_slot(s);
                     }
                     if (rc == 2) {
@@ -8272,6 +8290,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 s.last_service_time_us = NowUs();
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (!mtp_prefill_ok) {
+                    if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                     invalidate_slot(s);
                     if (s.IsCancelled()) {
                         finish_slot(s, StopReason::kCancelled);
@@ -8510,6 +8529,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                                 continue;
                             }
                             if (HasBoundDeviceFault()) {
+                                ClearHostPrefixCaches();
                                 invalidate_slot(s);
                                 s.result.status = Status::Error(ErrorCode::kDecodeFailed, "MTP draft decode device fault");
                                 finish_slot(s, StopReason::kError);
@@ -8654,7 +8674,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
                         return ok;
                     },
-                    [&] { radix_cache.Clear(); });
+                    [&] { ClearHostPrefixCaches(); });
                 if (!rolled_back) invalidate_slot(s);
                 if (rc == 2) {
                     finish_slot(s, StopReason::kCancelled);
@@ -8679,6 +8699,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (draft_tokens.empty()) {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (s.mtp_enabled && !MtpCommitVerified(batch, s.slot_id, 0)) {
+                    if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                     invalidate_slot(s);
                     s.result.status = Status::Error(ErrorCode::kDecodeFailed, "MTP draft context sync failed");
                     finish_slot(s, StopReason::kError);
@@ -8807,6 +8828,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 };
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (s.mtp_enabled && !MtpCommitVerified(batch, s.slot_id, static_cast<int32_t>(keep_drafts))) {
+                    if (HasBoundDeviceFault()) ClearHostPrefixCaches();
                     invalidate_slot(s);
                     return finish_rb(false);
                 }
@@ -8861,6 +8883,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             rb_step_guard.Release();
                             rb_slice_guard.Release();
                             if (rb_rc != 0) {
+                                if (HasBoundDeviceFault() &&
+                                    (ClassifyDecodeStatus(rb_rc) != DeviceFaultReason::kNone)) {
+                                    ClearHostPrefixCaches();
+                                }
                                 invalidate_slot(s);
                                 return finish_rb(false);
                             }
@@ -9155,7 +9181,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     const bool stopping = worker_stop.load(std::memory_order_acquire);
                     const bool fatal_device_fault =
                         HasBoundDeviceFault() && (ClassifyDecodeStatus(rc) != DeviceFaultReason::kNone);
-                    if (fatal_device_fault) radix_cache.Clear();
+                    if (fatal_device_fault) ClearHostPrefixCaches();
                     for (const ConcurrentSpecSlotPlan& item : cplan.slots) {
                         ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
                         if (s == nullptr) continue;
@@ -9729,7 +9755,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             const bool stopping = worker_stop.load(std::memory_order_acquire);
             const bool fatal_device_fault =
                 HasBoundDeviceFault() && (ClassifyDecodeStatus(rc) != DeviceFaultReason::kNone);
-            if (fatal_device_fault) radix_cache.Clear();
+            if (fatal_device_fault) ClearHostPrefixCaches();
             for (const PlannedBatchItem& item : plan.items) {
                 ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
                 if (s == nullptr) continue;

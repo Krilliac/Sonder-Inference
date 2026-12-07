@@ -15,6 +15,7 @@
 
 #include "device_health.hpp"
 #include "llamacpp_internal.hpp"
+#include "lora_registry.hpp"
 #include "ggml.h"
 #include "gguf.h"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
@@ -138,6 +139,234 @@ struct ScopedFileRemove {
         std::filesystem::remove(path, ec);
     }
 };
+
+struct ScopedTempDir {
+    std::filesystem::path root;
+    ScopedTempDir() {
+        static std::atomic<unsigned> seq{0};
+        const std::string name =
+            "sonder_f09_" +
+            std::to_string(
+                static_cast<unsigned long long>(std::chrono::steady_clock::now().time_since_epoch().count())) +
+            "_" + std::to_string(seq.fetch_add(1));
+        root = std::filesystem::temp_directory_path() / name;
+        std::filesystem::create_directories(root);
+    }
+    ~ScopedTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(root, ec);
+    }
+    [[nodiscard]] std::string utf8() const {
+        const std::u8string u = root.u8string();
+        return std::string(u.begin(), u.end());
+    }
+    [[nodiscard]] std::string file_utf8(const std::string& filename) const {
+        const std::u8string u = (root / filename).u8string();
+        return std::string(u.begin(), u.end());
+    }
+};
+
+// Writes a tiny 2-layer hybrid Qwen3.5 GGUF (layer 0 = Gated DeltaNet recurrent,
+// layer 1 = full attention) with context_length=1024 and deterministic non-EOS
+// greedy outputs so partial recurrent prefix checkpoints capture and spill to
+// CheckpointHostTier on CPU.
+std::string WriteTinyHybridQwen35Gguf(const ScopedTempDir& dir, const std::string& filename) {
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    struct GgmlDeleter {
+        void operator()(ggml_context* p) const noexcept {
+            if (p != nullptr) ggml_free(p);
+        }
+    };
+
+    constexpr std::int64_t kEmbd = 64;
+    constexpr std::int64_t kHead = 1;
+    constexpr std::int64_t kHeadKv = 1;
+    constexpr std::int64_t kHeadDim = 64;
+    constexpr std::int64_t kFf = 64;
+    constexpr std::int64_t kVocab = 4;
+    constexpr std::int64_t kSsmConv = 4;
+    constexpr std::int64_t kSsmState = 16;
+    constexpr std::int64_t kSsmGroup = 4;
+    constexpr std::int64_t kSsmDtRank = 4;
+    constexpr std::int64_t kKeyDim = kSsmState * kSsmGroup;     // 64
+    constexpr std::int64_t kValueDim = kSsmState * kSsmDtRank;  // 64
+    constexpr std::int64_t kConvDim = kKeyDim * 2 + kValueDim;  // 192
+
+    std::unique_ptr<gguf_context, GgufDeleter> ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    const std::string arch = "qwen35";
+    gguf_set_val_str(ctx.get(), "general.architecture", arch.c_str());
+    gguf_set_val_str(ctx.get(), "general.name", "qwen35-ckpt-tiny");
+
+    auto set_u32 = [&](const char* suffix, std::uint32_t v) {
+        gguf_set_val_u32(ctx.get(), (arch + "." + suffix).c_str(), v);
+    };
+    auto set_f32 = [&](const char* suffix, float v) {
+        gguf_set_val_f32(ctx.get(), (arch + "." + suffix).c_str(), v);
+    };
+
+    set_u32("context_length", 2048);
+    set_u32("embedding_length", static_cast<std::uint32_t>(kEmbd));
+    set_u32("block_count", 2);
+    set_u32("feed_forward_length", static_cast<std::uint32_t>(kFf));
+    set_u32("attention.head_count", static_cast<std::uint32_t>(kHead));
+    set_u32("attention.head_count_kv", static_cast<std::uint32_t>(kHeadKv));
+    set_u32("attention.key_length", static_cast<std::uint32_t>(kHeadDim));
+    set_u32("attention.value_length", static_cast<std::uint32_t>(kHeadDim));
+    set_u32("rope.dimension_count", static_cast<std::uint32_t>(kHeadDim));
+    set_f32("attention.layer_norm_rms_epsilon", 1e-6f);
+    set_u32("full_attention_interval", 2);
+    set_u32("ssm.conv_kernel", static_cast<std::uint32_t>(kSsmConv));
+    set_u32("ssm.inner_size", static_cast<std::uint32_t>(kValueDim));
+    set_u32("ssm.state_size", static_cast<std::uint32_t>(kSsmState));
+    set_u32("ssm.time_step_rank", static_cast<std::uint32_t>(kSsmDtRank));
+    set_u32("ssm.group_count", static_cast<std::uint32_t>(kSsmGroup));
+
+    const std::int32_t rope_sections[4] = {11, 11, 10, 0};
+    gguf_set_arr_data(ctx.get(), "qwen35.rope.dimension_sections", GGUF_TYPE_INT32, rope_sections, 4);
+
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "gpt2");
+    const char* tokens[kVocab] = {"<|endoftext|>", "a", "b", "ab"};
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens, kVocab);
+    const std::int32_t token_types[kVocab] = {3, 1, 1, 1};
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types, kVocab);
+    const char* merges[1] = {"a b"};
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.merges", merges, 1);
+    gguf_set_val_u32(ctx.get(), "tokenizer.ggml.eos_token_id", 0);
+
+    ggml_init_params gparams{std::size_t{4} << 20, nullptr, /*no_alloc=*/false};
+    std::unique_ptr<ggml_context, GgmlDeleter> gctx(ggml_init(gparams));
+    REQUIRE(gctx != nullptr);
+
+    auto add_1d = [&](const char* name, std::int64_t n0, float fill = 0.0f) -> ggml_tensor* {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n0);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, name);
+        auto* f = static_cast<float*>(t->data);
+        for (std::int64_t i = 0; i < n0; ++i) f[i] = fill;
+        gguf_add_tensor(ctx.get(), t);
+        return t;
+    };
+    auto add_2d = [&](const char* name, std::int64_t n0, std::int64_t n1, float fill = 0.0f) -> ggml_tensor* {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, n0, n1);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, name);
+        auto* f = static_cast<float*>(t->data);
+        const std::int64_t total = n0 * n1;
+        for (std::int64_t i = 0; i < total; ++i) f[i] = fill;
+        gguf_add_tensor(ctx.get(), t);
+        return t;
+    };
+
+    ggml_tensor* tok_embd = add_2d("token_embd.weight", kEmbd, kVocab);
+    (void)add_1d("output_norm.weight", kEmbd, 1.0f);
+    ggml_tensor* out_w = add_2d("output.weight", kEmbd, kVocab);
+
+    auto* emb_f = static_cast<float*>(tok_embd->data);
+    auto* out_f = static_cast<float*>(out_w->data);
+    for (std::int64_t i = 0; i < kEmbd; ++i) out_f[i] = -10.0f;  // suppress EOS token 0
+    for (std::int64_t t = 1; t < kVocab; ++t) {
+        emb_f[t * kEmbd + t] = 1.0f;
+        const std::int64_t next_tok = (t % (kVocab - 1)) + 1;
+        out_f[next_tok * kEmbd + t] = 1.0f;
+    }
+
+    // Layer 0: Gated DeltaNet recurrent block.
+    (void)add_1d("blk.0.attn_norm.weight", kEmbd, 1.0f);
+    (void)add_1d("blk.0.post_attention_norm.weight", kEmbd, 1.0f);
+    (void)add_2d("blk.0.attn_qkv.weight", kEmbd, kConvDim, 0.05f);
+    (void)add_2d("blk.0.attn_gate.weight", kEmbd, kValueDim, 0.05f);
+    (void)add_2d("blk.0.ssm_conv1d.weight", kSsmConv, kConvDim, 0.05f);
+    (void)add_1d("blk.0.ssm_dt.bias", kSsmDtRank, 0.0f);
+    (void)add_1d("blk.0.ssm_a", kSsmDtRank, -0.1f);
+    (void)add_2d("blk.0.ssm_beta.weight", kEmbd, kSsmDtRank, 0.05f);
+    (void)add_2d("blk.0.ssm_alpha.weight", kEmbd, kSsmDtRank, 0.05f);
+    (void)add_1d("blk.0.ssm_norm.weight", kSsmState, 1.0f);
+    (void)add_2d("blk.0.ssm_out.weight", kValueDim, kEmbd, 0.01f);
+    (void)add_2d("blk.0.ffn_gate.weight", kEmbd, kFf);
+    (void)add_2d("blk.0.ffn_down.weight", kFf, kEmbd);
+    (void)add_2d("blk.0.ffn_up.weight", kEmbd, kFf);
+
+    // Layer 1: Full attention block with M-RoPE.
+    (void)add_1d("blk.1.attn_norm.weight", kEmbd, 1.0f);
+    (void)add_1d("blk.1.post_attention_norm.weight", kEmbd, 1.0f);
+    (void)add_2d("blk.1.attn_q.weight", kEmbd, kHeadDim * kHead * 2);
+    (void)add_2d("blk.1.attn_k.weight", kEmbd, kHeadDim * kHeadKv);
+    (void)add_2d("blk.1.attn_v.weight", kEmbd, kHeadDim * kHeadKv);
+    (void)add_2d("blk.1.attn_output.weight", kHeadDim * kHead, kEmbd);
+    (void)add_1d("blk.1.attn_q_norm.weight", kHeadDim, 1.0f);
+    (void)add_1d("blk.1.attn_k_norm.weight", kHeadDim, 1.0f);
+    (void)add_2d("blk.1.ffn_gate.weight", kEmbd, kFf);
+    (void)add_2d("blk.1.ffn_down.weight", kFf, kEmbd);
+    (void)add_2d("blk.1.ffn_up.weight", kEmbd, kFf);
+
+    const std::string out_path = dir.file_utf8(filename);
+    REQUIRE(gguf_write_to_file(ctx.get(), out_path.c_str(), /*only_meta=*/false));
+    return out_path;
+}
+
+// Writes a tiny rank-2 LoRA adapter GGUF targeting layer 0's recurrent
+// `blk.0.attn_qkv.weight` projection of WriteTinyHybridQwen35Gguf.
+std::string WriteTinyQwen35LoraGguf(const ScopedTempDir& dir, const std::string& filename, float fill) {
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    struct GgmlDeleter {
+        void operator()(ggml_context* p) const noexcept {
+            if (p != nullptr) ggml_free(p);
+        }
+    };
+
+    constexpr std::int64_t kEmbd = 64;
+    constexpr std::int64_t kConvDim = 192;
+    constexpr std::int64_t kRank = 2;
+
+    std::unique_ptr<gguf_context, GgufDeleter> ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    gguf_set_val_str(ctx.get(), "general.type", "adapter");
+    gguf_set_val_str(ctx.get(), "adapter.type", "lora");
+    gguf_set_val_str(ctx.get(), "general.architecture", "qwen35");
+    gguf_set_val_str(ctx.get(), "general.base_model.0.name", "qwen35-ckpt-tiny");
+    gguf_set_val_f32(ctx.get(), "adapter.lora.alpha", 2.0f);
+
+    ggml_init_params gparams{std::size_t{2} << 20, nullptr, /*no_alloc=*/false};
+    std::unique_ptr<ggml_context, GgmlDeleter> gctx(ggml_init(gparams));
+    REQUIRE(gctx != nullptr);
+
+    auto add_2d = [&](const char* name, std::int64_t n0, std::int64_t n1, float v) {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, n0, n1);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, name);
+        auto* f = static_cast<float*>(t->data);
+        const std::int64_t total = n0 * n1;
+        for (std::int64_t i = 0; i < total; ++i) f[i] = v;
+        gguf_add_tensor(ctx.get(), t);
+    };
+
+    add_2d("blk.0.attn_qkv.weight.lora_a", kEmbd, kRank, fill);
+    add_2d("blk.0.attn_qkv.weight.lora_b", kRank, kConvDim, fill);
+
+    const std::string out_path = dir.file_utf8(filename);
+    REQUIRE(gguf_write_to_file(ctx.get(), out_path.c_str(), /*only_meta=*/false));
+    return out_path;
+}
+
+std::vector<Token> MakePatternPrompt(std::size_t len, Token first_tok, std::size_t offset = 0) {
+    std::vector<Token> out;
+    out.reserve(len);
+    if (len == 0) return out;
+    out.push_back(first_tok);
+    for (std::size_t i = 1; i < len; ++i) {
+        out.push_back(static_cast<Token>(((i + offset) % 3u) + 1u));
+    }
+    return out;
+}
 
 }  // namespace
 
@@ -606,4 +835,363 @@ TEST_CASE("llamacpp backend: queue overload maps to retryable unavailable, decod
     CHECK(core::llamacpp_detail::MapLlamaCppErrorCode(sonder::backends::llamacpp::ErrorCode::kDecodeFailed) ==
           core::ErrorCode::backend_error);
     CHECK(ToString(sonder::backends::llamacpp::ErrorCode::kOverloaded) == "overloaded");
+}
+
+TEST_CASE("llamacpp backend: LoRA switch invalidates checkpoint_host_tier recurrent KV state") {
+    const ScopedTempDir dir;
+    const std::string model_path = WriteTinyHybridQwen35Gguf(dir, "qwen35-ckpt-tiny.gguf");
+    const std::string lora_a = WriteTinyQwen35LoraGguf(dir, "lora_a.gguf", 0.05f);
+    const std::string lora_b = WriteTinyQwen35LoraGguf(dir, "lora_b.gguf", -0.05f);
+    const std::vector<std::string> roots{dir.utf8()};
+
+    LlamaCppBackend be;
+    LoadOptions opts;
+    opts.model_path = model_path;
+    opts.n_ctx = 1024;
+    opts.n_batch = 512;
+    opts.n_slots = 1;
+    opts.prefix_cache = true;
+    opts.cache_ram_mib = 16;  // enables CheckpointHostTier (4 MiB) + RadixPrefixCache (12 MiB)
+    REQUIRE(be.Load(opts).ok());
+
+    // Build shared 504-token prefix and diverging continuations:
+    //   prompt_a        : [0..504) + 16 tokens = 520 tokens -> tail checkpoint at 504
+    //   prompt_b_long   : [0..504) + 56 tokens = 560 tokens -> tail checkpoint at 544 only
+    //   prompt_b_diverge: [0..504) + 6 shared + 10 diverged = 520 tokens (lcp=510 with prompt_b_long)
+    //   unrelated       : 16 tokens starting with token 2 (lcp=0 with prefix_504 starting with token 1)
+    const std::vector<Token> prefix_504 = MakePatternPrompt(504, /*first_tok=*/1, /*offset=*/0);
+    std::vector<Token> prompt_a = prefix_504;
+    prompt_a.insert(prompt_a.end(), 16, Token{1});
+
+    std::vector<Token> prompt_b_long = prefix_504;
+    prompt_b_long.insert(prompt_b_long.end(), 56, Token{2});
+
+    std::vector<Token> prompt_b_diverge = prefix_504;
+    prompt_b_diverge.insert(prompt_b_diverge.end(), 6, Token{2});
+    prompt_b_diverge.insert(prompt_b_diverge.end(), 10, Token{3});
+
+    const std::vector<Token> unrelated = MakePatternPrompt(16, /*first_tok=*/2, /*offset=*/1);
+
+    auto run_once = [&](const std::vector<Token>& prompt) -> GenerateResult {
+        GenerateRequest req;
+        req.prompt = prompt;
+        req.max_new_tokens = 1;
+        req.sampling.temperature = 0.0f;
+        return be.Generate(req, {});
+    };
+
+    // 1. Under LoRA A: capture checkpoint at 504 and spill it to checkpoint_host_tier.
+    REQUIRE(ApplyLoraAdapters(be, {{lora_a, 1.0f}}, roots).ok());
+    REQUIRE(run_once(prompt_a).status.ok());
+    REQUIRE(run_once(unrelated).status.ok());
+    const PrefixCheckpointCounters spilled_a = be.GetPrefixCheckpointStats();
+    REQUIRE(spilled_a.host_entries >= 1u);
+    REQUIRE(spilled_a.host_bytes > 0u);
+
+    // 2. Switch LoRA A -> LoRA B: host checkpoint tier MUST be cleared immediately.
+    REQUIRE(ApplyLoraAdapters(be, {{lora_b, 1.0f}}, roots).ok());
+    const PrefixCheckpointCounters after_switch = be.GetPrefixCheckpointStats();
+    CHECK(after_switch.host_entries == 0u);
+    CHECK(after_switch.host_bytes == 0u);
+
+    // 3. Under LoRA B: prompt_b_long populates slot 0 with a slot checkpoint only at 544.
+    //    prompt_b_diverge diverges at lcp=510 (< 544), so RestorePartialCheckpoint queries
+    //    checkpoint_host_tier.Lookup(prompt_b_diverge, 510). It MUST NOT restore LoRA A's
+    //    stale 504-token recurrent checkpoint.
+    REQUIRE(run_once(prompt_b_long).status.ok());
+    const PrefixCheckpointCounters before_diverge_b = be.GetPrefixCheckpointStats();
+    const GenerateResult res_diverge_b = run_once(prompt_b_diverge);
+    REQUIRE(res_diverge_b.status.ok());
+    const PrefixCheckpointCounters after_diverge_b = be.GetPrefixCheckpointStats();
+    CHECK(after_diverge_b.host_hits == before_diverge_b.host_hits);
+    CHECK(res_diverge_b.cached_tokens == 0);
+
+    // 4. Control check: checkpoint_host_tier remains enabled after clearing and restores
+    //    valid checkpoints captured under the SAME LoRA B.
+    REQUIRE(run_once(unrelated).status.ok());
+    REQUIRE(be.GetPrefixCheckpointStats().host_entries >= 1u);
+    REQUIRE(be.GetPrefixCheckpointStats().host_bytes > 0u);
+    REQUIRE(run_once(prompt_b_long).status.ok());
+    const PrefixCheckpointCounters before_same_lora_hit = be.GetPrefixCheckpointStats();
+    const GenerateResult res_same_lora = run_once(prompt_b_diverge);
+    REQUIRE(res_same_lora.status.ok());
+    CHECK(be.GetPrefixCheckpointStats().host_hits == before_same_lora_hit.host_hits + 1u);
+    CHECK(res_same_lora.cached_tokens == 504);
+
+    // 5. ClearLoraAdapters (LoRA B -> base weights) also clears checkpoint_host_tier.
+    REQUIRE(run_once(unrelated).status.ok());
+    REQUIRE(be.GetPrefixCheckpointStats().host_entries >= 1u);
+    REQUIRE(ClearLoraAdapters(be).ok());
+    CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+    CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+    REQUIRE(run_once(prompt_b_long).status.ok());
+    const PrefixCheckpointCounters before_base_diverge = be.GetPrefixCheckpointStats();
+    const GenerateResult res_base_diverge = run_once(prompt_b_diverge);
+    REQUIRE(res_base_diverge.status.ok());
+    CHECK(be.GetPrefixCheckpointStats().host_hits == before_base_diverge.host_hits);
+    CHECK(res_base_diverge.cached_tokens == 0);
+
+    // 6. Scale change on the same adapter also clears checkpoint_host_tier.
+    REQUIRE(ApplyLoraAdapters(be, {{lora_a, 1.0f}}, roots).ok());
+    REQUIRE(run_once(prompt_a).status.ok());
+    REQUIRE(run_once(unrelated).status.ok());
+    REQUIRE(be.GetPrefixCheckpointStats().host_entries >= 1u);
+    REQUIRE(ApplyLoraAdapters(be, {{lora_a, 0.5f}}, roots).ok());
+    CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+    CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+    be.Unload();
+}
+
+TEST_CASE("llamacpp backend: fatal decode device faults clear checkpoint_host_tier on single-slot and batch paths") {
+    const ScopedTempDir dir;
+    const std::string model_path = WriteTinyHybridQwen35Gguf(dir, "qwen35-fault-tiny.gguf");
+
+    const std::vector<Token> prefix_504 = MakePatternPrompt(504, /*first_tok=*/1, /*offset=*/0);
+    std::vector<Token> prompt_a = prefix_504;
+    prompt_a.insert(prompt_a.end(), 16, Token{1});
+
+    std::vector<Token> prompt_b_long = prefix_504;
+    prompt_b_long.insert(prompt_b_long.end(), 56, Token{2});
+
+    std::vector<Token> prompt_b_diverge = prefix_504;
+    prompt_b_diverge.insert(prompt_b_diverge.end(), 6, Token{2});
+    prompt_b_diverge.insert(prompt_b_diverge.end(), 10, Token{3});
+
+    const std::vector<Token> unrelated = MakePatternPrompt(16, /*first_tok=*/2, /*offset=*/1);
+    const std::vector<Token> short_prompt = {1, 2, 3, 1};
+
+    // 1. Single-slot (n_slots=1): prefill fault and decode-step fault.
+    {
+        auto tracker = std::make_shared<DeviceHealthTracker>("llamacpp");
+        LlamaCppBackend be;
+        BindBackendDeviceHealth(&be, tracker, {"CUDA0"});
+
+        LoadOptions opts;
+        opts.model_path = model_path;
+        opts.n_ctx = 1024;
+        opts.n_batch = 512;
+        opts.n_slots = 1;
+        opts.prefix_cache = true;
+        opts.cache_ram_mib = 16;
+        REQUIRE(be.Load(opts).ok());
+
+        auto seed_single_host_ckpt = [&] {
+            GenerateRequest r1;
+            r1.prompt = prompt_a;
+            r1.max_new_tokens = 1;
+            r1.sampling.temperature = 0.0f;
+            REQUIRE(be.Generate(r1, {}).status.ok());
+
+            GenerateRequest r2;
+            r2.prompt = unrelated;
+            r2.max_new_tokens = 1;
+            r2.sampling.temperature = 0.0f;
+            REQUIRE(be.Generate(r2, {}).status.ok());
+
+            REQUIRE(be.GetPrefixCheckpointStats().host_entries >= 1u);
+            REQUIRE(be.GetPrefixCheckpointStats().host_bytes > 0u);
+        };
+
+        // 1a. Prefill fatal device fault (GenerateSingleLocked prefill path).
+        seed_single_host_ckpt();
+        bool faulted_prefill = false;
+        GenerateRequest pf_req;
+        pf_req.prompt = short_prompt;
+        pf_req.max_new_tokens = 2;
+        pf_req.sampling.temperature = 0.0f;
+        const GenerateResult pf_res = be.Generate(
+            pf_req, {}, [&] {
+                if (!faulted_prefill) {
+                    faulted_prefill = true;
+                    (void)tracker->MarkDeviceUnhealthy("CUDA0", DeviceFaultReason::kDeviceLost, kVkErrorDeviceLost);
+                }
+                return false;
+            });
+        CHECK_FALSE(pf_res.status.ok());
+        CHECK(pf_res.stop_reason == StopReason::kError);
+        CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+        CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+        // After device recovery, stale pre-fault checkpoint is absent and must not hit.
+        REQUIRE(tracker->RecoverDevice("CUDA0").ok());
+        GenerateRequest long_req;
+        long_req.prompt = prompt_b_long;
+        long_req.max_new_tokens = 1;
+        long_req.sampling.temperature = 0.0f;
+        REQUIRE(be.Generate(long_req, {}).status.ok());
+        const PrefixCheckpointCounters before_div = be.GetPrefixCheckpointStats();
+        GenerateRequest div_req;
+        div_req.prompt = prompt_b_diverge;
+        div_req.max_new_tokens = 1;
+        div_req.sampling.temperature = 0.0f;
+        const GenerateResult div_res = be.Generate(div_req, {});
+        REQUIRE(div_res.status.ok());
+        CHECK(be.GetPrefixCheckpointStats().host_hits == before_div.host_hits);
+        CHECK(div_res.cached_tokens == 0);
+
+        // 1b. Decode-step fatal device fault (GenerateSingleLocked decode path).
+        seed_single_host_ckpt();
+        GenerateRequest dec_req;
+        dec_req.prompt = short_prompt;
+        dec_req.max_new_tokens = 3;
+        dec_req.sampling.temperature = 0.0f;
+        bool saw_token0 = false;
+        const GenerateResult dec_res = be.Generate(dec_req, [&](const TokenEvent& ev) {
+            if (ev.index == 0) {
+                saw_token0 = true;
+                (void)tracker->MarkDeviceUnhealthy("CUDA0", DeviceFaultReason::kDeviceLost, kVkErrorDeviceLost);
+            }
+            return true;
+        });
+        REQUIRE(saw_token0);
+        CHECK_FALSE(dec_res.status.ok());
+        CHECK(dec_res.stop_reason == StopReason::kError);
+        CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+        CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+        be.Unload();
+        UnbindBackendDeviceHealth(&be);
+    }
+
+    // 2. Multi-slot batch worker (n_slots=2): fast-path prefill, fast-path decode, and multi-active batch faults.
+    {
+        auto tracker = std::make_shared<DeviceHealthTracker>("llamacpp");
+        LlamaCppBackend be;
+        BindBackendDeviceHealth(&be, tracker, {"CUDA0"});
+
+        LoadOptions opts;
+        opts.model_path = model_path;
+        opts.n_ctx = 2048;
+        opts.n_batch = 512;
+        opts.n_slots = 2;
+        opts.prefix_cache = true;
+        opts.prefix_coalesce = false;
+        opts.cache_ram_mib = 16;
+        REQUIRE(be.Load(opts).ok());
+
+        auto seed_batch_host_ckpt = [&] {
+            GenerateRequest r1;
+            r1.prompt = prompt_a;
+            r1.session_key = "seed-s0";
+            r1.max_new_tokens = 1;
+            r1.sampling.temperature = 0.0f;
+            REQUIRE(be.Generate(r1, {}).status.ok());
+
+            // Same session_key selects slot 0 with lcp=0 and spills prompt_a's 504 checkpoint to host.
+            GenerateRequest r2;
+            r2.prompt = unrelated;
+            r2.session_key = "seed-s0";
+            r2.max_new_tokens = 1;
+            r2.sampling.temperature = 0.0f;
+            REQUIRE(be.Generate(r2, {}).status.ok());
+
+            REQUIRE(be.GetPrefixCheckpointStats().host_entries >= 1u);
+            REQUIRE(be.GetPrefixCheckpointStats().host_bytes > 0u);
+        };
+
+        // 2a. Batch worker fast-path prefill fault.
+        seed_batch_host_ckpt();
+        std::atomic<bool> faulted_batch_prefill{false};
+        GenerateRequest bpf_req;
+        bpf_req.prompt = short_prompt;
+        bpf_req.max_new_tokens = 2;
+        bpf_req.sampling.temperature = 0.0f;
+        const GenerateResult bpf_res = be.Generate(
+            bpf_req, {}, [&] {
+                if (!faulted_batch_prefill.exchange(true, std::memory_order_acq_rel)) {
+                    (void)tracker->MarkDeviceUnhealthy("CUDA0", DeviceFaultReason::kDeviceLost, kVkErrorDeviceLost);
+                }
+                return false;
+            });
+        CHECK_FALSE(bpf_res.status.ok());
+        CHECK(bpf_res.stop_reason == StopReason::kError);
+        CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+        CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+        // 2b. Batch worker fast-path decode fault.
+        REQUIRE(tracker->RecoverDevice("CUDA0").ok());
+        seed_batch_host_ckpt();
+        GenerateRequest bdec_req;
+        bdec_req.prompt = short_prompt;
+        bdec_req.max_new_tokens = 3;
+        bdec_req.sampling.temperature = 0.0f;
+        bool saw_batch_tok0 = false;
+        const GenerateResult bdec_res = be.Generate(bdec_req, [&](const TokenEvent& ev) {
+            if (ev.index == 0) {
+                saw_batch_tok0 = true;
+                (void)tracker->MarkDeviceUnhealthy("CUDA0", DeviceFaultReason::kDeviceLost, kVkErrorDeviceLost);
+            }
+            return true;
+        });
+        REQUIRE(saw_batch_tok0);
+        CHECK_FALSE(bdec_res.status.ok());
+        CHECK(bdec_res.stop_reason == StopReason::kError);
+        CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+        CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+        // 2c. Multi-active batch step fault (active.size() == 2).
+        REQUIRE(tracker->RecoverDevice("CUDA0").ok());
+        seed_batch_host_ckpt();
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool holder_in_token = false;
+        bool release_holder = false;
+
+        auto first = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = short_prompt;
+            req.session_key = "multi-1";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, [&](const TokenEvent& ev) {
+                if (ev.index == 0) {
+                    std::unique_lock<std::mutex> lk(mu);
+                    holder_in_token = true;
+                    cv.notify_all();
+                    cv.wait_for(lk, std::chrono::seconds(2), [&] { return release_holder; });
+                }
+                return true;
+            });
+        });
+
+        {
+            std::unique_lock<std::mutex> lk(mu);
+            REQUIRE(cv.wait_for(lk, std::chrono::seconds(2), [&] { return holder_in_token; }));
+        }
+
+        auto second = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = {2, 3, 1, 2};
+            req.session_key = "multi-2";
+            req.max_new_tokens = 2;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, {});
+        });
+        for (int spin = 0; spin < 100 && be.GetQueueStats().pending_requests < 1u; ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        REQUIRE(be.GetQueueStats().pending_requests == 1u);
+
+        // Trip CUDA0 right before releasing first's token-0 callback so the next loop
+        // iteration admits second (active.size() == 2) and hits the multi-slot batch fault path.
+        (void)tracker->MarkDeviceUnhealthy("CUDA0", DeviceFaultReason::kDeviceLost, kVkErrorDeviceLost);
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_holder = true;
+        }
+        cv.notify_all();
+
+        const GenerateResult res1 = first.get();
+        const GenerateResult res2 = second.get();
+        CHECK_FALSE(res1.status.ok());
+        CHECK_FALSE(res2.status.ok());
+        CHECK(be.GetPrefixCheckpointStats().host_entries == 0u);
+        CHECK(be.GetPrefixCheckpointStats().host_bytes == 0u);
+
+        be.Unload();
+        UnbindBackendDeviceHealth(&be);
+    }
 }
