@@ -5781,10 +5781,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     } else if (options.prefix_cache && request.reset_context && !has_capture && !slots.empty()) {
         const Clock::time_point lookup_start = stage_prof ? Clock::now() : Clock::time_point{};
-        const SlotSelection sel = SelectPrefixSlot(slots, request.prompt, request.session_key);
+        const SlotSelection sel = request.no_cache_retain
+                                      ? SelectPrefixSlot(slots, {}, {})
+                                      : SelectPrefixSlot(slots, request.prompt, request.session_key);
         slot_idx = sel.slot_index;
         slot_id = static_cast<llama_seq_id>(slots[slot_idx].id);
-        std::size_t lcp = sel.matched_prefix;
+        std::size_t lcp = request.no_cache_retain ? 0u : sel.matched_prefix;
 
         const int64_t kv_len_raw = llama_memory_seq_pos_max(mem, slot_id) + 1;
         const std::size_t kv_len = kv_len_raw > 0 ? static_cast<std::size_t>(kv_len_raw) : 0;
@@ -5807,8 +5809,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         // `kMinL2RestoreGainTokens` (avoids unnecessary LRU touches / stats churn).
         std::size_t l2_lcp = 0;
         bool l2_wiped = false;
-        if (radix_cache.enabled() && request.prompt.size() > 1 && request.prompt.size() - 1 > lcp &&
-            (request.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
+        if (!request.no_cache_retain && radix_cache.enabled() && request.prompt.size() > 1 &&
+            request.prompt.size() - 1 > lcp && (request.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
             if (TryRestoreSlotFromL2(slot_idx, slot_id, request.prompt, request.session_key, lcp, l2_lcp,
                                      l2_mtp_synced, l2_wiped)) {
@@ -5984,17 +5986,19 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     const int32_t req_draft_max = request.spec_draft_max_override.has_value()
                                       ? std::max<int32_t>(0, *request.spec_draft_max_override)
                                       : active_draft_max;
-    if (req_spec == SpeculativeType::kSuffix && suffix_matcher == nullptr) {
-        suffix_matcher = std::make_unique<SuffixMatcher>();
-    } else if (req_spec == SpeculativeType::kNgramMod && req_draft_max > 0) {
-        const std::size_t min_draft =
-            std::min<std::size_t>(NgramModTable::kDefaultMinDraft, static_cast<std::size_t>(req_draft_max));
-        if (ngram_mod == nullptr) {
-            ngram_mod = std::make_unique<NgramModTable>(NgramModTable::kDefaultMatchLen,
-                                                        NgramModTable::kDefaultTableSize, min_draft,
-                                                        static_cast<std::size_t>(req_draft_max));
-        } else if (ngram_mod->n_min() != min_draft || ngram_mod->n_max() != static_cast<std::size_t>(req_draft_max)) {
-            ngram_mod->Configure(min_draft, static_cast<std::size_t>(req_draft_max));
+    if (!request.no_cache_retain) {
+        if (req_spec == SpeculativeType::kSuffix && suffix_matcher == nullptr) {
+            suffix_matcher = std::make_unique<SuffixMatcher>();
+        } else if (req_spec == SpeculativeType::kNgramMod && req_draft_max > 0) {
+            const std::size_t min_draft =
+                std::min<std::size_t>(NgramModTable::kDefaultMinDraft, static_cast<std::size_t>(req_draft_max));
+            if (ngram_mod == nullptr) {
+                ngram_mod = std::make_unique<NgramModTable>(NgramModTable::kDefaultMatchLen,
+                                                            NgramModTable::kDefaultTableSize, min_draft,
+                                                            static_cast<std::size_t>(req_draft_max));
+            } else if (ngram_mod->n_min() != min_draft || ngram_mod->n_max() != static_cast<std::size_t>(req_draft_max)) {
+                ngram_mod->Configure(min_draft, static_cast<std::size_t>(req_draft_max));
+            }
         }
     }
 
@@ -6005,11 +6009,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     bool use_mtp = false;
     (void)l2_mtp_synced;
 #endif
-    bool use_hybrid_suffix = use_mtp && (suffix_matcher != nullptr);
-    bool use_suffix = !use_mtp && (req_spec == SpeculativeType::kSuffix) && (suffix_matcher != nullptr) &&
-                      req_draft_max > 0 && !has_media;
-    bool use_ngram_mod = !use_mtp && !use_suffix && (req_spec == SpeculativeType::kNgramMod) &&
-                         (ngram_mod != nullptr) && req_draft_max > 0 && !has_media;
+    bool use_hybrid_suffix = use_mtp && !request.no_cache_retain && (suffix_matcher != nullptr);
+    bool use_suffix = !use_mtp && !request.no_cache_retain && (req_spec == SpeculativeType::kSuffix) &&
+                      (suffix_matcher != nullptr) && req_draft_max > 0 && !has_media;
+    bool use_ngram_mod = !use_mtp && !use_suffix && !request.no_cache_retain &&
+                         (req_spec == SpeculativeType::kNgramMod) && (ngram_mod != nullptr) &&
+                         req_draft_max > 0 && !has_media;
     bool use_ngram_short =
         !use_mtp && !use_suffix && (req_spec == SpeculativeType::kNgram) && req_draft_max > 0 && !has_media;
     bool use_ngram = use_ngram_mod || use_ngram_short;
@@ -6177,6 +6182,13 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
 #endif
     };
+    struct NoCacheRetainGuard {
+        bool active;
+        decltype(invalidate_slot)& wipe;
+        ~NoCacheRetainGuard() noexcept {
+            if (active) wipe();
+        }
+    } no_cache_retain_guard{request.no_cache_retain, invalidate_slot};
 
     // ---- Prefill ----
     const bool is_aux_workload = (options.workload_role == WorkloadRole::kAuxiliary);
@@ -6196,7 +6208,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     const int64_t capture_offset = want_capture ? static_cast<int64_t>(request.capture_at_tokens) : -1;
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
     const bool want_hybrid_prefix_ckpt =
-        options.prefix_cache && !has_capture && !has_media && !result.state_restored &&
+        options.prefix_cache && !request.no_cache_retain && !has_capture && !has_media && !result.state_restored &&
         checkpoint_mode != CheckpointMode::kOff &&
         n_prompt >= static_cast<int64_t>(checkpoint_config.min_prompt_tokens) && PartialCheckpointFlags() != 0;
 #else
@@ -6416,7 +6428,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     }
     result.prefill_ms = MsSince(prefill_start);
-    if (!has_media && result.prompt_tokens > 0 && result.prefill_ms > 0.0) {
+    if (!has_media && !request.no_cache_retain && result.prompt_tokens > 0 && result.prefill_ms > 0.0) {
         radix_cache.ObservePrefill(static_cast<std::size_t>(result.prompt_tokens), result.prefill_ms);
     }
     Emit(TelemetryKind::kPrefillDone, result.prompt_tokens, result.prefill_ms);
@@ -6432,15 +6444,16 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (stage_prof) {
             result.stage_timings.prefill_ms = result.prefill_ms;
         }
-        if (use_ngram_mod && ngram_mod != nullptr && reason != StopReason::kError) {
+        if (!request.no_cache_retain && use_ngram_mod && ngram_mod != nullptr && reason != StopReason::kError) {
             ngram_indexed = ngram_mod->IndexRange(ngram_history, ngram_indexed, ngram_history.size());
         }
-        if ((use_suffix || use_hybrid_suffix) && suffix_matcher != nullptr && reason != StopReason::kError) {
+        if (!request.no_cache_retain && (use_suffix || use_hybrid_suffix) && suffix_matcher != nullptr &&
+            reason != StopReason::kError) {
             suffix_matcher->EndRequest();
         }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
-        if (slot_valid && want_hybrid_prefix_ckpt && reason != StopReason::kError && reason != StopReason::kCancelled &&
-            slot_idx < slots.size() && !slots[slot_idx].tokens.empty()) {
+        if (!request.no_cache_retain && slot_valid && want_hybrid_prefix_ckpt && reason != StopReason::kError &&
+            reason != StopReason::kCancelled && slot_idx < slots.size() && !slots[slot_idx].tokens.empty()) {
             bool mtp_ok = true;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
             if (use_mtp && !mtp_mem_shared && slot_idx < mtp_deferred.size() && mtp_deferred[slot_idx].pending) {
@@ -6455,6 +6468,9 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             }
         }
 #endif
+        if (request.no_cache_retain) {
+            invalidate_slot();
+        }
         if (reason != StopReason::kError) FlushUtf8Tail(utf8, &on_token, result.generated_tokens);
         Emit(TelemetryKind::kGenerationDone, result.generated_tokens, result.decode_ms,
              std::string(ToString(reason)));
@@ -7069,6 +7085,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         std::int64_t last_service_time_us = 0;
         bool prefill_done = false;
         bool slot_valid = true;
+        bool no_cache_retain = false;
         bool mtp_enabled = false;
         bool hybrid_suffix_enabled = false;
         bool suffix_enabled = false;
@@ -7162,6 +7179,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
 
     std::vector<std::unique_ptr<ActiveBatchSlot>> active;
+    std::vector<std::uint8_t> slot_no_cache_retain(slots.size(), 0u);
     std::size_t rr_cursor = 0;
     const auto coalesce_clock_origin = Clock::now();
     auto coalesce_now_ms = [&]() -> std::uint64_t {
@@ -7478,7 +7496,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.result.stage_timings.enabled) {
             s.result.stage_timings.prefill_ms = s.result.prefill_ms;
         }
-        if (reason != StopReason::kError) {
+        if (reason != StopReason::kError && !s.no_cache_retain) {
             if ((s.ngram_mod_enabled || s.spec_transition.configured_mode() == SlotSpecMode::kNgramMod) &&
                 ngram_mod != nullptr && !s.committed_tokens.empty()) {
                 s.ngram_indexed =
@@ -7493,7 +7511,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
-        if (s.slot_valid && s.want_hybrid_prefix_ckpt && reason != StopReason::kError &&
+        if (!s.no_cache_retain && s.slot_valid && s.want_hybrid_prefix_ckpt && reason != StopReason::kError &&
             reason != StopReason::kCancelled && s.slot_idx < slots.size() && !slots[s.slot_idx].tokens.empty()) {
             bool mtp_ok = true;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -7510,11 +7528,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
 #endif
+        if (s.no_cache_retain) {
+            invalidate_slot(s);
+        }
         if (reason != StopReason::kError) FlushUtf8Tail(s.utf8, s.task->on_token, s.result.generated_tokens);
         Emit(TelemetryKind::kGenerationDone, s.result.generated_tokens, s.result.decode_ms,
              std::string(ToString(reason)));
         if (s.slot_idx < slot_busy.size()) {
             slot_busy[s.slot_idx] = 0u;
+        }
+        if (s.slot_idx < slot_no_cache_retain.size()) {
+            slot_no_cache_retain[s.slot_idx] = 0u;
         }
         ReleaseSlotOwner(s.slot_idx);
         complete_task(s.task, std::move(s.result));
@@ -7548,7 +7572,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     s.result.suspended_state_blob.clear();
                 }
             }
-            if (options.prefix_cache && radix_cache.enabled() && s.slot_idx < slots.size() &&
+            if (!s.no_cache_retain && options.prefix_cache && radix_cache.enabled() && s.slot_idx < slots.size() &&
                 slots[s.slot_idx].tokens.size() >= kMinL2SnapshotTokens) {
                 SnapshotSlotToL2(s.slot_idx, s.slot_id);
             }
@@ -7594,6 +7618,12 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         StampSlotActive(s->slot_idx, task->req->owner_tag);
 
         const GenerateRequest& req = *task->req;
+        const bool prev_no_cache =
+            (s->slot_idx < slot_no_cache_retain.size() && slot_no_cache_retain[s->slot_idx] != 0u);
+        s->no_cache_retain = req.no_cache_retain;
+        if (s->slot_idx < slot_no_cache_retain.size()) {
+            slot_no_cache_retain[s->slot_idx] = req.no_cache_retain ? 1u : 0u;
+        }
         const std::uint64_t verify_seed =
             req.sampling.seed == 0xFFFFFFFFU ? std::random_device{}() : static_cast<std::uint64_t>(req.sampling.seed);
         s->verify_rng.seed(verify_seed ^ 0x517CC1B727220A95ULL);
@@ -7625,7 +7655,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
         s->result.backend_sampling_active = s->target_gpu_sampled;
 
-        std::size_t lcp = options.prefix_cache ? sel.matched_prefix : 0u;
+        std::size_t lcp = (options.prefix_cache && !req.no_cache_retain) ? sel.matched_prefix : 0u;
         const int64_t kv_len_raw = llama_memory_seq_pos_max(mem, s->slot_id) + 1;
         const std::size_t kv_len = kv_len_raw > 0 ? static_cast<std::size_t>(kv_len_raw) : 0;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -7633,7 +7663,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
         lcp = std::min(lcp, kv_len);
 
-        if (allow_l2_snapshot && options.prefix_cache && radix_cache.enabled() &&
+        if (allow_l2_snapshot && !prev_no_cache && options.prefix_cache && radix_cache.enabled() &&
             slots[s->slot_idx].tokens.size() >= kMinL2SnapshotTokens && lcp < slots[s->slot_idx].tokens.size()) {
             SnapshotSlotToL2(s->slot_idx, s->slot_id);
         }
@@ -7647,13 +7677,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // llama_memory_seq_cp instead of paying PCIe L2 restore or re-prefill.
         bool cloned_from_vram = false;
         bool l2_mtp_synced = false;
-        if (options.prefix_cache && architecture == sonder::inference::ModelArchitecture::attention_only &&
+        if (options.prefix_cache && !req.no_cache_retain &&
+            architecture == sonder::inference::ModelArchitecture::attention_only &&
             req.prompt.size() > 1 && lcp + 32 < req.prompt.size()) {
             const std::size_t max_reuse = req.prompt.size() - 1;
             std::size_t best_src_idx = slots.size();
             std::size_t best_src_lcp = lcp;
             for (std::size_t j = 0; j < slots.size(); ++j) {
-                if (j == s->slot_idx || slots[j].tokens.empty()) continue;
+                if (j == s->slot_idx || slots[j].tokens.empty() ||
+                    (j < slot_no_cache_retain.size() && slot_no_cache_retain[j] != 0u)) {
+                    continue;
+                }
                 const std::size_t cand = std::min(LongestCommonPrefix(slots[j].tokens, req.prompt), max_reuse);
                 if (cand <= best_src_lcp) continue;
                 const auto src_sid = static_cast<llama_seq_id>(slots[j].id);
@@ -7724,8 +7758,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         bool physically_restored_from_l2 = false;
         std::size_t l2_lcp = 0;
         bool l2_wiped = false;
-        if (!restored_from_l2 && options.prefix_cache && radix_cache.enabled() && req.prompt.size() > 1 &&
-            req.prompt.size() - 1 > lcp && (req.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
+        if (!restored_from_l2 && !req.no_cache_retain && options.prefix_cache && radix_cache.enabled() &&
+            req.prompt.size() > 1 && req.prompt.size() - 1 > lcp &&
+            (req.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
             if (TryRestoreSlotFromL2(s->slot_idx, s->slot_id, req.prompt, req.session_key, lcp, l2_lcp, l2_mtp_synced,
                                      l2_wiped)) {
@@ -7753,7 +7788,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (lcp == 0) {
                 llama_memory_seq_rm(mem, s->slot_id, -1, -1);
                 ResetSwaSlot(s->slot_idx);
-                ClearSlotCheckpoints(s->slot_idx, /*spill_to_host=*/true);
+                ClearSlotCheckpoints(s->slot_idx, /*spill_to_host=*/!prev_no_cache);
                 if (s->slot_idx < slot_mtp_synced.size()) slot_mtp_synced[s->slot_idx] = true;
                 if (s->slot_idx < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[s->slot_idx] = -1;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -7883,18 +7918,20 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const int32_t req_draft_max = req.spec_draft_max_override.has_value()
                                           ? std::max<int32_t>(0, *req.spec_draft_max_override)
                                           : active_draft_max;
-        if (req_spec == SpeculativeType::kSuffix && suffix_matcher == nullptr) {
-            suffix_matcher = std::make_unique<SuffixMatcher>();
-        } else if (req_spec == SpeculativeType::kNgramMod && req_draft_max > 0) {
-            const std::size_t min_draft =
-                std::min<std::size_t>(NgramModTable::kDefaultMinDraft, static_cast<std::size_t>(req_draft_max));
-            if (ngram_mod == nullptr) {
-                ngram_mod = std::make_unique<NgramModTable>(NgramModTable::kDefaultMatchLen,
-                                                            NgramModTable::kDefaultTableSize, min_draft,
-                                                            static_cast<std::size_t>(req_draft_max));
-            } else if (ngram_mod->n_min() != min_draft ||
-                       ngram_mod->n_max() != static_cast<std::size_t>(req_draft_max)) {
-                ngram_mod->Configure(min_draft, static_cast<std::size_t>(req_draft_max));
+        if (!req.no_cache_retain) {
+            if (req_spec == SpeculativeType::kSuffix && suffix_matcher == nullptr) {
+                suffix_matcher = std::make_unique<SuffixMatcher>();
+            } else if (req_spec == SpeculativeType::kNgramMod && req_draft_max > 0) {
+                const std::size_t min_draft =
+                    std::min<std::size_t>(NgramModTable::kDefaultMinDraft, static_cast<std::size_t>(req_draft_max));
+                if (ngram_mod == nullptr) {
+                    ngram_mod = std::make_unique<NgramModTable>(NgramModTable::kDefaultMatchLen,
+                                                                NgramModTable::kDefaultTableSize, min_draft,
+                                                                static_cast<std::size_t>(req_draft_max));
+                } else if (ngram_mod->n_min() != min_draft ||
+                           ngram_mod->n_max() != static_cast<std::size_t>(req_draft_max)) {
+                    ngram_mod->Configure(min_draft, static_cast<std::size_t>(req_draft_max));
+                }
             }
         }
 
@@ -7919,16 +7956,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         (void)l2_mtp_synced;
 #endif
         if (slot_dec.mode == SpecStrategy::kNone && req_draft_max > 0) {
-            if (req_spec == SpeculativeType::kSuffix && suffix_matcher != nullptr) {
+            if (!req.no_cache_retain && req_spec == SpeculativeType::kSuffix && suffix_matcher != nullptr) {
                 slot_dec.mode = SpecStrategy::kSuffix;
-            } else if (req_spec == SpeculativeType::kNgramMod && ngram_mod != nullptr) {
+            } else if (!req.no_cache_retain && req_spec == SpeculativeType::kNgramMod && ngram_mod != nullptr) {
                 slot_dec.mode = SpecStrategy::kNgramMod;
             } else if (req_spec == SpeculativeType::kNgram) {
                 slot_dec.mode = SpecStrategy::kNgram;
             }
         }
-        SlotSpecCapability cap =
-            BuildSlotSpecCapability(slot_dec, slot_caps, suffix_matcher != nullptr, suffix_matcher.get());
+        SlotSpecCapability cap = BuildSlotSpecCapability(
+            slot_dec, slot_caps, !req.no_cache_retain && suffix_matcher != nullptr,
+            req.no_cache_retain ? nullptr : suffix_matcher.get());
         if (options.spec_draft_max > 0) {
             cap.fallback_suffix_draft_max = options.spec_draft_max;
         }
@@ -7981,7 +8019,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
         s->want_hybrid_prefix_ckpt =
-            options.prefix_cache && checkpoint_mode != CheckpointMode::kOff &&
+            options.prefix_cache && !req.no_cache_retain && checkpoint_mode != CheckpointMode::kOff &&
             n_prompt >= static_cast<int64_t>(checkpoint_config.min_prompt_tokens) && PartialCheckpointFlags() != 0;
 #else
         s->want_hybrid_prefix_ckpt = false;
@@ -8015,7 +8053,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         if (victim == slots.size()) return false;
         const auto sid = static_cast<llama_seq_id>(slots[victim].id);
-        if (options.prefix_cache && radix_cache.enabled() && slots[victim].tokens.size() >= kMinL2SnapshotTokens) {
+        const bool victim_no_cache =
+            (victim < slot_no_cache_retain.size() && slot_no_cache_retain[victim] != 0u);
+        if (!victim_no_cache && options.prefix_cache && radix_cache.enabled() &&
+            slots[victim].tokens.size() >= kMinL2SnapshotTokens) {
             SnapshotSlotToL2(victim, sid);
         }
         if (kv_tel) {
@@ -8034,7 +8075,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         slots[victim].last_used = 0;
         if (victim < slot_mtp_synced.size()) slot_mtp_synced[victim] = false;
         if (victim < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[victim] = -1;
-        ClearSlotCheckpoints(victim, /*spill_to_host=*/true);
+        ClearSlotCheckpoints(victim, /*spill_to_host=*/!victim_no_cache);
 #if defined(SONDER_LLAMACPP_HAS_MTP)
         if (ctx_dft != nullptr) {
             if (!mtp_mem_shared) {
@@ -8129,8 +8170,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     if (picked->exclusive) {
                         exclusive_task = PopPendingAtLocked(*pick);
                     } else {
-                        const auto chosen = SelectAvailablePrefixSlot(slots, slot_busy, picked->req->prompt,
-                                                                      picked->req->session_key);
+                        const auto chosen = picked->req->no_cache_retain
+                                                ? SelectAvailablePrefixSlot(slots, slot_busy, {}, {})
+                                                : SelectAvailablePrefixSlot(slots, slot_busy, picked->req->prompt,
+                                                                            picked->req->session_key);
                         if (!chosen.has_value()) break;  // all n_slots busy
                         admitted_task = PopPendingAtLocked(*pick);
                         sel = *chosen;
@@ -8151,7 +8194,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     const bool allow_l2_snapshot =
                         active.empty() && pending_count.load(std::memory_order_acquire) == 0;
                     if (auto slot_obj = admit_request(admitted_task, sel, allow_l2_snapshot)) {
-                        if (prefix_coalescer.IsEnabled() && slot_obj->phase == BatchSlotPhase::kPrefill &&
+                        if (!admitted_task->req->no_cache_retain && prefix_coalescer.IsEnabled() &&
+                            slot_obj->phase == BatchSlotPhase::kPrefill &&
                             slot_obj->prefill_offset < admitted_task->req->prompt.size()) {
                             (void)prefix_coalescer.OnAdmit(slot_obj->slot_idx, admitted_task->req->prompt,
                                                            slot_obj->prefill_offset, coalesce_now_ms());
@@ -8327,7 +8371,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 if (step_end == n_prompt) {
                     s.prefill_done = true;
                     s.result.prefill_ms = MsSince(s.prefill_start);
-                    if (s.result.prompt_tokens > 0 && s.result.prefill_ms > 0.0) {
+                    if (!s.no_cache_retain && s.result.prompt_tokens > 0 && s.result.prefill_ms > 0.0) {
                         radix_cache.ObservePrefill(static_cast<std::size_t>(s.result.prompt_tokens),
                                                    s.result.prefill_ms);
                     }
@@ -9028,7 +9072,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 in.is_prefill = (s.phase == BatchSlotPhase::kPrefill);
                 in.cancelled = s.IsCancelled();
 
-                if (!in.cancelled && !in.is_prefill && s.slot_valid && s.pos > 0 &&
+                if (!in.cancelled && !in.is_prefill && !s.no_cache_retain && s.slot_valid && s.pos > 0 &&
                     s.committed_tokens.size() == static_cast<std::size_t>(s.pos)) {
                     const GenerateRequest& req = *s.task->req;
                     const SlotSpecCapability& cap = s.spec_transition.capability();
@@ -9871,7 +9915,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 if (s->prefill_offset >= req.prompt.size()) {
                     s->prefill_done = true;
                     s->result.prefill_ms = MsSince(s->prefill_start);
-                    if (s->result.prompt_tokens > 0 && s->result.prefill_ms > 0.0) {
+                    if (!s->no_cache_retain && s->result.prompt_tokens > 0 && s->result.prefill_ms > 0.0) {
                         radix_cache.ObservePrefill(static_cast<std::size_t>(s->result.prompt_tokens),
                                                    s->result.prefill_ms);
                     }

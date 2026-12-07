@@ -1107,3 +1107,108 @@ TEST_CASE("graph telemetry: every layer/operator event joins its own model's mod
         CHECK_MESSAGE(l.op_events > 0u, "no backend.operator.activity for " << l.model);
     }
 }
+
+TEST_CASE("M08-08: no_text_capture prevents KV prefix cache and global speculation token retention across sessions") {
+    namespace si = sonder::inference;
+    TempDir dir;
+    const std::filesystem::path gguf_path =
+        WriteLoadableQwen35Gguf(dir, "tiny-m08-08-nocapture.gguf", {11, 11, 10, 0});
+
+    // Vocab is {"<|endoftext|>", "a", "b", "ab"} with merge "a b" ("ab").
+    // Pure "b..." and "a..." runs have no merges, so 24 'b's + 12 'a's is 36 exact
+    // tokens: long enough for both KV prefix caching and NgramModTable's 24-token match.
+    const std::string prefix_24(24, 'b');
+    const std::string prompt_a = prefix_24 + std::string(12, 'a');
+    const std::string probe_b_kv = prompt_a + "a";     // exact token extension of prompt_a (no BPE merge; hits KV cache)
+    const std::string probe_b_spec = prefix_24;        // 24-token trigger (hits suffix & ngram-mod)
+
+    auto run_pair = [&](std::uint32_t slots, const std::string& spec_type, bool opt_out_a, bool opt_out_b,
+                        const std::string& probe_b, std::int32_t max_tok_a, std::int32_t max_tok_b) {
+        si::EngineOptions eo;
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        eo.scheduling.enabled = false;
+        si::Engine engine(std::move(eo));
+
+        si::LlamaCppBackendOptions bo;
+        bo.context_length = 128;
+        bo.batch_size = 64;
+        bo.gpu_layers = 0;
+        bo.slots = slots;
+        bo.prefix_cache = true;
+        bo.spec_type = spec_type;
+        bo.spec_draft_max = 3;
+        REQUIRE(engine.register_backend(si::make_llamacpp_backend(bo)).ok());
+
+        auto model = engine.load_model(si::kLlamaCppBackendName, si::ModelLoadOptions{PathToUtf8(gguf_path), "cpu:0"});
+        REQUIRE_MESSAGE(model.ok(), model.status().to_string());
+
+        si::SamplingConfig sc_a = si::SamplingConfig::greedy(max_tok_a);
+        sc_a.logit_bias = {{0, -std::numeric_limits<float>::infinity()}, {1, 2.0f}, {2, 1.0f}, {3, 0.0f}};
+        si::SamplingConfig sc_b = si::SamplingConfig::greedy(max_tok_b);
+        sc_b.logit_bias = sc_a.logit_bias;
+
+        auto sess_a = engine.create_session(model.value(), {});
+        REQUIRE(sess_a.ok());
+        si::RequestOptions ro_a;
+        ro_a.session_key = "sess-a";
+        ro_a.no_text_capture = opt_out_a;
+        auto res_a = sess_a.value()->generate(prompt_a, {}, sc_a, ro_a);
+        REQUIRE_MESSAGE(res_a.ok(), res_a.status().to_string());
+
+        auto sess_b = engine.create_session(model.value(), {});
+        REQUIRE(sess_b.ok());
+        si::RequestOptions ro_b;
+        ro_b.session_key = "sess-b";
+        ro_b.no_text_capture = opt_out_b;
+        auto res_b = sess_b.value()->generate(probe_b, {}, sc_b, ro_b);
+        REQUIRE_MESSAGE(res_b.ok(), res_b.status().to_string());
+        return res_b.value();
+    };
+
+    for (const std::uint32_t slots : {1u, 2u}) {
+        CAPTURE(slots);
+
+        // 1. KV prefix cache probe (slots=1 and slots=2):
+        const si::GenerationResult kv_control =
+            run_pair(slots, "none", /*opt_out_a=*/false, /*opt_out_b=*/false, probe_b_kv, 1, 1);
+        CHECK(kv_control.stats.cached_tokens > 0u);
+        REQUIRE(kv_control.stats.backend_timings.has_value());
+        CHECK(kv_control.stats.backend_timings->cache_n > 0u);
+
+        // Opt-out writer (Session A) must not leave KV state for Session B:
+        const si::GenerationResult kv_writer_isolated =
+            run_pair(slots, "none", /*opt_out_a=*/true, /*opt_out_b=*/false, probe_b_kv, 1, 1);
+        CHECK(kv_writer_isolated.stats.cached_tokens == 0u);
+        REQUIRE(kv_writer_isolated.stats.backend_timings.has_value());
+        CHECK(kv_writer_isolated.stats.backend_timings->cache_n == 0u);
+
+        // Opt-out reader (Session B) must not reuse Session A's cached KV state:
+        const si::GenerationResult kv_reader_isolated =
+            run_pair(slots, "none", /*opt_out_a=*/false, /*opt_out_b=*/true, probe_b_kv, 1, 1);
+        CHECK(kv_reader_isolated.stats.cached_tokens == 0u);
+        REQUIRE(kv_reader_isolated.stats.backend_timings.has_value());
+        CHECK(kv_reader_isolated.stats.backend_timings->cache_n == 0u);
+
+        // 2. Global speculation probe (suffix and ngram-mod, slots=1 and slots=2):
+        // Use max_tok_b=5 and spec_draft_max=3 so Session B cannot self-match its
+        // own generated 'a' tokens in SuffixMatcher::active_ (kDefaultMinMatchLen=3
+        // requires 4 prior 'a's before a 5th decode step), while a cross-session
+        // match against Session A's prompt drafts 3 tokens on step 1.
+        for (const std::string& spec_type : {std::string("suffix"), std::string("ngram-mod")}) {
+            CAPTURE(spec_type);
+            const si::GenerationResult sp_control =
+                run_pair(slots, spec_type, /*opt_out_a=*/false, /*opt_out_b=*/false, probe_b_spec, 4, 5);
+            CHECK(sp_control.stats.draft_tokens.value_or(0u) > 0u);
+
+            const si::GenerationResult sp_writer_isolated =
+                run_pair(slots, spec_type, /*opt_out_a=*/true, /*opt_out_b=*/false, probe_b_spec, 4, 5);
+            CHECK(sp_writer_isolated.stats.draft_tokens.value_or(0u) == 0u);
+
+            const si::GenerationResult sp_reader_isolated =
+                run_pair(slots, spec_type, /*opt_out_a=*/false, /*opt_out_b=*/true, probe_b_spec, 4, 5);
+            CHECK(sp_reader_isolated.stats.draft_tokens.value_or(0u) == 0u);
+        }
+    }
+}

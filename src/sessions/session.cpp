@@ -2508,6 +2508,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     request.telemetry_candidates_stride = static_cast<std::uint32_t>(candidates_stride);
     request.telemetry_candidates_max_events = candidates_cap;
     request.telemetry_capture_text = capture_text;
+    request.no_cache_retain = request_options.no_text_capture;
     const bool has_media = (messages != nullptr) && has_chat_media(*messages);
     // Chat with a backend-native template bypasses the generic prompt (and
     // therefore Sonder's token-level sampler, which works on that prompt).
@@ -3204,6 +3205,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 chat_request.telemetry_candidates_stride = static_cast<std::uint32_t>(candidates_stride);
                 chat_request.telemetry_candidates_max_events = candidates_cap;
                 chat_request.telemetry_capture_text = capture_text;
+                chat_request.no_cache_retain = request_options.no_text_capture;
                 chat_request.priority_rank = request.priority_rank;
                 // Spill is deliberately not requested for chat: the chat path has
                 // no resume (suspended_state is null), so a spilled blob would be
