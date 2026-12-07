@@ -247,19 +247,17 @@ Status verify_server_cert(const CERT_CONTEXT* cert, const std::string& name, HCE
         return Status(ErrorCode::protocol_error, "TLS certificate verification failed for " + name +
                                                      ": chain trust error " + hex32(static_cast<long>(errors)));
     }
-    if (is_ip_literal(name)) {
-        if (!cert_matches_ip(cert, name)) {
-            return Status(ErrorCode::protocol_error,
-                          "TLS certificate verification failed for " + name + ": IP address mismatch");
-        }
-        return Status::success();
+    const bool is_ip = is_ip_literal(name);
+    if (is_ip && !cert_matches_ip(cert, name)) {
+        return Status(ErrorCode::protocol_error,
+                      "TLS certificate verification failed for " + name + ": IP address mismatch");
     }
-    std::wstring wname = widen(name);
+    std::wstring wname = is_ip ? std::wstring() : widen(name);
     SSL_EXTRA_CERT_CHAIN_POLICY_PARA ssl{};
     ssl.cbSize = sizeof(ssl);
     ssl.dwAuthType = AUTHTYPE_SERVER;
     ssl.fdwChecks = bundle != nullptr ? SECURITY_FLAG_IGNORE_UNKNOWN_CA : 0;
-    ssl.pwszServerName = wname.data();
+    ssl.pwszServerName = is_ip ? nullptr : wname.data();
     CERT_CHAIN_POLICY_PARA policy{};
     policy.cbSize = sizeof(policy);
     policy.pvExtraPolicyPara = &ssl;
@@ -524,7 +522,10 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
         return st;
     };
 
+    constexpr std::size_t kMaxHandshakeBufferBytes = 256u * 1024u;
+    constexpr std::size_t kMaxHandshakeTotalBytes = 256u * 1024u;
     std::string incoming;
+    std::size_t total_handshake_bytes = 0;
     bool first = true;
     bool need_read = false;
     while (true) {
@@ -535,6 +536,11 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
             }
             if (got.value() == 0) {
                 return Status(ErrorCode::protocol_error, "TLS handshake with " + host + " failed: connection closed");
+            }
+            total_handshake_bytes += got.value();
+            if (incoming.size() > kMaxHandshakeBufferBytes || total_handshake_bytes > kMaxHandshakeTotalBytes) {
+                return Status(ErrorCode::protocol_error,
+                              "TLS handshake with " + host + " failed: handshake buffer limit exceeded");
             }
         }
         SecBuffer in_bufs[2];
