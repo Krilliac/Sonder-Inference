@@ -125,7 +125,7 @@ Backend:
   --spec-type TYPE        llama.cpp: in-process speculative decoding
                           (none|auto|ngram|ngram-mod|suffix|draft-mtp, default none)
   --spec-draft-max N      llama.cpp: max draft tokens per speculative step (0..64)
-  --moe-cache-mib N       llama.cpp: dynamic SLRU MoE expert VRAM cache in MiB
+  --moe-cache-mib N       llama.cpp: dynamic ClassLRU MoE expert VRAM cache in MiB
                           (0..262144, default 0 = off)
   --moe-cache-cpu-share F unused on llamacpp (rejected; use llamaserver profile/args)
   --cache-ram-mib N       llama.cpp: bounded L2 host-RAM prefix state cache in MiB
@@ -158,6 +158,11 @@ Backend:
   --graph-telemetry-sample-every N  llama.cpp: sample every Nth graph eval at
                           --telemetry-level deep (1..1000000, default 1)
   --no-graph-telemetry-timings  llama.cpp: count layers/ops at deep without timing them
+  --chat-template-engine E  llama.cpp: chat template renderer legacy (default), auto or jinja
+  --chat-template-file PATH  llama.cpp: Jinja template source file overriding GGUF template
+  --native-tools          llama.cpp: advertise backend tool_calling and render/parse tools natively
+  --tool-call-format FMT  llama.cpp: native tool-call format auto (default) or hermes
+  --tool-grammar MODE     llama.cpp: template tool grammar lazy (default), forced or off
   --mmproj PATH           llama.cpp: multimodal projector GGUF path
                           (--batch-size through --mmproj: --backend
                           llamacpp only; llama-server takes them in its spawn args)
@@ -274,6 +279,9 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"embed-batch-tokens", Kind::value},     {"embed-max-sequences", Kind::value},
         {"lora-root", Kind::repeat},             {"lora-alias", Kind::repeat},
         {"graph-telemetry-sample-every", Kind::value}, {"no-graph-telemetry-timings", Kind::flag},
+        {"chat-template-engine", Kind::value},   {"chat-template-file", Kind::value},
+        {"native-tools", Kind::flag},            {"tool-call-format", Kind::value},
+        {"tool-grammar", Kind::value},
         {"profiles", Kind::value},
         {"profile", Kind::repeat},               {"all-profiles", Kind::flag},
         {"vram-budget-mib", Kind::value},        {"allow-overcommit", Kind::flag},
@@ -751,7 +759,8 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                                  "checkpoint-dense-spacing-tokens", "checkpoint-max-per-slot",
                                  "spec-route-rule", "spec-batch-max-slots", "spec-batch-max-aggregate-draft-tokens",
                                  "embed-batch-tokens", "embed-max-sequences", "lora-root", "lora-alias",
-                                 "graph-telemetry-sample-every"}) {
+                                 "graph-telemetry-sample-every", "chat-template-engine", "chat-template-file",
+                                 "tool-call-format", "tool-grammar"}) {
             if (a.get(flag)) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -759,7 +768,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         }
         for (const char* flag :
              {"no-mmap", "no-kv-unified", "no-prefix-cache", "startup-smoke-test", "allow-q4-k-cache", "mlock",
-              "no-prefix-coalesce", "spec-batch", "no-graph-telemetry-timings"}) {
+              "no-prefix-coalesce", "spec-batch", "no-graph-telemetry-timings", "native-tools"}) {
             if (a.flags.count(flag) != 0) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -930,6 +939,31 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         o.backend.llamacpp_graph_telemetry_sample_every = static_cast<std::uint32_t>(n);
     }
     if (a.flags.count("no-graph-telemetry-timings") != 0) o.backend.llamacpp_graph_telemetry_timings = false;
+    if (auto v = a.get("chat-template-engine")) {
+        if (*v != "legacy" && *v != "auto" && *v != "jinja") {
+            return usage_error("--chat-template-engine must be legacy, auto or jinja");
+        }
+        o.backend.llamacpp_chat_template_engine = *v;
+    }
+    if (auto v = a.get("chat-template-file")) {
+        if (v->empty() || v->find_first_of(std::string("\0\r\n", 3)) != std::string::npos) {
+            return usage_error("--chat-template-file must be a non-empty path without NUL or newline characters");
+        }
+        o.backend.llamacpp_chat_template_file = *v;
+    }
+    if (a.flags.count("native-tools") != 0) o.backend.llamacpp_native_tools = true;
+    if (auto v = a.get("tool-call-format")) {
+        if (*v != "auto" && *v != "hermes") {
+            return usage_error("--tool-call-format must be auto or hermes");
+        }
+        o.backend.llamacpp_tool_call_format = *v;
+    }
+    if (auto v = a.get("tool-grammar")) {
+        if (*v != "lazy" && *v != "forced" && *v != "off") {
+            return usage_error("--tool-grammar must be lazy, forced or off");
+        }
+        o.backend.llamacpp_tool_grammar = *v;
+    }
     if (primary && primary->backend == kLaunchProfileBackendLlamaCpp) {
         const BackendSetup base_backend = o.backend;
         const std::string base_device = o.device;
@@ -949,6 +983,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         std::string owner_slots = o.backend.llamacpp_slots ? primary->name : std::string{};
         std::string owner_kv_unified = o.backend.llamacpp_kv_unified ? primary->name : std::string{};
         std::string owner_cache_ram = o.backend.llamacpp_cache_ram_mib ? primary->name : std::string{};
+        std::string owner_moe_cache = o.backend.llamacpp_moe_cache_mib ? primary->name : std::string{};
         std::string owner_threads = o.backend.llamacpp_threads ? primary->name : std::string{};
         std::string owner_spec_type = o.backend.llamacpp_spec_type ? primary->name : std::string{};
         std::string owner_spec_max = o.backend.llamacpp_spec_draft_max ? primary->name : std::string{};
@@ -1060,6 +1095,11 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                 !err.empty()) {
                 return usage_error(err);
             }
+            if (const std::string err = merge_opt("moe_cache_mib", o.backend.llamacpp_moe_cache_mib,
+                                                  candidate_backend.llamacpp_moe_cache_mib, owner_moe_cache, int_text);
+                !err.empty()) {
+                return usage_error(err);
+            }
             if (const std::string err = merge_opt("threads", o.backend.llamacpp_threads,
                                                   candidate_backend.llamacpp_threads, owner_threads, int_text);
                 !err.empty()) {
@@ -1134,6 +1174,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
             add_resolved("prefill_budget_busy", std::to_string(*o.backend.llamacpp_prefill_budget_busy));
         }
         if (o.backend.llamacpp_cache_ram_mib) add_resolved("cache_ram_mib", std::to_string(*o.backend.llamacpp_cache_ram_mib));
+        if (o.backend.llamacpp_moe_cache_mib) add_resolved("moe_cache_mib", std::to_string(*o.backend.llamacpp_moe_cache_mib));
         if (o.backend.llamacpp_threads) add_resolved("threads", std::to_string(*o.backend.llamacpp_threads));
         if (o.backend.llamacpp_spec_type) add_resolved("spec_type", *o.backend.llamacpp_spec_type);
         if (o.backend.llamacpp_spec_draft_max) add_resolved("spec_draft_max", std::to_string(*o.backend.llamacpp_spec_draft_max));

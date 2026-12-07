@@ -24,9 +24,14 @@ def test_struct_layouts_match_the_header():
     assert S.CChunkEvent.has_logprob.offset == 48 == S.CHUNK_EVENT_BASE_SIZE
     assert S.CHUNK_EVENT_SIZE == 72
     assert ctypes.sizeof(S.CTopLogprob) == 16
-    assert S.LLAMACPP_OPTIONS_SIZE == 64
+    assert S.LLAMACPP_OPTIONS_V1_SIZE == 64
+    assert S.LLAMACPP_OPTIONS_SIZE == 96
     assert S.CLlamaCppOptions.model_dirs.offset == 24
     assert S.CLlamaCppOptions.split_mode.offset == 56
+    assert S.CLlamaCppOptions.native_tools.offset == 64
+    assert S.CLlamaCppOptions.chat_template_engine.offset == 72
+    assert S.CLlamaCppOptions.tool_call_format.offset == 80
+    assert S.CLlamaCppOptions.tool_grammar.offset == 88
     assert S.MODEL_LOAD_OPTIONS_SIZE == 32
 
 

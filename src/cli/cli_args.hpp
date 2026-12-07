@@ -34,21 +34,13 @@ namespace sonder::cli {
 
 namespace si = sonder::inference;
 
-// Generic parse_args() only: options that take no value. Everything else
-// starting with "--" consumes the next argument as its value. The sonder-infer
-// commands use per-command specs instead (parse_command_args()).
-inline bool is_boolean_flag(std::string_view key) noexcept {
-    return key == "--capture-text" || key == "--markdown" || key == "--json" || key == "--quiet" ||
-           key == "--ollama-allow-remote";
-}
-
 struct Args {
     std::string command;
     std::map<std::string, std::string> values;  // "--key value" (key without dashes)
     std::vector<std::string> stops;             // repeatable --stop
     std::set<std::string> flags;                // boolean flags (without dashes)
     std::map<std::string, std::vector<std::string>> lists;  // other repeatable options, in order
-    bool help = false;                          // -h / --help (parse_command_args only)
+    bool help = false;                          // -h / --help
 
     [[nodiscard]] std::optional<std::string> get(const std::string& key) const {
         auto it = values.find(key);
@@ -62,37 +54,6 @@ struct Args {
         return it == lists.end() ? std::vector<std::string>{} : it->second;
     }
 };
-
-inline std::optional<Args> parse_args(int argc, const char* const* argv, std::string& error) {
-    Args a;
-    if (argc < 2) {
-        error = "missing command";
-        return std::nullopt;
-    }
-    a.command = argv[1];
-    for (int i = 2; i < argc; ++i) {
-        const std::string key = argv[i];
-        if (key.rfind("--", 0) != 0 || key.size() == 2) {
-            error = "unexpected argument: " + key;
-            return std::nullopt;
-        }
-        if (is_boolean_flag(key)) {
-            a.flags.insert(key.substr(2));
-            continue;
-        }
-        if (i + 1 >= argc) {
-            error = "missing value for " + key;
-            return std::nullopt;
-        }
-        std::string value = argv[++i];
-        if (key == "--stop") {
-            a.stops.push_back(std::move(value));
-        } else {
-            a.values[key.substr(2)] = std::move(value);
-        }
-    }
-    return a;
-}
 
 // Spec-driven parsing for one command: `args` excludes the program name and
 // the command word. Unknown options fail with a did-you-mean suggestion
@@ -245,9 +206,6 @@ inline si::Result<ChatTurnResult> run_chat_turn(si::BackendModel& model, const s
     return turn;
 }
 
-// One assistant turn over the full history; returns the reply text.
-using ChatTurnFn = std::function<si::Result<std::string>(const std::vector<si::ChatMessage>& history)>;
-
 // One assistant turn with its statistics (run_chat_session()).
 struct ChatTurnReport {
     std::string text;
@@ -371,20 +329,6 @@ inline int run_chat_session(std::istream& in, std::ostream& out, std::ostream& e
         history.push_back(si::ChatMessage{"assistant", std::move(reply.value().text)});
     }
     return rc;
-}
-
-// Text-only variant (no stats); same commands and behaviour.
-inline int run_chat_repl(std::istream& in, std::ostream& out, std::ostream& err, const ChatReplOptions& options,
-                         const ChatTurnFn& turn) {
-    return run_chat_session(in, out, err, options,
-                            [&turn](const std::vector<si::ChatMessage>& history) -> si::Result<ChatTurnReport> {
-                                auto text = turn(history);
-                                if (!text.ok()) return text.status();
-                                ChatTurnReport report;
-                                report.text = std::move(text.value());
-                                report.stats.command = "chat";
-                                return report;
-                            });
 }
 
 }  // namespace sonder::cli

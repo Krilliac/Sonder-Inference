@@ -33,6 +33,8 @@ struct KvCacheConfig {
     std::uint64_t bytes_per_token = 0;
     /// Keep full blocks addressable by prefix hash after their sequences end.
     bool enable_prefix_caching = true;
+    /// Default eviction policy when constructed without an explicit policy instance.
+    EvictionPolicyKind eviction_policy = EvictionPolicyKind::priority_aware;
     /// Pinned-utilisation thresholds for PressureLevel::high / ::critical.
     double high_watermark = 0.80;
     double critical_watermark = 0.95;
@@ -123,7 +125,7 @@ struct KvCacheStats {
 
 class KvCacheManager {
 public:
-    /// A null policy selects PriorityAwareEvictionPolicy.
+    /// A null policy selects make_eviction_policy(config.eviction_policy).
     explicit KvCacheManager(KvCacheConfig config, std::unique_ptr<EvictionPolicy> policy = nullptr);
 
     KvCacheManager(const KvCacheManager&) = delete;

@@ -37,7 +37,7 @@ double ms_since(Clock::time_point t0) {
 }
 
 std::string fnv1a_hex(std::string_view s) {
-    std::uint64_t h = 1469598103934665603ull;
+    std::uint64_t h = 14695981039346656037ull;  // FNV-1a 64-bit offset basis (0xcbf29ce484222325)
     for (unsigned char c : s) {
         h ^= c;
         h *= 1099511628211ull;
@@ -103,12 +103,20 @@ Result<Corpus> parse_corpus(std::string_view json_text) {
         if (pr.id.empty()) {
             return Status(ErrorCode::invalid_argument, "every prompt needs non-empty id and prompt");
         }
-        // Range-check the 64-bit value before narrowing (4294967297 must not become 1).
-        const std::int64_t max_tokens = p.find("max_tokens") ? p.find("max_tokens")->as_int(64) : 64;
-        if (max_tokens < 1 || max_tokens > SamplingConfig::kMaxTokensLimit) {
-            return Status(ErrorCode::invalid_argument, "prompt " + pr.id + " has invalid max_tokens");
+        // 64 only when the field is absent. A present value must be an
+        // integral JSON number (128.0 is accepted, "x", null, 12.5 and 1e19
+        // are rejected) and is range-checked before narrowing (4294967297
+        // must not become 1). Every bound fits exactly in a double.
+        std::int32_t max_tokens = 64;
+        if (const json::Value* mt = p.find("max_tokens")) {
+            const double value = mt->as_double();
+            if (!mt->is_number() || !std::isfinite(value) || std::floor(value) != value || value < 1.0 ||
+                value > static_cast<double>(SamplingConfig::kMaxTokensLimit)) {
+                return Status(ErrorCode::invalid_argument, "prompt " + pr.id + " has invalid max_tokens");
+            }
+            max_tokens = static_cast<std::int32_t>(value);
         }
-        pr.max_tokens = static_cast<std::int32_t>(max_tokens);
+        pr.max_tokens = max_tokens;
         const auto too_large = [&] {
             return Status(ErrorCode::invalid_argument,
                           "prompt " + pr.id + " expands beyond the corpus size limit (16 MiB per prompt, 64 MiB total)");

@@ -323,6 +323,21 @@ TEST_CASE("decoder: lines longer than the cap are rejected") {
     CHECK(big.finish().ok());
 }
 
+TEST_CASE("decoder: the line cap also applies to newline-terminated input") {
+    // One feed() carrying an over-cap line that does end in '\n'.
+    StreamDecoder single(StreamKind::generate, {});
+    CHECK_FALSE(single.feed(std::string(kMaxNdjsonLineBytes + 1, ' ') + "\n"));
+    CHECK(single.error().code() == ErrorCode::protocol_error);
+    CHECK(single.error().message().find("4 MiB") != std::string::npos);
+
+    // A buffered partial line at the cap, completed by a later chunk.
+    StreamDecoder buffered(StreamKind::generate, {});
+    CHECK(buffered.feed(std::string(kMaxNdjsonLineBytes, ' ')));
+    CHECK_FALSE(buffered.feed("  \n"));
+    CHECK(buffered.error().code() == ErrorCode::protocol_error);
+    CHECK(buffered.error().message().find("4 MiB") != std::string::npos);
+}
+
 TEST_CASE("decoder: cumulative output cap stops unbounded streaming responses (M-16)") {
     StreamDecoder d(StreamKind::generate, {}, std::chrono::steady_clock::now(), 16u);
     CHECK(d.feed("{\"response\":\"12345678\",\"done\":false}\n"));

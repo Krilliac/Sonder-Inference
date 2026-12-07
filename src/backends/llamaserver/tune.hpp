@@ -29,7 +29,12 @@ struct KvPair {
     bool operator==(const KvPair &) const = default;
 };
 struct Grid {
-    std::vector<KvPair> kv{{"q4_0", "q4_0"}, {"q8_0", "q8_0"}, {"q8_0", "q4_0"}, {"q5_1", "q5_1"}};
+    // No default pair has K=q4_0: the K cache is the quantization-sensitive side,
+    // its quality effect is unmeasured (docs/integration/launch-profiles.md), and
+    // the direct backend refuses K=q4_0 by default (llamacpp/kv_policy.cpp). An
+    // explicit user grid may still list q4_0 K. The grid_for_gpu presets follow
+    // the same rule and keep q8_0/q4_0 as their smallest pair.
+    std::vector<KvPair> kv{{"q8_0", "q8_0"}, {"q8_0", "q4_0"}, {"q5_1", "q5_1"}};
     std::vector<std::uint64_t> ctx;
     std::vector<std::uint32_t> ubatch{512, 1024, 2048};
     std::vector<std::uint32_t> mtp{0, 1, 2, 3};

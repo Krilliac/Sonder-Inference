@@ -78,6 +78,8 @@ inline constexpr std::string_view kSpecReasonHybridUnsupported = "hybrid_unsuppo
 inline constexpr std::string_view kSpecReasonRecurrentUnsupported = "recurrent_unsupported";
 inline constexpr std::string_view kSpecReasonDisabledByPolicy = "disabled_by_policy";
 inline constexpr std::string_view kSpecReasonNotSupported = "not_supported";
+// The backend's runtime_status() probe threw at load; the report carries no backend evidence.
+inline constexpr std::string_view kSpecReasonStatusUnavailable = "status_unavailable";
 inline constexpr std::string_view kSpecReasonNotConfigured = "not_configured";
 inline constexpr std::string_view kSpecReasonAutoFallbackNgramMod = "auto_fallback_ngram_mod";
 inline constexpr std::string_view kSpecReasonMediaExclusive = "media_exclusive";
@@ -365,7 +367,8 @@ public:
     // Bounded, non-blocking helpers for structured effective execution evidence
     // and opt-in per-request stage timings.
     bool emit_effective_execution(const TelemetryContext& context, const EffectiveExecutionReport& report,
-                                  TelemetryLevel level = TelemetryLevel::metrics);
+                                  TelemetryLevel level = TelemetryLevel::metrics,
+                                  std::string_view backend = {});
     bool emit_stage_timings(const TelemetryContext& context, const StageTimings& timings,
                             std::string_view backend = {}, std::string_view backend_version = {},
                             TelemetryLevel level = TelemetryLevel::metrics);

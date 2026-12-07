@@ -585,6 +585,45 @@ Result<std::shared_ptr<Model>> Engine::load_model(const std::string& backend_nam
     }
     telemetry_->emit("model.load.completed", ctx, std::move(load_attrs), TelemetryLevel::metrics);
     {
+        EffectiveExecutionReport exec_report;
+        std::optional<BackendRuntimeStatus> runtime_status;
+        bool runtime_status_failed = false;
+        try {
+            runtime_status = backend->runtime_status();
+        } catch (...) {
+            // Isolate optional snapshot failures so a completed load never fails, but record that the
+            // probe failed so the report is not mistaken for "the backend reported nothing".
+            runtime_status_failed = true;
+        }
+        // The runtime report may describe the backend's last request (possibly on another
+        // model). Forward it only when it is about this model, and only its load-time
+        // fields: per-request counters and observations are dropped.
+        const bool runtime_report_matches =
+            runtime_status && runtime_status->effective_execution &&
+            (runtime_status->effective_execution->target_identity.empty() ||
+             runtime_status->effective_execution->target_identity == d.name);
+        if (runtime_report_matches) {
+            exec_report = *runtime_status->effective_execution;
+            exec_report.committed_tokens = std::nullopt;
+            exec_report.proposed_draft_tokens = std::nullopt;
+            exec_report.accepted_draft_tokens = std::nullopt;
+            exec_report.cache = CacheTierCounters{};
+            exec_report.speculation_observed_active = CapabilityState::unknown;
+            exec_report.transitioned_during_request = false;
+        } else if (runtime_status_failed) {
+            exec_report.fallback_reason = std::string(kSpecReasonStatusUnavailable);
+        } else if (!backend->capabilities().has(Capability::speculative_decode)) {
+            exec_report.configured_spec_method = "none";
+            exec_report.effective_spec_method = "none";
+            exec_report.fallback_reason = std::string(kSpecReasonNotSupported);
+            exec_report.speculation_observed_active = CapabilityState::no;
+        }
+        if (exec_report.target_identity.empty()) {
+            exec_report.target_identity = d.name;
+        }
+        telemetry_->emit_effective_execution(ctx, exec_report, TelemetryLevel::metrics, backend_name);
+    }
+    {
         std::lock_guard<std::mutex> lock(mutex_);
         models_[instance_id] = model;
     }

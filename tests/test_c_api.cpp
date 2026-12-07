@@ -1,9 +1,12 @@
 #include <doctest/doctest.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -1037,6 +1040,19 @@ TEST_CASE("C ABI v1.x generate_ex, chat_ex tool calling, and request controls va
     bad.tool_count = 99999;
     REQUIRE(sonder_session_generate_ex(session.get(), "legacy sched size", &bad, nullptr, nullptr, nullptr) ==
             SONDER_OK);
+
+    // A v1.x record cut off before the tool fields also ignores the garbage in them.
+    static_assert(sizeof(void*) != 8 ||
+                  (offsetof(sonder_request_metadata, tools) == 88 &&
+                   offsetof(sonder_request_metadata, tool_count) == 96 &&
+                   offsetof(sonder_request_metadata, tool_count) + sizeof(size_t) == sizeof(sonder_request_metadata)));
+    sonder_request_metadata partial_v1x{};
+    partial_v1x.struct_size = static_cast<uint32_t>(offsetof(sonder_request_metadata, tool_count));
+    partial_v1x.response_format_type = "invalid";
+    partial_v1x.enable_thinking = 99;
+    partial_v1x.tool_count = 99999;
+    REQUIRE(sonder_session_generate_ex(session.get(), "partial v1x prefix", &partial_v1x, nullptr, nullptr,
+                                       nullptr) == SONDER_OK);
 }
 
 TEST_CASE("C ABI v1.x session embed returns deterministic vectors and validates arguments") {
@@ -1298,6 +1314,34 @@ TEST_CASE("llamacpp backend registration: unsupported without the module, valida
     CHECK(opts.gpu_layers == -1);
     CHECK(opts.model_dirs == nullptr);
     CHECK(opts.device_count == 0u);
+    CHECK(opts.native_tools == 0);
+    CHECK(opts.chat_template_engine == nullptr);
+    CHECK(opts.tool_call_format == nullptr);
+    CHECK(opts.tool_grammar == nullptr);
+
+    constexpr std::size_t kLlamaCppV1Size = offsetof(sonder_llamacpp_options, split_mode) + sizeof(const char*);
+    static_assert(offsetof(sonder_llamacpp_options, native_tools) == kLlamaCppV1Size);
+    static_assert(sizeof(void*) != 8 ||
+                  (kLlamaCppV1Size == 64 &&
+                   offsetof(sonder_llamacpp_options, native_tools) == 64 &&
+                   offsetof(sonder_llamacpp_options, chat_template_engine) == 72 &&
+                   offsetof(sonder_llamacpp_options, tool_call_format) == 80 &&
+                   offsetof(sonder_llamacpp_options, tool_grammar) == 88 &&
+                   sizeof(sonder_llamacpp_options) == 96));
+
+    // Legacy 64-byte callers and the original unsized symbol never write past kLlamaCppV1Size.
+    alignas(sonder_llamacpp_options) unsigned char v1_buf[sizeof(sonder_llamacpp_options) + 16];
+    std::memset(v1_buf, 0xA5, sizeof(v1_buf));
+    (sonder_llamacpp_options_init)(reinterpret_cast<sonder_llamacpp_options*>(v1_buf));
+    for (std::size_t i = kLlamaCppV1Size; i < sizeof(v1_buf); ++i) {
+        CAPTURE(i);
+        REQUIRE(v1_buf[i] == 0xA5);
+    }
+    sonder_llamacpp_options v1_copy{};
+    std::memcpy(&v1_copy, v1_buf, kLlamaCppV1Size);
+    CHECK(v1_copy.struct_size == kLlamaCppV1Size);
+    CHECK(v1_copy.context_length == 4096u);
+    CHECK(v1_copy.gpu_layers == -1);
 
     const char* devices[] = {"Vulkan0"};
     const char* dirs[] = {"."};
@@ -1310,12 +1354,43 @@ TEST_CASE("llamacpp backend registration: unsupported without the module, valida
     bad.split_mode = "bogus";
     CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
     bad = opts;
+    bad.chat_template_engine = "bogus";
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
+    bad.chat_template_engine = "";
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
+    bad.tool_call_format = "bogus";
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
+    bad.tool_grammar = "bogus";
+    CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+    bad = opts;
     bad.struct_size = 4;
     CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
     bad = opts;
     bad.model_dir_count = 2;
     bad.model_dirs = nullptr;  // count > 0 with a null array
     CHECK(sonder_engine_register_llamacpp_backend(engine, &bad) == SONDER_ERROR_INVALID_ARGUMENT);
+
+    // A caller built against the original 64-byte layout ignores garbage in the appended tool fields.
+    {
+        sonder_engine* legacy_engine = nullptr;
+        REQUIRE(sonder_engine_create(nullptr, &legacy_engine) == SONDER_OK);
+        sonder_llamacpp_options legacy_opts = opts;
+        legacy_opts.struct_size = static_cast<uint32_t>(kLlamaCppV1Size);
+        legacy_opts.native_tools = 1;
+        legacy_opts.chat_template_engine = "bogus";
+        legacy_opts.tool_call_format = "bogus";
+        legacy_opts.tool_grammar = "bogus";
+        CHECK(sonder_engine_register_llamacpp_backend(legacy_engine, &legacy_opts) == SONDER_OK);
+        sonder_engine_destroy(legacy_engine);
+    }
+
+    opts.native_tools = 1;
+    opts.chat_template_engine = "auto";
+    opts.tool_call_format = "hermes";
+    opts.tool_grammar = "forced";
     CHECK(sonder_engine_register_llamacpp_backend(engine, &opts) == SONDER_OK);
     // The name is taken now.
     CHECK(sonder_engine_register_llamacpp_backend(engine, nullptr) != SONDER_OK);
@@ -1326,6 +1401,303 @@ TEST_CASE("llamacpp backend registration: unsupported without the module, valida
 #endif
     sonder_engine_destroy(engine);
 }
+
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+namespace {
+
+void append_le_u32(std::vector<uint8_t>& buf, uint32_t v) {
+    for (int i = 0; i < 4; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void append_le_i32(std::vector<uint8_t>& buf, int32_t v) {
+    append_le_u32(buf, static_cast<uint32_t>(v));
+}
+void append_le_u64(std::vector<uint8_t>& buf, uint64_t v) {
+    for (int i = 0; i < 8; ++i) buf.push_back(static_cast<uint8_t>((v >> (i * 8)) & 0xFFu));
+}
+void append_le_f32(std::vector<uint8_t>& buf, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, sizeof(bits));
+    append_le_u32(buf, bits);
+}
+void append_gguf_str(std::vector<uint8_t>& buf, const std::string& s) {
+    append_le_u64(buf, static_cast<uint64_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+// Writes a tiny self-contained 1-layer llama GGUF v3 (~168 KiB, zeroed F32 weights)
+// with an ASCII/ChatML GPT-2 vocabulary so forced Hermes tool grammars execute in <10 ms.
+std::filesystem::path write_tiny_llamacpp_tool_gguf(const std::filesystem::path& dir) {
+    std::vector<std::string> tokens;
+    std::vector<int32_t> token_types;
+    tokens.push_back("<|endoftext|>");
+    token_types.push_back(3);
+    for (int ch = 0x21; ch <= 0x7E; ++ch) {
+        tokens.emplace_back(1, static_cast<char>(ch));
+        token_types.push_back(1);
+    }
+    // GPT-2 byte-level BPE whitespace pieces (' ', '\n', '\t') + dummy merge + ChatML markers.
+    tokens.emplace_back("\xC4\xA0");
+    token_types.push_back(1);
+    tokens.emplace_back("\xC4\x8A");
+    token_types.push_back(1);
+    tokens.emplace_back("\xC4\x89");
+    token_types.push_back(1);
+    tokens.emplace_back("ab");
+    token_types.push_back(1);
+    tokens.emplace_back("<|im_start|>");
+    token_types.push_back(3);
+    tokens.emplace_back("<|im_end|>");
+    token_types.push_back(3);
+    const uint64_t n_vocab = tokens.size();
+
+    constexpr uint64_t kEmbd = 64;
+    constexpr uint64_t kFf = 64;
+    struct TensorSpec {
+        const char* name;
+        uint32_t n_dims;
+        uint64_t ne0;
+        uint64_t ne1;
+    };
+    const TensorSpec specs[] = {
+        {"token_embd.weight", 2, kEmbd, n_vocab},
+        {"output_norm.weight", 1, kEmbd, 1},
+        {"output.weight", 2, kEmbd, n_vocab},
+        {"blk.0.attn_norm.weight", 1, kEmbd, 1},
+        {"blk.0.attn_q.weight", 2, kEmbd, kEmbd},
+        {"blk.0.attn_k.weight", 2, kEmbd, kEmbd},
+        {"blk.0.attn_v.weight", 2, kEmbd, kEmbd},
+        {"blk.0.attn_output.weight", 2, kEmbd, kEmbd},
+        {"blk.0.ffn_norm.weight", 1, kEmbd, 1},
+        {"blk.0.ffn_gate.weight", 2, kEmbd, kFf},
+        {"blk.0.ffn_down.weight", 2, kFf, kEmbd},
+        {"blk.0.ffn_up.weight", 2, kEmbd, kFf},
+    };
+    constexpr uint64_t kNumTensors = sizeof(specs) / sizeof(specs[0]);
+
+    std::vector<uint8_t> buf;
+    buf.insert(buf.end(), {'G', 'G', 'U', 'F'});
+    append_le_u32(buf, 3u);
+    append_le_u64(buf, kNumTensors);
+    append_le_u64(buf, 17u);  // kv count
+
+    auto kv_str = [&](const char* k, const std::string& v) {
+        append_gguf_str(buf, k);
+        append_le_u32(buf, 8u);  // GGUF_TYPE_STRING
+        append_gguf_str(buf, v);
+    };
+    auto kv_u32 = [&](const char* k, uint32_t v) {
+        append_gguf_str(buf, k);
+        append_le_u32(buf, 4u);  // GGUF_TYPE_UINT32
+        append_le_u32(buf, v);
+    };
+    auto kv_f32 = [&](const char* k, float v) {
+        append_gguf_str(buf, k);
+        append_le_u32(buf, 6u);  // GGUF_TYPE_FLOAT32
+        append_le_f32(buf, v);
+    };
+
+    kv_str("general.architecture", "llama");
+    kv_str("general.name", "c-api-tiny-tools");
+    kv_u32("llama.context_length", 1024u);
+    kv_u32("llama.embedding_length", static_cast<uint32_t>(kEmbd));
+    kv_u32("llama.block_count", 1u);
+    kv_u32("llama.feed_forward_length", static_cast<uint32_t>(kFf));
+    kv_u32("llama.attention.head_count", 1u);
+    kv_u32("llama.attention.head_count_kv", 1u);
+    kv_u32("llama.rope.dimension_count", static_cast<uint32_t>(kEmbd));
+    kv_f32("llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    kv_str("tokenizer.ggml.model", "gpt2");
+    kv_u32("tokenizer.ggml.eos_token_id", 0u);
+    kv_u32("tokenizer.ggml.eot_token_id", static_cast<uint32_t>(n_vocab - 1u));
+    kv_str("tokenizer.chat_template",
+           "{% for message in messages %}{{'<|im_start|>' + message['role'] + '\\n' + message['content'] + "
+           "'<|im_end|>' + '\\n'}}{% endfor %}{% if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}");
+
+    append_gguf_str(buf, "tokenizer.ggml.tokens");
+    append_le_u32(buf, 9u);  // GGUF_TYPE_ARRAY
+    append_le_u32(buf, 8u);  // GGUF_TYPE_STRING
+    append_le_u64(buf, n_vocab);
+    for (const auto& t : tokens) append_gguf_str(buf, t);
+
+    append_gguf_str(buf, "tokenizer.ggml.token_type");
+    append_le_u32(buf, 9u);  // GGUF_TYPE_ARRAY
+    append_le_u32(buf, 5u);  // GGUF_TYPE_INT32
+    append_le_u64(buf, token_types.size());
+    for (const int32_t ty : token_types) append_le_i32(buf, ty);
+
+    append_gguf_str(buf, "tokenizer.ggml.merges");
+    append_le_u32(buf, 9u);  // GGUF_TYPE_ARRAY
+    append_le_u32(buf, 8u);  // GGUF_TYPE_STRING
+    append_le_u64(buf, 1u);
+    append_gguf_str(buf, "a b");
+
+    uint64_t data_offset = 0;
+    for (const auto& s : specs) {
+        append_gguf_str(buf, s.name);
+        append_le_u32(buf, s.n_dims);
+        append_le_u64(buf, s.ne0);
+        if (s.n_dims == 2) append_le_u64(buf, s.ne1);
+        append_le_u32(buf, 0u);  // GGML_TYPE_F32
+        append_le_u64(buf, data_offset);
+        const uint64_t bytes = s.ne0 * s.ne1 * sizeof(float);
+        data_offset += (bytes + 31u) & ~uint64_t{31u};
+    }
+
+    while ((buf.size() % 32u) != 0u) buf.push_back(0u);
+    buf.resize(buf.size() + static_cast<std::size_t>(data_offset), 0u);
+
+    std::filesystem::create_directories(dir);
+    const std::filesystem::path out_path = dir / "tiny-llamacpp-tools.gguf";
+    std::ofstream out(out_path, std::ios::binary);
+    REQUIRE(out.good());
+    out.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
+    out.close();
+    REQUIRE(out.good());
+    return out_path;
+}
+
+struct LlamacppToolDeltaCollector {
+    int tool_events = 0;
+    std::string tool_id;
+    std::string tool_name;
+    std::string tool_args;
+};
+
+int on_llamacpp_tool_chunk(void* user, const sonder_chunk_event* ev) {
+    auto* c = static_cast<LlamacppToolDeltaCollector*>(user);
+    if (ev->kind == SONDER_CHUNK_TOOL_CALL_DELTA) {
+        ++c->tool_events;
+        if (ev->tool_call_id) c->tool_id = ev->tool_call_id;
+        if (ev->tool_call_name) c->tool_name = ev->tool_call_name;
+        if (ev->text && ev->text_length > 0) c->tool_args.append(ev->text, ev->text_length);
+    }
+    return 0;
+}
+
+}  // namespace
+
+TEST_CASE("llamacpp session streams tool_call_delta chunk when native_tools is enabled through C ABI") {
+    static std::atomic<uint64_t> seq{0};
+    const auto ticks = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    const std::filesystem::path temp_dir =
+        std::filesystem::temp_directory_path() /
+        ("sonder-cabi-llamacpp-tools-" + std::to_string(ticks) + "-" + std::to_string(seq.fetch_add(1)));
+    struct TempDirCleanup {
+        std::filesystem::path path;
+        ~TempDirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(path, ec);
+        }
+    } cleanup{temp_dir};
+
+    const std::filesystem::path gguf_path = write_tiny_llamacpp_tool_gguf(temp_dir);
+    const std::string gguf_str = gguf_path.string();
+
+    const sonder_tool_definition tool{
+        sizeof(sonder_tool_definition),
+        0,
+        "get_weather",
+        "Look up weather",
+        R"({"type":"object","properties":{"city":{"type":"string","const":"Austin"}},"required":["city"],"additionalProperties":false})",
+    };
+    sonder_request_metadata tool_meta{};
+    tool_meta.struct_size = sizeof(sonder_request_metadata);
+    tool_meta.tools = &tool;
+    tool_meta.tool_count = 1;
+    tool_meta.tool_choice_mode = SONDER_TOOL_CHOICE_FUNCTION;
+    tool_meta.tool_choice_function = "get_weather";
+
+    const sonder_chat_message msg{sizeof(sonder_chat_message), "user", "Weather in Austin?"};
+    const sonder_chat_message* messages[] = {&msg};
+
+    sonder_sampling_config sampling{};
+    sonder_sampling_config_init(&sampling);
+    sampling.temperature = 0.0f;
+    sampling.max_tokens = 96;
+
+    // 1. Default native_tools == 0 keeps tool_calling unadvertised on llamacpp (opt-in preserved).
+    {
+        sonder_engine_options eo{};
+        sonder_engine_options_init(&eo);
+        eo.telemetry_level = SONDER_TELEMETRY_OFF;
+        sonder_engine* raw_engine = nullptr;
+        REQUIRE(sonder_engine_create(&eo, &raw_engine) == SONDER_OK);
+        const std::unique_ptr<sonder_engine, decltype(&sonder_engine_destroy)> engine(raw_engine,
+                                                                                      &sonder_engine_destroy);
+        sonder_llamacpp_options opts{};
+        sonder_llamacpp_options_init(&opts);
+        opts.context_length = 1024;
+        opts.batch_size = 256;
+        opts.gpu_layers = 0;
+        // Same template/format/grammar settings as case 2: only native_tools differs, so a zero delta
+        // count here is attributable to the opt-in being off, not to a short generation.
+        opts.native_tools = 0;
+        opts.chat_template_engine = "auto";
+        opts.tool_call_format = "hermes";
+        opts.tool_grammar = "forced";
+        REQUIRE(sonder_engine_register_llamacpp_backend(engine.get(), &opts) == SONDER_OK);
+
+        sonder_model* raw_model = nullptr;
+        REQUIRE(sonder_model_load(engine.get(), "llamacpp", gguf_str.c_str(), &raw_model) == SONDER_OK);
+        const std::unique_ptr<sonder_model, decltype(&sonder_model_release)> model(raw_model, &sonder_model_release);
+
+        sonder_session* raw_session = nullptr;
+        REQUIRE(sonder_session_create(engine.get(), model.get(), &sampling, &raw_session) == SONDER_OK);
+        const std::unique_ptr<sonder_session, decltype(&sonder_session_destroy)> session(raw_session,
+                                                                                         &sonder_session_destroy);
+
+        LlamacppToolDeltaCollector col;
+        sonder_generation_stats stats{};
+        stats.struct_size = sizeof(stats);
+        REQUIRE(sonder_session_chat_ex(session.get(), messages, 1, &tool_meta, on_llamacpp_tool_chunk, &col, &stats) ==
+                SONDER_OK);
+        CHECK(col.tool_events == 0);
+        CHECK(stats.stop_reason != SONDER_STOP_TOOL_CALLS);
+    }
+
+    // 2. Opt-in native_tools == 1 advertises tool_calling and streams SONDER_CHUNK_TOOL_CALL_DELTA.
+    {
+        sonder_engine_options eo{};
+        sonder_engine_options_init(&eo);
+        eo.telemetry_level = SONDER_TELEMETRY_OFF;
+        sonder_engine* raw_engine = nullptr;
+        REQUIRE(sonder_engine_create(&eo, &raw_engine) == SONDER_OK);
+        const std::unique_ptr<sonder_engine, decltype(&sonder_engine_destroy)> engine(raw_engine,
+                                                                                      &sonder_engine_destroy);
+        sonder_llamacpp_options opts{};
+        sonder_llamacpp_options_init(&opts);
+        opts.context_length = 1024;
+        opts.batch_size = 256;
+        opts.gpu_layers = 0;
+        opts.native_tools = 1;
+        opts.chat_template_engine = "auto";
+        opts.tool_call_format = "hermes";
+        opts.tool_grammar = "forced";
+        REQUIRE(sonder_engine_register_llamacpp_backend(engine.get(), &opts) == SONDER_OK);
+
+        sonder_model* raw_model = nullptr;
+        REQUIRE(sonder_model_load(engine.get(), "llamacpp", gguf_str.c_str(), &raw_model) == SONDER_OK);
+        const std::unique_ptr<sonder_model, decltype(&sonder_model_release)> model(raw_model, &sonder_model_release);
+
+        sonder_session* raw_session = nullptr;
+        REQUIRE(sonder_session_create(engine.get(), model.get(), &sampling, &raw_session) == SONDER_OK);
+        const std::unique_ptr<sonder_session, decltype(&sonder_session_destroy)> session(raw_session,
+                                                                                         &sonder_session_destroy);
+
+        LlamacppToolDeltaCollector col;
+        sonder_generation_stats stats{};
+        stats.struct_size = sizeof(stats);
+        REQUIRE(sonder_session_chat_ex(session.get(), messages, 1, &tool_meta, on_llamacpp_tool_chunk, &col, &stats) ==
+                SONDER_OK);
+        CHECK(stats.outcome == SONDER_OUTCOME_COMPLETED);
+        CHECK(stats.stop_reason == SONDER_STOP_TOOL_CALLS);
+        CHECK(col.tool_events >= 1);
+        CHECK(col.tool_name == "get_weather");
+        CHECK_FALSE(col.tool_id.empty());
+        CHECK(col.tool_args == R"({"city":"Austin"})");
+    }
+}
+#endif
 
 TEST_CASE("model load options carry a device selection and are validated") {
     sonder_engine* engine = nullptr;

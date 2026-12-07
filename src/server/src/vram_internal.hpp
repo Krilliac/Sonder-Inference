@@ -73,11 +73,13 @@ TensorPlacementBreakdown evaluate_tensor_placement(const GgufModelInfo& m, MoePl
                                                    std::uint32_t first_nextn, bool mtp,
                                                    std::vector<std::string>& notes);
 
-// Dynamic SLRU MoE expert VRAM cache sizing decision (llama.cpp PR #29887 /
+// Dynamic ClassLRU MoE expert VRAM cache sizing decision (llama.cpp PR #29887 /
 // #30966 / #30637 anti-regression rules).
 struct MoeExpertCacheSizing {
     bool eligible = false;
     std::uint32_t recommended_cache_mib = 0;
+    // Advisory only: named in `reason`, never written to a profile (the native
+    // llamacpp loader refuses moe_cache_cpu_share).
     double recommended_cpu_share = 0.0;
     std::uint64_t offloaded_expert_mib = 0;
     std::uint64_t active_working_set_mib = 0;

@@ -5,7 +5,9 @@
 #include <doctest/doctest.h>
 
 #include <chrono>
+#include <cstdlib>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -18,6 +20,10 @@
 
 #include "server_test_support.hpp"
 #include "sonder/inference/backend_setup.hpp"
+#include "sonder/inference/backends.hpp"
+#if defined(SONDER_HAS_KV_CACHE)
+#include "sonder/inference/cache/kv_cache_manager.hpp"
+#endif
 #include "sonder/inference/launch_profile.hpp"
 #include "src/request_path.hpp"
 #include "src/serve_options.hpp"
@@ -61,6 +67,42 @@ std::string read_ready_file(const fs::path& p, std::chrono::milliseconds patienc
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
+}
+
+// Multiplier for the generous upper bounds below, from SONDER_TEST_TIMEOUT_SCALE
+// (a positive number; unset, malformed or non-positive means 1). Lets a loaded
+// CI machine stretch the waits without editing the tests.
+double timeout_scale() {
+    const char* raw = std::getenv("SONDER_TEST_TIMEOUT_SCALE");
+    if (raw == nullptr) {
+        return 1.0;
+    }
+    char* end = nullptr;
+    const double v = std::strtod(raw, &end);
+    return (end != raw && v > 0.0 && v <= 100.0) ? v : 1.0;
+}
+
+// Waits for the server's ready file, but gives up the moment serve_main()
+// returns without having written it: a server that exited early (bad flag,
+// bind failure, ...) is reported with its exit code and stderr instead of as a
+// bare "ready file missing" timeout. The wall-clock bound is only a backstop
+// for a server that is alive but stuck; it is long because startup (thread
+// start, bind, antivirus scans of the ready file) can crawl on a loaded host.
+// `err_text` is written by the runner before it completes `finished`.
+void wait_for_ready_file(const fs::path& ready, std::future<int>& finished, const std::string& err_text,
+                         std::chrono::milliseconds base = std::chrono::milliseconds(60000)) {
+    const auto limit = std::chrono::milliseconds(static_cast<std::int64_t>(static_cast<double>(base.count()) * timeout_scale()));
+    eventually(
+        [&] { return fs::exists(ready) || finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready; },
+        limit);
+    if (fs::exists(ready)) {
+        return;
+    }
+    if (finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        FAIL("serve_main exited with code " << finished.get() << " before writing the ready file; stderr:\n"
+                                            << err_text);
+    }
+    FAIL("ready file not written within " << limit.count() << " ms and serve_main is still running");
 }
 
 // Joins the serve_main thread if a failed REQUIRE unwinds the test first. A
@@ -587,7 +629,7 @@ TEST_CASE("serve_main: ready file, banner, access log and graceful shutdown via 
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(eventually([&] { return fs::exists(ready); }, std::chrono::milliseconds(10000)));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
@@ -679,7 +721,7 @@ TEST_CASE("serve_main: a wildcard bind names the bind address and the local URL"
         done.set_value(rc);
     });
     JoinRunner join_runner{runner};
-    REQUIRE(eventually([&] { return fs::exists(ready); }, std::chrono::milliseconds(10000)));
+    wait_for_ready_file(ready, finished, err_text);
     auto doc = json::parse(read_ready_file(ready));
     REQUIRE(doc.ok());
     const std::string url = doc.value().find("url")->as_string();
@@ -1290,11 +1332,12 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     {
         std::ofstream(profiles) << R"({"profiles":[
             {"name":"rich","backend":"llamacpp","model":")" << g_str << R"(",
-             "n_gpu_layers":0,"parallel":3,"kv_unified":false,"cache_ram_mib":4096,
+             "n_gpu_layers":0,"parallel":3,"kv_unified":false,"cache_ram_mib":4096,"moe_cache_mib":2048,
              "threads":8,"mmproj":"mm.gguf","speculative":{"types":["draft-mtp"],"draft_n_max":4}},
             {"name":"plain","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0},
             {"name":"conflict-slots","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"parallel":5},
-            {"name":"conflict-spec","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"speculative":{"types":["suffix"]}}
+            {"name":"conflict-spec","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"speculative":{"types":["suffix"]}},
+            {"name":"conflict-moe","backend":"llamacpp","model":")" << g_str << R"(","n_gpu_layers":0,"moe_cache_mib":1024}
         ]})";
     }
     const std::string pf = profiles.string();
@@ -1309,6 +1352,13 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(run({"--profiles", pf, "--profile", "rich", "--profile", "conflict-spec"}, out, err) == 2);
     CHECK(err.find("conflicts with 'rich' on shared llamacpp option 'speculative.types'") != std::string::npos);
 
+    // moe_cache_mib is one context-wide setting: a second profile must agree with it or leave it unset.
+    out.clear();
+    err.clear();
+    CHECK(run({"--profiles", pf, "--profile", "rich", "--profile", "conflict-moe"}, out, err) == 2);
+    CHECK(err.find("conflicts with 'rich' on shared llamacpp option 'moe_cache_mib' (1024 vs 2048)") !=
+          std::string::npos);
+
     det::ServeCliConfig cfg;
     const int rc = build_cli({"--profiles", pf, "--profile", "rich", "--profile", "plain", "--max-connections", "0"},
                              cfg, err);
@@ -1317,6 +1367,7 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(cfg.options.backend.llamacpp_slots == 3u);
     CHECK(cfg.options.backend.llamacpp_kv_unified == std::optional<bool>(false));
     CHECK(cfg.options.backend.llamacpp_cache_ram_mib == 4096u);
+    CHECK(cfg.options.backend.llamacpp_moe_cache_mib == std::optional<std::uint32_t>(2048u));
     CHECK(cfg.options.backend.llamacpp_threads == 8);
     CHECK(cfg.options.backend.llamacpp_mmproj_path == std::optional<std::string>("mm.gguf"));
     CHECK(cfg.options.backend.llamacpp_spec_type == std::optional<std::string>("draft-mtp"));
@@ -1327,6 +1378,8 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     CHECK(plain_meta.find("parallel")->as_uint() == 3u);
     CHECK(plain_meta.find("kv_unified")->as_bool() == false);
     CHECK(plain_meta.find("cache_ram_mib")->as_uint() == 4096u);
+    REQUIRE(plain_meta.find("moe_cache_mib") != nullptr);
+    CHECK(plain_meta.find("moe_cache_mib")->as_uint() == 2048u);
     CHECK(plain_meta.find("threads")->as_uint() == 8u);
     REQUIRE(plain_meta.find("speculative_types") != nullptr);
     CHECK(plain_meta.find("speculative_types")->as_array()[0].as_string() == "draft-mtp");
@@ -1335,7 +1388,8 @@ TEST_CASE("serve_main: multi-profile llamacpp merges and conflicts on direct par
     bool has_resolved_note = false;
     for (const auto& note : cfg.profile_notes) {
         if (note.find("llamacpp resolved settings:") != std::string::npos &&
-            note.find("slots=3") != std::string::npos && note.find("spec_type=draft-mtp") != std::string::npos) {
+            note.find("slots=3") != std::string::npos && note.find("spec_type=draft-mtp") != std::string::npos &&
+            note.find("moe_cache_mib=2048") != std::string::npos) {
             has_resolved_note = true;
         }
     }
@@ -1904,5 +1958,284 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         std::string e;
         CHECK(build_cli(args, c, e) == 2);
         CHECK(e.find("applies only to --backend llamacpp") != std::string::npos);
+    }
+}
+
+TEST_CASE("serve_main: llamacpp chat-template and native-tool flags round-trip, keep legacy default, and reject bad values") {
+    std::string out;
+    std::string err;
+    CHECK(run({"--help"}, out, err) == 0);
+    for (const char* flag : {"--chat-template-engine", "--chat-template-file", "--native-tools",
+                             "--tool-call-format", "--tool-grammar"}) {
+        CAPTURE(flag);
+        CHECK(out.find(flag) != std::string::npos);
+    }
+
+    // Default: none of the flags set -> BackendSetup leaves every option unset so LlamaCppBackendOptions
+    // keeps its existing defaults (chat_template_engine="legacy", native_tools=false, etc.).
+    det::ServeCliConfig default_cfg;
+    REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x"}, default_cfg, err), err);
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_chat_template_engine.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_chat_template_file.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_native_tools.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_tool_call_format.has_value());
+    CHECK_FALSE(default_cfg.options.backend.llamacpp_tool_grammar.has_value());
+
+    // Round-trip every valid enum choice and inline '=' form.
+    for (const char* engine : {"legacy", "auto", "jinja"}) {
+        CAPTURE(engine);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--chat-template-engine", engine}, c, e),
+            e);
+        CHECK(c.options.backend.llamacpp_chat_template_engine == std::optional<std::string>(engine));
+    }
+    for (const char* fmt : {"auto", "hermes"}) {
+        CAPTURE(fmt);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--tool-call-format", fmt}, c, e), e);
+        CHECK(c.options.backend.llamacpp_tool_call_format == std::optional<std::string>(fmt));
+    }
+    for (const char* grammar : {"lazy", "forced", "off"}) {
+        CAPTURE(grammar);
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE_MESSAGE(
+            build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--tool-grammar", grammar}, c, e), e);
+        CHECK(c.options.backend.llamacpp_tool_grammar == std::optional<std::string>(grammar));
+    }
+
+    det::ServeCliConfig full_cfg;
+    REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "x", "--chat-template-engine=jinja",
+                                             "--chat-template-file", "templates/qwen3.jinja", "--native-tools",
+                                             "--tool-call-format=hermes", "--tool-grammar=forced"},
+                                            full_cfg, err),
+                    err);
+    CHECK(full_cfg.options.backend.llamacpp_chat_template_engine == std::optional<std::string>("jinja"));
+    CHECK(full_cfg.options.backend.llamacpp_chat_template_file == std::optional<std::string>("templates/qwen3.jinja"));
+    CHECK(full_cfg.options.backend.llamacpp_native_tools == std::optional<bool>(true));
+    CHECK(full_cfg.options.backend.llamacpp_tool_call_format == std::optional<std::string>("hermes"));
+    CHECK(full_cfg.options.backend.llamacpp_tool_grammar == std::optional<std::string>("forced"));
+
+#if defined(SONDER_HAS_LLAMACPP_BACKEND)
+    if (std::getenv("SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE") == nullptr &&
+        std::getenv("SONDER_LLAMACPP_NATIVE_TOOLS") == nullptr) {
+        auto def_be = si::make_backend(default_cfg.options.backend);
+        REQUIRE_MESSAGE(def_be.ok(), def_be.status().to_string());
+        CHECK_FALSE(def_be.value()->capabilities().has(si::Capability::tool_calling));
+        bool saw_chat_templates = false;
+        for (const auto& entry : def_be.value()->capability_statuses()) {
+            if (entry.first == "chat_templates") saw_chat_templates = true;
+        }
+        CHECK_FALSE(saw_chat_templates);  // remains on "legacy" default, NOT promoted to "auto"
+    }
+    {
+        auto full_be = si::make_backend(full_cfg.options.backend);
+        REQUIRE_MESSAGE(full_be.ok(), full_be.status().to_string());
+        CHECK(full_be.value()->capabilities().has(si::Capability::tool_calling));
+        const si::CapabilityStatus* tpl_cap = nullptr;
+        for (const auto& entry : full_be.value()->capability_statuses()) {
+            if (entry.first == "chat_templates") tpl_cap = &entry.second;
+        }
+        REQUIRE(tpl_cap != nullptr);
+        CHECK(tpl_cap->configured == si::CapabilityState::yes);
+    }
+    for (const auto& mutate : std::vector<void (*)(si::BackendSetup&)>{
+             +[](si::BackendSetup& s) { s.llamacpp_chat_template_engine = "Jinja"; },
+             +[](si::BackendSetup& s) { s.llamacpp_tool_call_format = "json"; },
+             +[](si::BackendSetup& s) { s.llamacpp_tool_grammar = "strict"; },
+         }) {
+        si::BackendSetup bad_setup = default_cfg.options.backend;
+        mutate(bad_setup);
+        CHECK(si::validate_backend_setup(bad_setup).code() == si::ErrorCode::invalid_argument);
+    }
+#endif
+
+    // Invalid values and duplicate non-repeatable flags exit 2 naming the offending flag.
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--chat-template-engine", ""}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "Jinja"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "AUTO"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "bogus"}, "--chat-template-engine must be legacy, auto or jinja"},
+             {{"--chat-template-engine", "auto", "--chat-template-engine", "jinja"},
+              "--chat-template-engine given more than once"},
+             {{"--chat-template-file", ""}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", std::string("bad\0path.jinja", 14)},
+              "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "bad\npath.jinja"}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "bad\rpath.jinja"}, "--chat-template-file must be a non-empty path"},
+             {{"--chat-template-file", "a.jinja", "--chat-template-file", "b.jinja"},
+              "--chat-template-file given more than once"},
+             {{"--native-tools=1"}, "--native-tools takes no value"},
+             {{"--native-tools=true"}, "--native-tools takes no value"},
+             {{"--tool-call-format", ""}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "json"}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "Hermes"}, "--tool-call-format must be auto or hermes"},
+             {{"--tool-call-format", "auto", "--tool-call-format", "hermes"},
+              "--tool-call-format given more than once"},
+             {{"--tool-grammar", ""}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "strict"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "LAZY"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "on"}, "--tool-grammar must be lazy, forced or off"},
+             {{"--tool-grammar", "lazy", "--tool-grammar", "off"}, "--tool-grammar given more than once"},
+         }) {
+        CAPTURE(bad.second);
+        std::vector<std::string> args{"--backend", "llamacpp", "--model", "x"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        det::ParsedServeArgs parsed;
+        std::string parse_err;
+        if (!det::parse_serve_args(args, parsed, parse_err)) {
+            CHECK(parse_err.find(bad.second) != std::string::npos);
+            continue;
+        }
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli(args, c, e) == 2);
+        CHECK(e.find(bad.second) != std::string::npos);
+    }
+
+    // Refused on every non-llamacpp backend rather than silently ignored.
+    for (const char* backend : {"mock", "ollama", "llamaserver"}) {
+        for (const auto& flag : std::vector<std::vector<std::string>>{
+                 {"--chat-template-engine", "auto"},
+                 {"--chat-template-file", "t.jinja"},
+                 {"--native-tools"},
+                 {"--tool-call-format", "hermes"},
+                 {"--tool-grammar", "forced"},
+             }) {
+            CAPTURE(backend);
+            CAPTURE(flag.front());
+            std::vector<std::string> args{"--backend", backend, "--model", "x"};
+            args.insert(args.end(), flag.begin(), flag.end());
+            args.push_back("--max-connections");
+            args.push_back("0");
+            CHECK(run(args, out, err) == 2);
+            CHECK(err.find(std::string("option ") + flag.front() + " applies only to --backend llamacpp") !=
+                  std::string::npos);
+        }
+    }
+}
+
+TEST_CASE("serve_main: --kv-eviction-policy priority or lru maps onto SchedulingOptions and KvCacheManager") {
+    std::string out;
+    std::string err;
+    CHECK(run({"--help"}, out, err) == 0);
+    CHECK(out.find("--kv-eviction-policy priority|lru") != std::string::npos);
+
+    // Default: unset on ServerOptions, SchedulingOptions stays priority_aware, KvCacheManager uses priority_lru.
+    det::ServeCliConfig default_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock"}, default_cfg, err) == 0, err);
+    CHECK_FALSE(default_cfg.options.kv_eviction_policy.has_value());
+    si::SchedulingOptions sched_def;
+    det::apply_scheduling(default_cfg.options, sched_def);
+    CHECK(sched_def.kv_eviction_policy == si::EvictionPolicyKind::priority_aware);
+
+    // Explicit --kv-eviction-policy lru (space and inline '=' forms).
+    det::ServeCliConfig lru_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy", "lru"}, lru_cfg, err) == 0, err);
+    CHECK(lru_cfg.options.kv_eviction_policy == std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::lru));
+    si::SchedulingOptions sched_lru;
+    det::apply_scheduling(lru_cfg.options, sched_lru);
+    CHECK(sched_lru.kv_eviction_policy == si::EvictionPolicyKind::lru);
+
+    det::ServeCliConfig eq_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy=lru"}, eq_cfg, err) == 0, err);
+    CHECK(eq_cfg.options.kv_eviction_policy == std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::lru));
+
+    // Explicit --kv-eviction-policy priority.
+    det::ServeCliConfig prio_cfg;
+    REQUIRE_MESSAGE(build_cli({"--backend", "mock", "--kv-eviction-policy", "priority"}, prio_cfg, err) == 0, err);
+    CHECK(prio_cfg.options.kv_eviction_policy ==
+          std::optional<si::EvictionPolicyKind>(si::EvictionPolicyKind::priority_aware));
+    si::SchedulingOptions sched_prio;
+    det::apply_scheduling(prio_cfg.options, sched_prio);
+    CHECK(sched_prio.kv_eviction_policy == si::EvictionPolicyKind::priority_aware);
+
+#if defined(SONDER_HAS_KV_CACHE)
+    {
+        si::cache::KvCacheConfig c_def;
+        c_def.block_size_tokens = 4;
+        c_def.num_blocks = 8;
+        CHECK(c_def.eviction_policy == si::EvictionPolicyKind::priority_aware);
+        si::cache::KvCacheManager m_def(c_def);
+        CHECK(m_def.eviction_policy().name() == "priority_lru");
+
+        si::cache::KvCacheConfig c_lru = c_def;
+        c_lru.eviction_policy = sched_lru.kv_eviction_policy;
+        si::cache::KvCacheManager m_lru(c_lru);
+        CHECK(m_lru.eviction_policy().name() == "lru");
+
+        si::cache::KvCacheConfig c_prio = c_def;
+        c_prio.eviction_policy = sched_prio.kv_eviction_policy;
+        si::cache::KvCacheManager m_prio(c_prio);
+        CHECK(m_prio.eviction_policy().name() == "priority_lru");
+    }
+#endif
+
+#if defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+    // End-to-end Engine runtime verification: 3 blocks of 4 tokens, high-priority prompt cached first (older),
+    // low-priority prompt cached second (newer), then a 3rd prompt forces 1 eviction.
+    const auto probe_reuse_after_eviction = [](const srv::ServerOptions& so, const std::string& probe_prompt) {
+        si::EngineOptions eo;
+        eo.telemetry.level = si::TelemetryLevel::off;
+        eo.sample_devices_on_start = false;
+        eo.sample_gpu_devices = false;
+        eo.device_sample_interval = std::chrono::milliseconds(0);
+        det::apply_scheduling(so, eo.scheduling);
+        eo.scheduling.kv_block_size_tokens = 4;
+        eo.scheduling.kv_num_blocks = 3;
+        eo.scheduling.admission_watermark_blocks = 0;
+        si::Engine engine(std::move(eo));
+        REQUIRE(engine.register_backend(si::make_mock_backend({})).ok());
+        si::ModelLoadOptions mlo;
+        mlo.model = "mock:tiny";
+        auto loaded = engine.load_model(si::kMockBackendName, mlo);
+        REQUIRE(loaded.ok());
+        const auto run_one = [&](const std::string& prompt, si::WorkloadClass wl) {
+            si::SessionOptions sess_opts;
+            sess_opts.sampling = si::SamplingConfig::greedy(1);
+            sess_opts.workload = wl;
+            auto sess = engine.create_session(loaded.value(), sess_opts);
+            REQUIRE(sess.ok());
+            auto gen = sess.value()->generate(prompt);
+            REQUIRE_MESSAGE(gen.ok(), gen.status().to_string());
+            return gen.value().scheduling.reused_prompt_tokens;
+        };
+        (void)run_one("alpha0 alpha1 alpha2 alpha3", si::WorkloadClass::interactive_user);
+        (void)run_one("bravo0 bravo1 bravo2 bravo3", si::WorkloadClass::background_indexing);
+        CHECK(engine.kv_usage().evictions == 0u);
+        (void)run_one("delta0 delta1 delta2 delta3", si::WorkloadClass::implementation_worker);
+        CHECK(engine.kv_usage().evictions == 1u);
+        return run_one(probe_prompt, si::WorkloadClass::implementation_worker);
+    };
+    // Default and explicit priority keep the older high-priority block and evict the newer low-priority block.
+    CHECK(probe_reuse_after_eviction(default_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 4u);
+    CHECK(probe_reuse_after_eviction(default_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 0u);
+    CHECK(probe_reuse_after_eviction(prio_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 4u);
+    CHECK(probe_reuse_after_eviction(prio_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 0u);
+    // Explicit lru evicts the older high-priority block and keeps the newer low-priority block.
+    CHECK(probe_reuse_after_eviction(lru_cfg.options, "bravo0 bravo1 bravo2 bravo3") == 4u);
+    CHECK(probe_reuse_after_eviction(lru_cfg.options, "alpha0 alpha1 alpha2 alpha3") == 0u);
+#endif
+
+    // Invalid and duplicate values exit 2 naming --kv-eviction-policy.
+    for (const auto& bad : std::vector<std::pair<std::vector<std::string>, std::string>>{
+             {{"--kv-eviction-policy", ""}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "fifo"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "priority_aware"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "priority_lru"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "LRU"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "PRIORITY"}, "--kv-eviction-policy must be priority or lru"},
+             {{"--kv-eviction-policy", "lru", "--kv-eviction-policy", "priority"},
+              "--kv-eviction-policy given more than once"},
+         }) {
+        CAPTURE(bad.first.back());
+        std::vector<std::string> args{"--backend", "mock"};
+        args.insert(args.end(), bad.first.begin(), bad.first.end());
+        CHECK(run(args, out, err) == 2);
+        CHECK(err.find(bad.second) != std::string::npos);
     }
 }
