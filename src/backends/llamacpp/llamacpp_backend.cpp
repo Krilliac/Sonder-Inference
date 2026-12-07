@@ -41,6 +41,7 @@
 #include "graph_telemetry.hpp"
 #include "kv_policy.hpp"
 #include "kv_telemetry.hpp"
+#include "llama_batch_compat.hpp"
 #include "llguidance_sampler.hpp"
 #include "lora_registry.hpp"
 #include "prefix_checkpoints.hpp"
@@ -709,7 +710,7 @@ bool TrySetSampler(llama_context* ctx, llama_seq_id seq_id, llama_sampler* sampl
 
 int32_t TryDecode(llama_context* ctx, llama_batch batch, Status* err_out = nullptr) noexcept {
     try {
-        return llama_decode(ctx, batch);
+        return llama_compat::Decode(ctx, batch);
     } catch (const std::exception& ex) {
         if (err_out != nullptr) *err_out = ExceptionToStatus(ErrorCode::kDecodeFailed, "llama_decode", &ex);
         return -99;
@@ -721,7 +722,7 @@ int32_t TryDecode(llama_context* ctx, llama_batch batch, Status* err_out = nullp
 
 int32_t TryEncode(llama_context* ctx, llama_batch batch, Status* err_out = nullptr) noexcept {
     try {
-        return llama_encode(ctx, batch);
+        return llama_compat::Encode(ctx, batch);
     } catch (const std::exception& ex) {
         if (err_out != nullptr) *err_out = ExceptionToStatus(ErrorCode::kDecodeFailed, "llama_encode", &ex);
         return -99;
@@ -1486,7 +1487,7 @@ struct LlamaCppBackend::Impl {
                 std::free(dft_batch.token);
                 dft_batch.token = nullptr;
             }
-            llama_batch_free(dft_batch);
+            llama_compat::BatchFree(dft_batch);
             dft_batch = {};
             dft_batch_cap = 0;
             dft_batch_allocated = false;
@@ -1542,7 +1543,7 @@ struct LlamaCppBackend::Impl {
         }
 #endif
         if (embed_batch_allocated) {
-            llama_batch_free(embed_batch);
+            llama_compat::BatchFree(embed_batch);
             embed_batch = {};
             embed_batch_cap = 0;
             embed_seq_max = 0;
@@ -1554,7 +1555,7 @@ struct LlamaCppBackend::Impl {
             embed_ctx = nullptr;
         }
         if (rank_batch_allocated) {
-            llama_batch_free(rank_batch);
+            llama_compat::BatchFree(rank_batch);
             rank_batch = {};
             rank_batch_cap = 0;
             rank_seq_max = 0;
@@ -1565,7 +1566,7 @@ struct LlamaCppBackend::Impl {
             rank_ctx = nullptr;
         }
         if (batch_allocated) {
-            llama_batch_free(batch);
+            llama_compat::BatchFree(batch);
             batch = {};
             batch_cap = 0;
             ctx_outputs_max = 0;
@@ -2931,11 +2932,11 @@ struct LlamaCppBackend::Impl {
         mtp_n_layers = std::max<int32_t>(1, n_nextn);
 
         const auto n_b = static_cast<int32_t>(std::max<uint32_t>(1, llama_n_batch(ctx_dft)));
-        dft_batch = llama_batch_init(n_b, mtp_n_embd, 1);
+        dft_batch = llama_compat::BatchInit(n_b, mtp_n_embd, 1);
         // llama_batch_init allocates only embd when embd > 0; MTP needs both token and embd.
         dft_batch.token = static_cast<llama_token*>(std::malloc(sizeof(llama_token) * static_cast<std::size_t>(n_b)));
         if (dft_batch.token == nullptr) {
-            llama_batch_free(dft_batch);
+            llama_compat::BatchFree(dft_batch);
             dft_batch = {};
             ReleaseMtp();
             return false;
@@ -3610,7 +3611,7 @@ Status RunStartupSmokeTest(llama_context* ctx, const llama_vocab* vocab, std::ui
         std::size_t off = 0;
         while (off < pending.size()) {
             const std::size_t len = std::min(chunk, pending.size() - off);
-            llama_batch b = llama_batch_get_one(pending.data() + off, static_cast<int32_t>(len));
+            llama_batch b = llama_compat::BatchGetOne(pending.data() + off, static_cast<int32_t>(len));
             Status decode_err;
             if (const int32_t rc = decode(b, &decode_err); rc != 0) {
                 clear_mem();
@@ -3939,7 +3940,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 
         // Pre-allocate reusable decode batch sized to the context's n_batch.
         const auto cap = static_cast<int32_t>(std::max<uint32_t>(1, llama_n_batch(impl_->ctx)));
-        impl_->batch = llama_batch_init(cap, /*embd=*/0, /*n_seq_max=*/1);
+        impl_->batch = llama_compat::BatchInit(cap, /*embd=*/0, /*n_seq_max=*/1);
         impl_->batch_cap = cap;
 #if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
         impl_->ctx_outputs_max =
@@ -4881,7 +4882,7 @@ Status LlamaCppBackend::Embed(const std::vector<std::vector<Token>>& inputs, con
                                impl_->embed_pooling_requested != requested_pooling;
     if (need_recreate && impl_->embed_ctx != nullptr) {
         if (impl_->embed_batch_allocated) {
-            llama_batch_free(impl_->embed_batch);
+            llama_compat::BatchFree(impl_->embed_batch);
             impl_->embed_batch = {};
             impl_->embed_batch_cap = 0;
             impl_->embed_seq_max = 0;
@@ -4931,7 +4932,7 @@ Status LlamaCppBackend::Embed(const std::vector<std::vector<Token>>& inputs, con
             return Status::Error(ErrorCode::kDecodeFailed, "failed to create embedding context");
         }
         const auto cap = static_cast<int32_t>(std::max<uint32_t>(1, llama_n_batch(impl_->embed_ctx)));
-        impl_->embed_batch = llama_batch_init(cap, /*embd=*/0, /*n_seq_max=*/1);
+        impl_->embed_batch = llama_compat::BatchInit(cap, /*embd=*/0, /*n_seq_max=*/1);
         impl_->embed_batch_cap = cap;
         impl_->embed_seq_max = want_seqs;
         impl_->embed_pooling_requested = requested_pooling;
@@ -5165,7 +5166,7 @@ Status LlamaCppBackend::ScorePairs(const std::vector<std::vector<Token>>& pairs,
                                impl_->rank_batch_cap < static_cast<int32_t>(batch_aligned);
     if (need_recreate && impl_->rank_ctx != nullptr) {
         if (impl_->rank_batch_allocated) {
-            llama_batch_free(impl_->rank_batch);
+            llama_compat::BatchFree(impl_->rank_batch);
             impl_->rank_batch = {};
             impl_->rank_batch_cap = 0;
             impl_->rank_seq_max = 0;
@@ -5215,7 +5216,7 @@ Status LlamaCppBackend::ScorePairs(const std::vector<std::vector<Token>>& pairs,
             return Status::Error(ErrorCode::kDecodeFailed, "failed to create reranking context");
         }
         const auto cap = static_cast<int32_t>(std::max<uint32_t>(1, llama_n_batch(impl_->rank_ctx)));
-        impl_->rank_batch = llama_batch_init(cap, /*embd=*/0, /*n_seq_max=*/1);
+        impl_->rank_batch = llama_compat::BatchInit(cap, /*embd=*/0, /*n_seq_max=*/1);
         impl_->rank_batch_cap = cap;
         impl_->rank_seq_max = want_seqs;
         impl_->rank_batch_allocated = true;

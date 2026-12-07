@@ -29,6 +29,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "llama.h"
+#include "llama_batch_compat.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include <doctest/doctest.h>
 
@@ -406,7 +407,8 @@ std::vector<float> RawLogits(const std::filesystem::path& path) {
     REQUIRE(m.ctx != nullptr);
 
     std::array<llama_token, 5> prompt = {1, 2, 3, 4, 5};
-    const int32_t rc = llama_decode(m.ctx, llama_batch_get_one(prompt.data(), static_cast<int32_t>(prompt.size())));
+    namespace compat = sonder::backends::llamacpp::llama_compat;
+    const int32_t rc = compat::Decode(m.ctx, compat::BatchGetOne(prompt.data(), static_cast<int32_t>(prompt.size())));
     REQUIRE(rc == 0);
     const float* logits = llama_get_logits_ith(m.ctx, -1);
     REQUIRE(logits != nullptr);

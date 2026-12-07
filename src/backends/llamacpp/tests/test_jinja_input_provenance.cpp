@@ -51,7 +51,7 @@ namespace {
 // The parts as the chat seam builds them (MergeChatFmtPromptParts): each one is tokenized on its own.
 std::vector<sonder::backends::llamacpp::ChatFmtPromptPart> Merge(const jinja::string& s) {
     std::vector<sonder::backends::llamacpp::ChatFmtPromptPart> rendered;
-    for (const jinja::string_part& p : s.parts) rendered.push_back({p.val, p.is_input});
+    for (const jinja::string_part& p : s.parts) rendered.push_back({p.val, p.is_input()});
     return sonder::backends::llamacpp::MergeChatFmtPromptParts(rendered);
 }
 
