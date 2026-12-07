@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -1398,17 +1399,31 @@ TEST_CASE("execution lifecycle: FIM is refused on a branched session and never r
 namespace {
 
 // Minimal backend whose detokenize() hook lets tests inject concurrent Session
-// calls while rewind() holds no mutex.
+// calls while rewind() holds no mutex. The descriptor() and generate() hooks are
+// one-shot, guarded by hook_mu, and may fire on any thread: descriptor() runs in
+// fork()/export_checkpoint()'s unlocked window (model fingerprinting before the
+// logical KV ensure), generate() runs inside an in-flight request.
 struct RewindRaceBackend final : Backend {
     struct Model final : BackendModel {
         ModelDescriptor desc;
         std::function<void()> on_detokenize;
+        mutable std::mutex hook_mu;
+        mutable std::function<void()> on_descriptor;
+        std::function<void()> on_generate;
         Model() {
             desc.name = "race:tiny";
             desc.backend = "rewind-race";
             desc.context_length = 4096;
         }
-        const ModelDescriptor& descriptor() const override { return desc; }
+        const ModelDescriptor& descriptor() const override {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                cb.swap(on_descriptor);
+            }
+            if (cb) cb();
+            return desc;
+        }
         Result<std::vector<TokenId>> tokenize(std::string_view text) override {
             std::vector<TokenId> out;
             bool in_word = false;
@@ -1435,6 +1450,12 @@ struct RewindRaceBackend final : Backend {
         }
         Result<GenerateStats> generate(const GenerateRequest&, const CancellationToken&,
                                        const TokenCallback& on_chunk) override {
+            std::function<void()> cb;
+            {
+                std::lock_guard<std::mutex> lock(hook_mu);
+                cb.swap(on_generate);
+            }
+            if (cb) cb();
             if (on_chunk) (void)on_chunk(TokenChunk{"ok", 0});
             GenerateStats st;
             st.completion_tokens = 1;
@@ -1592,4 +1613,148 @@ TEST_CASE("execution lifecycle: Session::close racing with resume_from_checkpoin
 
     seed->release_checkpoint(ckpt.value());
     seed->close();
+}
+
+namespace {
+
+// Drives one generate() on `target` from a second thread so that it starts inside
+// the unlocked window of fork()/export_checkpoint() (fired from the descriptor()
+// hook) and, if admitted, parks inside the backend until release() is called,
+// i.e. until after the racing call has installed its logical KV sequence id.
+struct ParkedGenerate {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool entered_backend = false;
+    bool released = false;
+    bool done = false;
+    bool ok = false;
+    ErrorCode code = ErrorCode::ok;
+    std::thread worker;
+
+    void start(RewindRaceBackend::Model& model, std::shared_ptr<Session> target) {
+        {
+            std::lock_guard<std::mutex> lock(model.hook_mu);
+            model.on_generate = [this]() {
+                std::unique_lock<std::mutex> lock(mu);
+                entered_backend = true;
+                cv.notify_all();
+                cv.wait_for(lock, 10s, [this] { return released; });
+            };
+        }
+        worker = std::thread([this, target = std::move(target)]() {
+            auto r = target->generate("golf hotel india");
+            std::lock_guard<std::mutex> lock(mu);
+            ok = r.ok();
+            code = r.status().code();
+            done = true;
+            cv.notify_all();
+        });
+        std::unique_lock<std::mutex> lock(mu);
+        cv.wait_for(lock, 10s, [this] { return entered_backend || done; });
+    }
+
+    void release_and_join() {
+        {
+            std::lock_guard<std::mutex> lock(mu);
+            released = true;
+        }
+        cv.notify_all();
+        if (worker.joinable()) worker.join();
+    }
+};
+
+}  // namespace
+
+TEST_CASE("execution lifecycle: generate racing fork/export_checkpoint's unlocked ensure window never leaks KV") {
+    Engine engine(make_test_engine_options(/*block_size=*/4, /*num_blocks=*/128));
+    auto backend = std::make_shared<RewindRaceBackend>();
+    REQUIRE(engine.register_backend(backend).ok());
+    auto model = engine.load_model("rewind-race", ModelLoadOptions{"race:tiny"});
+    REQUIRE(model.ok());
+
+    SessionOptions so;
+    so.sampling.temperature = 0.0f;
+    so.sampling.max_tokens = 4;
+
+    // A plain generate leaves logical_kv_seq_id_ == 0, so fork/export must ensure one with mutex_ dropped.
+    const auto make_parent = [&]() {
+        auto res = engine.create_session(model.value(), so);
+        REQUIRE(res.ok());
+        auto s = res.value();
+        REQUIRE(s->generate("alpha bravo charlie delta echo foxtrot").ok());
+        REQUIRE(s->logical_kv_sequence_id() == 0u);
+        return s;
+    };
+
+    SUBCASE("fork") {
+        auto parent = make_parent();
+        REQUIRE(engine.kv_usage().active);
+        REQUIRE(engine.kv_usage().sequences == 0u);
+
+        ParkedGenerate racer;
+        {
+            std::lock_guard<std::mutex> lock(backend->model->hook_mu);
+            backend->model->on_descriptor = [&racer, &backend, parent]() { racer.start(*backend->model, parent); };
+        }
+        auto child = parent->fork();
+        const std::uint64_t parent_seq_after_fork = parent->logical_kv_sequence_id();
+        racer.release_and_join();
+        // Positive control (after the racer's own request sequence is finished): the parent's
+        // ensured sequence and the child's fork are both live.
+        const std::uint64_t live_after_fork = engine.kv_usage().sequences;
+        {
+            std::lock_guard<std::mutex> lock(backend->model->hook_mu);
+            backend->model->on_generate = {};
+            backend->model->on_descriptor = {};
+        }
+
+        REQUIRE(child.ok());
+        CHECK(live_after_fork == 2u);
+        CHECK(parent_seq_after_fork != 0u);
+        CHECK(racer.done);
+        CHECK_FALSE(racer.ok);
+        CHECK(racer.code == ErrorCode::invalid_state);
+        CHECK(parent->logical_kv_sequence_id() == parent_seq_after_fork);
+
+        child.value()->close();
+        parent->close();
+        CHECK(engine.kv_usage().sequences == 0u);
+    }
+
+    SUBCASE("export_checkpoint") {
+        auto parent = make_parent();
+        REQUIRE(engine.kv_usage().active);
+        REQUIRE(engine.kv_usage().sequences == 0u);
+
+        ParkedGenerate racer;
+        {
+            std::lock_guard<std::mutex> lock(backend->model->hook_mu);
+            backend->model->on_descriptor = [&racer, &backend, parent]() { racer.start(*backend->model, parent); };
+        }
+        CheckpointExportOptions export_opts;
+        export_opts.mode = CheckpointMode::Branch;
+        auto ckpt = parent->export_checkpoint(export_opts);
+        const std::uint64_t parent_seq_after_export = parent->logical_kv_sequence_id();
+        racer.release_and_join();
+        // Positive control (after the racer's own request sequence is finished): the parent's
+        // ensured sequence and the checkpoint's fork are both live.
+        const std::uint64_t live_after_export = engine.kv_usage().sequences;
+        {
+            std::lock_guard<std::mutex> lock(backend->model->hook_mu);
+            backend->model->on_generate = {};
+            backend->model->on_descriptor = {};
+        }
+
+        REQUIRE(ckpt.ok());
+        CHECK(live_after_export == 2u);
+        CHECK(parent_seq_after_export != 0u);
+        CHECK(racer.done);
+        CHECK_FALSE(racer.ok);
+        CHECK(racer.code == ErrorCode::invalid_state);
+        CHECK(parent->logical_kv_sequence_id() == parent_seq_after_export);
+
+        CHECK(parent->release_checkpoint(ckpt.value()));
+        parent->close();
+        CHECK(engine.kv_usage().sequences == 0u);
+    }
 }

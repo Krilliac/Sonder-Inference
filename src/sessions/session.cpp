@@ -60,6 +60,27 @@ const char* to_string(CheckpointMode mode) noexcept {
 }
 
 namespace {
+// Holds Session::mutating_ while a Session method works with mutex_ dropped
+// (KV sequence ensure/fork/truncate, detokenize). Every other mutating entry
+// point checks the flag under mutex_ and fails with invalid_state, so only the
+// holder may install logical_kv_seq_id_ / context state at the end. Not
+// movable or copyable; used only on the thread that armed it. The destructor
+// clears the flag under mutex_ when still armed (early-return paths).
+struct MutatingGuard {
+    std::mutex& mu;
+    bool& flag;
+    bool armed = false;
+    MutatingGuard(std::mutex& m, bool& f, bool a) noexcept : mu(m), flag(f), armed(a) {}
+    MutatingGuard(const MutatingGuard&) = delete;
+    MutatingGuard& operator=(const MutatingGuard&) = delete;
+    ~MutatingGuard() noexcept {
+        if (armed) {
+            std::lock_guard<std::mutex> lock(mu);
+            flag = false;
+        }
+    }
+};
+
 // These are backend observations. Keep their names distinct from Sonder's
 // logical reused_prompt_tokens, which do not prove physical KV reuse.
 void backend_observations(json::Object& attrs, const GenerateStats& stats) {
@@ -709,6 +730,10 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
     bool parent_exact = false;
     std::uint64_t parent_seq_id = 0;
     std::vector<std::uint8_t> parent_recurrent_blob;
+    // Held until fork() returns: mutex_ is dropped around ensure/fork_logical_sequence and
+    // detokenize, and a generate()/rewind() starting in that window would snapshot the
+    // pre-install logical_kv_seq_id_ and later overwrite the id installed below, leaking it.
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
@@ -717,6 +742,8 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
         if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "cannot fork while a request is in flight");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
         parent_prompt = context_prompt_;
         parent_tokens = context_tokens_;
         parent_pieces = context_token_pieces_;
@@ -828,17 +855,7 @@ Result<std::shared_ptr<Session>> Session::fork(const ForkOptions& options) {
 }
 
 Status Session::rewind(std::size_t token_offset) {
-    struct MutatingGuard {
-        std::mutex& mu;
-        bool& flag;
-        bool armed = false;
-        ~MutatingGuard() noexcept {
-            if (armed) {
-                std::lock_guard<std::mutex> lock(mu);
-                flag = false;
-            }
-        }
-    } mutating_guard{mutex_, mutating_, false};
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
 
     std::string cur_prompt;
     std::vector<TokenId> cur_tokens;
@@ -936,6 +953,10 @@ Result<ExecutionCheckpointHandle> Session::export_checkpoint(const CheckpointExp
     std::uint64_t cur_seq_id = 0;
     std::optional<ExecutionCheckpointRecord> cur_cont;
     std::vector<std::uint8_t> cur_recurrent_blob;
+    // Held until export_checkpoint() returns, for the same reason as in fork(): the
+    // logical_kv_seq_id_ installed after the unlocked ensure must not be overwritten by a
+    // generate()/rewind() that started in that window.
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
@@ -944,6 +965,8 @@ Result<ExecutionCheckpointHandle> Session::export_checkpoint(const CheckpointExp
         if (state_ == SessionState::running || mutating_) {
             return Status(ErrorCode::invalid_state, "cannot export checkpoint while a request is in flight");
         }
+        mutating_ = true;
+        mutating_guard.armed = true;
         cur_prompt = context_prompt_;
         cur_tokens = context_tokens_;
         cur_pieces = context_token_pieces_;
@@ -1085,17 +1108,7 @@ Result<GenerationResult> Session::resume_from_checkpoint(const ExecutionCheckpoi
         return Status(ErrorCode::invalid_argument,
                       "cross-process/cross-host execution checkpoints are not supported");
     }
-    struct MutatingGuard {
-        std::mutex& mu;
-        bool& flag;
-        bool armed = false;
-        ~MutatingGuard() noexcept {
-            if (armed) {
-                std::lock_guard<std::mutex> lock(mu);
-                flag = false;
-            }
-        }
-    } mutating_guard{mutex_, mutating_, false};
+    MutatingGuard mutating_guard{mutex_, mutating_, false};
     {
         std::lock_guard<std::mutex> lock(mutex_);
         if (state_ == SessionState::closed) {
@@ -2374,17 +2387,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         return RequestPriority::background;
     }();
 
-    struct MutatingGuard {
-        std::mutex& mu;
-        bool& flag;
-        bool armed = false;
-        ~MutatingGuard() noexcept {
-            if (armed) {
-                std::lock_guard<std::mutex> lock(mu);
-                flag = false;
-            }
-        }
-    } local_mutating{mutex_, mutating_, false};
+    MutatingGuard local_mutating{mutex_, mutating_, false};
 
     // For forked/rewound sessions, prepend the active branched context prefix
     // on ordinary generate() calls (unless caller already passed the full prefix).
