@@ -644,9 +644,34 @@ TEST_CASE("llamacpp frontier: suffix, cache_ram_mib, moe_cache_mib, mmproj_path,
     // The MTP draft context never gets the MoE cache (upstream llama.cpp
     // common/speculative.cpp zeroes it: "the MoE cache is only used by the
     // target context"); the main context keeps the configured size.
-    const ContextParamsSummary mtp_cs = LlamaCppBackend::MtpContextParamsFor(moe_lo);
+    // MtpContextParamsFor() is the same function InitMtp() builds cp_dft with, so
+    // these assertions are on the draft context's final parameters. The MoE
+    // cache assertions run unconditionally: the pin's expected_features makes
+    // SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE (and _HAS_MTP) a configure-time
+    // requirement, and the guard below turns a missing macro into a compile
+    // error instead of a silently weaker check.
+#if !defined(SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE) || !defined(SONDER_LLAMACPP_HAS_MTP)
+#error "test_llamacpp_frontier: the MTP draft-context checks need SONDER_LLAMACPP_HAS_MOE_CACHE_SIZE and SONDER_LLAMACPP_HAS_MTP"
+#endif
+    constexpr std::uint32_t kMainNCtx = 12345;  // deliberately not what MakeContextParams() yields
+    CHECK(cs.n_ctx != kMainNCtx);
+    // An MTP-capable main context: its output limits are the hybrid burst
+    // values, so the draft context's single-token overrides are observable.
+    LoadOptions mtp_lo = moe_lo;
+    mtp_lo.spec_may_use_mtp = true;
+    const ContextParamsSummary main_mtp_cs = LlamaCppBackend::ContextParamsFor(mtp_lo);
+    CHECK(main_mtp_cs.moe_cache_size == (std::uint64_t{512} << 20));
+    const ContextParamsSummary mtp_cs = LlamaCppBackend::MtpContextParamsFor(mtp_lo, kMainNCtx);
     CHECK(mtp_cs.moe_cache_size == 0u);
-    CHECK(mtp_cs.n_ctx == cs.n_ctx);
+    CHECK(mtp_cs.mtp_draft);
+    CHECK(mtp_cs.n_ctx == kMainNCtx);
+#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
+    CHECK(main_mtp_cs.n_outputs_max_per_seq != 1u);
+    CHECK(main_mtp_cs.n_outputs_max != std::max<std::uint32_t>(1u, main_mtp_cs.n_seq_max));
+    CHECK(mtp_cs.n_outputs_max_per_seq == 1u);
+    CHECK(mtp_cs.n_outputs_max == std::max<std::uint32_t>(1u, mtp_cs.n_seq_max));
+#endif
+    CHECK(!cs.mtp_draft);
 
     // SamplingParams logprobs validation.
     SamplingParams sparams;
