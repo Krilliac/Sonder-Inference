@@ -423,25 +423,46 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
 
     // Anchor both sequence streams (main and samples) BEFORE stalling so both
     // streams have a deterministic pre-stall baseline already read into `acc`.
+    // The chat's event burst can overflow the 8-event queue before the stream
+    // thread takes its first batch, so the stream may open with `: dropped N`
+    // ahead of its first id: those events are older than any id the client
+    // holds, and no gap can show them. Accounting therefore starts at
+    // `account_from`, the end of an anchor round whose region carries no drop
+    // notice of its own; ids before it only set the per-stream baseline. Every
+    // later notice then covers events newer than that baseline, and every
+    // later gap is announced after it.
     sonder::inference::TelemetryContext sample_ctx;
     sample_ctx.session_id = "test-session";
     REQUIRE(post(f.port, "/v1/chat/completions", chat_body(R"(,"max_tokens":1)")).status == 200);
-    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.pre.sample", sample_ctx, {}));
-    REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.before", sample_ctx, {}));
-    f.server->engine()->telemetry().flush();
-    REQUIRE(stalled.read_until(acc, "\"test.backpressure.pre.sample\""));
-    REQUIRE(stalled.read_until(acc, "\"test.backpressure.before\""));
-    REQUIRE(eventually([&] {
-        const auto p1 = acc.find("\"test.backpressure.pre.sample\"");
-        const auto p2 = acc.find("\"test.backpressure.before\"");
-        if (p1 == std::string::npos || p2 == std::string::npos) return false;
-        const auto tail = std::max(p1, p2);
-        if (acc.find("\n\n", tail) != std::string::npos) return true;
-        std::string extra;
-        (void)stalled.read_until(extra, "\n\n", std::chrono::milliseconds(100));
-        acc += extra;
-        return acc.find("\n\n", tail) != std::string::npos;
-    }));
+    std::size_t account_from = std::string::npos;
+    for (int round = 0; round < 5 && account_from == std::string::npos; ++round) {
+        const std::size_t round_mark = acc.size();
+        REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.pre.sample", sample_ctx, {}));
+        REQUIRE(f.server->engine()->telemetry().emit("test.backpressure.before", sample_ctx, {}));
+        f.server->engine()->telemetry().flush();
+        std::size_t round_end = std::string::npos;
+        const auto locate = [&] {
+            const auto p1 = acc.find("\"test.backpressure.pre.sample\"", round_mark);
+            const auto p2 = acc.find("\"test.backpressure.before\"", round_mark);
+            if (p1 == std::string::npos || p2 == std::string::npos) return false;
+            const auto block_end = acc.find("\n\n", std::max(p1, p2));
+            if (block_end == std::string::npos) return false;
+            round_end = block_end + 2;
+            return true;
+        };
+        REQUIRE(eventually([&] {
+            if (locate()) return true;
+            std::string extra;
+            (void)stalled.read_until(extra, "\n\n", std::chrono::milliseconds(100));
+            acc += extra;
+            return locate();
+        }, std::chrono::milliseconds(10000)));
+        const auto notice = acc.find(": dropped ", round_mark);
+        if (notice == std::string::npos || notice >= round_end) {
+            account_from = round_end;
+        }
+    }
+    REQUIRE(account_from != std::string::npos);
 
     const auto dropped_so_far = [&] {
         return get(f.port, "/v1/sonder/health").json().find("telemetry")->find("subscriber_dropped_events")->as_int();
@@ -505,6 +526,7 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
     // Walk both streams: `: dropped N` counts evicted events across main and
     // samples combined; every gap on either stream must be covered by announced
     // drops and total gaps across both streams must equal total announced drops.
+    // Lines before `account_from` only set the baseline id of each stream.
     std::uint64_t unaccounted_drops = 0;
     std::uint64_t total_announced_drops = 0;
     std::uint64_t total_gaps = 0;
@@ -517,10 +539,12 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
         const std::size_t eol = framed.find('\n', pos);
         if (eol == std::string::npos) break;
         const std::string line = framed.substr(pos, eol - pos);
+        const bool counted = pos >= account_from;
         pos = eol + 1;
         if (line.rfind(": dropped ", 0) == 0) {
             const std::uint64_t n = std::stoull(line.substr(10));
             CHECK(n > 0);
+            if (!counted) continue;
             unaccounted_drops += n;
             total_announced_drops += n;
             ++announced_comments;
@@ -531,6 +555,8 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
                 const std::uint64_t sseq = std::stoull(suffix.substr(1));
                 if (last_sample) {
                     REQUIRE(sseq > *last_sample);
+                }
+                if (last_sample && counted) {
                     const std::uint64_t sgap = sseq - *last_sample - 1;
                     CHECK(sgap <= unaccounted_drops);
                     unaccounted_drops -= std::min(sgap, unaccounted_drops);
@@ -542,6 +568,8 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
             const std::uint64_t seq = std::stoull(suffix);
             if (last_main) {
                 REQUIRE(seq > *last_main);
+            }
+            if (last_main && counted) {
                 const std::uint64_t gap = seq - *last_main - 1;
                 CHECK(gap <= unaccounted_drops);
                 unaccounted_drops -= std::min(gap, unaccounted_drops);
