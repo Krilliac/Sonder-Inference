@@ -125,7 +125,7 @@ Backend:
   --spec-type TYPE        llama.cpp: in-process speculative decoding
                           (none|auto|ngram|ngram-mod|suffix|draft-mtp, default none)
   --spec-draft-max N      llama.cpp: max draft tokens per speculative step (0..64)
-  --moe-cache-mib N       llama.cpp: dynamic SLRU MoE expert VRAM cache in MiB
+  --moe-cache-mib N       llama.cpp: dynamic ClassLRU MoE expert VRAM cache in MiB
                           (0..262144, default 0 = off)
   --moe-cache-cpu-share F unused on llamacpp (rejected; use llamaserver profile/args)
   --cache-ram-mib N       llama.cpp: bounded L2 host-RAM prefix state cache in MiB
@@ -983,6 +983,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         std::string owner_slots = o.backend.llamacpp_slots ? primary->name : std::string{};
         std::string owner_kv_unified = o.backend.llamacpp_kv_unified ? primary->name : std::string{};
         std::string owner_cache_ram = o.backend.llamacpp_cache_ram_mib ? primary->name : std::string{};
+        std::string owner_moe_cache = o.backend.llamacpp_moe_cache_mib ? primary->name : std::string{};
         std::string owner_threads = o.backend.llamacpp_threads ? primary->name : std::string{};
         std::string owner_spec_type = o.backend.llamacpp_spec_type ? primary->name : std::string{};
         std::string owner_spec_max = o.backend.llamacpp_spec_draft_max ? primary->name : std::string{};
@@ -1094,6 +1095,11 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                 !err.empty()) {
                 return usage_error(err);
             }
+            if (const std::string err = merge_opt("moe_cache_mib", o.backend.llamacpp_moe_cache_mib,
+                                                  candidate_backend.llamacpp_moe_cache_mib, owner_moe_cache, int_text);
+                !err.empty()) {
+                return usage_error(err);
+            }
             if (const std::string err = merge_opt("threads", o.backend.llamacpp_threads,
                                                   candidate_backend.llamacpp_threads, owner_threads, int_text);
                 !err.empty()) {
@@ -1168,6 +1174,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
             add_resolved("prefill_budget_busy", std::to_string(*o.backend.llamacpp_prefill_budget_busy));
         }
         if (o.backend.llamacpp_cache_ram_mib) add_resolved("cache_ram_mib", std::to_string(*o.backend.llamacpp_cache_ram_mib));
+        if (o.backend.llamacpp_moe_cache_mib) add_resolved("moe_cache_mib", std::to_string(*o.backend.llamacpp_moe_cache_mib));
         if (o.backend.llamacpp_threads) add_resolved("threads", std::to_string(*o.backend.llamacpp_threads));
         if (o.backend.llamacpp_spec_type) add_resolved("spec_type", *o.backend.llamacpp_spec_type);
         if (o.backend.llamacpp_spec_draft_max) add_resolved("spec_draft_max", std::to_string(*o.backend.llamacpp_spec_draft_max));

@@ -82,7 +82,7 @@ struct LaunchProfile {
     std::vector<double> tensor_split;            // -ts/--tensor-split: positive finite weights (<= 16 GPUs)
     std::optional<std::string> load_mode;        // -lm/--load-mode: auto, mmap, none, mlock, mmap+mlock or dio
     std::optional<bool> no_repack;               // -nr/--no-repack
-    // Dynamic SLRU MoE expert VRAM cache (llama-server --moe-cache-mib / --moe-cache-cpu-share).
+    // Dynamic ClassLRU MoE expert VRAM cache (llama-server --moe-cache-mib / --moe-cache-cpu-share).
     // Leave unset when a MoE model fits 100% in VRAM to avoid ~10% graph-splitting overhead.
     std::optional<std::uint32_t> moe_cache_mib;      // 0..262144 MiB
     std::optional<double> moe_cache_cpu_share;       // [0.0, 1.0]
@@ -198,7 +198,8 @@ Result<std::vector<std::string>> llamaserver_arguments(const LaunchProfile& prof
 
 // Maps a llamacpp profile onto `setup`: context length, GPU layers, batch and
 // micro-batch sizes, K and V cache types, flash attention, slots (`parallel`),
-// unified KV (`kv_unified`), host prefix cache (`cache_ram_mib`), `threads`,
+// unified KV (`kv_unified`), host prefix cache (`cache_ram_mib`), MoE expert cache size
+// (`moe_cache_mib`; `moe_cache_cpu_share` is refused), `threads`,
 // `prefill_budget_busy`, `mmproj`, and in-process `speculative` settings (same BackendSetup::llamacpp_*
 // fields serve's CLI sets). Nothing is applied on error. Returns invalid_argument
 // for any unsupported or out-of-range field. `device` is serve's --device: a
@@ -357,7 +358,7 @@ struct MoePlacement {
     bool repack = true;
     // --n-cpu-ffn/-ncffn N (recorded only; its placement is not modelled).
     std::uint32_t n_cpu_ffn = 0;
-    // Dynamic SLRU MoE expert VRAM cache (--moe-cache-mib / --moe-cache-cpu-share).
+    // Dynamic ClassLRU MoE expert VRAM cache (--moe-cache-mib / --moe-cache-cpu-share).
     std::uint32_t moe_cache_mib = 0;
     double moe_cache_cpu_share = 0.0;
     [[nodiscard]] bool has_tensor_rules() const noexcept { return !rules.empty(); }
@@ -386,7 +387,7 @@ struct VramEstimate {
     std::uint64_t kv_bytes = 0;
     std::uint64_t recurrent_bytes = 0;  // recurrent state of GPU blocks x recurrent_sequences x recurrent_snapshots
     std::uint64_t compute_bytes = 0;    // compute buffers and runtime allowance
-    std::uint64_t moe_cache_bytes = 0;  // dynamic SLRU MoE expert VRAM cache (--moe-cache-mib)
+    std::uint64_t moe_cache_bytes = 0;  // dynamic ClassLRU MoE expert VRAM cache (--moe-cache-mib)
     std::uint64_t total_bytes = 0;
     std::uint32_t gpu_layers = 0;  // transformer blocks on the GPU (the output layer is not counted)
     // True when any weights are placed on a GPU: blocks on it, or just the output layer (n_gpu_layers = 1).
