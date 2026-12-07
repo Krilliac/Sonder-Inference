@@ -3,9 +3,10 @@ Copyright 2026 Nate Witkowski
 
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
-This repository does not vendor third-party source code, with one exception:
+This repository does not vendor third-party source code, with two exceptions:
 the test fixture noted at the end of this file (a chat template under the
-Apache License 2.0). The following third-party components are fetched at build
+Apache License 2.0), and the MoE cache simulator noted under llama.cpp below
+(a C++ port of MIT-licensed llama.cpp code). The following third-party components are fetched at build
 time, at pinned revisions with checked SHA-256 hashes, and remain under their
 own licenses. Distributions that include their code must keep the notices below.
 
@@ -16,6 +17,12 @@ linked into sonder_inference when enabled)
   (commit 1579b02545274244eb159d204218d8dfab37baf0)
   License: MIT
   Copyright (c) 2023-2026 The ggml authors
+
+  Ported code in this repository: bench/src/moe_cache_sim.cpp and
+  bench/include/sonder/inference/moe_cache_sim.hpp contain a C++ port of the
+  routing-trace reader and MoE cache replay of scripts/moe-cache-tune.py
+  (which mirrors src/llama-moe-cache.cpp) at the commit above. Those parts
+  remain under the MIT license with the copyright line above.
 
 ------------------------------------------------------------------------------
 Code compiled from the llama.cpp tree when SONDER_LLAMACPP_CHAT_TEMPLATES=ON

@@ -1036,7 +1036,7 @@ si::GgufModelInfo compact_moe_model() {
 
 }  // namespace
 
-TEST_CASE("placement planner: 80B MoE on Node1 16 GB RX 9060 + 48 GB RAM enables SLRU cache, RDNA 4 advisory, and physical-core threads") {
+TEST_CASE("placement planner: 80B MoE on Node1 16 GB RX 9060 + 48 GB RAM enables ClassLRU cache, RDNA 4 advisory, and physical-core threads") {
     const si::GgufModelInfo model = moe_80b_model();
 
     for (const char* backend : {"vulkan", "rocm"}) {
@@ -1062,23 +1062,40 @@ TEST_CASE("placement planner: 80B MoE on Node1 16 GB RX 9060 + 48 GB RAM enables
         CHECK(plan.estimate.host_expert_bytes > 0u);
         CHECK(plan.estimate.total_mib() <= plan.budget_mib);
 
-        // Dynamic SLRU expert cache triggers cleanly from remaining spare VRAM headroom.
+        // Dynamic ClassLRU expert cache triggers cleanly from remaining spare VRAM headroom.
         REQUIRE(plan.moe_cache_mib.has_value());
         CHECK(*plan.moe_cache_mib >= 512u);
         CHECK(plan.profile.moe_cache_mib == plan.moe_cache_mib);
-        REQUIRE(plan.moe_cache_cpu_share.has_value());
-        CHECK(*plan.moe_cache_cpu_share >= 0.25);
-        CHECK(*plan.moe_cache_cpu_share <= 0.50);
-        CHECK(plan.profile.moe_cache_cpu_share == plan.moe_cache_cpu_share);
+        // The planner sizes the cache only. It does not emit a CPU share: the native llamacpp
+        // loader refuses one, so every miss is uploaded (the engine default, share 0).
+        CHECK_FALSE(plan.moe_cache_cpu_share.has_value());
+        CHECK_FALSE(plan.profile.moe_cache_cpu_share.has_value());
         CHECK(plan.estimate.moe_cache_bytes == static_cast<std::uint64_t>(*plan.moe_cache_mib) * kMiB);
-        CHECK(any_contains(plan.reasons, "--moe-cache-mib"));
+        CHECK(any_contains(plan.reasons, "enabled dynamic ClassLRU MoE expert cache (--moe-cache-mib"));
+        CHECK_FALSE(any_contains(plan.reasons, "--moe-cache-cpu-share"));
+        CHECK_FALSE(any_contains(plan.reasons, "SLRU"));
 
-        // Emitted llama-server argv includes both SLRU flags and never global --repack.
+        // Emitted llama-server argv carries the cache size, no CPU share and never global --repack.
         const auto argv = si::llamaserver_arguments(plan.profile);
         REQUIRE_MESSAGE(argv.ok(), argv.status().message());
         CHECK(std::find(argv->begin(), argv->end(), "--moe-cache-mib") != argv->end());
-        CHECK(std::find(argv->begin(), argv->end(), "--moe-cache-cpu-share") != argv->end());
+        CHECK(std::find(argv->begin(), argv->end(), "--moe-cache-cpu-share") == argv->end());
         CHECK(std::find(argv->begin(), argv->end(), "--repack") == argv->end());
+
+        // The planned cache size is one the native profile loader accepts.
+        {
+            si::LaunchProfile native;
+            native.name = "native-moe-cache";
+            native.backend = "llamacpp";
+            native.model = "m.gguf";
+            native.moe_cache_mib = plan.profile.moe_cache_mib;
+            native.moe_cache_cpu_share = plan.profile.moe_cache_cpu_share;
+            si::BackendSetup setup;
+            std::string device;
+            const si::Status st = si::apply_llamacpp_profile(native, setup, device);
+            REQUIRE_MESSAGE(st.ok(), st.message());
+            CHECK(setup.llamacpp_moe_cache_mib == plan.moe_cache_mib);
+        }
 
         // Selective CPU repacking guard + physical-core thread recommendation (24 logical -> 12 physical).
         CHECK(plan.repack_policy == "cpu_only_selective");
@@ -1098,8 +1115,9 @@ TEST_CASE("placement planner: 80B MoE on Node1 16 GB RX 9060 + 48 GB RAM enables
         const json::Object doc = si::placement_plan_to_json(plan);
         REQUIRE(doc.find("moe_cache_mib") != nullptr);
         CHECK(doc.find("moe_cache_mib")->as_uint() == *plan.moe_cache_mib);
-        REQUIRE(doc.find("moe_cache_cpu_share") != nullptr);
-        CHECK(doc.find("moe_cache_cpu_share")->as_double() == doctest::Approx(*plan.moe_cache_cpu_share));
+        CHECK(doc.find("moe_cache_cpu_share") == nullptr);
+        REQUIRE(doc.find("profile") != nullptr);
+        CHECK(doc.find("profile")->find("moe_cache_cpu_share") == nullptr);
         REQUIRE(doc.find("recommended_threads") != nullptr);
         CHECK(doc.find("recommended_threads")->as_uint() == 12u);
         REQUIRE(doc.find("repack_policy") != nullptr);
@@ -1109,7 +1127,7 @@ TEST_CASE("placement planner: 80B MoE on Node1 16 GB RX 9060 + 48 GB RAM enables
     }
 }
 
-TEST_CASE("placement planner: SLRU MoE cache anti-regression guards (100% VRAM fit, <75% thrash risk, and UMA)") {
+TEST_CASE("placement planner: ClassLRU MoE cache anti-regression guards (100% VRAM fit, <75% thrash risk, and UMA)") {
     // Rule (a): NEVER set moe_cache_mib when a MoE model fits 100% in VRAM.
     {
         const si::GgufModelInfo small_moe = compact_moe_model();
@@ -1161,7 +1179,7 @@ TEST_CASE("placement planner: SLRU MoE cache anti-regression guards (100% VRAM f
         CHECK_FALSE(plan.moe_cache_mib.has_value());
         CHECK_FALSE(plan.moe_cache_cpu_share.has_value());
         CHECK(plan.estimate.moe_cache_bytes == 0u);
-        CHECK(any_contains(plan.reasons, "skipped dynamic SLRU MoE cache"));
+        CHECK(any_contains(plan.reasons, "skipped dynamic ClassLRU MoE cache"));
         CHECK(any_contains(plan.reasons, "< 512 MiB floor"));
     }
 
@@ -1192,18 +1210,18 @@ TEST_CASE("placement planner: SLRU MoE cache anti-regression guards (100% VRAM f
         CHECK_FALSE(plan.moe_cache_mib.has_value());
         CHECK_FALSE(plan.moe_cache_cpu_share.has_value());
         CHECK(plan.estimate.moe_cache_bytes == 0u);
-        CHECK(any_contains(plan.reasons, "skipped dynamic SLRU MoE cache"));
+        CHECK(any_contains(plan.reasons, "skipped dynamic ClassLRU MoE cache"));
         CHECK(any_contains(plan.reasons, "PCIe thrash"));
     }
 
-    // Integrated UMA: VRAM and host RAM share physical memory, so SLRU cache stays OFF.
+    // Integrated UMA: VRAM and host RAM share physical memory, so the ClassLRU cache stays OFF.
     {
         const si::GgufModelInfo big_moe = moe_80b_model();
         si::GpuDeviceInfo apu = make_ryzen_780m_apu("gpu:0", "vulkan");
         apu.shared_total = si::MemoryReading::known(20 * kGiB);
 
         si::PlacementPlanRequest req;
-        req.profile_name = "moe-uma-no-slru";
+        req.profile_name = "moe-uma-no-cache";
         req.model_path = "D:/models/Qwen3-80B-MoE.gguf";
         req.target_ctx_size = 8192;
 
@@ -1588,7 +1606,7 @@ TEST_CASE("placement planner: insufficient combined discrete+UMA VRAM or host RA
     const std::vector<si::GpuDeviceInfo> node1 = make_node1_hybrid_gpus("vulkan");
 
     // 1. Oversized 65 GiB MoE exceeds combined discrete (15.9 GiB) + UMA (31.8 GiB) pool (~45 GiB usable):
-    //    must NOT falsely claim zero-CPU-spill hybrid spread; falls back to discrete + --n-cpu-moe + SLRU cache.
+    //    must NOT falsely claim zero-CPU-spill hybrid spread; falls back to discrete + --n-cpu-moe + ClassLRU cache.
     {
         si::GgufModelInfo huge_moe = moe_80b_model();
         for (auto& t : huge_moe.tensors) {

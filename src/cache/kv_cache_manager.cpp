@@ -38,7 +38,7 @@ KvCacheManager::KvCacheManager(KvCacheConfig config, std::unique_ptr<EvictionPol
         config_.high_watermark > config_.critical_watermark) {
         throw std::invalid_argument("KvCacheConfig watermarks must satisfy 0 < high <= critical <= 1");
     }
-    if (!policy_) policy_ = std::make_unique<PriorityAwareEvictionPolicy>();
+    if (!policy_) policy_ = make_eviction_policy(config_.eviction_policy);
     blocks_.resize(config_.num_blocks);
     free_list_.reserve(config_.num_blocks);
     for (std::uint32_t i = config_.num_blocks; i > 0; --i) free_list_.push_back(i - 1);

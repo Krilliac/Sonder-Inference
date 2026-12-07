@@ -53,7 +53,7 @@ std::optional<BlockId> PriorityAwareEvictionPolicy::pop_victim() {
     return victim;
 }
 
-std::unique_ptr<EvictionPolicy> make_eviction_policy(EvictionPolicyKind kind) {
+std::unique_ptr<EvictionPolicy> make_eviction_policy(sonder::inference::EvictionPolicyKind kind) {
     switch (kind) {
         case EvictionPolicyKind::lru: return std::make_unique<LruEvictionPolicy>();
         case EvictionPolicyKind::priority_aware: return std::make_unique<PriorityAwareEvictionPolicy>();

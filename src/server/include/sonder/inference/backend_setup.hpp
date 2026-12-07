@@ -83,6 +83,14 @@ struct BackendSetup {
     // Deep telemetry sampling (only read at TelemetryLevel::deep).
     std::optional<std::uint32_t> llamacpp_graph_telemetry_sample_every;
     std::optional<bool> llamacpp_graph_telemetry_timings;
+    // Template-aware chat and native tools (LlamaCppBackendOptions::chat_template_engine,
+    // chat_template_file, native_tools, tool_call_format, tool_grammar). Unset keeps
+    // the backend defaults ("legacy", "", false, "auto", "lazy").
+    std::optional<std::string> llamacpp_chat_template_engine;
+    std::optional<std::string> llamacpp_chat_template_file;
+    std::optional<bool> llamacpp_native_tools;
+    std::optional<std::string> llamacpp_tool_call_format;
+    std::optional<std::string> llamacpp_tool_grammar;
     // LoRA: root directories that bound adapter files (empty = model_dirs) and
     // named aliases. Mirrors LlamaCppLoraAliasOption so this header does not
     // need the optional backend header.

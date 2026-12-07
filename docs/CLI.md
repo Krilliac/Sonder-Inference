@@ -379,6 +379,10 @@ curl -fsS http://127.0.0.1:18437/v1/sonder/health
 
 ## bench and sonder-bench
 
+`sonder-moe-cache-sim` is a separate offline tool that replays MoE expert
+cache routing traces: see
+[bench/README.md](../bench/README.md#moe-expert-cache-trace-capture-and-offline-simulator).
+
 `sonder-infer bench` runs the harness and writes the results JSON
 (`sonder.inference.bench/1`) to `--out`; `--markdown` also prints the markdown
 summary and writes it next to `--out`. `--quiet` suppresses progress lines.

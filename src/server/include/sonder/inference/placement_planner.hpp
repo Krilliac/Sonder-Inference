@@ -101,9 +101,10 @@ struct PlacementPlan {
     // Structured multi-GPU spread recommendation (active for hybrid discrete+iGPU
     // Vulkan spread and multi-GPU layer splits; inactive for single-GPU or CPU).
     MultiGpuSpreadRecommendation multi_gpu_spread;
-    // Dynamic SLRU MoE expert VRAM cache planned for CPU-offloaded MoE models
-    // (mirrors profile.moe_cache_mib / profile.moe_cache_cpu_share; always unset
+    // Dynamic ClassLRU MoE expert VRAM cache planned for CPU-offloaded MoE models
+    // (mirrors profile.moe_cache_mib / profile.moe_cache_cpu_share; the size is unset
     // when the MoE model fits 100% in VRAM or spare VRAM cannot cover the working set).
+    // The planner never sets the CPU share: the native llamacpp loader refuses it.
     std::optional<std::uint32_t> moe_cache_mib;
     std::optional<double> moe_cache_cpu_share;
     // Recommended CPU decode thread count (physical cores when MoE experts are CPU-offloaded,
