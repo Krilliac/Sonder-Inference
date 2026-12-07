@@ -401,7 +401,24 @@ public:
                 bufs[3] = {0, SECBUFFER_EMPTY, nullptr};
                 SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
                 const SECURITY_STATUS ss = DecryptMessage(&session_->ctx, &desc, 0, nullptr);
-                if (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED || ss == SEC_I_RENEGOTIATE) {
+                if (ss == SEC_I_CONTEXT_EXPIRED) {
+                    // close_notify. An alert record carries no application
+                    // data, so no buffer is read as plaintext here. (Observed,
+                    // not documented: Schannel leaves bufs[0] as SECBUFFER_DATA
+                    // spanning the raw, still encrypted alert record; reading
+                    // it leaked those bytes into the body.) Nothing after
+                    // close_notify is processed.
+                    incoming_.clear();
+                    eof_ = true;
+                    clean_eof_ = true;
+                    continue;
+                }
+                if (ss == SEC_I_RENEGOTIATE) {
+                    // TLS 1.3 post-handshake messages or renegotiation are
+                    // not supported (SCHANNEL_CRED negotiates TLS 1.2).
+                    return Status(ErrorCode::protocol_error, "TLS: server requested renegotiation");
+                }
+                if (ss == SEC_E_OK) {
                     std::string extra;
                     for (auto& b : bufs) {
                         if (b.BufferType == SECBUFFER_DATA && b.cbBuffer > 0) {
@@ -411,13 +428,6 @@ public:
                         }
                     }
                     incoming_ = std::move(extra);
-                    if (ss == SEC_I_CONTEXT_EXPIRED) {
-                        eof_ = true;  // close_notify
-                    } else if (ss == SEC_I_RENEGOTIATE) {
-                        // TLS 1.3 post-handshake messages or renegotiation are
-                        // not supported (SCHANNEL_CRED negotiates TLS 1.2).
-                        return Status(ErrorCode::protocol_error, "TLS: server requested renegotiation");
-                    }
                     continue;
                 }
                 if (ss != SEC_E_INCOMPLETE_MESSAGE) {
@@ -429,13 +439,16 @@ public:
                 return got.status();
             }
             if (got.value() == 0) {
-                // Peer closed without close_notify; HTTP framing still detects
-                // truncated bodies.
+                // Transport EOF without close_notify: an unclean EOF that the
+                // HTTP layer accepts only for a framed, complete body
+                // (peer_closed_cleanly() stays false).
                 eof_ = true;
                 incoming_.clear();
             }
         }
     }
+
+    bool peer_closed_cleanly() const noexcept override { return clean_eof_; }
 
 private:
     std::unique_ptr<Session> session_;
@@ -444,6 +457,7 @@ private:
     std::string incoming_;  // encrypted bytes not yet decrypted
     std::string plain_;     // decrypted bytes not yet returned
     bool eof_ = false;
+    bool clean_eof_ = false;  // eof_ came from close_notify (SEC_I_CONTEXT_EXPIRED)
 };
 
 }  // namespace

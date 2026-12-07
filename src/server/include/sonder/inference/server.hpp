@@ -25,6 +25,7 @@
 #include "sonder/inference/backend_setup.hpp"
 #include "sonder/inference/device.hpp"
 #include "sonder/inference/error.hpp"
+#include "sonder/inference/eviction_policy_kind.hpp"
 #include "sonder/inference/json.hpp"
 #include "sonder/inference/launch_profile.hpp"
 #include "sonder/inference/telemetry.hpp"
@@ -204,6 +205,7 @@ struct ServerOptions {
     // the engine scheduler. --kv-pool-tokens: logical KV pool (0 = 65,536).
     SchedulerPolicy scheduler = SchedulerPolicy::automatic;
     std::uint64_t kv_pool_tokens = 0;
+    std::optional<EvictionPolicyKind> kv_eviction_policy;
     // Cost-aware spill preemption (SchedulingOptions::enable_spill_preemption and
     // the cost model). Unset keeps the SchedulingOptions defaults (spill off).
     std::optional<bool> spill_preemption;

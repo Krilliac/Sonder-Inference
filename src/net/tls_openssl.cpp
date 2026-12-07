@@ -180,7 +180,7 @@ class OpenSslStream final : public TlsStream {
 public:
     OpenSslStream(CtxPtr ctx, SslPtr ssl, NativeSocket s) : ctx_(std::move(ctx)), ssl_(std::move(ssl)), socket_(s) {}
     ~OpenSslStream() override {
-        if (ssl_) {
+        if (ssl_ && !fatal_) {
             // Best-effort close_notify; never blocks (socket is non-blocking).
             (void)SSL_shutdown(ssl_.get());
             ERR_clear_error();
@@ -223,6 +223,7 @@ public:
             }
             const int err = SSL_get_error(ssl_.get(), rc);
             if (err == SSL_ERROR_ZERO_RETURN) {
+                clean_eof_ = true;  // close_notify received
                 return std::size_t{0};
             }
             if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
@@ -231,20 +232,39 @@ public:
                 }
                 continue;
             }
+            // From here on the session is in a fatal state: SSL_shutdown must
+            // not be called on it (see the destructor).
+            fatal_ = true;
             if (err == SSL_ERROR_SYSCALL && ERR_peek_error() == 0) {
-                // Peer closed without close_notify (common with
-                // "Connection: close" servers). Body framing in the HTTP
-                // layer still detects truncation.
+                // Transport EOF/reset without close_notify (OpenSSL 1.1.1
+                // reports an unexpected EOF this way). Reported as an unclean
+                // EOF: the HTTP layer accepts it only for a framed, complete
+                // body (peer_closed_cleanly() stays false).
                 return std::size_t{0};
             }
+#if defined(SSL_R_UNEXPECTED_EOF_WHILE_READING)
+            if (err == SSL_ERROR_SSL) {
+                const unsigned long e = ERR_peek_error();
+                if (ERR_GET_LIB(e) == ERR_LIB_SSL && ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING) {
+                    // OpenSSL 3 reports an EOF without close_notify this way
+                    // (SSL_OP_IGNORE_UNEXPECTED_EOF is deliberately not set).
+                    ERR_clear_error();
+                    return std::size_t{0};
+                }
+            }
+#endif
             return Status(ErrorCode::io_error, "TLS read failed: " + drain_ssl_errors());
         }
     }
+
+    bool peer_closed_cleanly() const noexcept override { return clean_eof_; }
 
 private:
     CtxPtr ctx_;
     SslPtr ssl_;
     NativeSocket socket_;
+    bool clean_eof_ = false;  // close_notify seen
+    bool fatal_ = false;      // SSL_ERROR_SYSCALL/SSL seen: skip SSL_shutdown
 };
 
 }  // namespace
@@ -280,9 +300,9 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
         return Status(ErrorCode::internal, "TLS: SSL_CTX_new failed: " + drain_ssl_errors());
     }
     SSL_CTX_set_min_proto_version(ctx.get(), TLS1_2_VERSION);
-#if defined(SSL_OP_IGNORE_UNEXPECTED_EOF)
-    SSL_CTX_set_options(ctx.get(), SSL_OP_IGNORE_UNEXPECTED_EOF);
-#endif
+    // SSL_OP_IGNORE_UNEXPECTED_EOF is deliberately not set: it makes OpenSSL 3
+    // report a bare TCP FIN as close_notify, and read_some must tell the two
+    // apart so close-delimited bodies cannot be truncated by an on-path FIN.
     if (verify_chain) {
         if (!options.ca_bundle_path.empty()) {
             if (SSL_CTX_load_verify_locations(ctx.get(), options.ca_bundle_path.c_str(), nullptr) != 1) {

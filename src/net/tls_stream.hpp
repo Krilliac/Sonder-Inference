@@ -28,9 +28,14 @@ public:
     virtual ~TlsStream() = default;
     // Encrypts and sends all of data. Errors: timeout, cancelled, io_error.
     virtual Status write_all(std::string_view data, Deadline deadline, const CancellationToken& cancel) = 0;
-    // Reads up to len decrypted bytes; 0 means the peer closed the stream.
+    // Reads up to len decrypted bytes; 0 means the peer closed the stream,
+    // either cleanly (close_notify) or by a bare transport EOF.
     virtual Result<std::size_t> read_some(char* buf, std::size_t len, Deadline deadline,
                                           const CancellationToken& cancel) = 0;
+    // True once read_some has returned 0 because the peer sent close_notify.
+    // False after a transport EOF without close_notify, which an on-path
+    // attacker can forge, so it does not prove a close-delimited body is whole.
+    [[nodiscard]] virtual bool peer_closed_cleanly() const noexcept = 0;
 };
 
 // Performs the client handshake and certificate checks described in tls.hpp.

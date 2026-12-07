@@ -174,9 +174,10 @@ struct LlamaCppBackendOptions {
     // Opt-in startup greedy smoke test after load (default off).
     bool startup_smoke_test = false;
     // Template-aware chat (wf/si-design-chat-templates-2026-11-29.md 5.3, 5.8). Defaults keep the
-    // pre-template behaviour; the server flags that set these arrive with the next PR. For a live
-    // check before then, a host process can set SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE and
-    // SONDER_LLAMACPP_NATIVE_TOOLS (read once when the backend is created, overriding the two
+    // pre-template behaviour; the serve flags --chat-template-engine, --chat-template-file,
+    // --native-tools, --tool-call-format and --tool-grammar set these. A host process can also set
+    // SONDER_LLAMACPP_CHAT_TEMPLATE_ENGINE and SONDER_LLAMACPP_NATIVE_TOOLS (read once when the
+    // backend is created, overriding the two
     // defaults below only when the option still has its default value).
     //
     // chat_template_engine: "legacy" (default here: llama_chat_apply_template). NOTE: "legacy" does

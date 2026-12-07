@@ -240,6 +240,11 @@ public:
     [[nodiscard]] std::uint16_t port() const { return port_; }
     [[nodiscard]] int requests_served() const { return served_.load(); }
     [[nodiscard]] int handshakes_failed() const { return failed_.load(); }
+    // Response shape for connections accepted after the call: omit
+    // Content-Length (a close-delimited body), and/or close the socket without
+    // sending close_notify (an unauthenticated TCP EOF).
+    void set_close_delimited(bool v) { close_delimited_ = v; }
+    void set_close_notify(bool v) { close_notify_ = v; }
 
 private:
     void start() {
@@ -356,11 +361,16 @@ private:
         } else {
             body = R"({"ok":true,"path":")" + req.substr(0, req.find("\r\n")) + "\"}";
         }
-        const std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
-                                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
+        std::string resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n";
+        if (!close_delimited_) {
+            resp += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        }
+        resp += "Connection: close\r\n\r\n" + body;
         ++served_;  // before the write, so a client that saw the reply sees the count
         SSL_write(ssl, resp.data(), static_cast<int>(resp.size()));
-        SSL_shutdown(ssl);
+        if (close_notify_) {
+            SSL_shutdown(ssl);
+        }
         SSL_free(ssl);
         ERR_clear_error();
     }
@@ -372,6 +382,8 @@ private:
     std::atomic<bool> stop_{false};
     std::atomic<int> served_{0};
     std::atomic<int> failed_{0};
+    std::atomic<bool> close_delimited_{false};
+    std::atomic<bool> close_notify_{true};
     std::thread thread_;
 };
 

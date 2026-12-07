@@ -3,13 +3,14 @@ version: 2
 # bindings declare none), and llama.cpp is pinned deliberately by tag +
 # SHA-256 in src/backends/llamacpp/CMakeLists.txt after a license review
 # (docs/LICENSE_REVIEW.md), so it is bumped by hand, not by Dependabot.
+# Each action bump arrives as its own PR (no group) so it can be read and
+# reverted on its own. auto-merge.yml skips Dependabot PRs: a merged action
+# revision later runs on the owner's self-hosted runners, so the owner reads
+# the new revision's diff and merges by hand. Actions stay pinned by SHA.
 updates:
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
-    groups:
-      actions:
-        patterns: ["*"]
     commit-message:
       prefix: ci
