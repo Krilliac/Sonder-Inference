@@ -18,6 +18,10 @@
 #include <string>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 #include "ggml.h"
 #include "gguf.h"
 #include "gguf_compat.hpp"
@@ -534,6 +538,53 @@ TEST_CASE("gguf_compat: end-to-end llama.cpp v1.0.0 full load succeeds on 3-elem
 
     // Original GGUF on disk is byte-for-byte unchanged.
     CHECK(ReadAllBytes(bad_path) == bytes_before);
+}
+
+TEST_CASE("gguf_compat: temporary overlay is isolated in a private temp subdirectory with restricted mode (M08-05)") {
+    TempDir dir;
+    const std::vector<std::int32_t> three = {11, 11, 10};
+    const std::filesystem::path src_path = WriteMinimalRopeGguf(dir, "qwen35-private-overlay.gguf", "qwen35", &three);
+    const std::filesystem::path temp_root = std::filesystem::weakly_canonical(std::filesystem::temp_directory_path());
+
+    std::filesystem::path overlay1_path;
+    std::filesystem::path parent1_path;
+    {
+        GgufCompatOverlay overlay1;
+        GgufCompatOverlay overlay2;
+        std::string err1;
+        std::string err2;
+        REQUIRE(PrepareGgufCompatOverlay(PathToUtf8(src_path), overlay1, &err1));
+        REQUIRE(PrepareGgufCompatOverlay(PathToUtf8(src_path), overlay2, &err2));
+        REQUIRE(overlay1.active());
+        REQUIRE(overlay2.active());
+
+        overlay1_path = overlay1.temp_meta_path();
+        parent1_path = std::filesystem::weakly_canonical(overlay1_path.parent_path());
+        const std::filesystem::path parent2_path =
+            std::filesystem::weakly_canonical(overlay2.temp_meta_path().parent_path());
+
+        // Must live in its own per-overlay subdirectory, never directly in the shared temp root.
+        CHECK(parent1_path != temp_root);
+        CHECK(parent1_path.parent_path() == temp_root);
+        CHECK(parent1_path != parent2_path);
+        CHECK(overlay1_path.parent_path().filename().string().rfind("sonder-gguf-compat-", 0) == 0);
+
+#if !defined(_WIN32)
+        struct stat dir_st {};
+        REQUIRE(::lstat(parent1_path.c_str(), &dir_st) == 0);
+        CHECK(S_ISDIR(dir_st.st_mode));
+        CHECK((dir_st.st_mode & 0777) == 0700);
+
+        struct stat file_st {};
+        REQUIRE(::lstat(overlay1_path.c_str(), &file_st) == 0);
+        CHECK(S_ISREG(file_st.st_mode));
+        CHECK((file_st.st_mode & 0777) == 0600);
+#endif
+    }
+
+    // Both the overlay file and its private subdirectory must be removed on destruction.
+    CHECK_FALSE(std::filesystem::exists(overlay1_path));
+    CHECK_FALSE(std::filesystem::exists(parent1_path));
 }
 
 TEST_CASE("VIS-03: default TelemetryOptions keeps native llamacpp probe off to preserve backend sampling") {
