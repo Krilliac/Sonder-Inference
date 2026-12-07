@@ -516,11 +516,29 @@ const char* request_options_from_c(const sonder_request_metadata* metadata, Requ
             return "tools is null but tool_count > 0";
         }
         if (metadata->tool_count > 0) {
+            constexpr std::size_t kMaxToolDefinitionStructSize = 4096u;
+            const auto* raw_tools = reinterpret_cast<const unsigned char*>(metadata->tools);
+            sonder_tool_definition first{};
+            std::memcpy(&first, raw_tools, sizeof(sonder_tool_definition));
+            if (first.struct_size < sizeof(sonder_tool_definition)) {
+                return "sonder_tool_definition.struct_size too small";
+            }
+            const std::size_t stride = first.struct_size;
+            if (stride > kMaxToolDefinitionStructSize || (stride % alignof(sonder_tool_definition)) != 0) {
+                return "sonder_tool_definition.struct_size invalid stride";
+            }
             options.tools.reserve(metadata->tool_count);
             for (std::size_t i = 0; i < metadata->tool_count; ++i) {
-                const auto& td = metadata->tools[i];
+                sonder_tool_definition td{};
+                std::memcpy(&td, raw_tools + i * stride, sizeof(sonder_tool_definition));
                 if (td.struct_size < sizeof(sonder_tool_definition)) {
                     return "sonder_tool_definition.struct_size too small";
+                }
+                if (td.struct_size != stride) {
+                    return "sonder_tool_definition.struct_size must be uniform across tools array";
+                }
+                if (td.reserved != 0) {
+                    return "sonder_tool_definition.reserved must be 0";
                 }
                 if (!td.name || td.name[0] == '\0') {
                     return "tool definition name must be non-empty";
@@ -1334,8 +1352,9 @@ sonder_status sonder_session_embed(sonder_session* session, const char* const* i
             }
         }
         if (out_stats) {
-            sonder_embed_stats st{};
-            st.struct_size = out_stats->struct_size;
+            sonder_embed_stats st;
+            std::memset(&st, 0, sizeof(st));
+            st.struct_size = sizeof(sonder_embed_stats);
             st.reserved = 0;
             st.prompt_tokens = er.prompt_tokens;
             st.eval_ns = er.eval_ns;

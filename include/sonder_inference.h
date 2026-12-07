@@ -395,7 +395,7 @@ typedef struct sonder_request_metadata {
     int32_t tool_choice_mode;             /* sonder_tool_choice_mode (0..4) */
     int64_t reasoning_budget_tokens;      /* valid when has_reasoning_budget != 0 */
     const char* tool_choice_function;     /* required when tool_choice_mode == FUNCTION */
-    const sonder_tool_definition* tools;  /* borrowed array of tool_count entries; NULL if 0 */
+    const sonder_tool_definition* tools;  /* borrowed array of tool_count entries (uniform struct_size stride, reserved == 0); NULL if 0 */
     size_t tool_count;                    /* 0..SONDER_MAX_TOOLS */
 } sonder_request_metadata;
 
@@ -463,7 +463,7 @@ SONDER_API sonder_status sonder_session_chat_ex(
  * Invokes `callback` once per input vector (index 0..embedding_count-1) with
  * borrowed float pointers before returning. Return nonzero to abort delivery. */
 typedef struct sonder_embed_stats {
-    uint32_t struct_size;  /* sizeof(sonder_embed_stats) */
+    uint32_t struct_size;  /* in: caller size (>= sizeof); out: populated sizeof(sonder_embed_stats) */
     uint32_t reserved;     /* always 0 */
     uint64_t prompt_tokens;
     uint64_t eval_ns;
