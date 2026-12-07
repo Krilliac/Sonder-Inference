@@ -401,7 +401,23 @@ public:
                 bufs[3] = {0, SECBUFFER_EMPTY, nullptr};
                 SecBufferDesc desc{SECBUFFER_VERSION, 4, bufs};
                 const SECURITY_STATUS ss = DecryptMessage(&session_->ctx, &desc, 0, nullptr);
-                if (ss == SEC_E_OK || ss == SEC_I_CONTEXT_EXPIRED || ss == SEC_I_RENEGOTIATE) {
+                if (ss == SEC_I_CONTEXT_EXPIRED) {
+                    // close_notify. An alert record carries no application
+                    // data, and Schannel leaves bufs[0] as SECBUFFER_DATA
+                    // spanning the raw (still encrypted) alert record, so no
+                    // buffer is read as plaintext here. Nothing after
+                    // close_notify is processed.
+                    incoming_.clear();
+                    eof_ = true;
+                    clean_eof_ = true;
+                    continue;
+                }
+                if (ss == SEC_I_RENEGOTIATE) {
+                    // TLS 1.3 post-handshake messages or renegotiation are
+                    // not supported (SCHANNEL_CRED negotiates TLS 1.2).
+                    return Status(ErrorCode::protocol_error, "TLS: server requested renegotiation");
+                }
+                if (ss == SEC_E_OK) {
                     std::string extra;
                     for (auto& b : bufs) {
                         if (b.BufferType == SECBUFFER_DATA && b.cbBuffer > 0) {
@@ -411,14 +427,6 @@ public:
                         }
                     }
                     incoming_ = std::move(extra);
-                    if (ss == SEC_I_CONTEXT_EXPIRED) {
-                        eof_ = true;  // close_notify
-                        clean_eof_ = true;
-                    } else if (ss == SEC_I_RENEGOTIATE) {
-                        // TLS 1.3 post-handshake messages or renegotiation are
-                        // not supported (SCHANNEL_CRED negotiates TLS 1.2).
-                        return Status(ErrorCode::protocol_error, "TLS: server requested renegotiation");
-                    }
                     continue;
                 }
                 if (ss != SEC_E_INCOMPLETE_MESSAGE) {
