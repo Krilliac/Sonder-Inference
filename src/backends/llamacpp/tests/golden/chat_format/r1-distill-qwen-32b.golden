@@ -138,7 +138,7 @@ T|<|endoftext|><｜User｜>
 U|What's the weather in Paris, and find news about it.
 T|<｜Assistant｜><think>\n
 generation_prompt: <｜Assistant｜><think>\n
-grammar: bytes=3643 fnv1a64=691fd22c5affe1cc lazy=0
+grammar: bytes=2338 fnv1a64=a1762ad51ea91e0d lazy=0
 trigger_patterns: []
 trigger_tokens: []
 preserved_tokens: [] ids=[]

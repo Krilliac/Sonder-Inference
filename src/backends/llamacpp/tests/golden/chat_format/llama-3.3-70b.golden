@@ -246,7 +246,7 @@ T|"\n            ]\n        }\n    }\n}\n\n
 U|What's the weather in Paris, and find news about it.
 T|<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n
 generation_prompt: <|start_header_id|>assistant<|end_header_id|>\n\n
-grammar: bytes=1912 fnv1a64=59357fa4a81eee0f lazy=0
+grammar: bytes=1882 fnv1a64=4a5df8c8e2470d6d lazy=0
 trigger_patterns: []
 trigger_tokens: []
 preserved_tokens: [] ids=[]
