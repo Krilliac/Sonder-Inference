@@ -2112,7 +2112,9 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
         plan.fits_in_vram = true;
     }
 
-    // Step 5: Dynamic SLRU MoE expert cache planning (--moe-cache-mib / --moe-cache-cpu-share).
+    // Step 5: Dynamic ClassLRU MoE expert cache planning (--moe-cache-mib). The planner sizes the
+    // cache only: it never sets moe_cache_cpu_share, which the native llamacpp loader refuses, so
+    // the engine uploads every miss (its default).
     // Anti-regression rules (upstream llama.cpp PR #29887 / #30966 / #30637):
     //   (a) NEVER set moe_cache_mib when a MoE model fits 100% in VRAM (~10% graph-splitting overhead).
     //   (b) When a MoE model overflows VRAM and uses --n-cpu-moe, ONLY enable moe_cache_mib when spare
@@ -2165,14 +2167,14 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
             profile.moe_cache_mib = std::nullopt;
             profile.moe_cache_cpu_share = std::nullopt;
             plan.reasons.emplace_back(
-                "skipped dynamic SLRU MoE cache (--moe-cache-mib) on integrated UMA GPU (VRAM and host RAM share "
+                "skipped dynamic ClassLRU MoE cache (--moe-cache-mib) on integrated UMA GPU (VRAM and host RAM share "
                 "physical memory)");
         } else if (has_usable_expert_tensors(model)) {
             const std::uint32_t current_n_cpu_moe = extract_n_cpu_moe_count(profile, model.block_count);
-            bool slru_applied = false;
+            bool cache_applied = false;
             // On heavily overflowing fine-grained sparse MoEs (e.g. 80B MoE on 8-16 GB VRAM where
             // static --n-cpu-moe keeps <50% of blocks on GPU), trading static block pinning for
-            // full --n-cpu-moe + a large dynamic SLRU cache yields much higher cross-layer hit rates.
+            // full --n-cpu-moe + a large dynamic ClassLRU cache yields much higher cross-layer hit rates.
             const bool sparse_heavy_overflow =
                 current_n_cpu_moe > 0 && current_n_cpu_moe < model.block_count &&
                 model.routed_experts.has_value() && model.routed_experts->total >= 16u &&
@@ -2195,32 +2197,32 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
                     if (all_sizing.eligible) {
                         LaunchProfile cached_all = all_cpu;
                         cached_all.moe_cache_mib = all_sizing.recommended_cache_mib;
-                        cached_all.moe_cache_cpu_share = all_sizing.recommended_cpu_share;
+                        cached_all.moe_cache_cpu_share = std::nullopt;
                         const VramEstimate est_cached = evaluate(cached_all, cached_all.vram_budget_mib);
                         if (fits_vram(est_cached, cached_all)) {
                             const std::uint32_t static_gpu_blocks = model.block_count - current_n_cpu_moe;
                             profile = std::move(cached_all);
                             est = est_cached;
                             moe_offload_active = true;
-                            slru_applied = true;
+                            cache_applied = true;
                             plan.reasons.push_back(
                                 "switched sparse MoE from partial static pinning (" +
                                 std::to_string(static_gpu_blocks) + "/" + std::to_string(model.block_count) +
                                 " expert blocks) to full --n-cpu-moe " + std::to_string(model.block_count) +
-                                " + dynamic SLRU cache");
+                                " + dynamic ClassLRU cache");
                             plan.reasons.push_back(all_sizing.reason);
                         }
                     }
                 }
             }
-            if (!slru_applied && current_n_cpu_moe > 0) {
+            if (!cache_applied && current_n_cpu_moe > 0) {
                 const std::uint64_t spare = spare_vram_for_cache_mib(est, profile);
                 const detail::MoeExpertCacheSizing sizing =
                     detail::plan_moe_expert_cache(model, est.host_expert_bytes, spare, avail_host_bytes);
                 if (sizing.eligible) {
                     LaunchProfile cached = profile;
                     cached.moe_cache_mib = sizing.recommended_cache_mib;
-                    cached.moe_cache_cpu_share = sizing.recommended_cpu_share;
+                    cached.moe_cache_cpu_share = std::nullopt;
                     const VramEstimate est_cached = evaluate(cached, cached.vram_budget_mib);
                     if (fits_vram(est_cached, cached)) {
                         profile = std::move(cached);
@@ -2228,7 +2230,7 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
                         plan.reasons.push_back(sizing.reason);
                     } else {
                         plan.reasons.emplace_back(
-                            "skipped dynamic SLRU MoE cache (--moe-cache-mib): per-GPU shard alignment left "
+                            "skipped dynamic ClassLRU MoE cache (--moe-cache-mib): per-GPU shard alignment left "
                             "insufficient headroom");
                     }
                 } else if (!sizing.reason.empty()) {
