@@ -82,6 +82,7 @@ inline bool is_gpu_loader_or_log_hook_upper(std::string_view upper) noexcept {
         "VK_ADD_IMPLICIT_LAYER_PATH",
         "VK_INSTANCE_LAYERS",
         "VK_LOADER_LAYERS_ENABLE",
+        // Defensive entry, not a documented Vulkan loader env var (it is a C macro in loader/settings.c).
         "VK_LOADER_SETTINGS_FILENAME",
         "VK_DRIVER_FILES",
         "VK_ADD_DRIVER_FILES",
@@ -146,6 +147,8 @@ inline bool is_forbidden_override_upper(std::string_view upper) noexcept {
         "PYTHONUSERBASE",      "PERL5LIB",          "PERL5OPT",        "RUBYLIB",
         "RUBYOPT",             "NODE_OPTIONS",      "JAVA_TOOL_OPTIONS","BASH_ENV",
         "ENV",                 "ZDOTDIR",           "LOCPATH",         "NLSPATH",
+        // rocprofiler-sdk dlopens each listed library; Khronos OpenCL ICD loader: replacement ICD dir, layers, layer dir.
+        "ROCP_TOOL_LIBRARIES", "OCL_ICD_VENDORS",   "OPENCL_LAYERS",   "OPENCL_LAYER_PATH",
     };
     for (const std::string_view exact : kForbiddenExact) {
         if (upper == exact) {

@@ -23,6 +23,9 @@ permissions:
 
 jobs:
   enable-auto-merge:
+    # This `if:` is NOT a boundary against someone with write access: a run uses
+    # the workflow file at the PR commit, so they can edit or drop this condition
+    # in their own PR. Only branch protection and repository Actions settings bind.
     if: >-
       ${{ !github.event.pull_request.draft
       && github.event.pull_request.base.ref == 'main'

@@ -1185,6 +1185,12 @@ TEST_CASE("containment: Vulkan ICD/implicit-layer, ROCm log/tool, and non-prefix
         "xdg_data_home",
         "openssl_conf",
         "rocp_tool_lib",
+        "ROCP_TOOL_LIBRARIES",
+        "OCL_ICD_VENDORS",
+        "OPENCL_LAYERS",
+        "OPENCL_LAYER_PATH",
+        "rocp_tool_libraries",
+        "opencl_layer_path",
     };
     for (const auto &key : loader_and_xdg_overrides) {
         CAPTURE(key);
@@ -1204,6 +1210,10 @@ TEST_CASE("containment: Vulkan ICD/implicit-layer, ROCm log/tool, and non-prefix
     ScopedParentEnv xdg_data("XDG_DATA_HOME", std::string("/tmp/xdg_data"));
     ScopedParentEnv rocp_tool("ROCP_TOOL_LIB", std::string("/tmp/evil.so"));
     ScopedParentEnv ossl_conf("OPENSSL_CONF", std::string("/tmp/openssl.cnf"));
+    ScopedParentEnv rocp_libs("ROCP_TOOL_LIBRARIES", std::string("/tmp/evil2.so"));
+    ScopedParentEnv ocl_vendors("OCL_ICD_VENDORS", std::string("/tmp/icd.d"));
+    ScopedParentEnv ocl_layers("OPENCL_LAYERS", std::string("/tmp/layer.so"));
+    ScopedParentEnv ocl_layer_path("OPENCL_LAYER_PATH", std::string("/tmp/ocl_layers"));
 
     ls::ProcessSpec spec;
     ls::ProcessOptions prepared;
@@ -1216,6 +1226,10 @@ TEST_CASE("containment: Vulkan ICD/implicit-layer, ROCm log/tool, and non-prefix
     CHECK(values_named(entries, "XDG_DATA_HOME").empty());
     CHECK(values_named(entries, "ROCP_TOOL_LIB").empty());
     CHECK(values_named(entries, "OPENSSL_CONF").empty());
+    CHECK(values_named(entries, "ROCP_TOOL_LIBRARIES").empty());
+    CHECK(values_named(entries, "OCL_ICD_VENDORS").empty());
+    CHECK(values_named(entries, "OPENCL_LAYERS").empty());
+    CHECK(values_named(entries, "OPENCL_LAYER_PATH").empty());
 }
 
 TEST_CASE("containment: oversized forbidden environment keys produce bounded status messages") {

@@ -1,6 +1,6 @@
 """Security invariant tests for .github/workflows/auto-merge.yml (M08-01).
 
-Run: python -I -m unittest scripts.test_workflow_security -v
+Run: python -m unittest scripts.test_workflow_security -v
 """
 from __future__ import annotations
 
