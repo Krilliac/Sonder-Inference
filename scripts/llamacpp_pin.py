@@ -447,6 +447,42 @@ def cmd_check(args: argparse.Namespace) -> int:
             for m in re.finditer(r"\b[0-9a-f]{64}\b", line):
                 if m.group(0) != entry["sha256"]:
                     problems.append(f"{rel}:{lineno}: sha256 {m.group(0)} != manifest {entry['sha256']}")
+    cmake_path = root / "src" / "backends" / "llamacpp" / "CMakeLists.txt"
+    if cmake_path.is_file():
+        cmake_text = cmake_path.read_text(encoding="utf-8")
+        m_llg = re.search(r'set\(\s*SONDER_LLGUIDANCE_GIT_TAG\s+"([^"]+)"\s*\)', cmake_text)
+        if not m_llg:
+            problems.append("src/backends/llamacpp/CMakeLists.txt: SONDER_LLGUIDANCE_GIT_TAG missing")
+        else:
+            llg_tag = m_llg.group(1)
+            if not HEX40.match(llg_tag):
+                problems.append(
+                    f"src/backends/llamacpp/CMakeLists.txt: SONDER_LLGUIDANCE_GIT_TAG {llg_tag!r} "
+                    f"must be a 40-hex commit SHA"
+                )
+            else:
+                lr_text = (root / "docs" / "LICENSE_REVIEW.md").read_text(encoding="utf-8")
+                in_llg = False
+                saw_llg_section = False
+                saw_llg_commit = False
+                for lineno, line in enumerate(lr_text.splitlines(), 1):
+                    if line.lstrip().startswith("#"):
+                        in_llg = "llguidance" in line.lower()
+                        if in_llg:
+                            saw_llg_section = True
+                    if not in_llg:
+                        continue
+                    for cm in re.finditer(r"\b[0-9a-f]{40}\b", line):
+                        saw_llg_commit = True
+                        if cm.group(0) != llg_tag:
+                            problems.append(
+                                f"docs/LICENSE_REVIEW.md:{lineno}: llguidance commit {cm.group(0)} != "
+                                f"CMakeLists {llg_tag}"
+                            )
+                if not saw_llg_section or not saw_llg_commit:
+                    problems.append(
+                        f"docs/LICENSE_REVIEW.md: missing llguidance section or pinned commit {llg_tag}"
+                    )
     if problems:
         raise PinError("docs disagree with manifest:\n  " + "\n  ".join(problems))
     print(f"ok: docs and {len(patch_paths)} patch(es) agree with manifest track {track} ({entry['tag']})")

@@ -608,6 +608,10 @@ struct GenerateRequest {
     // are control tokens (harmony <|channel|>, ...) reach the output parser, as llama-server does
     // for its preserved tokens. Empty (the default) changes nothing.
     std::vector<Token> render_special_tokens{};
+    // Privacy opt-out (propagated from X-Sonder-No-Capture): when true, do not reuse or retain
+    // this request's prompt/output tokens in shared KV prefix slots, L2 radix cache, host
+    // checkpoints, prefix coalescer, or global speculative decoding tables.
+    bool no_cache_retain = false;
 };
 
 // One event per generated token. After the last token a final event with

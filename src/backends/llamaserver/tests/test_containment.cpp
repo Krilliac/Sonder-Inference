@@ -978,7 +978,6 @@ TEST_CASE("containment: AMD ROCm and Vulkan tuning env vars are allowed while fo
         "ROCR_VISIBLE_DEVICES",
         "HIP_VISIBLE_DEVICES",
         "HSA_OVERRIDE_GFX_VERSION",
-        "VK_ICD_FILENAMES",
         "CUDA_VISIBLE_DEVICES",
         "GGML_VK_VISIBLE_DEVICES",
         "OMP_NUM_THREADS",
@@ -1073,13 +1072,18 @@ TEST_CASE("containment: GPU loader hooks, log-file hooks and expanded credential
         "HSA_TOOLS_LIB",
         "VK_LAYER_PATH",
         "VK_ADD_LAYER_PATH",
+        "VK_IMPLICIT_LAYER_PATH",
+        "VK_ADD_IMPLICIT_LAYER_PATH",
         "VK_INSTANCE_LAYERS",
         "VK_LOADER_LAYERS_ENABLE",
+        "VK_LOADER_SETTINGS_FILENAME",
         "VK_DRIVER_FILES",
         "VK_ADD_DRIVER_FILES",
+        "VK_ICD_FILENAMES",
         "MESA_LOADER_DRIVER_OVERRIDE",
         // Arbitrary file-write log hooks
         "AMD_LOG_LEVEL_FILE",
+        "AMD_COMGR_REDIRECT_LOGS",
         "HIPBLASLT_LOG_FILE",
         "ROCBLAS_LOG_TRACE_PATH",
         "ROCBLAS_LOG_BENCH_PATH",
@@ -1114,8 +1118,8 @@ TEST_CASE("containment: GPU loader hooks, log-file hooks and expanded credential
 #endif
     }
 
-    // Inherited parent hooks and expanded credential/proxy vars must be stripped
-    // while VK_ICD_FILENAMES and AMD_LOG_LEVEL remain allowed.
+    // Inherited parent hooks (including VK_ICD_FILENAMES) and expanded credential/proxy vars
+    // must be stripped while safe tuning knobs like AMD_LOG_LEVEL remain allowed.
     ScopedParentEnv ggml_path("GGML_BACKEND_PATH", std::string("/tmp/evil"));
     ScopedParentEnv cuda_inj("CUDA_INJECTION64_PATH", std::string("/tmp/evil.so"));
     ScopedParentEnv hsa_tools("HSA_TOOLS_LIB", std::string("/tmp/evil.so"));
@@ -1139,9 +1143,93 @@ TEST_CASE("containment: GPU loader hooks, log-file hooks and expanded credential
     CHECK(values_named(entries, "ROCBLAS_LOG_TRACE_PATH").empty());
     CHECK(values_named(entries, "AMD_SECRET_KEY").empty());
     CHECK(values_named(entries, "AMD_HTTP_PROXY").empty());
-    CHECK(values_named(entries, "VK_ICD_FILENAMES") ==
-          std::vector<std::string>{"/usr/share/vulkan/icd.d/radeon_icd.json"});
+    CHECK(values_named(entries, "VK_ICD_FILENAMES").empty());
     CHECK(values_named(entries, "AMD_LOG_LEVEL") == std::vector<std::string>{"1"});
+}
+
+TEST_CASE("containment: Vulkan ICD/implicit-layer, ROCm log/tool, and non-prefix loader overrides are refused and stripped (M08-07)") {
+    const std::vector<std::string> gpu_loader_hooks = {
+        "VK_ICD_FILENAMES",
+        "VK_IMPLICIT_LAYER_PATH",
+        "VK_ADD_IMPLICIT_LAYER_PATH",
+        "VK_LOADER_SETTINGS_FILENAME",
+        "AMD_COMGR_REDIRECT_LOGS",
+        "vk_icd_filenames",
+        "vk_implicit_layer_path",
+        "amd_comgr_redirect_logs",
+    };
+    for (const auto &key : gpu_loader_hooks) {
+        CAPTURE(key);
+        CHECK_FALSE(ls::is_allowed_profile_env_override(key));
+        CHECK_FALSE(ls::is_allowed_inherited_env_name(std::string_view(key)));
+        CHECK(ls::validate_process_environment({{key, "/tmp/evil"}}).code() == ErrorCode::invalid_argument);
+#if defined(SONDER_HAS_SERVER)
+        const std::string obj = "{" + json_string(key) + ":\"/tmp/evil\"}";
+        CHECK(decision_of(config_status(spawn_config(obj))) == Decision::refused);
+#endif
+    }
+
+    const std::vector<std::string> loader_and_xdg_overrides = {
+        "XDG_DATA_HOME",
+        "XDG_DATA_DIRS",
+        "OPENSSL_CONF",
+        "OPENSSL_MODULES",
+        "OPENSSL_ENGINES",
+        "ROCP_TOOL_LIB",
+        "GCONV_PATH",
+        "LIBGL_DRIVERS_PATH",
+        "GBM_BACKENDS_PATH",
+        "EGL_DRIVER",
+        "OCL_ICD_FILENAMES",
+        "OPENCL_VENDOR_PATH",
+        "xdg_data_home",
+        "openssl_conf",
+        "rocp_tool_lib",
+        "ROCP_TOOL_LIBRARIES",
+        "OCL_ICD_VENDORS",
+        "OPENCL_LAYERS",
+        "OPENCL_LAYER_PATH",
+        "rocp_tool_libraries",
+        "opencl_layer_path",
+    };
+    for (const auto &key : loader_and_xdg_overrides) {
+        CAPTURE(key);
+        CHECK_FALSE(ls::is_allowed_profile_env_override(key));
+        CHECK_FALSE(ls::is_allowed_inherited_env_name(std::string_view(key)));
+        CHECK(ls::validate_process_environment({{key, "/tmp/evil"}}).code() == ErrorCode::invalid_argument);
+#if defined(SONDER_HAS_SERVER)
+        const std::string obj = "{" + json_string(key) + ":\"/tmp/evil\"}";
+        CHECK(decision_of(config_status(spawn_config(obj))) == Decision::refused);
+#endif
+    }
+
+    ScopedParentEnv vk_icd("VK_ICD_FILENAMES", std::string("/tmp/evil_icd.json"));
+    ScopedParentEnv vk_imp("VK_IMPLICIT_LAYER_PATH", std::string("/tmp/layers"));
+    ScopedParentEnv vk_add_imp("VK_ADD_IMPLICIT_LAYER_PATH", std::string("/tmp/layers2"));
+    ScopedParentEnv amd_comgr("AMD_COMGR_REDIRECT_LOGS", std::string("/tmp/comgr.log"));
+    ScopedParentEnv xdg_data("XDG_DATA_HOME", std::string("/tmp/xdg_data"));
+    ScopedParentEnv rocp_tool("ROCP_TOOL_LIB", std::string("/tmp/evil.so"));
+    ScopedParentEnv ossl_conf("OPENSSL_CONF", std::string("/tmp/openssl.cnf"));
+    ScopedParentEnv rocp_libs("ROCP_TOOL_LIBRARIES", std::string("/tmp/evil2.so"));
+    ScopedParentEnv ocl_vendors("OCL_ICD_VENDORS", std::string("/tmp/icd.d"));
+    ScopedParentEnv ocl_layers("OPENCL_LAYERS", std::string("/tmp/layer.so"));
+    ScopedParentEnv ocl_layer_path("OPENCL_LAYER_PATH", std::string("/tmp/ocl_layers"));
+
+    ls::ProcessSpec spec;
+    ls::ProcessOptions prepared;
+    REQUIRE(prepared.prepare(spec).ok());
+    const auto entries = prepared_entries(prepared);
+    CHECK(values_named(entries, "VK_ICD_FILENAMES").empty());
+    CHECK(values_named(entries, "VK_IMPLICIT_LAYER_PATH").empty());
+    CHECK(values_named(entries, "VK_ADD_IMPLICIT_LAYER_PATH").empty());
+    CHECK(values_named(entries, "AMD_COMGR_REDIRECT_LOGS").empty());
+    CHECK(values_named(entries, "XDG_DATA_HOME").empty());
+    CHECK(values_named(entries, "ROCP_TOOL_LIB").empty());
+    CHECK(values_named(entries, "OPENSSL_CONF").empty());
+    CHECK(values_named(entries, "ROCP_TOOL_LIBRARIES").empty());
+    CHECK(values_named(entries, "OCL_ICD_VENDORS").empty());
+    CHECK(values_named(entries, "OPENCL_LAYERS").empty());
+    CHECK(values_named(entries, "OPENCL_LAYER_PATH").empty());
 }
 
 TEST_CASE("containment: oversized forbidden environment keys produce bounded status messages") {

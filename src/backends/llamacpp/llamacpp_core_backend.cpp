@@ -1469,7 +1469,7 @@ public:
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                           /*budget_start_in_thinking=*/false, request.requeue_count, /*chat_gen=*/nullptr,
-                          request.request_id);
+                          request.request_id, request.no_cache_retain);
     }
 
     // Chat (design wf/si-design-chat-templates-2026-11-29.md 5.3). The route is chosen per request
@@ -1734,7 +1734,8 @@ private:
                                  lc::ClassifyChatRequest(request), request.telemetry_top_k,
                                  request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                  request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
-                                 prompt_in_thinking, request.requeue_count, &gen, request.request_id);
+                                 prompt_in_thinking, request.requeue_count, &gen, request.request_id,
+                                 request.no_cache_retain);
         if (!result.ok() || !adapter) return result;
         GenerateStats stats = std::move(result.value());
         if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
@@ -1818,7 +1819,7 @@ private:
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                       request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                       /*budget_start_in_thinking=*/false, request.requeue_count,
-                                      /*chat_gen=*/nullptr, request.request_id);
+                                      /*chat_gen=*/nullptr, request.request_id, request.no_cache_retain);
                 }
                 if (shared_guard.owns_lock()) shared_guard.unlock();
                 if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
@@ -1859,7 +1860,8 @@ private:
                           std::move(llg_schema), lc::ClassifyChatRequest(request), request.telemetry_top_k,
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
-                          prompt_in_thinking, request.requeue_count, /*chat_gen=*/nullptr, request.request_id);
+                          prompt_in_thinking, request.requeue_count, /*chat_gen=*/nullptr, request.request_id,
+                          request.no_cache_retain);
     }
 
 public:
@@ -1951,7 +1953,8 @@ private:
                                      bool budget_start_in_thinking = false,
                                      std::uint32_t requeue_count = 0,
                                      const ChatGenerationPlan* chat_gen = nullptr,
-                                     std::string_view owner_tag = {}) {
+                                     std::string_view owner_tag = {},
+                                     bool no_cache_retain = false) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -2011,6 +2014,7 @@ private:
         req.priority_rank = priority_rank;
         req.allow_preempt_spill = allow_preempt_spill;
         req.requeue_count = requeue_count;
+        req.no_cache_retain = no_cache_retain;
         if (execution_resume != nullptr && !execution_resume->generated_token_ids.empty()) {
             req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
                               execution_resume->generated_token_ids.end());
@@ -2315,7 +2319,7 @@ private:
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
                                   telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                   /*budget_start_in_thinking=*/false, requeue_count,
-                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag);
+                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag, no_cache_retain);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
