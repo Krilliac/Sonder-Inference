@@ -629,6 +629,22 @@ TEST_CASE("chat_format golden: qwen2.5-7b") { RunTemplate(Find("qwen2.5-7b")); }
 // (opt-in, SONDER_TEST_BONSAI_GGUF); they differ only in the wording the template uses.
 namespace {
 
+// llama.cpp v1.1.1 contract for a tool_choice=auto plan in kLazy mode (upstream #29307, #32497): each
+// handler yields either a lazy grammar that stays dormant until a trigger fires (triggers set, no
+// prefill) or a non-lazy grammar that scans for the tool-call syntax itself (no triggers, the
+// generation prompt prefilled). Never no grammar, and never a lazy grammar without a trigger.
+void CheckAutoToolPlan(const ChatFmtPlan& plan) {
+    REQUIRE_FALSE(plan.grammar.empty());
+    const bool has_triggers = !plan.trigger_patterns.empty() || !plan.trigger_tokens.empty();
+    if (plan.grammar_lazy) {
+        CHECK(has_triggers);
+        CHECK(plan.grammar_prefill.empty());
+    } else {
+        CHECK_FALSE(has_triggers);
+        CHECK_FALSE(plan.grammar_prefill.empty());
+    }
+}
+
 struct ReasoningTemplateWords {
     const char* low_effort_marker;   // appears in the system turn for reasoning_effort "low"
     const char* bad_effort_message;  // the template's own error text: must never reach Status::message
@@ -664,8 +680,8 @@ void CheckReasoningTemplateShape(LlamaCppBackend& be, const ReasoningTemplateWor
     CHECK(with_tools.find("<function=") != std::string::npos);
     // Calls are taught in the template's own XML format, not SI's Hermes JSON format.
     CHECK(with_tools.find("<tool_call>\n{\"name\"") == std::string::npos);
-    CHECK(plan.grammar_lazy);
-    CHECK_FALSE(plan.grammar.empty());
+    // The stand-in uses the qwen3-coder handler, whose auto plan upstream made non-lazy in v1.1.1.
+    CheckAutoToolPlan(plan);
 
     // The template rejects reasoning efforts other than xhigh/medium/low; the error is bounded and
     // carries no template text.
@@ -731,9 +747,9 @@ TEST_CASE("chat_format golden: grammar modes and plan invariants") {
 
     ChatFmtRequest req = CaseB();
     REQUIRE(be.PlanChat(req, plan, stream).ok());
-    CHECK(plan.grammar_lazy);
-    CHECK_FALSE((plan.trigger_patterns.empty() && plan.trigger_tokens.empty()));
-    CHECK(plan.grammar_prefill.empty());
+    // v1.1.1: the qwen3.5 auto plan for this request is the non-lazy form (grammar prefilled, no
+    // triggers); the helper pins "lazy with triggers, no prefill" OR "non-lazy, prefilled, no triggers".
+    CheckAutoToolPlan(plan);
 
     req.grammar_mode = ChatFmtGrammarMode::kForcedOnly;
     REQUIRE(be.PlanChat(req, plan, stream).ok());
@@ -772,10 +788,16 @@ TEST_CASE("chat_format golden: grammar modes and plan invariants") {
     sp.trigger_patterns = plan.trigger_patterns;
     sp.trigger_tokens = plan.trigger_tokens;
     sp.preserved_tokens = plan.preserved_tokens;
-    // The plan's grammar and triggers compile in SI's own sampler (the lazy grammar is dormant,
-    // so nothing is masked yet).
+    // The plan's grammar and triggers compile in SI's own sampler. A lazy grammar is dormant, so
+    // nothing is masked yet; a non-lazy one (v1.1.1 auto plans for several handlers) masks from the
+    // first token but must still leave some token allowed.
     REQUIRE(be.ProbeGrammarMask(sp, {}, allowed).ok());
-    CHECK(std::count(allowed.begin(), allowed.end(), std::uint8_t{1}) == static_cast<std::ptrdiff_t>(allowed.size()));
+    const std::ptrdiff_t n_allowed = std::count(allowed.begin(), allowed.end(), std::uint8_t{1});
+    if (plan.grammar_lazy) {
+        CHECK(n_allowed == static_cast<std::ptrdiff_t>(allowed.size()));
+    } else {
+        CHECK(n_allowed > 0);
+    }
 }
 
 TEST_CASE("chat_format golden: malformed requests and templates fail closed") {
