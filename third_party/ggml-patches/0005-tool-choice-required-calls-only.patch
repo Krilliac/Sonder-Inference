@@ -58,23 +58,24 @@ index d3e0a7f..4ca9496 100644
  
      std::string trigger_marker       = !format.section_start.empty() ? format.section_start : format.per_call_start;
 diff --git a/common/parsers/apertus.cpp b/common/parsers/apertus.cpp
-index 974d968..95d352a 100644
+index 974d968..fb53983 100644
 --- a/common/parsers/apertus.cpp
 +++ b/common/parsers/apertus.cpp
-@@ -150,7 +150,17 @@ common_chat_params common_chat_params_init_apertus_1_5(
+@@ -150,7 +150,18 @@ common_chat_params common_chat_params_init_apertus_1_5(
  
          auto content_before = p.content(p.until(TOOLS_START));
          auto content_after  = p.content(p.rest());
 -        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tool_section : p.optional(tool_section);
 +        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
 +            // tool_choice=required is calls only: after the reasoning only whitespace may come
-+            // before the first call. A reasoning block that is not extracted stays in the content.
++            // before the first call, and only whitespace after the last one. A reasoning block that
++            // is not extracted stays in the content.
 +            auto required_reasoning = reasoning;
 +            if (!extract_reasoning) {
 +                required_reasoning = p.optional(
 +                    p.content(p.literal(INNER_START) + p.until(INNER_END) + p.literal(INNER_END)));
 +            }
-+            return generation_prompt + required_reasoning + p.space() + tool_section + content_after + end;
++            return generation_prompt + required_reasoning + p.space() + tool_section + p.space() + end;
 +        }
 +        auto tools = p.optional(tool_section);
          return generation_prompt + reasoning + content_before + tools + content_after + end;
@@ -237,19 +238,26 @@ index 3ecd957..de2d370 100644
      });
  
 diff --git a/common/parsers/ling3.cpp b/common/parsers/ling3.cpp
-index a6c7240..f156a44 100644
+index a6c7240..6d925c8 100644
 --- a/common/parsers/ling3.cpp
 +++ b/common/parsers/ling3.cpp
-@@ -179,10 +179,13 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &
+@@ -176,13 +176,19 @@ common_chat_params common_chat_params_init_ling3(const common_chat_template &
+                      tool_choices + p.zero_or_more(p.space() + tool_choices) :
+                      tool_choices;
+ 
++        // tool_choice=required is calls only: no content after the calls either, only the turn end
++        auto required    = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED;
++        auto after_calls = required ? p.eps() : p.optional(p.content(p.until(ROLE_END)));
          auto tools_section = p.trigger_rule("ling3-tool-call", calls + p.space() +
-                                         p.optional(p.content(p.until(ROLE_END))) + p.optional(p.literal(ROLE_END)));
+-                                        p.optional(p.content(p.until(ROLE_END))) + p.optional(p.literal(ROLE_END)));
++                                        after_calls + p.optional(p.literal(ROLE_END)));
  
 -        auto tools = inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED ? tools_section :
 -                                                                             p.optional(tools_section);
-+        if (inputs.tool_choice == COMMON_CHAT_TOOL_CHOICE_REQUIRED) {
++        if (required) {
 +            // tool_choice=required is calls only: after the reasoning only whitespace may come
-+            // before the first call
-+            return opener + reasoning + p.space() + tools_section + tail + end;
++            // before the first call, and after the calls only whitespace and the turn end
++            return opener + reasoning + p.space() + tools_section + p.space() + end;
 +        }
  
 -        return opener + reasoning + content + tools + tail + end;

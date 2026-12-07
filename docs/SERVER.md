@@ -957,12 +957,21 @@ ranges are 400 `invalid_sampling` naming the field.
   is generated automatically. On `llamaserver`, `tools`, `tool_choice`,
   `tool_calls`, and `tool_call_id` are forwarded natively.
 - On direct `llamacpp`, `tool_choice: "required"` and a named function are
-  calls only, as on OpenAI and vLLM: the model may reason first (thinking
-  blocks stay allowed), then only whitespace may come before the first tool
-  call, so no free-text answer is possible. This holds for the model's own
-  template grammar (SI patch `0005-tool-choice-required-calls-only.patch` over
-  the pinned llama.cpp chat handlers) and for SI's forced `<tool_call>` grammar
-  alike. `"auto"` still lets the model answer in text or call a tool.
+  calls only, as on OpenAI and vLLM: no free text is allowed before, between
+  or after the tool calls. The two grammars that enforce it differ only in
+  what may come first:
+  - The model's own template grammar (SI patch
+    `0005-tool-choice-required-calls-only.patch` over the pinned llama.cpp
+    chat handlers) allows a reasoning block first (extracted or not). After
+    it only whitespace may come before the first call, only whitespace or the
+    format's own separator between parallel calls, and after the last call
+    only whitespace and the format's end markers.
+  - SI's own forced `<tool_call>` grammar is calls only from its first token:
+    its root starts with the literal `"<tool_call>"`
+    (`src/chat/tool_format_hermes.cpp`), so it allows no reasoning block,
+    and only whitespace may follow the `</tool_call>`.
+
+  `"auto"` still lets the model answer in text or call a tool.
 
 #### Token logprobs (`logprobs` / `top_logprobs`)
 
