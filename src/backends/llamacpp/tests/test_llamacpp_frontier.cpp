@@ -655,12 +655,19 @@ TEST_CASE("llamacpp frontier: suffix, cache_ram_mib, moe_cache_mib, mmproj_path,
 #endif
     constexpr std::uint32_t kMainNCtx = 12345;  // deliberately not what MakeContextParams() yields
     CHECK(cs.n_ctx != kMainNCtx);
-    CHECK(cs.moe_cache_size == (std::uint64_t{512} << 20));
-    const ContextParamsSummary mtp_cs = LlamaCppBackend::MtpContextParamsFor(moe_lo, kMainNCtx);
+    // An MTP-capable main context: its output limits are the hybrid burst
+    // values, so the draft context's single-token overrides are observable.
+    LoadOptions mtp_lo = moe_lo;
+    mtp_lo.spec_may_use_mtp = true;
+    const ContextParamsSummary main_mtp_cs = LlamaCppBackend::ContextParamsFor(mtp_lo);
+    CHECK(main_mtp_cs.moe_cache_size == (std::uint64_t{512} << 20));
+    const ContextParamsSummary mtp_cs = LlamaCppBackend::MtpContextParamsFor(mtp_lo, kMainNCtx);
     CHECK(mtp_cs.moe_cache_size == 0u);
     CHECK(mtp_cs.mtp_draft);
     CHECK(mtp_cs.n_ctx == kMainNCtx);
 #if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
+    CHECK(main_mtp_cs.n_outputs_max_per_seq != 1u);
+    CHECK(main_mtp_cs.n_outputs_max != std::max<std::uint32_t>(1u, main_mtp_cs.n_seq_max));
     CHECK(mtp_cs.n_outputs_max_per_seq == 1u);
     CHECK(mtp_cs.n_outputs_max == std::max<std::uint32_t>(1u, mtp_cs.n_seq_max));
 #endif

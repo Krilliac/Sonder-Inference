@@ -1002,7 +1002,7 @@ public:
     // ContextParamsFor() with the draft-context overrides applied (no MoE cache,
     // MTP ctx_type, n_ctx = main_n_ctx, single-token output limits).
     [[nodiscard]] static ContextParamsSummary MtpContextParamsFor(const LoadOptions& options,
-                                                                          std::uint32_t main_n_ctx);
+                                                                  std::uint32_t main_n_ctx);
     [[nodiscard]] static ContextParamsSummary UpstreamContextDefaults();
 
     Status Load(const LoadOptions& options);
