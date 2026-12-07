@@ -2,6 +2,7 @@
 #pragma once
 
 #include "sonder/inference/cache/types.hpp"
+#include "sonder/inference/eviction_policy_kind.hpp"
 
 #include <cstdint>
 #include <cstddef>
@@ -88,7 +89,7 @@ private:
     std::uint64_t seq_ = 0;
 };
 
-enum class EvictionPolicyKind : std::uint8_t { lru, priority_aware };
+using sonder::inference::EvictionPolicyKind;
 
 [[nodiscard]] std::unique_ptr<EvictionPolicy> make_eviction_policy(EvictionPolicyKind kind);
 
