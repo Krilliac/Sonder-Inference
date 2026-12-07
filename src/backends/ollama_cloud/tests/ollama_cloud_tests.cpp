@@ -959,6 +959,13 @@ TEST_CASE("bounds: a non-2xx body is not read past its cap, and the raw response
     CHECK(make_ollama_cloud_backend(huge).status().code() == ErrorCode::invalid_argument);
 }
 
+TEST_CASE("protocol: the NDJSON line cap applies to a newline-terminated line in one feed") {
+    ollama_cloud::StreamDecoder dec(ollama_cloud::StreamKind::chat, {}, 0);
+    CHECK_FALSE(dec.feed(std::string(ollama_cloud::kMaxNdjsonLineBytes + 1, ' ') + "\n"));
+    CHECK(dec.error().code() == ErrorCode::protocol_error);
+    CHECK(dec.error().message().find("4 MiB") != std::string::npos);
+}
+
 TEST_CASE("bounds: JSON value-count caps on provider lines and /api/tags, timeouts, CA bundle and endpoint") {
     // A 4 MiB-class NDJSON line made of tiny values (no output fields) is
     // refused by the value cap, not parsed into millions of nodes.

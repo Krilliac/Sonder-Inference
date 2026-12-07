@@ -175,6 +175,12 @@ TEST_CASE("fillers, shared prefix and fan-out children") {
     CHECK(c->prompts[1].children[1] == "S\n\nXY\n\nb");
     CHECK(c->prompts[1].shared_prefix_bytes == std::string("S\n\nXY").size());
 
+    // corpus.fnv1a is standard 64-bit FNV-1a (offset basis 0xcbf29ce484222325)
+    // of the exact corpus text, so external FNV-1a tools reproduce it.
+    auto hashed = bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[{"id":"x","prompt":"p"}]})");
+    REQUIRE_MESSAGE(hashed.ok(), hashed.status().to_string());
+    CHECK(hashed->fnv1a == "8bfcedaf69c0c7f4");
+
     CHECK_FALSE(bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[
         {"id":"x","prompt":"p","context":{"filler":"missing"}}]})").ok());
     CHECK_FALSE(bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[
@@ -338,6 +344,20 @@ TEST_CASE("max_tokens is range-checked before narrowing (B2)") {
     CHECK_FALSE(corpus_with("4294967360").ok());  // used to wrap to 64
     CHECK_FALSE(corpus_with("-4294967295").ok());
     CHECK_FALSE(corpus_with("0").ok());
+    // A present value that does not convert to an integer is rejected, not
+    // silently replaced by the default of 64.
+    CHECK_FALSE(corpus_with("1e19").ok());
+    CHECK_FALSE(corpus_with("18446744073709551615").ok());
+    CHECK_FALSE(corpus_with("\"x\"").ok());
+    CHECK_FALSE(corpus_with("null").ok());
+    CHECK_FALSE(corpus_with("true").ok());
+    CHECK_FALSE(corpus_with("12.5").ok());
+    auto integral_double = corpus_with("128.0");
+    REQUIRE(integral_double.ok());
+    CHECK(integral_double.value().prompts[0].max_tokens == 128);
+    auto absent = bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","prompts":[{"id":"p","prompt":"x"}]})");
+    REQUIRE(absent.ok());
+    CHECK(absent.value().prompts[0].max_tokens == 64);
     auto ok = corpus_with("64");
     REQUIRE(ok.ok());
     CHECK(ok.value().prompts[0].max_tokens == 64);
