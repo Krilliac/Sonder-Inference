@@ -1118,8 +1118,12 @@ struct ChatTemplateConfig {
 // triggers, preserved tokens and prefill, the token ids rendered as special text, and the plan's
 // stops. `output_transformed`: chunks pass through an adapter that may hold text back, so the
 // backend's per-token telemetry stride must stay 1 (as for the reasoning splitter).
+// `budget_close_through_grammar` (PlanBudgetMode::kEnforceThroughGrammar): the grammar is the plan's
+// non-lazy grammar, so the resume after a reasoning-budget trip prefills it with grammar_prefill plus
+// the re-fed reasoning and the closer instead of dropping the prefill.
 struct ChatGenerationPlan {
     bool grammar_lazy = false;
+    bool budget_close_through_grammar = false;
     std::vector<std::string> trigger_patterns;
     std::vector<lc::Token> trigger_tokens;
     std::vector<std::string> preserved_tokens;
@@ -1557,6 +1561,33 @@ private:
         return stats;
     }
 
+    // The reasoning-budget closer (BuildBudgetCloseSegments) as token ids, each segment tokenized
+    // with its own parse_special exactly as ResumeAfterReasoningBudget and ApplyBudgetZeroClose
+    // inject it.
+    Status tokenize_budget_closer(std::string_view message, std::vector<lc::Token>& out) const {
+        out.clear();
+        for (const ChatPromptSegment& seg : llamacpp_detail::BuildBudgetCloseSegments(message)) {
+            std::vector<lc::Token> piece;
+            if (const lc::Status s = runtime_.Tokenize(seg.text, /*add_special=*/false, piece, seg.parse_special);
+                !s.ok()) {
+                return ToStatus(s);
+            }
+            out.insert(out.end(), piece.begin(), piece.end());
+        }
+        return Status::success();
+    }
+
+    // Strict check that the non-lazy `grammar`, built from its root, accepts `tokens` in order (no
+    // rebuild on rejection, unlike a SamplingParams::grammar_prefill). One full-vocab mask is
+    // computed after the last token (ProbeGrammarMask): an n_vocab-sized allocation, run once per
+    // budgeted request and once per budget trip, never per generated token.
+    bool grammar_accepts_tokens(const std::string& grammar, const std::vector<lc::Token>& tokens) const {
+        lc::SamplingParams probe;
+        probe.grammar = grammar;
+        std::vector<std::uint8_t> mask;
+        return runtime_.ProbeGrammarMask(probe, tokens, mask).ok();
+    }
+
     // The model's own template through the seam (design 5.3 jinja path). A PlanChat failure falls
     // back to sonder-hermes (active tools) or to the legacy render (no active tools), counted.
     Result<GenerateStats> chat_jinja(const ChatRequest& request, const CancellationToken& cancel,
@@ -1602,24 +1633,40 @@ private:
         // Reasoning budget: the existing controller, fed a prompt that really ends inside <think>
         // when the template opened it. Dropped (counted) where it cannot be enforced: multimodal
         // prompts (as on the legacy path), a plan whose reasoning syntax is not <think>/</think>,
-        // and a forced (non-lazy) template grammar, whose prefill and structure would not survive
-        // the resume after the budget closes the block.
+        // and a forced (non-lazy) template grammar that rejects the budget closer. A forced grammar
+        // that accepts it keeps the budget: the closer is fed through the grammar
+        // (DecidePlanReasoningBudget, kEnforceThroughGrammar).
         std::optional<llamacpp_detail::ResolvedReasoningBudget> reasoning_budget =
             llamacpp_detail::ResolveReasoningBudget(request);
         if (!prompt.media_blobs.empty() || !prompt.media_prompt_parts.empty()) reasoning_budget.reset();
         const llamacpp_detail::ChatGrammarChoice grammar_choice =
             llamacpp_detail::ChooseChatGrammar(request, prompt.plan);
         const bool plan_grammar_used = grammar_choice.use_plan_grammar;
-        if (reasoning_budget && (!llamacpp_detail::PlanSupportsThinkBudget(prompt.plan) ||
-                                 (plan_grammar_used && !prompt.plan.grammar_lazy))) {
-            reasoning_budget.reset();
-            count_chat(RuntimeState::ChatEvent::kBudgetDropped);
+        std::vector<lc::Token> budget_closer;  // tokenized closer, only for a forced plan grammar
+        llamacpp_detail::PlanBudgetMode budget_mode = llamacpp_detail::PlanBudgetMode::kDrop;
+        if (reasoning_budget) {
+            if (plan_grammar_used && !prompt.plan.grammar_lazy && !prompt.plan.grammar.empty() &&
+                llamacpp_detail::PlanSupportsThinkBudget(prompt.plan)) {
+                if (Status s = tokenize_budget_closer(reasoning_budget->message, budget_closer); !s.ok()) return s;
+            }
+            budget_mode = llamacpp_detail::DecidePlanReasoningBudget(
+                prompt.plan, plan_grammar_used, budget_closer,
+                [this, &prompt](const std::vector<lc::Token>& tokens) {
+                    return grammar_accepts_tokens(prompt.plan.grammar, tokens);
+                });
+            if (budget_mode == llamacpp_detail::PlanBudgetMode::kDrop) {
+                reasoning_budget.reset();
+                count_chat(RuntimeState::ChatEvent::kBudgetDropped);
+            }
         }
+        const bool budget_through_grammar =
+            reasoning_budget && budget_mode == llamacpp_detail::PlanBudgetMode::kEnforceThroughGrammar;
         if (reasoning_budget && llamacpp_detail::BudgetMessageContainsCloseTag(reasoning_budget->message)) {
             return Status(ErrorCode::invalid_argument, "reasoning_budget_message must not contain </think>");
         }
+        bool budget_closed_in_prompt = false;
         if (reasoning_budget && reasoning_budget->tokens == 0) {
-            llamacpp_detail::ApplyBudgetZeroClose(prompt.segments, reasoning_budget->message);
+            budget_closed_in_prompt = llamacpp_detail::ApplyBudgetZeroClose(prompt.segments, reasoning_budget->message);
         }
         const bool prompt_in_thinking = llamacpp_detail::PromptEndsInsideThink(prompt.segments);
         std::vector<lc::Token> prompt_tokens;
@@ -1641,6 +1688,14 @@ private:
             gen.trigger_tokens = prompt.plan.trigger_tokens;
             gen.preserved_tokens = prompt.plan.preserved_tokens;
             gen.grammar_prefill = prompt.plan.grammar_prefill;
+            if (budget_through_grammar) {
+                gen.budget_close_through_grammar = true;
+                // Budget 0: the prompt already carries the closer, so the grammar must have seen it.
+                if (budget_closed_in_prompt) {
+                    gen.grammar_prefill = llamacpp_detail::CarryGrammarPrefill(prompt.plan.grammar_prefill,
+                                                                               budget_closer);
+                }
+            }
         }
         if (grammar_choice.clear_llguidance_schema) llg_schema.clear();
         gen.render_special_tokens = prompt.plan.preserved_token_ids;
@@ -2138,6 +2193,7 @@ private:
             // The reasoning budget was exhausted: close the think block and let
             // the model write its answer from prompt + reasoning so far.
             llamacpp_detail::BudgetResumeArgs resume;
+            const std::size_t phase1_prompt_tokens = req.prompt.size();
             resume.prompt = std::move(req.prompt);
             resume.generated = budget_gate->TakeResumeTokens();
             resume.dropped_tail_tokens = budget_gate->dropped_tail_tokens();
@@ -2182,12 +2238,28 @@ private:
                 SamplingConfig continued_sampling = sampling;
                 continued_sampling.max_tokens = max_tokens;
                 // A template plan carries on into the resumed run (its grammar, stops and special
-                // rendering); a prefill would not match the resumed prompt, so it is dropped. (chat_jinja
-                // never enables a budget with a prefilled, non-lazy grammar.)
+                // rendering). A forced plan grammar ran from the first generated token, so it is
+                // prefilled with everything it would have seen up to the resumed prompt's end: the
+                // plan prefill, the re-fed reasoning and the closer (the budget's forced close goes
+                // through the grammar, as upstream). Phase 1's grammar accepted the re-fed tokens;
+                // the whole sequence is checked strictly here, because the sampler would otherwise
+                // rebuild a rejected prefill from the grammar root. Any other prefill is dropped.
                 std::optional<ChatGenerationPlan> resumed_gen;
                 if (chat_gen != nullptr) {
                     resumed_gen.emplace(*chat_gen);
-                    resumed_gen->grammar_prefill.clear();
+                    if (chat_gen->budget_close_through_grammar && !grammar.empty()) {
+                        const std::size_t skip = std::min(phase1_prompt_tokens, next_prompt.size());
+                        resumed_gen->grammar_prefill = llamacpp_detail::CarryGrammarPrefill(
+                            chat_gen->grammar_prefill,
+                            std::span<const lc::Token>(next_prompt.data() + skip, next_prompt.size() - skip));
+                        if (!grammar_accepts_tokens(std::string(grammar), resumed_gen->grammar_prefill)) {
+                            return Result<GenerateStats>(
+                                Status(ErrorCode::internal,
+                                       "reasoning budget: the template grammar rejected the budget close"));
+                        }
+                    } else {
+                        resumed_gen->grammar_prefill.clear();
+                    }
                 }
                 return run_tokens(std::move(next_prompt), continued_sampling, cancel, shifted, session_key, grammar,
                                   separate_reasoning, nullptr, {}, {}, {}, priority_class, target_ttft_ms,

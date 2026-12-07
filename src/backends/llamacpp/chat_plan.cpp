@@ -234,6 +234,25 @@ bool PlanSupportsThinkBudget(const lc::ChatFmtPlan& plan) noexcept {
                plan.thinking_end_tags.end();
 }
 
+PlanBudgetMode DecidePlanReasoningBudget(const lc::ChatFmtPlan& plan, bool plan_grammar_used,
+                                         const std::vector<lc::Token>& closer,
+                                         const std::function<bool(const std::vector<lc::Token>&)>& grammar_accepts) {
+    if (!PlanSupportsThinkBudget(plan)) return PlanBudgetMode::kDrop;
+    if (!plan_grammar_used || plan.grammar.empty() || plan.grammar_lazy) return PlanBudgetMode::kEnforce;
+    if (!grammar_accepts) return PlanBudgetMode::kDrop;
+    return grammar_accepts(CarryGrammarPrefill(plan.grammar_prefill, closer)) ? PlanBudgetMode::kEnforceThroughGrammar
+                                                                             : PlanBudgetMode::kDrop;
+}
+
+std::vector<lc::Token> CarryGrammarPrefill(const std::vector<lc::Token>& plan_prefill,
+                                           std::span<const lc::Token> continuation) {
+    std::vector<lc::Token> out;
+    out.reserve(plan_prefill.size() + continuation.size());
+    out.insert(out.end(), plan_prefill.begin(), plan_prefill.end());
+    out.insert(out.end(), continuation.begin(), continuation.end());
+    return out;
+}
+
 std::vector<std::string> MergeStopSequences(const std::vector<std::string>& caller,
                                             const std::vector<std::string>& plan_stops) {
     std::vector<std::string> out = caller;

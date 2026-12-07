@@ -11,8 +11,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -148,6 +150,36 @@ struct ChatGrammarChoice {
 // The reasoning budget (ResolveReasoningBudget / BudgetTokenGate) recognises <think> ... </think>
 // only, so it is enforced on a template plan only when that is the plan's own syntax (5.3 step 5).
 [[nodiscard]] bool PlanSupportsThinkBudget(const sonder::backends::llamacpp::ChatFmtPlan& plan) noexcept;
+
+// How a reasoning budget runs on a template plan (5.3 step 5).
+//   kDrop                  the plan's reasoning syntax is not <think>/</think>, or its forced grammar
+//                          rejects the budget closer (the caller counts the drop);
+//   kEnforce               no plan grammar, or a lazy one: the closer is prompt text only, as on
+//                          the legacy path;
+//   kEnforceThroughGrammar a forced (non-lazy) plan grammar runs from the first generated token,
+//                          so the closer must also pass through it: a run whose prompt carries the
+//                          closer (budget 0, or the resume after a trip) prefills the grammar with
+//                          CarryGrammarPrefill(plan prefill, everything generated or injected after
+//                          the generation prompt). The grammar then resumes just after </think>,
+//                          as upstream common_sampler feeds the reasoning budget's forced end
+//                          tokens to the grammar. Without that the resumed run would rebuild the
+//                          grammar from its root (it expects the generation prompt again).
+enum class PlanBudgetMode : std::uint8_t { kDrop, kEnforce, kEnforceThroughGrammar };
+
+// `grammar_accepts(tokens)` reports whether the plan grammar, built from its root, accepts
+// `tokens` in order (a strict check: no rebuild on rejection). It is called once, only for a
+// non-lazy plan grammar, with the plan prefill followed by `closer` (the tokenized
+// BuildBudgetCloseSegments). Synchronous; the callable is not retained.
+[[nodiscard]] PlanBudgetMode DecidePlanReasoningBudget(
+    const sonder::backends::llamacpp::ChatFmtPlan& plan, bool plan_grammar_used,
+    const std::vector<sonder::backends::llamacpp::Token>& closer,
+    const std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)>& grammar_accepts);
+
+// `plan_prefill` followed by `continuation`: the grammar prefill of a run whose prompt continues
+// past the plan's generation prompt with `continuation` (re-fed reasoning and the budget closer).
+[[nodiscard]] std::vector<sonder::backends::llamacpp::Token> CarryGrammarPrefill(
+    const std::vector<sonder::backends::llamacpp::Token>& plan_prefill,
+    std::span<const sonder::backends::llamacpp::Token> continuation);
 
 // The caller's stop sequences followed by the plan's additional stops not already present.
 [[nodiscard]] std::vector<std::string> MergeStopSequences(const std::vector<std::string>& caller,

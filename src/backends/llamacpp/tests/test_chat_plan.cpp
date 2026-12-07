@@ -529,6 +529,58 @@ TEST_CASE("chat plan: named-function prompt parts, think budget syntax, stops an
     CHECK_FALSE(ld::IsValidUtf8("\xFF"));
 }
 
+// The reasoning budget on a template plan: a forced (non-lazy) plan grammar keeps the budget when it
+// accepts the plan prefill followed by the closer (llama.cpp v1.1.1 made the qwen3-coder handler's
+// tool_choice=auto plans non-lazy, so dropping it there dropped the budget on every auto-tool
+// request). The real grammar is exercised in test_chat_format_golden.cpp.
+TEST_CASE("chat plan: reasoning budget mode on lazy, forced and non-think plans") {
+    lc::ChatFmtPlan plan;
+    plan.thinking_start_tag = "<think>";
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>"};
+    plan.grammar = "root ::= \"x\"";
+    plan.grammar_prefill = {1, 2, 3};
+    const std::vector<lc::Token> closer = {7, 8};
+
+    std::vector<std::vector<lc::Token>> seen;
+    const auto accept = [&seen](const std::vector<lc::Token>& t) {
+        seen.push_back(t);
+        return true;
+    };
+    const auto reject = [&seen](const std::vector<lc::Token>& t) {
+        seen.push_back(t);
+        return false;
+    };
+
+    // Forced plan grammar: the grammar is asked once, with prefill + closer.
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, accept) == ld::PlanBudgetMode::kEnforceThroughGrammar);
+    REQUIRE(seen.size() == 1u);
+    CHECK(seen[0] == std::vector<lc::Token>{1, 2, 3, 7, 8});
+    // A grammar that rejects the closer cannot carry the budget: dropped (the caller counts it).
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, reject) == ld::PlanBudgetMode::kDrop);
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, {}) == ld::PlanBudgetMode::kDrop);
+
+    // Plan grammar unused (caller grammar or none) or lazy: prompt-side closer only, grammar not asked.
+    seen.clear();
+    CHECK(ld::DecidePlanReasoningBudget(plan, false, closer, accept) == ld::PlanBudgetMode::kEnforce);
+    lc::ChatFmtPlan lazy = plan;
+    lazy.grammar_lazy = true;
+    lazy.grammar_prefill.clear();
+    CHECK(ld::DecidePlanReasoningBudget(lazy, true, closer, accept) == ld::PlanBudgetMode::kEnforce);
+    CHECK(seen.empty());
+
+    // Reasoning syntax other than <think>/</think>: dropped whatever the grammar.
+    lc::ChatFmtPlan harmony = plan;
+    harmony.thinking_start_tag = "<|channel|>analysis<|message|>";
+    CHECK(ld::DecidePlanReasoningBudget(harmony, true, closer, accept) == ld::PlanBudgetMode::kDrop);
+    CHECK(ld::DecidePlanReasoningBudget(harmony, false, closer, accept) == ld::PlanBudgetMode::kDrop);
+    CHECK(seen.empty());
+
+    const std::vector<lc::Token> tail = {9, 10};
+    CHECK(ld::CarryGrammarPrefill({1, 2}, tail) == std::vector<lc::Token>{1, 2, 9, 10});
+    CHECK(ld::CarryGrammarPrefill({}, tail) == tail);
+    CHECK(ld::CarryGrammarPrefill({1}, {}) == std::vector<lc::Token>{1});
+}
+
 TEST_CASE("chat plan: the sonder-hermes prompt is byte-identical to the server's injection") {
     const std::vector<si::ToolDefinition> tools = SiTools();
     const std::optional<si::ToolChoice> choice = Choice(si::ToolChoiceMode::required);

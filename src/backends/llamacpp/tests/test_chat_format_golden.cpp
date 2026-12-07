@@ -12,21 +12,26 @@
 // reasoning-template prompt shape, and how the prompt differs across tool_choice auto / none / required (U5).
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "chat_format_test_util.hpp"
+#include "chat_plan.hpp"
+#include "reasoning_budget_controller.hpp"
 #include "request_guards.hpp"
 #include <doctest/doctest.h>
 
 using namespace chat_format_test;
+namespace ld = sonder::inference::llamacpp_detail;
 
 namespace {
 
@@ -629,10 +634,12 @@ TEST_CASE("chat_format golden: qwen2.5-7b") { RunTemplate(Find("qwen2.5-7b")); }
 // (opt-in, SONDER_TEST_BONSAI_GGUF); they differ only in the wording the template uses.
 namespace {
 
-// llama.cpp v1.1.1 contract for a tool_choice=auto plan in kLazy mode (upstream #29307, #32497): each
-// handler yields either a lazy grammar that stays dormant until a trigger fires (triggers set, no
-// prefill) or a non-lazy grammar that scans for the tool-call syntax itself (no triggers, the
-// generation prompt prefilled). Never no grammar, and never a lazy grammar without a trigger.
+// llama.cpp v1.1.1 contract for a tool_choice=auto plan in kLazy mode: each handler yields either a
+// lazy grammar that stays dormant until a trigger fires (triggers set, no prefill) or a non-lazy
+// grammar that scans for the tool-call syntax itself (no triggers, the generation prompt
+// prefilled). The non-lazy form is v1.1.1 common/parsers/qwen3-coder.cpp:201-206 ("The grammar
+// scans for the triggers itself, so the sampler runs it from the first token"). Never no grammar,
+// and never a lazy grammar without a trigger.
 void CheckAutoToolPlan(const ChatFmtPlan& plan) {
     REQUIRE_FALSE(plan.grammar.empty());
     const bool has_triggers = !plan.trigger_patterns.empty() || !plan.trigger_tokens.empty();
@@ -643,6 +650,116 @@ void CheckAutoToolPlan(const ChatFmtPlan& plan) {
         CHECK_FALSE(has_triggers);
         CHECK_FALSE(plan.grammar_prefill.empty());
     }
+}
+
+std::vector<Token> Toks(const LlamaCppBackend& be, std::string_view text, bool parse_special) {
+    std::vector<Token> out;
+    REQUIRE(be.Tokenize(text, false, out, parse_special).ok());
+    REQUIRE_FALSE(out.empty());
+    return out;
+}
+
+Token SingleToken(const LlamaCppBackend& be, std::string_view text) {
+    const std::vector<Token> ids = Toks(be, text, true);
+    REQUIRE(ids.size() == 1u);
+    return ids[0];
+}
+
+std::vector<Token> Concat(const std::vector<Token>& a, const std::vector<Token>& b) {
+    std::vector<Token> out = a;
+    out.insert(out.end(), b.begin(), b.end());
+    return out;
+}
+
+// The plan's grammar extras as the backend passes them to the sampler, without a prefill.
+SamplingParams PlanSampling(const ChatFmtPlan& plan) {
+    SamplingParams sp;
+    sp.grammar = plan.grammar;
+    sp.grammar_lazy = plan.grammar_lazy;
+    sp.trigger_patterns = plan.trigger_patterns;
+    sp.trigger_tokens = plan.trigger_tokens;
+    sp.preserved_tokens = plan.preserved_tokens;
+    return sp;
+}
+
+// Strict: the plan's non-lazy grammar, built from its root, accepts `tokens` in order.
+bool GrammarAccepts(const LlamaCppBackend& be, const ChatFmtPlan& plan, const std::vector<Token>& tokens) {
+    std::vector<std::uint8_t> mask;
+    return be.ProbeGrammarMask(PlanSampling(plan), tokens, mask).ok();
+}
+
+// The mask after `prefill` given as SamplingParams::grammar_prefill, which production pre-accepts
+// token by token and, if the grammar rejects one, silently replaces with a grammar rebuilt from its
+// root (llamacpp_backend.cpp BuildSampler, PrefillGrammarWithRetry). The same tokens must pass a
+// strict accept (ProbeGrammarMask's `accepted`, the same TryAcceptPrefillToken step), so the
+// prefill loop succeeds and the rebuild is not taken, and the production mask must equal the strict
+// one. `moves_from_root`: the grammar models the generation prompt (tool_choice=required), so the
+// prefilled mask must differ from the root mask. An auto plan's grammar is a scanner (v1.1.1
+// common/peg-parser.cpp build_grammar, lazy && scans: root = text until a trigger start, optional),
+// for which the prefill is scanned text and the two masks coincide. Returns {} after a failed check.
+std::vector<std::uint8_t> PrefilledMask(const LlamaCppBackend& be, const ChatFmtPlan& plan,
+                                        const std::vector<Token>& prefill, bool moves_from_root) {
+    SamplingParams with_prefill = PlanSampling(plan);
+    with_prefill.grammar_prefill = prefill;
+    std::vector<std::uint8_t> production;
+    REQUIRE(be.ProbeGrammarMask(with_prefill, {}, production).ok());
+    std::vector<std::uint8_t> strict;
+    const Status s = be.ProbeGrammarMask(PlanSampling(plan), prefill, strict);
+    CHECK_MESSAGE(s.ok(), "the plan grammar rejects the prefill: " << s.message);
+    if (!s.ok()) return {};
+    const bool production_is_strict = production == strict;  // bools: doctest would print whole masks
+    CHECK(production_is_strict);
+    if (!production_is_strict) return {};
+    if (moves_from_root) {
+        std::vector<std::uint8_t> root;
+        REQUIRE(be.ProbeGrammarMask(PlanSampling(plan), {}, root).ok());
+        const bool differs_from_root = strict != root;
+        CHECK(differs_from_root);
+        if (!differs_from_root) return {};
+    }
+    return production;
+}
+
+// `seq` may follow `prefill`: its first token is unmasked and the grammar accepts all of it.
+void CheckSequenceAllowed(const LlamaCppBackend& be, const ChatFmtPlan& plan, const std::vector<Token>& prefill,
+                          const std::vector<std::uint8_t>& mask, const std::vector<Token>& seq) {
+    REQUIRE_FALSE(seq.empty());
+    REQUIRE(static_cast<std::size_t>(seq[0]) < mask.size());
+    CHECK(mask[static_cast<std::size_t>(seq[0])] == 1);
+    CHECK(GrammarAccepts(be, plan, Concat(prefill, seq)));
+}
+
+// The plan's grammar, triggers and preserved tokens compile in SI's own sampler. A lazy grammar is
+// dormant, so nothing is masked yet. A non-lazy one (the v1.1.1 qwen3-coder handler's auto plans)
+// runs from the first token: its prefill (the generation prompt, ending inside <think>) is accepted
+// without the rebuild fallback, and after it free reasoning text, </think>, <tool_call> and
+// end-of-turn are allowed, while a call to an unknown tool is not (the grammar is live). The token
+// texts are the qwen3-coder handler's syntax, the only non-lazy auto handler among the fixtures.
+void CheckAutoToolPlanMask(const LlamaCppBackend& be, const ChatFmtPlan& plan) {
+    std::vector<std::uint8_t> allowed;
+    SamplingParams sp = PlanSampling(plan);
+    sp.grammar_prefill = plan.grammar_prefill;
+    REQUIRE(be.ProbeGrammarMask(sp, {}, allowed).ok());
+    if (plan.grammar_lazy) {
+        CHECK(plan.grammar_prefill.empty());
+        CHECK(std::count(allowed.begin(), allowed.end(), std::uint8_t{1}) ==
+              static_cast<std::ptrdiff_t>(allowed.size()));
+        return;
+    }
+    REQUIRE(plan.thinking_start_tag == "<think>");
+    const std::vector<Token>& prefill = plan.grammar_prefill;
+    const std::vector<std::uint8_t> mask = PrefilledMask(be, plan, prefill, /*moves_from_root=*/false);
+    REQUIRE_FALSE(mask.empty());
+    const bool same_as_production = mask == allowed;
+    CHECK(same_as_production);
+    CheckSequenceAllowed(be, plan, prefill, mask, Toks(be, "Let me check the weather first.", false));
+    CheckSequenceAllowed(be, plan, prefill, mask, Toks(be, "\n</think>\n\n", true));
+    CheckSequenceAllowed(be, plan, prefill, mask, Toks(be, "<tool_call>", true));
+    CheckSequenceAllowed(be, plan, prefill, mask, Toks(be, "<tool_call>\n<function=get_weather>", true));
+    const Token eot = SingleToken(be, "<|im_end|>");
+    REQUIRE(be.IsEndOfGeneration(eot));
+    CHECK(mask[static_cast<std::size_t>(eot)] == 1);
+    CHECK_FALSE(GrammarAccepts(be, plan, Concat(prefill, Toks(be, "<tool_call>\n<function=no_such_tool>", true))));
 }
 
 struct ReasoningTemplateWords {
@@ -781,23 +898,107 @@ TEST_CASE("chat_format golden: grammar modes and plan invariants") {
         REQUIRE(ids.size() == 1u);
         CHECK(ids[0] == plan.preserved_token_ids[i]);
     }
-    std::vector<std::uint8_t> allowed;
-    SamplingParams sp;
-    sp.grammar = plan.grammar;
-    sp.grammar_lazy = plan.grammar_lazy;
-    sp.trigger_patterns = plan.trigger_patterns;
-    sp.trigger_tokens = plan.trigger_tokens;
-    sp.preserved_tokens = plan.preserved_tokens;
-    // The plan's grammar and triggers compile in SI's own sampler. A lazy grammar is dormant, so
-    // nothing is masked yet; a non-lazy one (v1.1.1 auto plans for several handlers) masks from the
-    // first token but must still leave some token allowed.
-    REQUIRE(be.ProbeGrammarMask(sp, {}, allowed).ok());
-    const std::ptrdiff_t n_allowed = std::count(allowed.begin(), allowed.end(), std::uint8_t{1});
-    if (plan.grammar_lazy) {
-        CHECK(n_allowed == static_cast<std::ptrdiff_t>(allowed.size()));
-    } else {
-        CHECK(n_allowed > 0);
+    CheckAutoToolPlanMask(be, plan);
+}
+
+// The mask check above on every handler shape the auto plans take: non-lazy and prefilled (the
+// qwen3-coder handler: Qwen3.5, Qwen3.8 and SI's stand-in) and lazy (GLM-4.6, Llama 3.1).
+TEST_CASE("chat_format golden: auto tool plan grammar masks, lazy and prefilled") {
+    for (const char* fixture : {"qwen3.5-4b", "qwen3.8-27b", "sonder-reasoning-standin", "glm-4.6", "llama-3.1-8b"}) {
+        const std::string name(fixture);
+        CAPTURE(name);
+        LlamaCppBackend be;
+        std::string src;
+        const std::string err = LoadCase(Find(fixture), be, src);
+        REQUIRE_MESSAGE(err.empty(), err);
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(CaseB(), plan, stream).ok());
+        CheckAutoToolPlan(plan);
+        // Pins which branch of CheckAutoToolPlanMask each fixture runs, so both always run.
+        CHECK(plan.grammar_lazy == (name == "glm-4.6" || name == "llama-3.1-8b"));
+        CheckAutoToolPlanMask(be, plan);
     }
+}
+
+namespace {
+
+// Reasoning budget on a forced (non-lazy) plan grammar, against the real v1.1.1 grammars of the
+// qwen3-coder handler: tool_choice=auto (a scanner, now non-lazy) and tool_choice=required (models
+// the generation prompt, the think block and a mandatory call). The budget is kept
+// (DecidePlanReasoningBudget asks the grammar, which accepts the closer, instead of dropping it and
+// counting kBudgetDropped), and the closer goes through the grammar: both prefills the backend
+// builds, budget 0 (plan prefill + closer) and the resume after a trip (plan prefill + re-fed
+// reasoning + closer), are accepted as a production grammar_prefill without the rebuild fallback,
+// and afterwards content and a tool call are allowed (end-of-turn only where no call is required).
+// For the required plan the grammar from its root (what a resume without the carried prefill
+// would get) rejects that continuation. Each full-vocab mask is slow in Debug, so the mask checks
+// run for the closer with a message only; the decision runs for both closers.
+void CheckBudgetClosesThroughGrammar(const char* fixture) {
+    for (const bool required : {false, true}) {
+        CAPTURE(required);
+        LlamaCppBackend be;
+        std::string src;
+        const std::string err = LoadCase(Find(fixture), be, src);
+        REQUIRE_MESSAGE(err.empty(), err);
+        ChatFmtRequest req = CaseB();
+        if (required) req.tool_choice = ChatFmtToolChoice::kRequired;
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(req, plan, stream).ok());
+        REQUIRE_FALSE(plan.grammar_lazy);  // v1.1.1: forced for auto too, the premise of this test
+        REQUIRE_FALSE(plan.grammar_prefill.empty());
+        REQUIRE(ld::PlanSupportsThinkBudget(plan));
+
+        std::vector<Token> closer;
+        for (const char* budget_message : {"", "Time to answer."}) {
+            const std::string message(budget_message);
+            CAPTURE(message);
+            closer.clear();
+            for (const auto& seg : ld::BuildBudgetCloseSegments(message)) {
+                const std::vector<Token> piece = Toks(be, seg.text, seg.parse_special);
+                closer.insert(closer.end(), piece.begin(), piece.end());
+            }
+            int asked = 0;
+            const ld::PlanBudgetMode mode = ld::DecidePlanReasoningBudget(
+                plan, /*plan_grammar_used=*/true, closer, [&](const std::vector<Token>& tokens) {
+                    ++asked;
+                    return GrammarAccepts(be, plan, tokens);
+                });
+            CHECK(mode == ld::PlanBudgetMode::kEnforceThroughGrammar);  // not kDrop: no kBudgetDropped
+            CHECK(asked == 1);
+        }
+
+        const Token eot = SingleToken(be, "<|im_end|>");
+        REQUIRE(be.IsEndOfGeneration(eot));
+        const std::vector<Token> call = Toks(be, "<tool_call>\n<function=get_weather>", true);
+        std::vector<Token> resumed_tail =
+            Toks(be, "The user wants the weather in Paris, so I will call get_weather first.", false);
+        resumed_tail.insert(resumed_tail.end(), closer.begin(), closer.end());
+        const std::vector<Token> budget_zero = ld::CarryGrammarPrefill(plan.grammar_prefill, closer);
+        const std::vector<Token> resumed = ld::CarryGrammarPrefill(plan.grammar_prefill, resumed_tail);
+        for (const std::vector<Token>* prefill : {&budget_zero, &resumed}) {
+            CAPTURE(prefill == &resumed);
+            const std::vector<std::uint8_t> mask = PrefilledMask(be, plan, *prefill, required);
+            REQUIRE_FALSE(mask.empty());
+            CheckSequenceAllowed(be, plan, *prefill, mask, Toks(be, "Paris is sunny today.", false));
+            CheckSequenceAllowed(be, plan, *prefill, mask, call);
+            CHECK(mask[static_cast<std::size_t>(eot)] == (required ? 0 : 1));
+        }
+        if (required) CHECK_FALSE(GrammarAccepts(be, plan, call));
+    }
+}
+
+}  // namespace
+
+TEST_CASE("chat_format golden: reasoning budget closes through a forced tool plan grammar, qwen3.5-4b") {
+    CheckBudgetClosesThroughGrammar("qwen3.5-4b");
+}
+TEST_CASE("chat_format golden: reasoning budget closes through a forced tool plan grammar, qwen3.8-27b") {
+    CheckBudgetClosesThroughGrammar("qwen3.8-27b");
+}
+TEST_CASE("chat_format golden: reasoning budget closes through a forced tool plan grammar, stand-in") {
+    CheckBudgetClosesThroughGrammar("sonder-reasoning-standin");
 }
 
 TEST_CASE("chat_format golden: malformed requests and templates fail closed") {
