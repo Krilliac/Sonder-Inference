@@ -2737,7 +2737,7 @@ TEST_CASE("profile_catalog: multi-profile llamaserver attach and shared-model sp
 
 TEST_CASE("launch profile: moe_cache_mib, moe_cache_cpu_share, and suffix speculation parse, validate, and emit argv") {
     const LaunchProfile p = parse_single(R"({
-        "name": "moe-slru-suffix", "backend": "llamaserver", "model": "qwen3-80b.gguf",
+        "name": "moe-classlru-suffix", "backend": "llamaserver", "model": "qwen3-80b.gguf",
         "n_gpu_layers": -1, "ctx_size": 32768, "cache_type_k": "q8_0", "cache_type_v": "q4_0",
         "flash_attn": "on", "moe_cache_mib": 4096, "moe_cache_cpu_share": 0.35,
         "speculative": {"types": ["suffix"], "draft_n_max": 4},
@@ -2752,7 +2752,7 @@ TEST_CASE("launch profile: moe_cache_mib, moe_cache_cpu_share, and suffix specul
     const auto argv = si::llamaserver_arguments(p);
     REQUIRE_MESSAGE(argv.ok(), argv.status().message());
     const std::vector<std::string> expected{
-        "--model", "qwen3-80b.gguf", "--alias", "moe-slru-suffix", "--ctx-size", "32768", "--n-gpu-layers", "all",
+        "--model", "qwen3-80b.gguf", "--alias", "moe-classlru-suffix", "--ctx-size", "32768", "--n-gpu-layers", "all",
         "--moe-cache-mib", "4096", "--moe-cache-cpu-share", "0.35", "--flash-attn", "on", "--cache-type-k", "q8_0",
         "--cache-type-v", "q4_0", "--spec-type", "suffix", "--spec-draft-n-max", "4", "--n-cpu-moe", "48"};
     CHECK(argv.value() == expected);
@@ -2790,17 +2790,40 @@ TEST_CASE("launch profile: moe_cache_mib, moe_cache_cpu_share, and suffix specul
     bad_share.moe_cache_cpu_share = std::numeric_limits<double>::infinity();
     CHECK_FALSE(si::validate_launch_profile(bad_share).ok());
 
-    // Direct llamacpp profile rejects moe_cache_mib and moe_cache_cpu_share rather than silently dropping them.
-    for (const auto& [fields, name] : std::vector<std::pair<std::string, std::string>>{
-             {R"("moe_cache_mib":2048)", "moe_cache_mib"},
-             {R"("moe_cache_cpu_share":0.5)", "moe_cache_cpu_share"}}) {
-        CAPTURE(fields);
-        const LaunchProfile direct = parse_single(R"({"name":"d","backend":"llamacpp","model":"m.gguf",)" + fields + "}");
+    // Direct llamacpp profile: moe_cache_mib maps onto the same BackendSetup field as serve's
+    // --moe-cache-mib (the engine takes only a size). moe_cache_cpu_share is still refused rather
+    // than silently dropped, and a refused profile leaves setup and device untouched.
+    {
+        const LaunchProfile direct =
+            parse_single(R"({"name":"d","backend":"llamacpp","model":"m.gguf","moe_cache_mib":2048})");
+        si::BackendSetup setup;
+        std::string device;
+        const si::Status st = si::apply_llamacpp_profile(direct, setup, device);
+        REQUIRE_MESSAGE(st.ok(), st.message());
+        CHECK(setup.llamacpp_moe_cache_mib == std::optional<std::uint32_t>(2048u));
+        CHECK_FALSE(setup.llamacpp_moe_cache_cpu_share.has_value());
+        CHECK(device.empty());
+    }
+    {
+        // 0 is the explicit "disabled" value and overrides an earlier setting.
+        const LaunchProfile direct =
+            parse_single(R"({"name":"d","backend":"llamacpp","model":"m.gguf","moe_cache_mib":0})");
+        si::BackendSetup setup;
+        setup.llamacpp_moe_cache_mib = 512u;
+        std::string device;
+        const si::Status st = si::apply_llamacpp_profile(direct, setup, device);
+        REQUIRE_MESSAGE(st.ok(), st.message());
+        CHECK(setup.llamacpp_moe_cache_mib == std::optional<std::uint32_t>(0u));
+    }
+    {
+        const LaunchProfile direct = parse_single(
+            R"({"name":"d","backend":"llamacpp","model":"m.gguf","moe_cache_mib":2048,"moe_cache_cpu_share":0.5})");
         si::BackendSetup setup;
         std::string device;
         const si::Status st = si::apply_llamacpp_profile(direct, setup, device);
         REQUIRE_FALSE(st.ok());
-        CHECK(contains(st.message(), "'" + name + "' is not supported by the llamacpp backend"));
+        CHECK(contains(st.message(), "'moe_cache_cpu_share' is not supported by the llamacpp backend"));
+        CHECK_FALSE(setup.llamacpp_moe_cache_mib.has_value());
     }
 }
 

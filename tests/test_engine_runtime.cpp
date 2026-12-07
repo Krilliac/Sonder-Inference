@@ -103,6 +103,7 @@ public:
         return wrapped_->backend_model().tokenize(text);
     }
     Result<std::unique_ptr<TokenStream>> open_token_stream(const GenerateRequest& request) override {
+        stream_opens.fetch_add(1);
         return wrapped_->backend_model().open_token_stream(request);
     }
     Result<GenerateStats> chat(const ChatRequest& request, const CancellationToken& cancel,
@@ -110,6 +111,8 @@ public:
         return wrapped_->backend_model().chat(request, cancel, callback);
     }
     bool has_native_chat() const override { return native_chat_; }
+
+    std::atomic<int> stream_opens{0};
 
 private:
     std::shared_ptr<Model> wrapped_;
@@ -601,6 +604,29 @@ TEST_CASE("prompt larger than the KV pool is rejected up front") {
     CHECK(rig.engine->kv_usage().sequences == 0);
 }
 
+TEST_CASE("num_ctx caps generation and rejects a full prompt when scheduling is off") {
+    for (const bool token_logits : {false, true}) {
+        CAPTURE(token_logits);
+        MockBackendOptions mock;
+        mock.token_logits = token_logits;
+        mock.default_completion_tokens = 100;
+        SchedulingOptions off;
+        off.enabled = false;
+        Rig rig(mock, off);
+        REQUIRE(rig.model);
+        REQUIRE(rig.engine->request_runtime() == nullptr);
+        auto sampling = SamplingConfig::greedy(50);
+        sampling.num_ctx = 10;
+        // The mock tokenizer adds one BOS token: 3 words count as 4 prompt tokens.
+        auto capped = rig.session(sampling)->generate(words(3, "ctx"));
+        REQUIRE(capped.ok());
+        CHECK(capped.value().stats.completion_tokens == 6);
+        auto full = rig.session(sampling)->generate(words(12, "ctx"));
+        REQUIRE_FALSE(full.ok());
+        CHECK(full.status().code() == ErrorCode::invalid_argument);
+    }
+}
+
 TEST_CASE("an exact prompt that fills num_ctx is rejected before generation") {
     for (bool token_logits : {false, true}) {
         MockBackendOptions mock;
@@ -620,6 +646,26 @@ TEST_CASE("an exact prompt that fills num_ctx is rejected before generation") {
         CHECK(rig.engine->kv_usage().sequences == 0);
     }
 }
+
+#if defined(SONDER_HAS_SAMPLER_CHAIN)
+TEST_CASE("a scheduler-rejected request never pays for backend prefill") {
+    MockBackendOptions mock;
+    mock.token_logits = true;
+    Rig rig(mock, {});
+    REQUIRE(rig.model);
+    auto impl = std::make_shared<ArchitectureModel>(rig.model, ModelArchitecture::attention_only, false);
+    rig.model = std::make_shared<Model>("prefill-fixture", kMockBackendName, "cpu:0", impl);
+    auto sampling = SamplingConfig::greedy(8);
+    sampling.num_ctx = 4;
+    auto rejected = rig.session(sampling)->generate(words(10, "ctx"));
+    REQUIRE_FALSE(rejected.ok());
+    CHECK(rig.events_of("scheduler.rejected").size() == 1);
+    CHECK(impl->stream_opens.load() == 0);
+    auto accepted = rig.session(SamplingConfig::greedy(4))->generate("hello");
+    REQUIRE(accepted.ok());
+    CHECK(impl->stream_opens.load() == 1);
+}
+#endif
 
 #if defined(SONDER_HAS_SAMPLER_CHAIN)
 TEST_CASE("seeded sampling through the sampler chain is deterministic") {

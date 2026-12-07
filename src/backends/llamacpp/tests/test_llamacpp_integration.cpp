@@ -409,6 +409,88 @@ TEST_CASE("llamacpp integration: Engine + Session with Observatory telemetry") {
     CHECK_FALSE(sink->lines().empty());
 }
 
+// With slots = 1, request A holds the model lock exclusively for its whole generation. A plain completion B
+// queued behind it first tokenizes its prompt (Session::run_request) and then waits for the model lock in
+// generate(); cancelling B must end it while A is still generating, not when A finishes.
+TEST_CASE("llamacpp integration: a queued completion is cancellable while another generation holds the model") {
+    si::Engine engine{si::EngineOptions{}};
+    si::LlamaCppBackendOptions bo;
+    bo.context_length = 512;
+    REQUIRE(bo.slots == 1u);
+    REQUIRE(engine.register_backend(si::make_llamacpp_backend(bo)).ok());
+    si::ModelLoadOptions lo;
+    lo.model = ModelPath();
+    auto model = engine.load_model(si::kLlamaCppBackendName, lo);
+    REQUIRE(model.ok());
+    si::SessionOptions so;
+    so.sampling = si::SamplingConfig::greedy(32, 1);
+    auto session_a = engine.create_session(model.value(), so);
+    auto session_b = engine.create_session(model.value(), so);
+    REQUIRE(session_a.ok());
+    REQUIRE(session_b.ok());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool a_inside = false;
+    bool release_a = false;
+    std::atomic<bool> a_ok{false};
+    std::thread a([&] {
+        auto r = session_a.value()->generate("Once upon a time", [&](const si::TokenChunk&) {
+            // Inside generate(): the model lock is held. Hold it until released; bounded so a regression
+            // fails the checks below instead of hanging the suite.
+            std::unique_lock<std::mutex> lk(mu);
+            a_inside = true;
+            cv.notify_all();
+            cv.wait_for(lk, std::chrono::seconds(30), [&] { return release_a; });
+            return false;  // stop A once released
+        });
+        a_ok = r.ok();
+    });
+    const auto release = [&] {
+        {
+            std::lock_guard<std::mutex> lk(mu);
+            release_a = true;
+        }
+        cv.notify_all();
+    };
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait_for(lk, std::chrono::seconds(60), [&] { return a_inside; });
+    }
+    if (!a_inside) {
+        release();
+        a.join();
+        FAIL("request A never produced a chunk");
+    }
+
+    std::atomic<bool> b_done{false};
+    std::atomic<bool> b_cancelled{false};
+    std::thread b([&] {
+        auto r = session_b.value()->generate("The little dog");
+        b_cancelled = r.ok() ? (r->outcome == si::RequestOutcome::cancelled)
+                             : (r.status().code() == si::ErrorCode::cancelled);
+        b_done = true;
+    });
+    // B cannot complete while A holds the model: it is queued.
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    const bool b_finished_early = b_done.load();
+    // Session::cancel() only reaches a request once it has registered its token, so repeat it.
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!b_done.load() && std::chrono::steady_clock::now() < deadline) {
+        session_b.value()->cancel();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool b_returned_while_a_held = b_done.load();
+    release();
+    a.join();
+    b.join();
+    CHECK_FALSE(b_finished_early);
+    CHECK(b_returned_while_a_held);
+    CHECK(b_cancelled.load());
+    CHECK(a_ok.load());
+    CHECK(engine.unload_model(model.value()->instance_id()).ok());
+}
+
 TEST_CASE("llamacpp integration: ngram-mod and suffix speculation qualification") {
     constexpr std::uint32_t kCtx = 1024;
     constexpr std::uint32_t kBatch = 128;

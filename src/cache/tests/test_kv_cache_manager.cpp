@@ -167,6 +167,25 @@ TEST_CASE("free: prefix caching disabled releases everything") {
     CHECK(m.validate());
 }
 
+TEST_CASE("prefix: a pure hit on a pinned block is admitted even when the pool is full") {
+    KvCacheManager m(cfg(1));
+    REQUIRE(m.add_sequence(1, {kFp, 0}).ok());
+    REQUIRE(m.append_tokens(1, toks(0, 4)).ok());
+    REQUIRE(m.available_blocks() == 0);
+    REQUIRE(m.add_sequence(2, {kFp, 0}).ok());
+    CHECK(m.can_append(2, toks(0, 4)));
+    AppendResult r;
+    const auto st = m.append_tokens(2, toks(0, 4), &r);
+    CHECK(st.ok());
+    CHECK(r.blocks_reused == 1);
+    CHECK(m.ref_count(m.block_table(1)[0]) == 2);
+    // A different block still needs a real allocation and is still rejected.
+    REQUIRE(m.add_sequence(3, {kFp, 0}).ok());
+    CHECK(!m.can_append(3, cat(toks(0, 4), toks(100, 4))));
+    CHECK(m.append_tokens(3, toks(100, 4)).code() == ErrorCode::unavailable);
+    CHECK(m.validate());
+}
+
 TEST_CASE("prefix: reuse after the owner finished") {
     KvCacheManager m(cfg(8));
     REQUIRE(m.add_sequence(1, {kFp, 0}).ok());

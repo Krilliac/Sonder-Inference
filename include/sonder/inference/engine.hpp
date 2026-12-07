@@ -14,6 +14,7 @@
 
 #include "sonder/inference/backend.hpp"
 #include "sonder/inference/device.hpp"
+#include "sonder/inference/eviction_policy_kind.hpp"
 #include "sonder/inference/model.hpp"
 #include "sonder/inference/session.hpp"
 #include "sonder/inference/telemetry.hpp"
@@ -49,6 +50,8 @@ struct SchedulingOptions {
     std::uint32_t kv_num_blocks = 4096;
     // Keep full blocks addressable by prefix after their request ends.
     bool prefix_caching = true;
+    // Eviction policy for cached prefix blocks (default priority_aware).
+    EvictionPolicyKind kv_eviction_policy = EvictionPolicyKind::priority_aware;
     // Continuous-batching budgets (SchedulerConfig).
     std::uint32_t max_running_sequences = 64;
     std::uint32_t max_step_sequences = 64;

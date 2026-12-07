@@ -33,6 +33,8 @@ sonder_add_module_tests(core
     test_speculation_transition.cpp
     test_execution_state_lifecycle.cpp
     test_grammar_retry.cpp
+    test_sampler_seed.cpp
+    test_cancellable_lock.cpp
 )
 
 if(TARGET sonder_core_tests)
@@ -418,12 +420,15 @@ if(SONDER_BUILD_CLI)
     # The stats line proves the handler cancelled the request: a process
     # killed by the default SIGINT action would also show status 130.
     if(UNIX)
+        # A POSIX sh starts an async (&) command with SIGINT ignored; the CLI
+        # replaces that with its handler (InterruptWatcher) only once it has
+        # started, so under load a fixed sleep can signal too early and the
+        # SIGINT is dropped. The first token is written from inside generate(),
+        # after the handler is installed, so wait for stdout to be non-empty.
         add_test(NAME sonder.cli.generate_sigint_exit_130
-            COMMAND sh -c "\"$1\" generate --backend mock --model mock:tiny --prompt hi --max-tokens 16 \
---mock-delay-ms 500 >/dev/null 2>\"$2\" & p=$!; sleep 1; kill -INT $p; wait $p; rc=$?; \
-test $rc -eq 130 || { echo \"exit $rc, expected 130\"; exit 1; }; \
-grep -q 'outcome=cancelled' \"$2\" || { echo 'no outcome=cancelled stats line'; cat \"$2\"; exit 1; }"
-                sh $<TARGET_FILE:sonder-infer> "${CMAKE_CURRENT_BINARY_DIR}/cli-sigint.err")
+            COMMAND sh -c "rm -f \"$3\"; \"$1\" generate --backend mock --model mock:tiny --prompt hi --max-tokens 16 --mock-delay-ms 500 >\"$3\" 2>\"$2\" & p=$!; i=0; while [ ! -s \"$3\" ]; do kill -0 $p 2>/dev/null || { wait $p; echo \"exited rc=$? before first token\"; cat \"$2\"; exit 1; }; i=$((i+1)); test $i -le 300 || { kill -KILL $p; echo 'no token within 30 s'; exit 1; }; sleep 0.1; done; kill -INT $p; wait $p; rc=$?; test $rc -eq 130 || { echo \"exit $rc, expected 130\"; exit 1; }; grep -q 'outcome=cancelled' \"$2\" || { echo 'no outcome=cancelled stats line'; cat \"$2\"; exit 1; }"
+                sh $<TARGET_FILE:sonder-infer> "${CMAKE_CURRENT_BINARY_DIR}/cli-sigint.err"
+                "${CMAKE_CURRENT_BINARY_DIR}/cli-sigint.out")
         set_tests_properties(sonder.cli.generate_sigint_exit_130 PROPERTIES TIMEOUT 60)
     endif()
 

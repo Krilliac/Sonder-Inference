@@ -33,6 +33,8 @@ struct KvCacheConfig {
     std::uint64_t bytes_per_token = 0;
     /// Keep full blocks addressable by prefix hash after their sequences end.
     bool enable_prefix_caching = true;
+    /// Default eviction policy when constructed without an explicit policy instance.
+    EvictionPolicyKind eviction_policy = EvictionPolicyKind::priority_aware;
     /// Pinned-utilisation thresholds for PressureLevel::high / ::critical.
     double high_watermark = 0.80;
     double critical_watermark = 0.95;
@@ -123,7 +125,7 @@ struct KvCacheStats {
 
 class KvCacheManager {
 public:
-    /// A null policy selects PriorityAwareEvictionPolicy.
+    /// A null policy selects make_eviction_policy(config.eviction_policy).
     explicit KvCacheManager(KvCacheConfig config, std::unique_ptr<EvictionPolicy> policy = nullptr);
 
     KvCacheManager(const KvCacheManager&) = delete;
@@ -178,11 +180,17 @@ public:
                                                ModelArchitecture::attention_only) const;
     /// Worst-case new blocks needed to append `n` tokens (ignores cache hits).
     [[nodiscard]] std::size_t blocks_needed(SequenceId id, std::size_t n) const noexcept;
+    /// Like blocks_needed(id, n), but discounts leading full blocks of `tokens` that
+    /// would resolve to prefix-index blocks already pinned by another sequence
+    /// (acquiring those allocates nothing). Evictable hits are not discounted: they
+    /// are already counted in available_blocks().
+    [[nodiscard]] std::size_t blocks_needed(SequenceId id, std::span<const TokenId> tokens) const;
     /// Blocks needed for a fresh sequence of `n` tokens.
     [[nodiscard]] std::size_t blocks_for_tokens(std::size_t n) const noexcept;
     /// Blocks obtainable right now (free + evictable).
     [[nodiscard]] std::size_t available_blocks() const noexcept;
     [[nodiscard]] bool can_append(SequenceId id, std::size_t n) const noexcept;
+    [[nodiscard]] bool can_append(SequenceId id, std::span<const TokenId> tokens) const;
 
     [[nodiscard]] PressureLevel pressure() const noexcept;
     [[nodiscard]] KvCacheStats stats() const;

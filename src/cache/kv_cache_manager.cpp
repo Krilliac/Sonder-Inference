@@ -38,7 +38,7 @@ KvCacheManager::KvCacheManager(KvCacheConfig config, std::unique_ptr<EvictionPol
         config_.high_watermark > config_.critical_watermark) {
         throw std::invalid_argument("KvCacheConfig watermarks must satisfy 0 < high <= critical <= 1");
     }
-    if (!policy_) policy_ = std::make_unique<PriorityAwareEvictionPolicy>();
+    if (!policy_) policy_ = make_eviction_policy(config_.eviction_policy);
     blocks_.resize(config_.num_blocks);
     free_list_.reserve(config_.num_blocks);
     for (std::uint32_t i = config_.num_blocks; i > 0; --i) free_list_.push_back(i - 1);
@@ -343,7 +343,7 @@ Status KvCacheManager::append_tokens(SequenceId id, std::span<const TokenId> tok
         if (out) *out = result;
         return Status::success();
     }
-    const std::size_t need = blocks_needed(id, n);
+    const std::size_t need = blocks_needed(id, tokens);
     if (need > available_blocks()) {
         ++counters_.allocation_failures;
         update_pressure();
@@ -599,12 +599,40 @@ std::size_t KvCacheManager::blocks_needed(SequenceId id, std::size_t n) const no
     return need + blocks_for_tokens(rest);
 }
 
+std::size_t KvCacheManager::blocks_needed(SequenceId id, std::span<const TokenId> tokens) const {
+    const std::size_t base = blocks_needed(id, tokens.size());
+    const auto it = sequences_.find(id);
+    if (it == sequences_.end() || base == 0) return base;
+    const Sequence& seq = it->second;
+    const std::size_t bs = config_.block_size_tokens;
+    if (!config_.enable_prefix_caching || !seq.prefix_streak ||
+        seq.options.architecture != ModelArchitecture::attention_only || seq.num_tokens % bs != 0) {
+        return base;
+    }
+    // Same chain walk as the reuse loop in append_tokens: stop at the first miss.
+    std::size_t pinned_hits = 0;
+    std::uint64_t parent = prev_hash(seq, seq.blocks.size());
+    for (std::size_t off = 0; tokens.size() - off >= bs; off += bs) {
+        const auto chunk = tokens.subspan(off, bs);
+        const std::uint64_t h = chain_hash(parent, seq.options.fingerprint, chunk, seq.options.architecture);
+        const auto hit = lookup(h, parent, seq.options.fingerprint, chunk, seq.options.architecture);
+        if (!hit) break;
+        if (blocks_[*hit].ref_count > 0) ++pinned_hits;
+        parent = h;
+    }
+    return base - std::min(base, pinned_hits);
+}
+
 std::size_t KvCacheManager::available_blocks() const noexcept {
     return free_list_.size() + policy_->size();
 }
 
 bool KvCacheManager::can_append(SequenceId id, std::size_t n) const noexcept {
     return has_sequence(id) && blocks_needed(id, n) <= available_blocks();
+}
+
+bool KvCacheManager::can_append(SequenceId id, std::span<const TokenId> tokens) const {
+    return has_sequence(id) && blocks_needed(id, tokens) <= available_blocks();
 }
 
 PressureLevel KvCacheManager::pressure() const noexcept {
