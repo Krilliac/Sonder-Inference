@@ -16,7 +16,8 @@
 namespace sonder::inference::server::detail {
 
 // Flags parsed by parse_request_path_flags() (all take a value).
-inline constexpr const char* kRequestPathFlags[] = {"scheduler", "kv-pool-tokens", "pin-enable-thinking",
+inline constexpr const char* kRequestPathFlags[] = {"scheduler", "kv-pool-tokens", "kv-eviction-policy",
+                                                    "pin-enable-thinking",
                                                     "pin-reasoning-effort", "pin-mode", "pin-reasoning-budget",
                                                     "pin-reasoning-budget-message", "max-concurrent-subagent",
                                                     "max-concurrent-background", "max-queue-per-class",
@@ -29,6 +30,8 @@ inline constexpr const char* kRequestPathUsage =
     "                          backends, admission + accounting only for remote ones\n"
     "                          such as llamaserver and ollama), gate, account or off\n"
     "  --kv-pool-tokens N      logical KV pool size in tokens (default 65536)\n"
+    "  --kv-eviction-policy priority|lru\n"
+    "                          logical KV prefix-cache eviction policy (default priority)\n"
     "  --spill-preemption      cost-aware spill preemption: spill a preempted request to a\n"
     "                          checkpoint when cheaper than recompute (default off)\n"
     "  --spill-min-tokens N    smallest request considered for spilling (1..16777216, default\n"
