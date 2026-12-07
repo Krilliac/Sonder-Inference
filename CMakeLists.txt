@@ -134,6 +134,7 @@ set(SONDER_MODULE_DIRS
     src/artifacts
     src/models
     src/worker
+    src/acceptance
     src/server
     bench)
 foreach(module_dir IN LISTS SONDER_MODULE_DIRS)

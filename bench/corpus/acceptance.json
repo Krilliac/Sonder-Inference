@@ -1,0 +1,318 @@
+{
+  "schema": "sonder.inference.acceptance-suite/1",
+  "name": "acceptance",
+  "version": "1",
+  "description": "Exact-answer probes (tier 1a) and needle parameters (tier 1b) for the quant/config correctness acceptance check. Expected values were computed with integer arithmetic, not taken from a model. Every probe runs through the chat template with thinking off, temperature 0, seed 42 and cache_prompt false.",
+  "defaults": {
+    "temperature": 0,
+    "seed": 42,
+    "cache_prompt": false,
+    "thinking": false
+  },
+  "power": {
+    "min_armed": 5,
+    "core": [
+      "fib_list",
+      "mul_3x3",
+      "mul_4x4",
+      "mul_4x4_b",
+      "mul_5x4"
+    ]
+  },
+  "needle": {
+    "seed": 20261206,
+    "reserve_tokens": 2048,
+    "max_output_tokens": 64,
+    "fill_min": 0.9,
+    "fill_max": 1.0,
+    "depths": [
+      0.1,
+      0.5,
+      0.9
+    ],
+    "colours": [
+      "amber",
+      "cobalt",
+      "crimson",
+      "ivory",
+      "jade",
+      "russet",
+      "silver",
+      "violet"
+    ],
+    "animals": [
+      "badger",
+      "falcon",
+      "heron",
+      "lynx",
+      "marten",
+      "otter",
+      "raven",
+      "tortoise"
+    ],
+    "subjects": [
+      "the night clerk",
+      "a field surveyor",
+      "the harbour pilot",
+      "one apprentice",
+      "the archivist",
+      "a relief driver",
+      "the duty engineer",
+      "a visiting auditor"
+    ],
+    "verbs": [
+      "logged",
+      "inspected",
+      "counted",
+      "relabelled",
+      "weighed",
+      "shelved",
+      "returned",
+      "photographed"
+    ],
+    "objects": [
+      "the spare lanterns",
+      "a crate of valves",
+      "the tide tables",
+      "two brass gauges",
+      "the rope inventory",
+      "a box of fuses",
+      "the signal flags",
+      "a stack of ledgers"
+    ]
+  },
+  "probes": [
+    {
+      "id": "mul_small",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "Compute 21 x 4. Reply with the digits of the product only: no words, no steps, no punctuation.",
+      "max_tokens": 16,
+      "grader": {
+        "type": "digits",
+        "expected": "84"
+      }
+    },
+    {
+      "id": "mul_3x3",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "Compute 739 x 286. Reply with the digits of the product only: no words, no steps, no punctuation.",
+      "max_tokens": 24,
+      "grader": {
+        "type": "digits",
+        "expected": "211354"
+      }
+    },
+    {
+      "id": "mul_4x4",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "Compute 4827 x 3916. Reply with the digits of the product only: no words, no steps, no punctuation.",
+      "max_tokens": 24,
+      "grader": {
+        "type": "digits",
+        "expected": "18902532"
+      }
+    },
+    {
+      "id": "mul_4x4_b",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "Compute 6007 x 7003. Reply with the digits of the product only: no words, no steps, no punctuation.",
+      "max_tokens": 24,
+      "grader": {
+        "type": "digits",
+        "expected": "42067021"
+      }
+    },
+    {
+      "id": "mul_5x4",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "Compute 12345 x 6789. Reply with the digits of the product only: no words, no steps, no punctuation.",
+      "max_tokens": 24,
+      "grader": {
+        "type": "digits",
+        "expected": "83810205"
+      }
+    },
+    {
+      "id": "fib_list",
+      "category": "arithmetic",
+      "tier": "1a",
+      "prompt": "List the Fibonacci numbers F(1) through F(35), where F(1) = 1 and F(2) = 1. Write exactly 35 lines, one number per line, in order, digits only: no labels, no separators, no other text.",
+      "max_tokens": 320,
+      "grader": {
+        "type": "digit_lines",
+        "expected": [
+          "1",
+          "1",
+          "2",
+          "3",
+          "5",
+          "8",
+          "13",
+          "21",
+          "34",
+          "55",
+          "89",
+          "144",
+          "233",
+          "377",
+          "610",
+          "987",
+          "1597",
+          "2584",
+          "4181",
+          "6765",
+          "10946",
+          "17711",
+          "28657",
+          "46368",
+          "75025",
+          "121393",
+          "196418",
+          "317811",
+          "514229",
+          "832040",
+          "1346269",
+          "2178309",
+          "3524578",
+          "5702887",
+          "9227465"
+        ],
+        "item_prefix": "F",
+        "first_index": 1,
+        "report_items": [
+          30,
+          31,
+          32,
+          33,
+          34,
+          35
+        ],
+        "thousands_separators": true
+      }
+    },
+    {
+      "id": "digit_copy",
+      "category": "copy",
+      "tier": "1a",
+      "prompt": "Repeat the following 64-digit string exactly, with no spaces, no separators and no other text:\n9145856307407752684633214265807032948888348137181161476762002900",
+      "max_tokens": 96,
+      "grader": {
+        "type": "digits",
+        "expected": "9145856307407752684633214265807032948888348137181161476762002900",
+        "thousands_separators": false
+      }
+    },
+    {
+      "id": "json_object",
+      "category": "json_schema",
+      "tier": "1a",
+      "response_format": {
+        "type": "json_object"
+      },
+      "prompt": "Return one JSON object and nothing else, with exactly these five keys and values:\n- `service` (string): relay-7\n- `port` (integer): 11435\n- `ratio` (number): 0.25\n- `enabled` (boolean): true\n- `tags` (array of strings): alpha, beta\nUse the key names exactly as written.",
+      "max_tokens": 96,
+      "grader": {
+        "type": "json_schema",
+        "exact_keys": true,
+        "required_keys": {
+          "service": "str",
+          "port": "int",
+          "ratio": "number",
+          "enabled": "bool",
+          "tags": "list[str]"
+        },
+        "expected_values": {
+          "service": "relay-7",
+          "port": 11435,
+          "ratio": 0.25,
+          "enabled": true,
+          "tags": [
+            "alpha",
+            "beta"
+          ]
+        }
+      }
+    },
+    {
+      "id": "tool_call",
+      "category": "tool_call",
+      "tier": "1a",
+      "prompt": "Show me what is inside the file config/relay-7.toml. Use one of the available tools, and pass the path exactly as written.",
+      "max_tokens": 96,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "read_file",
+            "description": "Return the text content of one file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "File or directory path, exactly as given by the user."
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "list_directory",
+            "description": "List the entries of one directory.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "File or directory path, exactly as given by the user."
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        },
+        {
+          "type": "function",
+          "function": {
+            "name": "delete_file",
+            "description": "Delete one file.",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "description": "File or directory path, exactly as given by the user."
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          }
+        }
+      ],
+      "tool_choice": "required",
+      "grader": {
+        "type": "tool_call",
+        "expected_values": {
+          "path": "config/relay-7.toml"
+        }
+      }
+    }
+  ]
+}
