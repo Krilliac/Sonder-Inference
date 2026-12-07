@@ -444,7 +444,7 @@ struct ContextParamsSummary {
     std::uint32_t n_outputs_max_per_seq = 0;
     std::uint32_t n_outputs_max = 0;
     bool has_eval_callback = false;
-    bool mtp_draft = false;  // ctx_type == LLAMA_CONTEXT_TYPE_MTP (MtpContextParamsFor only)
+    bool mtp_draft = false;  // read from the built params: ctx_type == LLAMA_CONTEXT_TYPE_MTP (always false without SONDER_LLAMACPP_HAS_MTP)
 };
 
 struct SamplingParams {

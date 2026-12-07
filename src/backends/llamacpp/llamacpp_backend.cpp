@@ -629,6 +629,9 @@ ContextParamsSummary Summarize(const llama_context_params& cp) {
     s.n_outputs_max_per_seq = cp.n_outputs_max_per_seq;
     s.n_outputs_max = cp.n_outputs_max;
 #endif
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+    s.mtp_draft = (cp.ctx_type == LLAMA_CONTEXT_TYPE_MTP);
+#endif
     s.has_eval_callback = (cp.cb_eval != nullptr);
     return s;
 }
@@ -3409,11 +3412,7 @@ ContextParamsSummary LlamaCppBackend::ContextParamsFor(const LoadOptions& option
 }
 
 ContextParamsSummary LlamaCppBackend::MtpContextParamsFor(const LoadOptions& options, std::uint32_t main_n_ctx) {
-    ContextParamsSummary s = Summarize(MakeMtpDraftContextParams(options, main_n_ctx));
-#if defined(SONDER_LLAMACPP_HAS_MTP)
-    s.mtp_draft = true;
-#endif
-    return s;
+    return Summarize(MakeMtpDraftContextParams(options, main_n_ctx));
 }
 
 ContextParamsSummary LlamaCppBackend::UpstreamContextDefaults() {
