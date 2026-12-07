@@ -96,7 +96,9 @@ set_tests_properties(sonder.llamacpp.integration PROPERTIES
     SKIP_RETURN_CODE 77 TIMEOUT 600 ENVIRONMENT "SONDER_SKIP_COOPMAT_CANARY=1")
 
 add_executable(sonder_llamacpp_moe_cache_trace test_moe_cache_trace.cpp)
-target_link_libraries(sonder_llamacpp_moe_cache_trace PRIVATE sonder::inference sonder_backend_llamacpp)
+# Backend first, then sonder_inference: single-pass GNU ld must see sonder_inference after the
+# backend archive that needs it (same as sonder_llamacpp_tests above).
+target_link_libraries(sonder_llamacpp_moe_cache_trace PRIVATE sonder_backend_llamacpp sonder::inference)
 target_link_libraries(sonder_llamacpp_moe_cache_trace PRIVATE llama ggml)
 target_include_directories(sonder_llamacpp_moe_cache_trace PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 sonder_set_warnings(sonder_llamacpp_moe_cache_trace)
