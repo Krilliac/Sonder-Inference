@@ -47,20 +47,20 @@ Target coverage:
 
 ### Single pinned llama.cpp engine and SI patch series
 
-`src/backends/llamacpp/CMakeLists.txt` builds only the single archive pinned in `cmake/llamacpp-pin.json` (**`v1.0.0`**, commit `b1b770d`), verified by SHA-256 (recorded in [LICENSE_REVIEW.md](LICENSE_REVIEW.md)), and applies SI's hash-manifested patch series from `third_party/ggml-patches/` via `cmake/ApplyGgmlPatches.cmake`. Separate `llama.cpp` fork source trees (including `PrismML-Eng/llama.cpp`), multi-track pins (`SONDER_LLAMACPP_TRACK`), and local checkout overrides (`FETCHCONTENT_SOURCE_DIR_LLAMACPP`, `SONDER_LLAMACPP_SOURCE_DIR`, `-LlamaCppSourceDir`, `--llamacpp-src`) are refused at configure time. Removal of the deprecated external `llamaserver` and `ollama` backends is tracked under **RET-07** ([ROADMAP_SI_ONLY.md](ROADMAP_SI_ONLY.md)).
+`src/backends/llamacpp/CMakeLists.txt` builds only the single archive pinned in `cmake/llamacpp-pin.json` (**`v1.1.1`**, commit `1579b02`), verified by SHA-256 (recorded in [LICENSE_REVIEW.md](LICENSE_REVIEW.md)), and applies SI's hash-manifested patch series from `third_party/ggml-patches/` via `cmake/ApplyGgmlPatches.cmake`. Separate `llama.cpp` fork source trees (including `PrismML-Eng/llama.cpp`), multi-track pins (`SONDER_LLAMACPP_TRACK`), and local checkout overrides (`FETCHCONTENT_SOURCE_DIR_LLAMACPP`, `SONDER_LLAMACPP_SOURCE_DIR`, `-LlamaCppSourceDir`, `--llamacpp-src`) are refused at configure time. Removal of the deprecated external `llamaserver` and `ollama` backends is tracked under **RET-07** ([ROADMAP_SI_ONLY.md](ROADMAP_SI_ONLY.md)).
 
 For offline or air-gapped builds, pass a local path to the pinned tarball:
 
 ```sh
-cmake --preset windows-cuda-rtx -DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.0.0.tar.gz
+cmake --preset windows-cuda-rtx -DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.1.1.tar.gz
 ```
 
-Format coverage on SI's pinned `v1.0.0` engine:
+Format coverage on SI's pinned `v1.1.1` engine (type ids unchanged since `v1.0.0`):
 - **Native in `v1.0.0`**: standard GGUF K-quants and I-quants, `MXFP4` (type 39), ternary `TQ1_0`/`TQ2_0` (types 34–35), `NVFP4` (Blackwell FP4, type 40), `Q1_0` (1-bit Bonsai-1, type 41), `Q2_0` (2-bit ternary, group 64, type 42), `F8_E4M3` (FP8, type 43), plus the full `prism.hadamard.*` loader and CPU/CUDA/Vulkan FWHT kernels.
 - **Lossless re-blocking for `PQ2_0` (type 142)**: group-128 `PQ2_0` Bonsai-2 checkpoints convert bit-for-bit losslessly to stock group-64 `Q2_0` (type 42) via `sonder-infer reblock-pq2 --input <in.gguf> --output <out.gguf>` (`sonder::inference::reblock_pq2_to_q2_gguf` in `include/sonder/inference/pq2_reblock.hpp`), preserving all `prism.hadamard.*` metadata and verifying float32 parity for native `llamacpp` execution.
 - **Private `PTQ1_0` (143) / `PQ2_0M` (145)**: recognized by Sonder's GGUF header parser (`gguf_header.cpp`) for fit estimation and refused fail-closed unless an approved SI patch in `third_party/ggml-patches/` adds support.
 
-**RPC server at this pin.** Sonder does not build or start the ggml RPC server (`GGML_RPC` stays off). `v1.0.0` predates upstream `b12658` ("rpc : typed request helpers and a single validation step on the server", #32651), which first ships in `v1.1.0`. Any `rpc-server` built from this tree must stay on a private link until the pin moves to `v1.1.0` or later.
+**RPC server at this pin.** Sonder does not build or start the ggml RPC server (`GGML_RPC` stays off). The pinned `v1.1.1` contains upstream `b12658` ("rpc : typed request helpers and a single validation step on the server", #32651), which first shipped in `v1.1.0`, so a separately built `rpc-server` from this tree validates requests on the server side. It is still an unauthenticated protocol: keep it on a private link.
 
 ## Optional specialized backends
 
@@ -150,7 +150,7 @@ Native code is justified when:
 | `mock` | implemented; **tests only**, performs no inference | tokenization, streaming, deterministic; token_logits when `MockBackendOptions::token_logits` |
 | `ollama` | implemented; loopback HTTP, streaming, cancellable | streaming, remote_process |
 | `ollama_cloud` | implemented (`src/backends/ollama_cloud`, 2026-11-26): Ollama's hosted models over verified HTTPS (`/api/chat`, `/api/generate`, `/api/tags`, bearer key from env var name or token file), no local daemon. Opt-in allowlist of cloud models; refuses local-only requests; real HTTPS needs `SONDER_WITH_TLS=ON`. See [integration/ollama-cloud.md](integration/ollama-cloud.md) | streaming, remote_process, tool_calling |
-| `llamacpp` | implemented, optional (`SONDER_WITH_LLAMA_CPP=ON`, single pinned `v1.0.0` archive in `cmake/llamacpp-pin.json` + `third_party/ggml-patches/`, offline mirror via `SONDER_LLAMACPP_URL`); CPU by default, GPU presets for CUDA RTX / ROCm XT / Vulkan XT; supports tensor overrides, KV quantization, lossless `PQ2_0 -> Q2_0` re-blocking, and multi-GPU placement (`devices`, `main_gpu`, `split_mode`, `tensor_split`, `use_mlock`) | tokenization, streaming, batched_prefill, deterministic |
+| `llamacpp` | implemented, optional (`SONDER_WITH_LLAMA_CPP=ON`, single pinned `v1.1.1` archive in `cmake/llamacpp-pin.json` + `third_party/ggml-patches/`, offline mirror via `SONDER_LLAMACPP_URL`); CPU by default, GPU presets for CUDA RTX / ROCm XT / Vulkan XT; supports tensor overrides, KV quantization, lossless `PQ2_0 -> Q2_0` re-blocking, and multi-GPU placement (`devices`, `main_gpu`, `split_mode`, `tensor_split`, `use_mlock`) | tokenization, streaming, batched_prefill, deterministic |
 | `llamaserver` | implemented, always built (`src/backends/llamaserver`); no llama.cpp linked. Attach to a running llama-server or any OpenAI-compatible upstream (default `http://127.0.0.1:8080`), or spawn and supervise a llama-server child. `"native_completion": false` selects generic OpenAI mode. Status 2026-11-20. See [integration/llama-server.md](integration/llama-server.md) | streaming, remote_process; plus speculative_decode and prefix_reuse in native mode (not generic OpenAI mode); structured_output when a grammar is configured |
 
 The interface lives in `include/sonder/inference/backend.hpp`. Capabilities

@@ -1,17 +1,17 @@
 diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
+index 9242890..8d31e96 100644
 --- a/common/peg-parser.cpp
 +++ b/common/peg-parser.cpp
-@@ -1642,6 +1642,21 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+@@ -2036,6 +2036,20 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
          }
      };
  
-+    // until-/ac- rule names are numbered in the order this walk first reaches each parser, not by
++    // until- rule names are numbered in the order this walk first reaches each parser, not by
 +    // arena id: arena ids follow construction order, and the builders create parsers inside
 +    // operands of overloaded + and |, whose evaluation order is unspecified (GCC goes right to
 +    // left, MSVC left to right), so arena ids, and the grammar text, differed between compilers.
 +    std::map<common_peg_parser_id, std::string> gbnf_names;
 +    size_t gbnf_until_count = 0;
-+    size_t gbnf_ac_count = 0;
 +    auto gbnf_name = [&](common_peg_parser_id id, const char * kind, size_t & count) -> std::string {
 +        auto it = gbnf_names.find(id);
 +        if (it == gbnf_names.end()) {
@@ -23,26 +23,17 @@ diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
      // Generate GBNF for a parser
      std::function<std::string(common_peg_parser_id)> to_gbnf = [&](common_peg_parser_id id) -> std::string {
          const auto & parser = parsers_.at(id);
-@@ -1749,7 +1764,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
-                 if (p.delimiters.empty()) {
-                     return ".*";
-                 }
--                return gbnf_excluding_grammar(builder, "until-" + std::to_string(id), p.delimiters);
-+                return gbnf_excluding_grammar(builder, gbnf_name(id, "until", gbnf_until_count), p.delimiters);
-             } else if constexpr (std::is_same_v<T, common_peg_schema_parser>) {
-                 if (schema_delegates(p)) {
-                     return to_gbnf(p.child);
-@@ -1767,7 +1782,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
-             } else if constexpr (std::is_same_v<T, common_peg_gbnf_parser>) {
-                 return p.grammar;
-             } else if constexpr (std::is_same_v<T, common_peg_ac_parser>) {
--                return gbnf_including_grammar(builder, "ac-" + std::to_string(id), p.delimiters);
-+                return gbnf_including_grammar(builder, gbnf_name(id, "ac", gbnf_ac_count), p.delimiters);
-             } else {
-                 static_assert(is_always_false_v<T>);
-             }
-@@ -1795,8 +1810,10 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
-         reachable_rules = collect_reachable_rules(*this, root_);
+@@ -2144,7 +2158,7 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+                 const std::string delim(1, p.delimiter);
+                 return R"(( [^)" + delim + R"(\\] | "\\" ( [)" + delim + R"(\\/ bfnrt] | "u" [0-9a-fA-F]{4} ) )*)";
+             } else if constexpr (std::is_same_v<T, common_peg_until_parser>) {
+-                auto prefix = "until-" + std::to_string(id);
++                auto prefix = gbnf_name(id, "until", gbnf_until_count);
+                 if (!p.include) {
+                     if (p.branches.empty()) {
+                         return ".*";
+@@ -2216,8 +2230,10 @@ void common_peg_arena::build_grammar(const common_grammar_builder & builder, boo
+         collect_reachable(*this, root_, reachable);
      }
  
 -    // Create GBNF rules for all reachable rules
@@ -51,6 +42,6 @@ diff --git a/common/peg-parser.cpp b/common/peg-parser.cpp
 +    // above) does not depend on unordered_map iteration order
 +    const std::map<std::string, common_peg_parser_id> sorted_rules(rules_.begin(), rules_.end());
 +    for (const auto & [name, rule_id] : sorted_rules) {
-         if (reachable_rules.find(name) == reachable_rules.end()) {
+         if (reachable.rules.find(name) == reachable.rules.end()) {
              continue;
          }

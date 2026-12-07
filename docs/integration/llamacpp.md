@@ -193,7 +193,7 @@ abort path. Set `SONDER_LLAMACPP_VERBOSE=1` to see llama.cpp's info logs.
 KV rotation policy also honours upstream's `LLAMA_ATTN_ROT_DISABLE` (`std::atoi != 0` marks Hadamard
 K-rotation unsupported and refuses `q4_0` K-cache loads; see [KV_CACHE.md](../KV_CACHE.md#llama_attn_rot_disable-and-q4_0-k-cache-rotation-policy-llamacpp)).
 
-Offline builds: `-DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.0.0.tar.gz` (a local copy of the
+Offline builds: `-DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.1.1.tar.gz` (a local copy of the
 pinned archive; FetchContent still verifies the manifest SHA-256 and applies all SI patches).
 
 The single engine pin lives in `cmake/llamacpp-pin.json` (`mainline` track only; separate forks
@@ -209,9 +209,9 @@ verifies clean patch application.
 ```markdown
 ### llama.cpp / GGML
 - repository: https://github.com/ggml-org/llama.cpp (ggml vendored in-tree under `ggml/`)
-- revision/tag: `v1.0.0` (commit `b1b770d90d94cad9e9ea5b993bdbc383a522fb28`); fetched by
+- revision/tag: `v1.1.1` (commit `1579b02545274244eb159d204218d8dfab37baf0`); fetched by
   CMake FetchContent from the GitHub tag tarball, SHA-256
-  `3f5f750e36326aea4d65c7623e7d597a33e395d65f4d76e5e0532171f252532b`
+  `fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b`
 - pin manifest: `cmake/llamacpp-pin.json` is the single source of the tag, commit and SHA-256 above;
   `python -I scripts/llamacpp_pin.py check` fails when this entry disagrees with it
 - evaluated: 2026-09-26 (first pin); re-checked 2026-11-26 for the move to this tag

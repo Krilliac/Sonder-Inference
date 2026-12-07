@@ -6,6 +6,7 @@
 // No model weights.
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -292,7 +293,7 @@ TEST_CASE("reasoning budget: message containing the close tag is detected") {
 
 TEST_CASE("reasoning budget gate: utf8 split character is delivered whole before the trip") {
     // Blocker regression: the budget is reached on the lead byte of U+20AC.
-    BudgetTokenGate gate(2, /*start_in_thinking=*/true, 64);
+    BudgetTokenGate gate(2, /*start_in_thinking=*/true, 64, {});
     const Driven d = drive(gate, {"a", "\xE2", "\x82", "\xAC", "z"});
     CHECK(d.consumed == 4u);
     CHECK(d.stream == "a\xE2\x82\xAC");
@@ -302,7 +303,7 @@ TEST_CASE("reasoning budget gate: utf8 split character is delivered whole before
 }
 
 TEST_CASE("reasoning budget gate: utf8 four-byte character one byte per token fits the wait bound") {
-    BudgetTokenGate gate(1, true, 64);
+    BudgetTokenGate gate(1, true, 64, {});
     const Driven d = drive(gate, {"\xF0", "\x9F", "\x98", "\x80", "z"});
     CHECK(d.consumed == 4u);
     CHECK(d.stream == "\xF0\x9F\x98\x80");
@@ -314,7 +315,7 @@ TEST_CASE("reasoning budget gate: utf8 four-byte character one byte per token fi
 
 TEST_CASE("reasoning budget gate: utf8 bounded fallback drops the open character") {
     // Empty-piece tokens interleaved in a character exhaust the wait bound.
-    BudgetTokenGate gate(1, true, 64);
+    BudgetTokenGate gate(1, true, 64, {});
     const Driven d = drive(gate, {"\xE2", "", "", "", "", "z"});
     CHECK(d.consumed == 4u);
     CHECK(d.stream.empty());  // the runtime's -1 flush of "\xE2" is dropped after the trip
@@ -325,14 +326,14 @@ TEST_CASE("reasoning budget gate: utf8 bounded fallback drops the open character
 }
 
 TEST_CASE("reasoning budget gate: utf8 tail flush is unchanged without a trip") {
-    BudgetTokenGate gate(100, true, 64);
+    BudgetTokenGate gate(100, true, 64, {});
     const Driven d = drive(gate, {"a", "\xE2"});
     CHECK(d.stream == "a\xE2");
     CHECK_FALSE(gate.tripped());
 }
 
 TEST_CASE("reasoning budget gate: only sampled tokens are re-fed and nothing passes after the trip") {
-    BudgetTokenGate gate(2, true, 64);
+    BudgetTokenGate gate(2, true, 64, {});
     // A -1 event (the runtime's UTF-8 flush) before any trip is delivered and never collected.
     const BudgetTokenGate::Step flush = gate.OnEvent(-1, "\xE2", 0);
     CHECK(flush.verdict == Verdict::kDeliver);
@@ -347,7 +348,7 @@ TEST_CASE("reasoning budget gate: only sampled tokens are re-fed and nothing pas
 }
 
 TEST_CASE("reasoning budget gate: model that closes its own block is not tripped or re-fed") {
-    BudgetTokenGate gate(10, /*start_in_thinking=*/false, 64);
+    BudgetTokenGate gate(10, /*start_in_thinking=*/false, 64, {});
     const Driven d = drive(gate, {"<think>", "a", "</think>", "x"});
     CHECK(d.consumed == 4u);
     CHECK(d.stream == "<think>a</think>x");
@@ -358,7 +359,7 @@ TEST_CASE("reasoning budget gate: model that closes its own block is not tripped
 TEST_CASE("reasoning budget gate: close tag completed during the wait is not a trip") {
     // The budget is reached while the model is part-way through "</think>"; it
     // finishes the tag within the wait bound, so it closed its own block.
-    BudgetTokenGate gate(2, true, 64);
+    BudgetTokenGate gate(2, true, 64, {});
     const Driven d = drive(gate, {"a", "b</", "thi", "nk>", "Answer"});
     CHECK(d.consumed == 5u);
     CHECK(d.stream == "ab</think>Answer");
@@ -367,7 +368,7 @@ TEST_CASE("reasoning budget gate: close tag completed during the wait is not a t
 }
 
 TEST_CASE("reasoning budget gate: partial close tag at the wait bound is dropped, not doubled") {
-    BudgetTokenGate gate(2, true, 64);
+    BudgetTokenGate gate(2, true, 64, {});
     const Driven d = drive(gate, {"a", "<", "/", "th", "in", "k>", "z"});
     CHECK(d.consumed == 5u);
     CHECK(d.stream == "a");  // "</thin" is never delivered: the closer replaces it
@@ -399,7 +400,7 @@ TEST_CASE("reasoning budget gate: tokens released before the trip are re-fed") {
     // Budget reached on "</"; "x<" releases "</x" and starts a new hold "<"; the wait bound
     // trips on "t" with "</t" held. The client saw "</x", so the "</" token is re-fed; the
     // three tokens holding the unreleased "</t" are not (the "x" in "x<" is the known wart).
-    BudgetTokenGate gate(1, true, 64);
+    BudgetTokenGate gate(1, true, 64, {});
     const Driven d = drive(gate, {"</", "x<", "/", "t", "z"});
     CHECK(d.consumed == 4u);
     CHECK(d.stream == "</x");
@@ -410,13 +411,13 @@ TEST_CASE("reasoning budget gate: tokens released before the trip are re-fed") {
 }
 
 TEST_CASE("reasoning budget gate: partial close tag at end of generation is delivered in order") {
-    BudgetTokenGate gate(100, true, 64);
+    BudgetTokenGate gate(100, true, 64, {});
     // max_tokens ends the run mid-tag: the withheld bytes go out at the end, before the UTF-8 tail.
     const Driven d = drive(gate, {"a", "</th\xE2"});
     CHECK(d.stream == "a</th\xE2");
     CHECK_FALSE(gate.tripped());
 
-    BudgetTokenGate gate2(100, true, 64);
+    BudgetTokenGate gate2(100, true, 64, {});
     const Driven d2 = drive(gate2, {"a", "</th"});
     CHECK(d2.stream == "a</th");
 }
@@ -457,7 +458,7 @@ TEST_CASE("reasoning budget gate: held bytes that complete a stop sequence at en
     {
         // max_tokens ends the run on "</th": the hold kept it from the stop filter until the
         // end, where it completes the stop "</th" (run_tokens then reports stop_sequence).
-        BudgetTokenGate gate(100, true, 64);
+        BudgetTokenGate gate(100, true, 64, {});
         StopSequenceFilter stop({"</th"});
         const StoppedRun run = run_with_stop(gate, stop, {"a", "</th"});
         CHECK_FALSE(run.matched_mid_stream);
@@ -468,7 +469,7 @@ TEST_CASE("reasoning budget gate: held bytes that complete a stop sequence at en
     }
     {
         // Held bytes that do not complete a stop are delivered as text.
-        BudgetTokenGate gate(100, true, 64);
+        BudgetTokenGate gate(100, true, 64, {});
         StopSequenceFilter stop({"zz"});
         const StoppedRun run = run_with_stop(gate, stop, {"a", "</th"});
         CHECK_FALSE(run.held.completed_stop);
@@ -477,7 +478,7 @@ TEST_CASE("reasoning budget gate: held bytes that complete a stop sequence at en
     }
     {
         // A stop that already matched mid-stream is not reported again by the release.
-        BudgetTokenGate gate(100, true, 64);
+        BudgetTokenGate gate(100, true, 64, {});
         StopSequenceFilter stop({"b"});
         const StoppedRun run = run_with_stop(gate, stop, {"a", "b", "</th"});
         CHECK(run.matched_mid_stream);
@@ -829,4 +830,327 @@ TEST_CASE("reasoning budget resume: tokenize failure and resumed-run failure pro
         auto r = ResumeAfterReasoningBudget(make_args(&chunks, &index), h);
         CHECK_FALSE(r.ok());
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Extra end-of-reasoning tags (BudgetEndTags). A forced template grammar (llama.cpp v1.1.1
+// qwen3-coder handler) also leaves the reasoning block at "<tool_call>", so a budget that only
+// knew "</think>" kept counting inside a tool call and tripped there; the resume then injected
+// "</think>" where the grammar no longer allows it.
+// ---------------------------------------------------------------------------------------------
+
+TEST_CASE("reasoning budget end tags: an extra end tag finishes the span before it is counted") {
+    ReasoningBudgetController ctl(3, /*start_in_thinking=*/true, {"<tool_call>"});
+    CHECK(ctl.OnToken("a", 0) == Action::kContinue);
+    CHECK(ctl.OnToken("b", 0) == Action::kContinue);
+    CHECK_FALSE(ctl.finished());
+    CHECK(ctl.OnToken("<tool_call>", 0) == Action::kContinue);  // the 3rd token: would have tripped
+    CHECK(ctl.finished());
+    CHECK_FALSE(ctl.tripped());
+    CHECK(ctl.thinking_tokens() == 2);  // the end tag itself is not counted (upstream parity)
+    CHECK(ctl.OnToken("x", 0) == Action::kContinue);
+    CHECK_FALSE(ctl.tripped());
+}
+
+TEST_CASE("reasoning budget end tags: without the extra tag the same stream trips inside the call") {
+    // The other half of the case above: "</think>"-only tracking counts "<tool_call>" as reasoning.
+    ReasoningBudgetController ctl(3, /*start_in_thinking=*/true);
+    CHECK(feed_until_trip(ctl, {"a", "b", "<tool_call>", "x"}) == 3u);
+    CHECK(ctl.tripped());
+}
+
+TEST_CASE("reasoning budget end tags: a tag split across tokens is withheld, then delivered whole") {
+    const BudgetEndTags tags{{"<tool_call>"}, {}};
+    {
+        // Budget reached on "<tool": the partial tag is withheld (and delays the trip); "_call>"
+        // completes it, so the model closed its reasoning: no trip, nothing lost or reordered.
+        BudgetTokenGate gate(2, /*start_in_thinking=*/true, 64, tags);
+        const Driven d = drive(gate, {"a", "<tool", "_call>", "x"});
+        CHECK(d.consumed == 4u);
+        CHECK(d.stream == "a<tool_call>x");
+        CHECK_FALSE(gate.tripped());
+        CHECK(gate.controller().finished());
+        CHECK(gate.TakeResumeTokens().empty());
+    }
+    {
+        BudgetTokenGate gate(2, true, 64, tags);
+        CHECK(std::string(gate.OnEvent(1, "a", 0).text) == "a");
+        const BudgetTokenGate::Step held = gate.OnEvent(2, "<tool", 0);
+        CHECK(held.verdict == Verdict::kDeliver);
+        CHECK(held.text.empty());
+        CHECK(gate.controller().held_close_tag_bytes() == 5u);
+        const BudgetTokenGate::Step done = gate.OnEvent(3, "_call>", 0);
+        CHECK(done.verdict == Verdict::kDeliver);
+        CHECK(std::string(done.text) == "<tool_call>");
+    }
+    {
+        // Same stream, "</think>" only: "<tool" is no prefix of "</think>", so it trips there.
+        BudgetTokenGate gate(2, true, 64, {});
+        const Driven d = drive(gate, {"a", "<tool", "_call>", "x"});
+        CHECK(d.consumed == 2u);
+        CHECK(gate.tripped());
+        CHECK(d.stream == "a<tool");
+    }
+}
+
+TEST_CASE("reasoning budget end tags: a partial tag that turns out not to be one is released") {
+    BudgetTokenGate gate(10, /*start_in_thinking=*/true, 64, BudgetEndTags{{"<tool_call>"}, {}});
+    CHECK(std::string(gate.OnEvent(1, "a", 0).text) == "a");
+    CHECK(gate.OnEvent(2, "<to", 0).text.empty());
+    CHECK(gate.controller().held_close_tag_bytes() == 3u);
+    const BudgetTokenGate::Step released = gate.OnEvent(3, "x", 0);
+    CHECK(std::string(released.text) == "<tox");
+    CHECK(gate.controller().held_close_tag_bytes() == 0u);
+    CHECK_FALSE(gate.controller().finished());
+    CHECK(gate.controller().thinking_tokens() == 3);  // every token counted
+}
+
+TEST_CASE("reasoning budget end tags: a single-token end tag matches by id, also with empty text") {
+    // drive() numbers tokens 100, 101, ...: the third token is id 102.
+    for (const char* third : {"c", ""}) {
+        const std::string piece(third);
+        CAPTURE(piece);
+        BudgetTokenGate gate(3, /*start_in_thinking=*/true, 64, BudgetEndTags{{}, {102}});
+        const Driven d = drive(gate, {"a", "b", piece, "d"});
+        CHECK(d.consumed == 4u);
+        CHECK(d.stream == "ab" + piece + "d");
+        CHECK_FALSE(gate.tripped());
+        CHECK(gate.controller().finished());
+        CHECK(gate.controller().thinking_tokens() == 2);
+    }
+    BudgetTokenGate no_ids(3, true, 64, {});
+    const Driven d = drive(no_ids, {"a", "b", "c", "d"});
+    CHECK(d.consumed == 3u);
+    CHECK(no_ids.tripped());
+}
+
+TEST_CASE("reasoning budget end tags: partial extra tag at the wait bound is dropped, not re-fed") {
+    // Mirrors the "</think>" case above for "<tool_call>": the budget is reached on "<", the wait
+    // bound expires with "<tool_" held, which is neither delivered nor re-fed.
+    BudgetTokenGate gate(2, true, 64, BudgetEndTags{{"<tool_call>"}, {}});
+    const Driven d = drive(gate, {"a", "<", "t", "oo", "l_", "call>", "z"});
+    CHECK(d.consumed == 5u);
+    CHECK(d.stream == "a");
+    REQUIRE(gate.tripped());
+    CHECK_FALSE(gate.controller().tripped_mid_character());
+    CHECK(gate.controller().held_close_tag_bytes() == 6u);
+    std::vector<std::int32_t> resume_tokens = gate.TakeResumeTokens();
+    CHECK(resume_tokens == std::vector<std::int32_t>{100});
+    CHECK(gate.dropped_tail_tokens() == 4u);
+
+    FakeResumeForGate fake;
+    BudgetResumeArgs a;
+    a.prompt = {1, 2, 3};
+    a.generated = std::move(resume_tokens);
+    a.dropped_tail_tokens = gate.dropped_tail_tokens();
+    a.max_tokens = 64;
+    a.on_chunk = [](const TokenChunk&) { return true; };
+    REQUIRE(ResumeAfterReasoningBudget(std::move(a), fake.hooks()).ok());
+    std::vector<std::int32_t> expected{1, 2, 3, 100};
+    for (const char c : std::string("\n</think>\n\n")) expected.push_back(static_cast<unsigned char>(c));
+    CHECK(fake.resumed_prompt == expected);
+    REQUIRE(fake.delivered_visible.size() == 1u);
+    CHECK(fake.delivered_visible[0] == "\n</think>\n\n");
+}
+
+TEST_CASE("reasoning budget resume: a refused close ends as max_tokens with nothing delivered or run") {
+    FakeResume fake;
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    fake.sink = a.on_chunk;
+    BudgetResumeHooks h = fake.hooks();
+    int admit_calls = 0;
+    h.admit_close = [&admit_calls](std::span<const std::int32_t>) {
+        ++admit_calls;
+        return false;
+    };
+    auto r = ResumeAfterReasoningBudget(std::move(a), h);
+    REQUIRE(r.ok());  // not an error: the stream already started, the cap is honoured
+    CHECK(admit_calls == 1);
+    CHECK(r.value().stop_reason == StopReason::max_tokens);
+    CHECK(fake.run_calls == 0);
+    CHECK(fake.delivered_visible.empty());
+    CHECK(fake.delivered_reasoning.empty());
+    CHECK(chunks.empty());
+    CHECK(r.value().chunks == 4u);             // phase-1 chunks only
+    CHECK(r.value().completion_tokens == 4u);  // phase-1 usage unchanged
+}
+
+TEST_CASE("reasoning budget resume: admit_close sees exactly the re-fed tokens plus the closer") {
+    FakeResume fake;
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    a.message = "wrap up";
+    fake.sink = a.on_chunk;
+    BudgetResumeHooks h = fake.hooks();
+    std::vector<std::int32_t> seen;
+    int admit_calls = 0;
+    h.admit_close = [&](std::span<const std::int32_t> continuation) {
+        ++admit_calls;
+        seen.assign(continuation.begin(), continuation.end());
+        return true;
+    };
+    REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+    CHECK(admit_calls == 1);
+    std::vector<std::int32_t> expected{10, 11, 12, 13};
+    for (const char c : std::string("\nwrap up") + kCloser) expected.push_back(static_cast<unsigned char>(c));
+    CHECK(seen == expected);
+    std::vector<std::int32_t> prompt_then_continuation{1, 2, 3};
+    prompt_then_continuation.insert(prompt_then_continuation.end(), expected.begin(), expected.end());
+    CHECK(fake.resumed_prompt == prompt_then_continuation);
+    CHECK(fake.run_calls == 1);
+
+    // Not consulted when max_tokens is already spent (that check comes first).
+    FakeResume spent;
+    BudgetResumeArgs b = make_args(&chunks, &index);
+    b.max_tokens = 4;
+    BudgetResumeHooks hs = spent.hooks();
+    int spent_calls = 0;
+    hs.admit_close = [&spent_calls](std::span<const std::int32_t>) {
+        ++spent_calls;
+        return true;
+    };
+    auto rs = ResumeAfterReasoningBudget(std::move(b), hs);
+    REQUIRE(rs.ok());
+    CHECK(spent_calls == 0);
+    CHECK(rs.value().stop_reason == StopReason::max_tokens);
+}
+
+TEST_CASE("reasoning budget resume: an unset admit_close resumes exactly as before") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    FakeResume with_admit;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    BudgetResumeHooks ha = with_admit.hooks();
+    ha.admit_close = [](std::span<const std::int32_t>) { return true; };
+    auto ra = ResumeAfterReasoningBudget(std::move(a), ha);
+
+    FakeResume without;
+    BudgetResumeArgs b = make_args(&chunks, &index);
+    BudgetResumeHooks hb = without.hooks();
+    REQUIRE_FALSE(static_cast<bool>(hb.admit_close));
+    auto rb = ResumeAfterReasoningBudget(std::move(b), hb);
+
+    REQUIRE(ra.ok());
+    REQUIRE(rb.ok());
+    CHECK(without.run_calls == 1);
+    CHECK(without.resumed_prompt == with_admit.resumed_prompt);
+    CHECK(without.resumed_max_tokens == with_admit.resumed_max_tokens);
+    CHECK(without.delivered_visible == with_admit.delivered_visible);
+    CHECK(rb.value().stop_reason == ra.value().stop_reason);
+    CHECK(rb.value().completion_tokens == ra.value().completion_tokens);
+}
+
+TEST_CASE("reasoning budget resume: on_closer gets the closer segments once, just before the closer is delivered") {
+    FakeResume fake;
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    a.message = "wrap up";
+    fake.sink = a.on_chunk;
+    BudgetResumeHooks h = fake.hooks();
+    std::vector<std::string> order;
+    const auto inner_deliver = h.deliver;
+    h.deliver = [&](std::string_view visible, std::string_view reasoning) {
+        order.emplace_back("deliver");
+        return inner_deliver(visible, reasoning);
+    };
+    std::vector<std::string> seg_texts;
+    std::vector<std::vector<std::int32_t>> seg_tokens;
+    h.on_closer = [&](std::span<const BudgetCloserSegment> segments) {
+        order.emplace_back("on_closer");
+        for (const BudgetCloserSegment& s : segments) {
+            seg_texts.emplace_back(s.text);
+            seg_tokens.emplace_back(s.tokens.begin(), s.tokens.end());
+        }
+    };
+    REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+    CHECK(order == std::vector<std::string>{"on_closer", "deliver"});
+    // The segments are BuildBudgetCloseSegments' texts with the tokens hooks.tokenize gave each.
+    REQUIRE(seg_texts.size() == 2u);
+    CHECK(seg_texts[0] == "\nwrap up");
+    CHECK(seg_texts[1] == kCloser);
+    REQUIRE(seg_tokens.size() == 2u);
+    for (std::size_t i = 0; i < 2u; ++i) {
+        std::vector<std::int32_t> want;
+        for (const char c : seg_texts[i]) want.push_back(static_cast<unsigned char>(c));
+        CHECK(seg_tokens[i] == want);
+    }
+    REQUIRE(fake.delivered_visible.size() == 1u);
+    CHECK(fake.delivered_visible[0] == "\nwrap up" + kCloser);
+}
+
+TEST_CASE("reasoning budget resume: on_closer is not called when no closer is delivered") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    {
+        // A refused close: neither the closer hook nor deliver runs.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        fake.sink = a.on_chunk;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        h.admit_close = [](std::span<const std::int32_t>) { return false; };
+        auto r = ResumeAfterReasoningBudget(std::move(a), h);
+        REQUIRE(r.ok());
+        CHECK(r.value().stop_reason == StopReason::max_tokens);
+        CHECK(closer_calls == 0);
+        CHECK(fake.delivered_visible.empty());
+        CHECK(fake.run_calls == 0);
+    }
+    {
+        // max_tokens already spent.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        a.max_tokens = 4;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+        CHECK(closer_calls == 0);
+    }
+    {
+        // separate_reasoning delivers only the message as reasoning, never the closer text.
+        FakeResume fake;
+        BudgetResumeArgs a = make_args(&chunks, &index);
+        a.message = "wrap up";
+        a.separate_reasoning = true;
+        BudgetResumeHooks h = fake.hooks();
+        int closer_calls = 0;
+        h.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+        REQUIRE(ResumeAfterReasoningBudget(std::move(a), h).ok());
+        CHECK(closer_calls == 0);
+        CHECK(fake.run_calls == 1);
+    }
+}
+
+TEST_CASE("reasoning budget resume: an unset on_closer resumes exactly as before") {
+    std::vector<std::string> chunks;
+    std::vector<std::uint64_t> index;
+    FakeResume with_hook;
+    BudgetResumeArgs a = make_args(&chunks, &index);
+    BudgetResumeHooks ha = with_hook.hooks();
+    int closer_calls = 0;
+    ha.on_closer = [&closer_calls](std::span<const BudgetCloserSegment>) { ++closer_calls; };
+    auto ra = ResumeAfterReasoningBudget(std::move(a), ha);
+
+    FakeResume without;
+    BudgetResumeArgs b = make_args(&chunks, &index);
+    BudgetResumeHooks hb = without.hooks();
+    REQUIRE_FALSE(static_cast<bool>(hb.on_closer));
+    auto rb = ResumeAfterReasoningBudget(std::move(b), hb);
+
+    REQUIRE(ra.ok());
+    REQUIRE(rb.ok());
+    CHECK(closer_calls == 1);
+    CHECK(without.run_calls == 1);
+    CHECK(without.resumed_prompt == with_hook.resumed_prompt);
+    CHECK(without.resumed_max_tokens == with_hook.resumed_max_tokens);
+    CHECK(without.delivered_visible == with_hook.delivered_visible);
+    CHECK(rb.value().stop_reason == ra.value().stop_reason);
+    CHECK(rb.value().chunks == ra.value().chunks);
+    CHECK(rb.value().completion_tokens == ra.value().completion_tokens);
 }

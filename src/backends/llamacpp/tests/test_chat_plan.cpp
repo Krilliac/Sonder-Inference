@@ -11,13 +11,18 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "chat/tool_format_hermes.hpp"
 #include "chat_format_test_util.hpp"
 #include "chat_plan.hpp"
 #include "llamacpp_internal.hpp"
+#include "reasoning_budget_controller.hpp"
+#include "reasoning_budget_resume.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/backend.hpp"
 #include "tool_grammar_preflight.hpp"
@@ -529,6 +534,260 @@ TEST_CASE("chat plan: named-function prompt parts, think budget syntax, stops an
     CHECK_FALSE(ld::IsValidUtf8("\xFF"));
 }
 
+// The reasoning budget on a template plan: a forced (non-lazy) plan grammar keeps the budget when it
+// accepts the plan prefill followed by the closer (llama.cpp v1.1.1 made the qwen3-coder handler's
+// tool_choice=auto plans non-lazy, so dropping it there dropped the budget on every auto-tool
+// request). The plan below carries that handler's end tags, "<tool_call>" included: the decision
+// itself ignores them, SetUpPlanReasoningBudget (next cases) turns them into the gate's end tags.
+// The real grammar is exercised in test_chat_format_golden.cpp.
+TEST_CASE("chat plan: reasoning budget mode on lazy, forced and non-think plans") {
+    lc::ChatFmtPlan plan;
+    plan.thinking_start_tag = "<think>";
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>"};
+    plan.grammar = "root ::= \"x\"";
+    plan.grammar_prefill = {1, 2, 3};
+    const std::vector<lc::Token> closer = {7, 8};
+
+    std::vector<std::vector<lc::Token>> seen;
+    const auto accept = [&seen](const std::vector<lc::Token>& t) {
+        seen.push_back(t);
+        return true;
+    };
+    const auto reject = [&seen](const std::vector<lc::Token>& t) {
+        seen.push_back(t);
+        return false;
+    };
+
+    // Forced plan grammar: the grammar is asked once, with prefill + closer.
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, accept) == ld::PlanBudgetMode::kEnforceThroughGrammar);
+    REQUIRE(seen.size() == 1u);
+    CHECK(seen[0] == std::vector<lc::Token>{1, 2, 3, 7, 8});
+    // A grammar that rejects the closer cannot carry the budget: dropped (the caller counts it).
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, reject) == ld::PlanBudgetMode::kDrop);
+    CHECK(ld::DecidePlanReasoningBudget(plan, true, closer, {}) == ld::PlanBudgetMode::kDrop);
+
+    // Plan grammar unused (caller grammar or none) or lazy: prompt-side closer only, grammar not asked.
+    seen.clear();
+    CHECK(ld::DecidePlanReasoningBudget(plan, false, closer, accept) == ld::PlanBudgetMode::kEnforce);
+    lc::ChatFmtPlan lazy = plan;
+    lazy.grammar_lazy = true;
+    lazy.grammar_prefill.clear();
+    CHECK(ld::DecidePlanReasoningBudget(lazy, true, closer, accept) == ld::PlanBudgetMode::kEnforce);
+    CHECK(seen.empty());
+
+    // Reasoning syntax other than <think>/</think>: dropped whatever the grammar.
+    lc::ChatFmtPlan harmony = plan;
+    harmony.thinking_start_tag = "<|channel|>analysis<|message|>";
+    CHECK(ld::DecidePlanReasoningBudget(harmony, true, closer, accept) == ld::PlanBudgetMode::kDrop);
+    CHECK(ld::DecidePlanReasoningBudget(harmony, false, closer, accept) == ld::PlanBudgetMode::kDrop);
+    CHECK(seen.empty());
+
+    const std::vector<lc::Token> tail = {9, 10};
+    CHECK(ld::CarryGrammarPrefill({1, 2}, tail) == std::vector<lc::Token>{1, 2, 9, 10});
+    CHECK(ld::CarryGrammarPrefill({}, tail) == tail);
+    CHECK(ld::CarryGrammarPrefill({1}, {}) == std::vector<lc::Token>{1});
+}
+
+namespace {
+
+// Fake tokenizer for the budget setup: with parse_special the known special texts are one id each
+// ("</think>" 900, "<tool_call>" 901, "<|im_end|>" 902); every other byte is its own id. Counts
+// calls. `fail` makes every call fail.
+struct FakeBudgetRuntime {
+    int tokenize_calls = 0;
+    int accept_calls = 0;
+    bool accept = true;
+    bool fail = false;
+    std::vector<std::vector<lc::Token>> accepted;
+
+    ld::PlanBudgetHooks hooks() {
+        ld::PlanBudgetHooks h;
+        h.tokenize = [this](std::string_view text, bool parse_special, std::vector<lc::Token>& out) {
+            ++tokenize_calls;
+            out.clear();
+            if (fail) return si::Status(si::ErrorCode::invalid_argument, "tokenize failed");
+            static const std::pair<std::string_view, lc::Token> kSpecial[] = {
+                {"</think>", 900}, {"<tool_call>", 901}, {"<|im_end|>", 902}};
+            std::size_t i = 0;
+            while (i < text.size()) {
+                bool matched = false;
+                if (parse_special) {
+                    for (const auto& [tag, id] : kSpecial) {
+                        if (text.substr(i, tag.size()) == tag) {
+                            out.push_back(id);
+                            i += tag.size();
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) out.push_back(static_cast<unsigned char>(text[i++]));
+            }
+            return si::Status::success();
+        };
+        h.grammar_accepts = [this](const std::vector<lc::Token>& t) {
+            ++accept_calls;
+            accepted.push_back(t);
+            return accept;
+        };
+        return h;
+    }
+};
+
+lc::ChatFmtPlan ForcedToolPlan() {
+    lc::ChatFmtPlan plan;
+    plan.thinking_start_tag = "<think>";
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>"};
+    plan.grammar = "root ::= \"x\"";
+    plan.grammar_prefill = {1, 2, 3};
+    return plan;
+}
+
+}  // namespace
+
+TEST_CASE("chat plan: budget setup rejects a message with </think> before anything else") {
+    for (const bool think_plan : {true, false}) {
+        CAPTURE(think_plan);
+        lc::ChatFmtPlan plan = ForcedToolPlan();
+        if (!think_plan) plan.thinking_start_tag = "<|channel|>analysis<|message|>";  // budget would be dropped
+        FakeBudgetRuntime rt;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(plan, true, "stop </think> now", rt.hooks());
+        CHECK(setup.status.code() == si::ErrorCode::invalid_argument);
+        CHECK(setup.mode == ld::PlanBudgetMode::kDrop);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+    }
+}
+
+TEST_CASE("chat plan: budget setup on a forced grammar that accepts the closer stops at <tool_call>") {
+    FakeBudgetRuntime rt;
+    const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+    REQUIRE(setup.status.ok());
+    CHECK(setup.mode == ld::PlanBudgetMode::kEnforceThroughGrammar);
+    const std::vector<lc::Token> closer{'\n', 900, '\n', '\n'};  // "\n</think>\n\n", parse_special
+    CHECK(setup.closer == closer);
+    CHECK(setup.end_tags.texts == std::vector<std::string>{"<tool_call>"});
+    CHECK(setup.end_tags.token_ids == std::vector<std::int32_t>{900, 901});
+    REQUIRE(rt.accept_calls == 1);
+    CHECK(rt.accepted[0] == std::vector<lc::Token>{1, 2, 3, '\n', 900, '\n', '\n'});
+
+    // The message segment is untrusted text: tokenized without special parsing.
+    FakeBudgetRuntime rt2;
+    const ld::PlanBudgetSetup with_msg =
+        ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "<tool_call>", rt2.hooks());
+    REQUIRE(with_msg.status.ok());
+    REQUIRE(with_msg.closer.size() == 1u + 11u + 4u);
+    CHECK(with_msg.closer[1] == '<');  // not 901
+}
+
+TEST_CASE("chat plan: budget setup drops on rejection, keeps lazy plans prompt-only, propagates tokenizer errors") {
+    {
+        FakeBudgetRuntime rt;
+        rt.accept = false;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+        REQUIRE(setup.status.ok());
+        CHECK(setup.mode == ld::PlanBudgetMode::kDrop);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.accept_calls == 1);
+    }
+    {
+        lc::ChatFmtPlan lazy = ForcedToolPlan();
+        lazy.grammar_lazy = true;
+        lazy.grammar_prefill.clear();
+        FakeBudgetRuntime rt;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(lazy, true, "", rt.hooks());
+        REQUIRE(setup.status.ok());
+        CHECK(setup.mode == ld::PlanBudgetMode::kEnforce);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());  // "</think>" only, as before
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+        // Plan grammar unused (caller grammar): the same.
+        const ld::PlanBudgetSetup unused = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), false, "", rt.hooks());
+        CHECK(unused.mode == ld::PlanBudgetMode::kEnforce);
+        CHECK(unused.end_tags.texts.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+    }
+    {
+        FakeBudgetRuntime rt;
+        rt.fail = true;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+        CHECK(setup.status.code() == si::ErrorCode::invalid_argument);
+        CHECK(setup.status.message() == "tokenize failed");
+        CHECK(setup.closer.empty());
+        CHECK(rt.accept_calls == 0);
+    }
+}
+
+TEST_CASE("chat plan: PlanBudgetEndTags splits text and single-token end tags") {
+    lc::ChatFmtPlan plan;
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>", "", "<tool_call>"};
+    FakeBudgetRuntime rt;
+    const ld::BudgetEndTags tags = ld::PlanBudgetEndTags(plan, rt.hooks());
+    CHECK(tags.texts == std::vector<std::string>{"<tool_call>"});      // "</think>" ones: the splitter's
+    CHECK(tags.token_ids == std::vector<std::int32_t>{900, 901});      // "\n</think>" is two tokens
+    CHECK(rt.tokenize_calls == 4);                                    // the empty tag is skipped
+
+    // A tokenizer failure only loses the id channel.
+    FakeBudgetRuntime failing;
+    failing.fail = true;
+    const ld::BudgetEndTags text_only = ld::PlanBudgetEndTags(plan, failing.hooks());
+    CHECK(text_only.texts == std::vector<std::string>{"<tool_call>"});
+    CHECK(text_only.token_ids.empty());
+
+    CHECK(ld::PlanBudgetEndTags(lc::ChatFmtPlan{}, rt.hooks()).texts.empty());
+}
+
+TEST_CASE("chat plan: PlanBudgetResumePrefill clears, carries or rejects the resume prefill") {
+    const std::vector<lc::Token> continuation{40, 41, 7, 8};  // re-fed reasoning + closer
+    int calls = 0;
+    std::vector<lc::Token> seen;
+    const auto accept = [&](const std::vector<lc::Token>& t) {
+        ++calls;
+        seen = t;
+        return true;
+    };
+    const auto reject = [&](const std::vector<lc::Token>& t) {
+        ++calls;
+        seen = t;
+        return false;
+    };
+
+    // Not through the grammar: no prefill, the grammar is not asked.
+    const ld::BudgetResumePrefill cleared = ld::PlanBudgetResumePrefill(false, {1, 2, 3}, continuation, accept);
+    CHECK(cleared.outcome == ld::BudgetResumeOutcome::kCleared);
+    CHECK(cleared.prefill.empty());
+    CHECK(calls == 0);
+
+    const ld::BudgetResumePrefill carried = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, accept);
+    CHECK(carried.outcome == ld::BudgetResumeOutcome::kCarried);
+    CHECK(carried.prefill == std::vector<lc::Token>{1, 2, 3, 40, 41, 7, 8});
+    CHECK(seen == carried.prefill);
+    CHECK(calls == 1);
+
+    // Budget 0 then a re-opened block: the phase-1 prefill already ends with the closer.
+    const ld::BudgetResumePrefill after_zero =
+        ld::PlanBudgetResumePrefill(true, {1, 2, 3, 7, 8}, continuation, accept);
+    CHECK(after_zero.outcome == ld::BudgetResumeOutcome::kCarried);
+    CHECK(after_zero.prefill == std::vector<lc::Token>{1, 2, 3, 7, 8, 40, 41, 7, 8});
+
+    const ld::BudgetResumePrefill rejected = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, reject);
+    CHECK(rejected.outcome == ld::BudgetResumeOutcome::kRejected);
+    CHECK(rejected.prefill.empty());
+    CHECK(seen == std::vector<lc::Token>{1, 2, 3, 40, 41, 7, 8});
+
+    const ld::BudgetResumePrefill no_check = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, {});
+    CHECK(no_check.outcome == ld::BudgetResumeOutcome::kRejected);
+    CHECK(no_check.prefill.empty());
+}
+
 TEST_CASE("chat plan: the sonder-hermes prompt is byte-identical to the server's injection") {
     const std::vector<si::ToolDefinition> tools = SiTools();
     const std::optional<si::ToolChoice> choice = Choice(si::ToolChoiceMode::required);
@@ -745,6 +1004,220 @@ TEST_CASE("chat plan: BuildJinjaChatPrompt keeps media sentinels in input parts 
     ld::JinjaChatPrompt fp = ld::BuildJinjaChatPrompt(UserRequest(), {}, ld::ToolGrammarMode::kLazy, failing);
     CHECK(fp.plan_failed);
     CHECK(fp.status.code() == si::ErrorCode::invalid_argument);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Token ids through the reasoning-budget pipeline (SI #235), composed from the same parts
+// run_tokens wires: ChatTokenTrack fed every event before the BudgetTokenGate, the gate, the stop
+// filter, the template adapter, and ResumeAfterReasoningBudget with hooks that mirror the core's
+// (flush_pending discards the undelivered tail, on_closer records the closer's ids). This does NOT
+// execute run_tokens: it covers the parts and their contract, not the core wiring itself.
+// ---------------------------------------------------------------------------------------------
+
+namespace {
+
+std::string Trim(const std::string& s) {
+    const auto first = s.find_first_not_of(" \t\r\n");
+    if (first == std::string::npos) return {};
+    const auto last = s.find_last_not_of(" \t\r\n");
+    return s.substr(first, last - first + 1);
+}
+
+struct BudgetComposition {
+    Downstream down;
+    bool finished = false;
+    bool token_id_loss = false;
+    bool desynced = false;
+    bool tool_call = false;
+    std::string phase1_visible;  // what phase 1 and the flush delivered (reasoning text)
+    int run_calls = 0;
+};
+
+// `fail_first_closer_piece`: on_closer's piece lookup fails for the first token of each closer
+// segment, as a TokenToPiece failure would.
+BudgetComposition RunBudgetComposition(bool with_on_closer, bool fail_first_closer_piece = false) {
+    BudgetComposition out;
+    lc::LlamaCppBackend be;
+    std::string src;
+    const chat_format_test::QwenTagVocab& vocab = chat_format_test::MakeQwenTagVocab();
+    REQUIRE_MESSAGE(vocab.error.empty(), vocab.error);
+    const std::string err = chat_format_test::LoadVocabAndTemplate(
+        vocab.path, chat_format_test::TemplatePath(TemplateNamed("qwen3.5-4b")), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    lc::ChatFmtRequest req;
+    req.messages = {{"user", "Weather in Paris?", "", {}, "", ""}};
+    req.tools = chat_format_test::TwoTools();
+    req.extract_reasoning = true;
+    lc::ChatFmtPlan plan;
+    std::unique_ptr<lc::ChatFmtStream> stream;
+    REQUIRE(be.PlanChat(req, plan, stream).ok());
+    REQUIRE(plan.parser_needs_token_ids);
+    REQUIRE(ld::PromptEndsInsideThink(ld::SegmentsFromPlanParts(plan.parts)));
+
+    ld::ChatStreamChunkAdapter adapter(std::move(stream), "req-7", out.down.Callback());
+    ld::ChatTokenTrack& track = adapter.token_track();
+    std::uint64_t chunk_index = 0;
+    const auto to_adapter = [&](std::string_view visible) {
+        if (visible.empty()) return std::uint64_t{0};
+        si::TokenChunk c;
+        c.text = visible;
+        c.index = chunk_index++;
+        CHECK(adapter.OnChunk(c));
+        return std::uint64_t{1};
+    };
+
+    // Phase 1: reasoning tokens; budget 3 trips inside them.
+    std::vector<lc::Token> reasoning_tokens;
+    REQUIRE(be.Tokenize("Let me check the weather in Paris before answering.", false, reasoning_tokens, false).ok());
+    ld::BudgetTokenGate gate(3, /*start_in_thinking=*/true, 64, {});
+    ld::StopSequenceFilter stop(ld::MergeStopSequences({}, plan.additional_stops));
+    lc::Utf8StreamBuffer utf8;
+    std::int32_t index = 0;
+    for (const lc::Token t : reasoning_tokens) {
+        std::string piece;
+        REQUIRE(be.TokenToPiece(t, piece, true).ok());
+        lc::TokenEvent ev;
+        ev.token = t;
+        ev.index = index++;
+        lc::PushTokenPiece(utf8, piece, ev);
+        track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);  // first, before the gate
+        const ld::BudgetTokenGate::Step step = gate.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDrop) break;
+        const std::string visible = stop.Push(step.text);
+        out.phase1_visible += visible;
+        to_adapter(visible);
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDeliverThenStop) break;
+    }
+    REQUIRE(gate.tripped());
+
+    ld::BudgetResumeArgs args;
+    args.prompt = {1, 2, 3};
+    args.generated = gate.TakeResumeTokens();
+    args.dropped_tail_tokens = gate.dropped_tail_tokens();
+    args.max_tokens = 256;
+    args.separate_reasoning = false;
+    args.stats.chunks = chunk_index;
+    args.on_chunk = [&](const si::TokenChunk& c) { return adapter.OnChunk(c); };
+
+    ld::BudgetResumeHooks hooks;
+    hooks.tokenize = [&be](std::string_view text, bool parse_special, std::vector<std::int32_t>& toks) {
+        return be.Tokenize(text, false, toks, parse_special).ok() ? si::Status::success()
+                                                                   : si::Status(si::ErrorCode::internal, "tokenize");
+    };
+    hooks.flush_pending = [&] {
+        const std::string tail = stop.Flush();
+        out.phase1_visible += tail;
+        const std::uint64_t n = to_adapter(tail);
+        track.DiscardUndelivered();
+        return ld::BudgetDelivery{true, n};
+    };
+    if (with_on_closer) {
+        hooks.on_closer = [&](std::span<const ld::BudgetCloserSegment> segments) {
+            for (const ld::BudgetCloserSegment& seg : segments) {
+                const std::int32_t failing = fail_first_closer_piece && !seg.tokens.empty() ? seg.tokens.front() : -1;
+                track.AppendInjectedTokens(seg.text, seg.tokens, [&be, failing](std::int32_t tok, std::string& piece) {
+                    return tok != failing && be.TokenToPiece(tok, piece, true).ok();
+                });
+            }
+        };
+    }
+    hooks.deliver = [&](std::string_view visible, std::string_view) { return ld::BudgetDelivery{true, to_adapter(visible)}; };
+    hooks.run = [&](std::vector<std::int32_t>, std::int32_t, const si::TokenCallback& cb) {
+        ++out.run_calls;
+        // Phase 2: a fresh Generate (fresh UTF-8 buffer and stop filter), the same track.
+        std::vector<lc::Token> answer;
+        REQUIRE(be.Tokenize("<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n</parameter>\n"
+                            "</function>\n</tool_call>",
+                            false, answer, true)
+                    .ok());
+        ld::StopSequenceFilter stop2(ld::MergeStopSequences({}, plan.additional_stops));
+        lc::Utf8StreamBuffer utf8_2;
+        si::GenerateStats st;
+        std::uint64_t i = 0;
+        const auto emit = [&](std::string_view visible) {
+            if (visible.empty()) return;
+            si::TokenChunk c;
+            c.text = visible;
+            c.index = i++;
+            cb(c);
+            ++st.chunks;
+        };
+        std::int32_t k = 0;
+        for (const lc::Token t : answer) {
+            std::string piece;
+            REQUIRE(be.TokenToPiece(t, piece, true).ok());
+            lc::TokenEvent ev;
+            ev.token = t;
+            ev.index = k++;
+            lc::PushTokenPiece(utf8_2, piece, ev);
+            track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+            emit(stop2.Push(ev.text));
+            ++st.completion_tokens;
+        }
+        const lc::TokenCallback on_tail = [&](const lc::TokenEvent& ev) {
+            track.OnEvent(ev.token, ev.text, ev.utf8_pending_bytes);
+            emit(stop2.Push(ev.text));
+            return true;
+        };
+        lc::FlushUtf8Tail(utf8_2, &on_tail, k);
+        emit(stop2.Flush());
+        st.stop_reason = si::StopReason::end_of_sequence;
+        return si::Result<si::GenerateStats>(st);
+    };
+    const si::Result<si::GenerateStats> r = ld::ResumeAfterReasoningBudget(std::move(args), hooks);
+    REQUIRE(r.ok());
+    out.finished = adapter.Finish();
+    out.token_id_loss = adapter.token_id_loss();
+    out.desynced = track.desynced();
+    out.tool_call = adapter.saw_tool_call();
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("chat plan: token ids survive a reasoning-budget trip (track, gate, stop, adapter, resume)") {
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/true);
+    CHECK(c.run_calls == 1);
+    CHECK(c.finished);
+    CHECK_FALSE(c.desynced);
+    CHECK_FALSE(c.token_id_loss);
+    REQUIRE_FALSE(c.phase1_visible.empty());
+    CHECK(Trim(c.down.reasoning) == Trim(c.phase1_visible));
+    CHECK(c.down.reasoning.find("</think>") == std::string::npos);
+    CHECK(Trim(c.down.content).empty());
+    CHECK(c.tool_call);
+    REQUIRE(c.down.calls.size() == 1u);
+    CHECK(c.down.calls.at(0).name == "get_weather");
+    CHECK(Canonical(c.down.calls.at(0).arguments_json) == Canonical(R"({"location":"Paris"})"));
+    for (const std::string& frag : c.down.content_fragments) {
+        CHECK(frag.find("<tool_call>") == std::string::npos);
+        CHECK(frag.find("</think>") == std::string::npos);
+    }
+}
+
+TEST_CASE("chat plan: a closer token without a piece keeps </think>'s id and the loss is reported") {
+    // The closer "\n</think>\n\n" with the "\n" token's piece missing: the ids that do line up are
+    // still placed (so the parser closes reasoning and parses the call), and the uncovered byte is
+    // reported through token_id_loss() instead of passing silently.
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/true, /*fail_first_closer_piece=*/true);
+    CHECK(c.run_calls == 1);
+    CHECK(c.finished);
+    CHECK_FALSE(c.desynced);
+    CHECK(c.token_id_loss);
+    CHECK(c.down.reasoning.find("</think>") == std::string::npos);
+    CHECK(c.tool_call);
+    REQUIRE(c.down.calls.size() == 1u);
+    CHECK(c.down.calls.at(0).name == "get_weather");
+}
+
+TEST_CASE("chat plan: without on_closer the injected closer desyncs the track and the loss is reported") {
+    // The closer reaches the adapter as text the track never recorded: from there on the chunks go
+    // in without ids, the parser never sees </think> or <tool_call>, and token_id_loss() says so.
+    const BudgetComposition c = RunBudgetComposition(/*with_on_closer=*/false);
+    CHECK(c.run_calls == 1);
+    CHECK(c.desynced);
+    CHECK(c.token_id_loss);
+    CHECK(c.down.calls.empty());
 }
 
 #endif  // SONDER_LLAMACPP_HAS_COMMON_CHAT

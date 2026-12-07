@@ -1040,6 +1040,12 @@ public:
     // vocab-only loads. Returns the same errors Generate() would for invalid sampling params.
     Status ProbeGrammarMask(const SamplingParams& params, std::span<const Token> accepted,
                             std::vector<std::uint8_t>& allowed) const;
+    // Accept-only form of ProbeGrammarMask: builds the sampler for `params` and feeds `accepted` to
+    // its grammar sampler strictly (no rebuild on rejection). Ok when every token is accepted or
+    // `params` has no grammar; kDecodeFailed "accepted tokens violate the grammar" on a rejection;
+    // otherwise the same errors as ProbeGrammarMask. Computes no vocab mask (no n_vocab-sized
+    // allocation), so it is cheap enough for a per-request decision. Works on vocab-only loads.
+    Status ProbeGrammarAccepts(const SamplingParams& params, std::span<const Token> accepted) const;
     Status Detokenize(std::span<const Token> tokens, std::string& out, bool remove_special = false,
                       bool unparse_special = false) const;
     [[nodiscard]] bool IsEndOfGeneration(Token token) const;

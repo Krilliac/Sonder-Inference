@@ -11,13 +11,17 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "chat/tool_format_hermes.hpp"
+#include "chat_token_track.hpp"
+#include "reasoning_budget_end_tags.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/backend.hpp"
 #include "sonder/inference/error.hpp"
@@ -145,9 +149,103 @@ struct ChatGrammarChoice {
 [[nodiscard]] std::vector<ChatPromptSegment> SegmentsFromPlanParts(
     const std::vector<sonder::backends::llamacpp::ChatFmtPromptPart>& parts);
 
-// The reasoning budget (ResolveReasoningBudget / BudgetTokenGate) recognises <think> ... </think>
-// only, so it is enforced on a template plan only when that is the plan's own syntax (5.3 step 5).
+// The reasoning budget (ResolveReasoningBudget / BudgetTokenGate) opens its block at <think> and
+// injects "</think>" as the closer, so it is enforced on a template plan only when that is the
+// plan's own syntax (5.3 step 5). Other end tags of such a plan (e.g. "<tool_call>") only end the
+// counting (PlanBudgetEndTags).
 [[nodiscard]] bool PlanSupportsThinkBudget(const sonder::backends::llamacpp::ChatFmtPlan& plan) noexcept;
+
+// How a reasoning budget runs on a template plan (5.3 step 5).
+//   kDrop                  the plan's reasoning syntax is not <think>/</think>, or its forced grammar
+//                          rejects the budget closer (the caller counts the drop);
+//   kEnforce               no plan grammar, or a lazy one: the closer is prompt text only, as on
+//                          the legacy path;
+//   kEnforceThroughGrammar a forced (non-lazy) plan grammar runs from the first generated token,
+//                          so the closer must also pass through it: a run whose prompt carries the
+//                          closer (budget 0, or the resume after a trip) prefills the grammar with
+//                          CarryGrammarPrefill(plan prefill, everything generated or injected after
+//                          the generation prompt). The grammar then resumes just after </think>,
+//                          as upstream common_sampler feeds the reasoning budget's forced end
+//                          tokens to the grammar. Without that the resumed run would rebuild the
+//                          grammar from its root (it expects the generation prompt again). Such a
+//                          grammar can also leave reasoning at the plan's other thinking_end_tags
+//                          (qwen3-coder: "<tool_call>"), so the budget gate stops counting at
+//                          every one of them (PlanBudgetEndTags), as upstream's end matcher does.
+enum class PlanBudgetMode : std::uint8_t { kDrop, kEnforce, kEnforceThroughGrammar };
+
+// `grammar_accepts(tokens)` reports whether the plan grammar, built from its root, accepts
+// `tokens` in order (a strict check: no rebuild on rejection). It is called once, only for a
+// non-lazy plan grammar, with the plan prefill followed by `closer` (the tokenized
+// BuildBudgetCloseSegments). Synchronous; the callable is not retained.
+[[nodiscard]] PlanBudgetMode DecidePlanReasoningBudget(
+    const sonder::backends::llamacpp::ChatFmtPlan& plan, bool plan_grammar_used,
+    const std::vector<sonder::backends::llamacpp::Token>& closer,
+    const std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)>& grammar_accepts);
+
+// `plan_prefill` followed by `continuation`: the grammar prefill of a run whose prompt continues
+// past the plan's generation prompt with `continuation` (re-fed reasoning and the budget closer).
+[[nodiscard]] std::vector<sonder::backends::llamacpp::Token> CarryGrammarPrefill(
+    const std::vector<sonder::backends::llamacpp::Token>& plan_prefill,
+    std::span<const sonder::backends::llamacpp::Token> continuation);
+
+// Runtime access SetUpPlanReasoningBudget / PlanBudgetEndTags need. Both callables are synchronous
+// and not retained.
+//   tokenize(text, parse_special, out): the loaded vocab's tokenizer, add_special=false; fills `out`.
+//   grammar_accepts(tokens): strict check that the plan grammar, built from its root, accepts
+//                            `tokens` in order (no rebuild on rejection).
+struct PlanBudgetHooks {
+    std::function<Status(std::string_view text, bool parse_special,
+                         std::vector<sonder::backends::llamacpp::Token>& out)>
+        tokenize;
+    std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)> grammar_accepts;
+};
+
+// How the reasoning budget runs for one template-route request. `closer` (the tokenized
+// BuildBudgetCloseSegments) and `end_tags` are set only for kEnforceThroughGrammar; `status` not ok
+// means the request fails with it (mode is then kDrop and nothing else is set).
+struct PlanBudgetSetup {
+    Status status = Status::success();
+    PlanBudgetMode mode = PlanBudgetMode::kDrop;
+    std::vector<sonder::backends::llamacpp::Token> closer;
+    BudgetEndTags end_tags;
+};
+
+// The reasoning-budget decision for a template plan, in this order:
+//   1. a `message` containing "</think>" -> invalid_argument (no hook is called; the same check the
+//      legacy path makes, now made before the plan can drop the budget);
+//   2. a forced plan grammar (plan grammar used, non-empty, not lazy, <think> syntax): the closer
+//      is tokenized segment by segment with each segment's parse_special; a tokenizer error is
+//      returned as `status`;
+//   3. mode = DecidePlanReasoningBudget(plan, plan_grammar_used, closer, hooks.grammar_accepts);
+//   4. kEnforceThroughGrammar -> end_tags = PlanBudgetEndTags(plan, hooks); any other mode clears
+//      the closer.
+[[nodiscard]] PlanBudgetSetup SetUpPlanReasoningBudget(const sonder::backends::llamacpp::ChatFmtPlan& plan,
+                                                       bool plan_grammar_used, std::string_view message,
+                                                       const PlanBudgetHooks& hooks);
+
+// The plan's thinking_end_tags as budget end tags: every non-empty tag that tokenizes
+// (parse_special=true) to exactly one token adds that id to token_ids (a tokenizer failure just
+// skips the id channel for that tag); every tag that does not contain "</think>" is added to texts.
+// Both lists are deduplicated and keep the plan's order.
+[[nodiscard]] BudgetEndTags PlanBudgetEndTags(const sonder::backends::llamacpp::ChatFmtPlan& plan,
+                                              const PlanBudgetHooks& hooks);
+
+// The grammar prefill of the run that resumes after a budget trip.
+//   kCleared  not a through-grammar plan: no prefill (as before; `grammar_accepts` not called);
+//   kCarried  CarryGrammarPrefill(phase1_prefill, continuation), strictly accepted by the grammar;
+//   kRejected the grammar refuses that sequence (or there is no `grammar_accepts`): the close
+//             cannot go through the grammar here, the caller refuses it (StopReason::max_tokens).
+// `phase1_prefill` is the grammar prefill phase 1 ran with (the plan prefill, already followed by
+// the closer on a budget-0 prompt) and `continuation` the re-fed tokens plus the closer.
+enum class BudgetResumeOutcome : std::uint8_t { kCleared, kCarried, kRejected };
+struct BudgetResumePrefill {
+    BudgetResumeOutcome outcome = BudgetResumeOutcome::kCleared;
+    std::vector<sonder::backends::llamacpp::Token> prefill;
+};
+[[nodiscard]] BudgetResumePrefill PlanBudgetResumePrefill(
+    bool close_through_grammar, const std::vector<sonder::backends::llamacpp::Token>& phase1_prefill,
+    std::span<const sonder::backends::llamacpp::Token> continuation,
+    const std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)>& grammar_accepts);
 
 // The caller's stop sequences followed by the plan's additional stops not already present.
 [[nodiscard]] std::vector<std::string> MergeStopSequences(const std::vector<std::string>& caller,
@@ -171,8 +269,16 @@ struct ChatGrammarChoice {
 // (its markup was parsed). Bytes a successful partial parse held back before that point (a
 // possible tag prefix) are not recovered: a documented limit, counted by parse_fallback().
 //
-// Ownership: owns the stream and a copy of the downstream callback. Thread affinity: the
-// generation callback thread only (not synchronised). Move-only by its members.
+// Token ids (SI #235): the adapter owns a ChatTokenTrack. The backend records every sampled token
+// in it (token_track()) and OnChunk feeds the stream each chunk's text with the ids the track has
+// for exactly those bytes, so parsers that match tags by id see them. When the track has none for
+// a chunk (not fed, or desynced), the chunk goes in as plain text, as before; on a plan that needs
+// ids, token_id_loss() then reports it, as it does when injected text (the budget closer) went in
+// without some of its tokens' ids (ChatTokenTrack::ids_lost()). It holds whether or not Finish ran.
+//
+// Ownership: owns the stream, the track and a copy of the downstream callback. Thread affinity:
+// the generation callback thread only (not synchronised). Move-only by its members; the backend
+// holds a raw pointer to token_track(), so the adapter must not move while a generation runs.
 class ChatStreamChunkAdapter {
 public:
     ChatStreamChunkAdapter(std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream> stream, std::string request_id,
@@ -190,11 +296,19 @@ public:
     [[nodiscard]] bool stream_loss() const noexcept { return stream_loss_; }
     [[nodiscard]] bool stopped() const noexcept { return stopped_; }
     [[nodiscard]] std::uint64_t chunks() const noexcept { return chunks_; }
+    // The id side channel the backend feeds (see the class comment).
+    [[nodiscard]] ChatTokenTrack& token_track() noexcept { return track_; }
+    // The plan's parser matches tags by id and some text reached it without ids: a chunk without
+    // any (the track was not fed or lost sync), or injected bytes whose ids could not be placed.
+    [[nodiscard]] bool token_id_loss() const noexcept {
+        return stream_ && stream_->needs_token_ids() && (stream_->token_ids_missing() || track_.ids_lost());
+    }
 
 private:
     bool Deliver(sonder::backends::llamacpp::ChatFmtDelta& delta, const TokenChunk* source);
 
     std::unique_ptr<sonder::backends::llamacpp::ChatFmtStream> stream_;
+    ChatTokenTrack track_;
     std::string request_id_;
     TokenCallback downstream_;
     std::size_t raw_mark_ = 0;  // raw bytes fed when the last non-empty delta was produced

@@ -19,6 +19,16 @@
 //     `context_limit`) the request ends as StopReason::max_tokens (what it
 //     would have done without a budget) instead of an error, and the closer is
 //     neither injected nor delivered.
+//   * Then the optional admit_close hook sees the continuation the resumed run
+//     would carry past the phase-1 prompt (generated + closer). A forced
+//     template grammar that cannot take the closer there (the trip landed
+//     where the grammar no longer allows "</think>") refuses it: the request
+//     also ends as StopReason::max_tokens, the reasoning cap honoured, with
+//     nothing injected, delivered or run.
+//   * When the closer is delivered as text (separate_reasoning off), the optional
+//     on_closer hook sees its segments and their tokens just before: a consumer
+//     that tracks the sampled ids (ChatTokenTrack) records the closer's ids, so a
+//     parser that matches "</think>" by id sees it.
 //   * The flush and closer hooks deliver chunks themselves and report how many
 //     (each took the next chunk index). Those count in `chunks`, and the
 //     resumed phase's indices start after them, so the stream stays contiguous
@@ -29,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -39,6 +50,13 @@
 #include "sonder/inference/error.hpp"
 
 namespace sonder::inference::llamacpp_detail {
+
+// One segment of the budget closer as BudgetResumeHooks::on_closer sees it: its text and the
+// tokens hooks.tokenize produced for it. Views, valid only during the on_closer call.
+struct BudgetCloserSegment {
+    std::string_view text;
+    std::span<const std::int32_t> tokens;
+};
 
 // What a delivery hook did: whether the consumer wants more, and how many
 // chunks it delivered (each one used the next chunk index).
@@ -54,6 +72,16 @@ struct BudgetResumeHooks {
     std::function<BudgetDelivery()> flush_pending;
     // Deliver injected closer text (visible and/or reasoning).
     std::function<BudgetDelivery(std::string_view visible, std::string_view reasoning)> deliver;
+    // Optional (empty = admit). Called once, after the max_tokens / context checks and before any
+    // closer delivery, with `continuation` = the re-fed tokens followed by the closer (exactly what
+    // the resumed prompt appends to the phase-1 prompt; valid only during the call). False refuses
+    // the close: the request ends as StopReason::max_tokens without delivering or running anything.
+    std::function<bool(std::span<const std::int32_t> continuation)> admit_close;
+    // Optional. Called once with the closer's segments, immediately before `deliver` gets the
+    // closer text (separate_reasoning off only: that is the only branch that delivers the closer
+    // as text), so a consumer that tracks token ids can record the closer's ids first. Not called
+    // when the close is refused or nothing is left (no closer is delivered then).
+    std::function<void(std::span<const BudgetCloserSegment> segments)> on_closer;
     // Decode the resumed prompt with the given max_tokens, forwarding chunks to `on_chunk`.
     std::function<Result<GenerateStats>(std::vector<std::int32_t> prompt, std::int32_t max_tokens,
                                         const TokenCallback& on_chunk)>
@@ -82,10 +110,13 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
     }
     std::vector<std::int32_t> closer;
     std::string closer_text;
-    for (const auto& seg : BuildBudgetCloseSegments(args.message)) {
-        std::vector<std::int32_t> piece_tokens;
-        if (Status s = hooks.tokenize(seg.text, seg.parse_special, piece_tokens); !s.ok()) return s;
-        closer.insert(closer.end(), piece_tokens.begin(), piece_tokens.end());
+    // Each segment's own tokens are kept for on_closer (at most two segments).
+    const std::vector<ChatPromptSegment> segments = BuildBudgetCloseSegments(args.message);
+    std::vector<std::vector<std::int32_t>> segment_tokens(segments.size());
+    for (std::size_t i = 0; i < segments.size(); ++i) {
+        const ChatPromptSegment& seg = segments[i];
+        if (Status s = hooks.tokenize(seg.text, seg.parse_special, segment_tokens[i]); !s.ok()) return s;
+        closer.insert(closer.end(), segment_tokens[i].begin(), segment_tokens[i].end());
         closer_text += seg.text;
     }
     const std::uint64_t prefix =
@@ -104,12 +135,30 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
         stats.stop_reason = StopReason::max_tokens;  // closer neither injected nor delivered
         return stats;
     }
+    if (hooks.admit_close) {
+        std::vector<std::int32_t> continuation;
+        continuation.reserve(args.generated.size() + closer.size());
+        continuation.insert(continuation.end(), args.generated.begin(), args.generated.end());
+        continuation.insert(continuation.end(), closer.begin(), closer.end());
+        if (!hooks.admit_close(std::span<const std::int32_t>(continuation))) {
+            stats.stop_reason = StopReason::max_tokens;  // the close was refused: the cap is honoured
+            return stats;
+        }
+    }
     BudgetDelivery closer_delivery;
     if (args.separate_reasoning) {
         if (!args.message.empty()) {
             closer_delivery = hooks.deliver(std::string_view{}, "\n" + std::string(args.message));
         }
     } else {
+        if (hooks.on_closer) {
+            std::vector<BudgetCloserSegment> views;
+            views.reserve(segments.size());
+            for (std::size_t i = 0; i < segments.size(); ++i) {
+                views.push_back(BudgetCloserSegment{segments[i].text, segment_tokens[i]});
+            }
+            hooks.on_closer(std::span<const BudgetCloserSegment>(views));
+        }
         closer_delivery = hooks.deliver(closer_text, std::string_view{});
     }
     stats.chunks += closer_delivery.chunks;

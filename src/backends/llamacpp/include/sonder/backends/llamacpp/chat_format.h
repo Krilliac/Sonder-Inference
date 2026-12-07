@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -137,6 +138,12 @@ struct ChatFmtPlan {
     bool supports_thinking = false;               // derived: the plan has a thinking start or end tag
     std::string thinking_start_tag;
     std::vector<std::string> thinking_end_tags;
+    // The plan's output parser matches some tags by token id (an upstream token or token-not
+    // parser: the vocabulary has the tag as a CONTROL or USER_DEFINED token). Its stream then
+    // needs the sampled ids (ChatFmtStream::Feed with token_ids); fed plain text, such a parser
+    // never sees those tags. False when the vocabulary lacks them (the parser matches literals).
+    // Conservative: set when the arena holds such a parser, reachable or not.
+    bool parser_needs_token_ids = false;
 };
 
 // One streamed tool-call fragment. The first fragment for an index carries id (may be empty: the
@@ -198,7 +205,16 @@ public:
     // call's first fragment (id and name) waits until its name cannot change: a later call
     // exists, or the name is one of the request's tools and no other declared tool name extends
     // it. Fails with kInvalidArgument after Finish.
+    //
+    // Plain text: every byte reaches the parser without a token id. A parser that matches tags by
+    // id (needs_token_ids()) never sees those tags in such text, so this form is for vocabularies
+    // without them and for tests; the backend feeds the ids.
     Status Feed(std::string_view text, ChatFmtDelta& out) noexcept;
+    // The same, with the sampled token ids of `text` as upstream's server feeds them: one entry
+    // per byte, a token's id on the first byte of its piece and -1 (LLAMA_TOKEN_NULL) on the
+    // others. `token_ids` empty means plain text (as the form above); any other size than
+    // text.size() fails with kInvalidArgument and feeds nothing.
+    Status Feed(std::string_view text, std::span<const Token> token_ids, ChatFmtDelta& out) noexcept;
     // Parses the whole output as a complete message and delivers the rest. A second call fails
     // with kInvalidArgument. Returns Ok only when every parsed byte was delivered:
     //  - the output does not match the format: kDecodeFailed ("... does not match the template's
@@ -215,6 +231,11 @@ public:
     [[nodiscard]] ChatFmtStreamLoss loss() const noexcept;
     // Upstream parses run so far, Finish included (diagnostics; bounded per the cost note above).
     [[nodiscard]] std::size_t upstream_parse_count() const noexcept;
+    // ChatFmtPlan::parser_needs_token_ids of the plan this stream was built with.
+    [[nodiscard]] bool needs_token_ids() const noexcept;
+    // Non-empty text was fed without ids while needs_token_ids(): the parser may have missed tags
+    // (the backend counts it as token_id_losses). Not part of loss(): nothing was retracted.
+    [[nodiscard]] bool token_ids_missing() const noexcept;
 
 private:
     friend class ChatTemplateSet;

@@ -139,7 +139,7 @@ powershell -NoProfile -File scripts\build.ps1 -Preset msvc-debug -Test
 | `SONDER_BUILD_TESTS` | ON when top-level | Build the test suites |
 | `SONDER_BUILD_CLI` | ON when top-level | Build `sonder-infer` |
 | `SONDER_WARNINGS_AS_ERRORS` | OFF | Warnings as errors (ON in `ci-*` presets) |
-| `SONDER_WITH_LLAMA_CPP` | OFF | Fetch llama.cpp at pinned tag `v1.0.0` and build the `llamacpp` backend; accelerators through `GGML_*` options |
+| `SONDER_WITH_LLAMA_CPP` | OFF | Fetch llama.cpp at pinned tag `v1.1.1` and build the `llamacpp` backend; accelerators through `GGML_*` options |
 | `SONDER_BUILD_LLAMASERVER` | ON | Build the external llama-server backend and its tests; shared GPU counters and log diagnostics remain available when OFF |
 | `SONDER_WITH_TLS` | OFF | Enable `https://` in the internal HTTP client |
 | `SONDER_TLS_BACKEND` | `auto` | `auto` (Schannel on Windows, OpenSSL elsewhere), `openssl` or `schannel` |
@@ -163,7 +163,7 @@ llama.cpp backend on Windows as in CI (the CI job is non-blocking):
 cmake --preset ci-windows -DSONDER_WITH_LLAMA_CPP=ON -DGGML_NATIVE=OFF
 ```
 
-Pass `-DSONDER_LLAMACPP_URL=<path/to/llama.cpp-v1.0.0.tar.gz>` to build offline
+Pass `-DSONDER_LLAMACPP_URL=<path/to/llama.cpp-v1.1.1.tar.gz>` to build offline
 from a cached copy of the pinned archive (verified against
 `cmake/llamacpp-pin.json` with `third_party/ggml-patches/` applied). The
 optional modules and how they are wired are described in

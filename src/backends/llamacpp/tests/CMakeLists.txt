@@ -55,6 +55,7 @@ sonder_add_module_tests(llamacpp
     test_jinja_input_provenance.cpp
     test_qwen3_value_residual.cpp
     test_chat_plan.cpp
+    test_chat_token_track.cpp
     test_fim_prompt.cpp
     test_llamacpp_backend.cpp
 )

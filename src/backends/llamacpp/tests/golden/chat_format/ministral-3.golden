@@ -17,7 +17,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case b_user_two_tools
 status: ok
 format: ministral3 (peg-native)
@@ -117,7 +118,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case c_tool_calls_and_results
 status: ok
 format: ministral3 (peg-native)
@@ -238,7 +240,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case d_tool_calls_with_reasoning
 status: ok
 format: ministral3 (peg-native)
@@ -361,7 +364,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case e_enable_thinking_false
 status: ok
 format: ministral3 (peg-native)
@@ -377,7 +381,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case f_tool_choice_required
 status: ok
 format: ministral3 (peg-native)
@@ -471,13 +476,14 @@ T|"]}}}][/AVAILABLE_TOOLS][INST]
 U|What's the weather in Paris, and find news about it.
 T|[/INST]
 generation_prompt:\x20
-grammar: bytes=2783 fnv1a64=15ae06cd1b3a20a9 lazy=0
+grammar: bytes=3460 fnv1a64=000e610d8830ace3 lazy=0
 trigger_patterns: [\\[TOOL_CALLS\\]]
 trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == case g_control_token_injection
 status: ok
 format: ministral3 (peg-native)
@@ -624,7 +630,8 @@ trigger_tokens: []
 preserved_tokens: [] ids=[]
 grammar_prefill: []
 additional_stops: []
-thinking: supports=1 start=[THINK] end=[[/THINK]]
+thinking: supports=1 start=[THINK] end=[[/THINK], [TOOL_CALLS]]
+parser: needs_token_ids=0
 == g input-marking per site (1 = request text reached template parts, absent = site not rendered)
 user_content=0 tool_result=0 tool_description=0
 arg_value=0 arg_key=0 schema_property=0 schema_value=0 schema_nested=0
