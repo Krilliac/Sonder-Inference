@@ -189,7 +189,7 @@ TEST_CASE("worker: a one millisecond read consumes an already queued frame") {
 
 // Multiplier for generous overall budgets, from SONDER_TEST_TIMEOUT_SCALE (positive
 // number; unset, malformed or non-positive means 1). Mirrors test_serve_main.cpp.
-double timeout_scale() {
+static double timeout_scale() {
     const char *raw = std::getenv("SONDER_TEST_TIMEOUT_SCALE");
     if (raw == nullptr)
         return 1.0;
