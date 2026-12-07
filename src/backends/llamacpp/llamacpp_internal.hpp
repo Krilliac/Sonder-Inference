@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <random>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -635,22 +637,30 @@ struct ChatMediaSentinels {
     std::vector<std::pair<std::string, std::size_t>> tags;  // (sentinel text, index into blobs)
 };
 
-// A sentinel prefix that occurs in no role, text, id, name or tool-call field of `messages`
-// (deterministic: the same messages always get the same prefix).
-inline std::string ChooseChatMediaSentinelPrefix(const std::vector<ChatMessage>& messages) {
-    std::uint64_t media_nonce = 0x51a7c9e2f03b8d11ULL;
+// A sentinel prefix that occurs in no role, text, id, name, reasoning_content, tool-call,
+// tool definition, or extra rendered field. Factored with an explicit seed for unit tests.
+inline std::string ChooseChatMediaSentinelPrefixWithSeed(const std::vector<ChatMessage>& messages,
+                                                         const std::vector<ToolDefinition>& tools,
+                                                         std::uint64_t seed_lo, std::uint64_t seed_hi,
+                                                         std::string_view extra_text = {}) {
+    std::uint64_t lo = seed_lo;
+    std::uint64_t hi = seed_hi;
     auto next_media_prefix = [&]() {
-        char buf[36];
-        std::snprintf(buf, sizeof(buf), "SNDRMM%016llxM", static_cast<unsigned long long>(media_nonce));
-        media_nonce = media_nonce * 6364136223846793005ULL + 1442695040888963407ULL;
+        char buf[48];
+        std::snprintf(buf, sizeof(buf), "SNDRMM%016llx%016llxM",
+                      static_cast<unsigned long long>(hi), static_cast<unsigned long long>(lo));
+        lo = lo * 6364136223846793005ULL + 1442695040888963407ULL;
+        hi = hi * 2862933555777941757ULL + 3037000493ULL;
         return std::string(buf);
     };
     std::string sentinel_prefix = next_media_prefix();
     auto prefix_collides = [&](std::string_view pfx) {
+        if (!extra_text.empty() && extra_text.find(pfx) != std::string::npos) return true;
         for (const auto& m : messages) {
             if (m.content.find(pfx) != std::string::npos || m.role.find(pfx) != std::string::npos) return true;
             if (m.tool_call_id && m.tool_call_id->find(pfx) != std::string::npos) return true;
             if (m.name && m.name->find(pfx) != std::string::npos) return true;
+            if (m.reasoning_content && m.reasoning_content->find(pfx) != std::string::npos) return true;
             for (const auto& part : m.parts) {
                 if (const auto* tp = std::get_if<TextContentPart>(&part)) {
                     if (tp->text.find(pfx) != std::string::npos) return true;
@@ -663,12 +673,37 @@ inline std::string ChooseChatMediaSentinelPrefix(const std::vector<ChatMessage>&
                 }
             }
         }
+        for (const auto& t : tools) {
+            if (t.name.find(pfx) != std::string::npos || t.description.find(pfx) != std::string::npos ||
+                t.parameters_json.find(pfx) != std::string::npos) {
+                return true;
+            }
+        }
         return false;
     };
     while (prefix_collides(sentinel_prefix)) {
         sentinel_prefix = next_media_prefix();
     }
     return sentinel_prefix;
+}
+
+// Unpredictable (OS-entropy seeded) sentinel prefix that collides with no rendered request field.
+inline std::string ChooseChatMediaSentinelPrefix(const std::vector<ChatMessage>& messages,
+                                                 const std::vector<ToolDefinition>& tools = {},
+                                                 std::string_view extra_text = {}) {
+    static std::atomic<std::uint64_t> fallback_seq{0};
+    std::uint64_t lo = 0;
+    std::uint64_t hi = 0;
+    try {
+        std::random_device rd;
+        lo = (static_cast<std::uint64_t>(rd()) << 32u) ^ static_cast<std::uint64_t>(rd());
+        hi = (static_cast<std::uint64_t>(rd()) << 32u) ^ static_cast<std::uint64_t>(rd());
+    } catch (...) {
+        const auto ticks = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        lo = ticks ^ (fallback_seq.fetch_add(1, std::memory_order_relaxed) * 0x9e3779b97f4a7c15ULL);
+        hi = reinterpret_cast<std::uintptr_t>(&fallback_seq) ^ 0x51a7c9e2f03b8d11ULL;
+    }
+    return ChooseChatMediaSentinelPrefixWithSeed(messages, tools, lo, hi, extra_text);
 }
 
 // Rewrites `m.content` with its media inline: ordered `parts` become their text with each image
@@ -782,7 +817,9 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
             return &request.messages;
         }
         normalized_out = request.messages;
-        const std::string sentinel_prefix = ChooseChatMediaSentinelPrefix(normalized_out);
+        const std::string sentinel_prefix = ChooseChatMediaSentinelPrefix(
+            normalized_out, request.tools,
+            request.thinking.reasoning_effort.value_or(std::string{}));
         for (auto& m : normalized_out) {
             if (m.role == "tool") {
                 m.content = FormatLlamaCppToolResultContent(m, coerce_tool_role_to_user);
@@ -879,7 +916,9 @@ inline JinjaChatPrompt BuildJinjaChatPrompt(const ChatRequest& request, const st
     std::vector<std::string> contents;
     const bool has_media = has_chat_media(request.messages);
     if (has_media) {
-        const std::string prefix = ChooseChatMediaSentinelPrefix(request.messages);
+        const std::string prefix = ChooseChatMediaSentinelPrefix(
+            request.messages, tools,
+            request.thinking.reasoning_effort.value_or(std::string{}));
         contents.reserve(request.messages.size());
         for (const ChatMessage& m : request.messages) {
             ChatMessage copy = m;
