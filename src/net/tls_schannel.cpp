@@ -403,9 +403,10 @@ public:
                 const SECURITY_STATUS ss = DecryptMessage(&session_->ctx, &desc, 0, nullptr);
                 if (ss == SEC_I_CONTEXT_EXPIRED) {
                     // close_notify. An alert record carries no application
-                    // data, and Schannel leaves bufs[0] as SECBUFFER_DATA
-                    // spanning the raw (still encrypted) alert record, so no
-                    // buffer is read as plaintext here. Nothing after
+                    // data, so no buffer is read as plaintext here. (Observed,
+                    // not documented: Schannel leaves bufs[0] as SECBUFFER_DATA
+                    // spanning the raw, still encrypted alert record; reading
+                    // it leaked those bytes into the body.) Nothing after
                     // close_notify is processed.
                     incoming_.clear();
                     eof_ = true;
