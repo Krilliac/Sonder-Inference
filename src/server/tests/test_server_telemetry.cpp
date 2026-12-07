@@ -462,7 +462,8 @@ TEST_CASE("backpressure: a stalled SSE subscriber sees ': dropped N' and a match
             account_from = round_end;
         }
     }
-    REQUIRE(account_from != std::string::npos);
+    REQUIRE_MESSAGE(account_from != std::string::npos,
+                    "every one of 5 anchor rounds carried a ': dropped' notice; stream so far: " << acc);
 
     const auto dropped_so_far = [&] {
         return get(f.port, "/v1/sonder/health").json().find("telemetry")->find("subscriber_dropped_events")->as_int();
