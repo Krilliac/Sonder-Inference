@@ -818,7 +818,7 @@ Status apply_llamacpp_profile(const LaunchProfile& p, BackendSetup& setup, std::
     if (!p.tensor_split.empty()) return unsupported("tensor_split");
     if (p.load_mode) return unsupported("load_mode");
     if (p.no_repack) return unsupported("no_repack");
-    if (p.moe_cache_mib) return unsupported("moe_cache_mib");
+    // moe_cache_mib maps below; the engine takes only a size natively, so a CPU share is refused.
     if (p.moe_cache_cpu_share) return unsupported("moe_cache_cpu_share");
     if (p.parallel && (*p.parallel < 1 || *p.parallel > 16)) {
         return bad(where_of(p), "'parallel' (" + std::to_string(*p.parallel) +
@@ -874,6 +874,7 @@ Status apply_llamacpp_profile(const LaunchProfile& p, BackendSetup& setup, std::
     if (p.parallel) next.llamacpp_slots = *p.parallel;
     if (p.kv_unified) next.llamacpp_kv_unified = *p.kv_unified;
     if (p.cache_ram_mib) next.llamacpp_cache_ram_mib = static_cast<std::uint32_t>(*p.cache_ram_mib);
+    if (p.moe_cache_mib) next.llamacpp_moe_cache_mib = *p.moe_cache_mib;
     if (p.threads) next.llamacpp_threads = *p.threads;
     if (!p.mmproj.empty()) next.llamacpp_mmproj_path = p.mmproj;
     if (spec_mapping) {

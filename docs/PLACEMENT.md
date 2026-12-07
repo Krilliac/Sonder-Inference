@@ -79,8 +79,8 @@ flash attention `auto`, micro-batch = llama.cpp's 512 capped at the batch size).
 | `--flash-attn MODE` | `flash_attention` | `auto`, `on`, `off` | `auto` |
 | `--batch-size N` | `batch_size` | tokens per `llama_decode` during prefill | 512 |
 | `--ubatch-size N` | `ubatch_size` | physical micro-batch, `<= --batch-size` | llama.cpp's 512, capped at the batch size |
-| `--moe-cache-mib N` | `moe_cache_mib` | dynamic SLRU MoE expert VRAM cache in MiB (`0..262144`) | `0` (disabled) |
-| `--moe-cache-cpu-share F` | `moe_cache_cpu_share` (`llamaserver` profile/args; rejected on direct `llamacpp`) | fraction (`0.0..1.0`) of SLRU cache misses executed directly on CPU (`llama-server` only) | unset |
+| `--moe-cache-mib N` | `moe_cache_mib` (also a `llamacpp` launch-profile field) | dynamic ClassLRU MoE expert VRAM cache in MiB (`0..262144`) | `0` (disabled) |
+| `--moe-cache-cpu-share F` | `moe_cache_cpu_share` (`llamaserver` profile/args; rejected on direct `llamacpp`) | fraction (`0.0..1.0`) of ClassLRU cache misses executed directly on CPU (`llama-server` only; the planner never sets it) | unset |
 | `--cache-ram-mib N` | `cache_ram_mib` | host RAM prompt-cache budget in MiB (`0..65536`) | unset |
 | `--mmproj PATH` | `mmproj_path` | multimodal projector GGUF path | unset |
 | `--spec-type TYPE` | `spec_type` | `none`, `ngram-simple`, `ngram-mod`, `ngram-cache`, `suffix`, `draft` | `none` |
@@ -206,15 +206,25 @@ loading model weights:
   asymmetric `q8_0/q4_0` KV -> symmetric `q4_0/q4_0` KV -> binary-searched
   `--n-cpu-moe N` (restoring `q8_0/q8_0`, or else `q8_0/q4_0`, if it fits at
   the same `N`) -> MTP rollback trim -> 4096-aligned `ctx_size` step-down ->
-  MTP drop / CPU `mmproj` -> binary-searched `n_gpu_layers` -> dynamic SLRU
-  MoE expert cache (`--moe-cache-mib` + `--moe-cache-cpu-share`) -> `no_repack`
+  MTP drop / CPU `mmproj` -> binary-searched `n_gpu_layers` -> dynamic ClassLRU
+  MoE expert cache (`--moe-cache-mib`) -> `no_repack`
   / CPU-only fallback -> selective CPU-only repacking guard & physical-core
   thread recommendation (`recommended_threads`).
-- **Dynamic SLRU MoE Expert Cache (`--moe-cache-mib` + `--moe-cache-cpu-share`)**:
-  enforces two anti-regression guards from upstream `llama.cpp` PR #29887 /
+- **Dynamic ClassLRU MoE Expert Cache (`--moe-cache-mib`)**: the cache is the
+  pinned llama.cpp's (`src/llama-moe-cache.cpp`): one LRU list per
+  use-frequency class, where an expert's class comes from a use count that
+  decays with a half-life of 128 tokens. It is not a segmented LRU. The
+  planner enforces two anti-regression guards from upstream `llama.cpp` PR #29887 /
   #30966 / #30637:
   1. **Never enabled on 100% VRAM-resident MoE models** (`host_expert_bytes == 0`), avoiding ~10% graph-splitting overhead.
-  2. **Enabled on `--n-cpu-moe` VRAM overflow only when spare VRAM >= 512 MiB and covers the active CPU-offloaded expert working set** (avoiding `<75%` hit-rate PCIe thrash), skipping integrated UMA where GPU and host share memory. On heavily overflowing fine-grained sparse MoEs (e.g., an 80B MoE on 16 GB RX 9060 / RTX 5070 Ti + 48 GB RAM), the planner upgrades `<50%` static block pinning to full `--n-cpu-moe` + dynamic SLRU cache and sets `moe_cache_cpu_share` (`0.25–0.50` when host DDR5 RAM is ample).
+  2. **Enabled on `--n-cpu-moe` VRAM overflow only when spare VRAM >= 512 MiB and covers the active CPU-offloaded expert working set** (avoiding `<75%` hit-rate PCIe thrash), skipping integrated UMA where GPU and host share memory. On heavily overflowing fine-grained sparse MoEs (e.g., an 80B MoE on 16 GB RX 9060 / RTX 5070 Ti + 48 GB RAM), the planner upgrades `<50%` static block pinning to full `--n-cpu-moe` + dynamic ClassLRU cache. The 75% figure is a sizing rule; no hit rate is measured at run time.
+  The planner sizes the cache only. It does not set `moe_cache_cpu_share`: the
+  native `llamacpp` loader refuses that field (the engine then uploads every
+  miss, its default), while `moe_cache_mib` is accepted by both backends. The
+  plan's reason line still names the share the planner would suggest for a
+  hand-written `llamaserver` profile. To measure what the cache does on a real
+  model, capture a routing trace and replay it offline:
+  [bench/README.md](../bench/README.md#moe-expert-cache-trace-capture-and-offline-simulator).
 - **Selective CPU-only repacking & physical-core decode threads**:
   `plan_model_placement()` never emits global `--repack` (`no_repack = false`)
   while GPU layers remain active (`repack_policy: "cpu_only_selective"`),
