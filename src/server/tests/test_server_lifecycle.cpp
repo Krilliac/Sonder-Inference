@@ -197,6 +197,17 @@ TEST_CASE("lifecycle: stop() while a model load blocks reports draining and canc
     CHECK(server.engine() == nullptr);
 }
 
+TEST_CASE("lifecycle: a repeated start() is rejected and leaves the running server up") {
+    srv::Server server(Fixture::defaults());
+    REQUIRE(server.start().ok());
+    const std::uint16_t port = server.port();
+    const si::Status again = server.start();
+    CHECK(again.code() == si::ErrorCode::invalid_state);
+    std::chrono::milliseconds took{};
+    CHECK(timed_get(port, "/v1/sonder/health", took).status == 200);
+    server.stop();
+}
+
 TEST_CASE("lifecycle: continuous burst backlog reaps finished worker threads cleanly (M-18)") {
     Fixture f;
     constexpr int kBursts = 80;

@@ -91,6 +91,12 @@ public:
     /// Enqueue a request. Rejected requests are recorded but never scheduled.
     SubmitResult submit(RequestSpec spec);
 
+    /// As above, but the request arrived at `arrived_at` (clamped to the clock's
+    /// current time) rather than now. Queue time, aging and TTFT are measured
+    /// from it, so a caller that submits at a step boundary does not lose the
+    /// wait since the true arrival.
+    SubmitResult submit(RequestSpec spec, TimeUs arrived_at);
+
     /// Cancel a queued or running request, releasing its KV immediately.
     /// Returns false for unknown, terminal, or non-cancellable requests.
     bool cancel(RequestId id);

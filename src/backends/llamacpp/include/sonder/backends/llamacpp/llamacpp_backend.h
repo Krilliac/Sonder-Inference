@@ -1376,4 +1376,12 @@ private:
     double acceptance_ema_ = 0.5;
 };
 
+// Test seam: builds the request's sampler chain exactly as Generate() does (no model needed; the
+// grammar stages are not reachable without a vocab), seeds it with `prompt`, applies it to `logits`
+// and reports the chosen token id. Intended for greedy params (temperature <= 0).
+[[nodiscard]] Status SelectGreedyWithPromptSeedForTest(const SamplingParams& params,
+                                                       std::span<const std::int32_t> prompt,
+                                                       std::span<const float> logits, std::int32_t n_ctx,
+                                                       std::int32_t& selected);
+
 }  // namespace sonder::backends::llamacpp

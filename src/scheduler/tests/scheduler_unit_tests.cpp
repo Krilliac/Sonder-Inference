@@ -1,5 +1,6 @@
 // Unit tests for the scheduler policy (queue, batching, admission,
 // preemption, fairness, telemetry).
+#include <ostream>  // MSVC: doctest stringifies string_view and needs the full ostream
 #include <doctest/doctest.h>
 
 #include "sonder/inference/scheduler/scheduler.hpp"

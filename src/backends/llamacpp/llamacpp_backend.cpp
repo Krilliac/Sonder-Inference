@@ -35,6 +35,7 @@
 #include "sonder/inference/coopmat_canary.hpp"
 #include "device_health.hpp"
 #include "grammar_retry.hpp"
+#include "sampler_seed.hpp"
 #include "embed_batch_planner.hpp"
 #include "embeddings.hpp"
 #include "gguf_compat.hpp"
@@ -911,6 +912,22 @@ Status BuildSampler(const SamplingParams& p, const llama_vocab* vocab, int32_t n
         grammar_out.reset();
     }
     return status;
+}
+
+// llama-server accepts every prompt token into the sampler (grammar excluded) before the first
+// sample, so the penalties stage already knows the prompt. The chain built by BuildSampler starts
+// empty, hence this step after it, once per request, in both the single-slot and batch paths.
+Status SeedSamplerFromPrompt(llama_sampler* sampler, const SamplingParams& p,
+                             std::span<const llama_token> prompt, int32_t n_ctx) {
+    if (sampler == nullptr ||
+        !PenaltiesActive(p.repeat_penalty, p.presence_penalty, p.frequency_penalty, p.repeat_last_n, n_ctx)) {
+        return Status::Ok();
+    }
+    if (!SeedPenaltyHistory(prompt, p.repeat_last_n, n_ctx,
+                            [&](llama_token t) { return TryAcceptSampler(sampler, t); })) {
+        return Status::Error(ErrorCode::kDecodeFailed, "failed to seed sampler penalties with prompt tokens");
+    }
+    return Status::Ok();
 }
 
 }  // namespace
@@ -3671,6 +3688,27 @@ std::uint32_t ScopedSmokeDecodeFaultInjectorForTest::CallsObserved() noexcept {
 
 }  // namespace detail
 
+Status SelectGreedyWithPromptSeedForTest(const SamplingParams& params, std::span<const std::int32_t> prompt,
+                                         std::span<const float> logits, std::int32_t n_ctx,
+                                         std::int32_t& selected) {
+    selected = -1;
+    const auto n_vocab = static_cast<int32_t>(logits.size());
+    SamplerPtr sampler;
+    SamplerPtr grammar;
+    if (Status s = BuildSampler(params, nullptr, n_vocab, n_ctx, sampler, grammar); !s.ok()) return s;
+    if (Status s = SeedSamplerFromPrompt(sampler.get(), params, prompt, n_ctx); !s.ok()) return s;
+    std::vector<llama_token_data> data(logits.size());
+    for (std::size_t i = 0; i < logits.size(); ++i) {
+        data[i] = llama_token_data{static_cast<llama_token>(i), logits[i], 0.0F};
+    }
+    llama_token_data_array arr{data.data(), data.size(), -1, false};
+    if (!TryApplySampler(sampler.get(), &arr) || arr.selected < 0) {
+        return Status::Error(ErrorCode::kDecodeFailed, "sampler apply failed");
+    }
+    selected = data[static_cast<std::size_t>(arr.selected)].id;
+    return Status::Ok();
+}
+
 Status ReadGgufKeys(const std::string& path, std::vector<std::string>& keys) {
     keys.clear();
     if (path.empty()) {
@@ -5624,6 +5662,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         !s.ok()) {
         return fail(s.code, s.message);
     }
+    if (Status s = SeedSamplerFromPrompt(sampler.get(), request.sampling,
+                                         std::span<const llama_token>(request.prompt.data(), request.prompt.size()),
+                                         static_cast<int32_t>(n_ctx));
+        !s.ok()) {
+        return fail(s.code, s.message);
+    }
 
     abort_requested.store(false, std::memory_order_relaxed);
     active_cancel = &should_cancel;
@@ -7506,6 +7550,14 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         s->verify_rng.seed(verify_seed ^ 0x517CC1B727220A95ULL);
         if (Status st = BuildSampler(req.sampling, vocab, n_vocab, static_cast<int32_t>(n_ctx), s->sampler,
                                      s->grammar_sampler, /*already_validated=*/true);
+            !st.ok()) {
+            s->result.status = std::move(st);
+            finish_slot(*s, StopReason::kError);
+            return nullptr;
+        }
+        if (Status st = SeedSamplerFromPrompt(s->sampler.get(), req.sampling,
+                                              std::span<const llama_token>(req.prompt.data(), req.prompt.size()),
+                                              static_cast<int32_t>(n_ctx));
             !st.ok()) {
             s->result.status = std::move(st);
             finish_slot(*s, StopReason::kError);
