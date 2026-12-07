@@ -26,7 +26,7 @@ Sonder Inference is licensed under the **Apache License, Version 2.0** (root
 - Decision: Nate chose Apache-2.0 directly on 2026-09-26. This replaces the
   earlier MIT choice (PR #7), which came from a survey of Krilliac's other
   repositories. That survey no longer applies.
-- Compatibility: every adopted dependency is MIT (llama.cpp/GGML v1.0.0,
+- Compatibility: every adopted dependency is MIT (llama.cpp/GGML v1.1.1,
   cpp-httplib v0.58.0, doctest v2.5.3). MIT code may be used, modified,
   statically linked and redistributed inside an Apache-2.0 project as long as
   the MIT copyright and permission notice is kept. `NOTICE` carries those
@@ -68,14 +68,15 @@ No license conclusions from the initial broad web sweep are considered authorita
 
 ### llama.cpp / GGML
 - repository: https://github.com/ggml-org/llama.cpp (ggml vendored in-tree under `ggml/`)
-- revision/tag: `v1.0.0` (commit `b1b770d90d94cad9e9ea5b993bdbc383a522fb28`); fetched by
+- revision/tag: `v1.1.1` (commit `1579b02545274244eb159d204218d8dfab37baf0`); fetched by
   CMake FetchContent from the GitHub tag tarball, SHA-256
-  `3f5f750e36326aea4d65c7623e7d597a33e395d65f4d76e5e0532171f252532b`
+  `fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b`
 - pin manifest: `cmake/llamacpp-pin.json` is the single source of the tag, commit and SHA-256 above;
   `python -I scripts/llamacpp_pin.py check` fails when this entry disagrees with it
-- evaluated: 2026-09-26 (first pin); re-checked 2026-11-26 for the move to this tag
+- evaluated: 2026-09-26 (first pin); re-checked 2026-11-26 for the previous pin and
+  2026-12-06 for the move to this tag (Qwen4 tokenizer and chat parser, upstream #33626)
 - license: MIT ("Copyright (c) 2023-2026 The ggml authors"), top-level `LICENSE` at that tag
-  (byte-identical to the first pin's); ggml has no separate license file in-tree (covered by
+  (byte-identical to the first pin's and to the previous pin's); ggml has no separate license file in-tree (covered by
   the same MIT license)
 - intended use: first native execution backend (`src/backends/llamacpp`), optional,
   `SONDER_WITH_LLAMA_CPP=OFF` by default
@@ -98,9 +99,9 @@ No license conclusions from the initial broad web sweep are considered authorita
 - security/maintenance notes: fast-moving upstream (tagged builds several times a day); pin is
   bumped deliberately by changing tag, commit, URL and SHA-256 together in `cmake/llamacpp-pin.json`
   and verifying the tarball with `python -I scripts/llamacpp_pin.py verify`.
-  The ggml RPC server is not built here (`GGML_RPC` off); this tag predates upstream's
-  server-side RPC request validation (see docs/BACKENDS.md), so any separately built
-  `rpc-server` from it stays on a private link.
+  The ggml RPC server is not built here (`GGML_RPC` off); this tag includes upstream's
+  server-side RPC request validation (upstream #32651, see docs/BACKENDS.md), but the protocol is
+  unauthenticated, so any separately built `rpc-server` from it stays on a private link.
   GGUF files are untrusted input parsed by llama.cpp; load only trusted model files.
   GitHub tag tarballs are pinned by hash; if GitHub regenerates an archive the hash check fails
   closed (update hash after verifying the tag commit)

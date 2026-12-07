@@ -48,7 +48,7 @@ Rules enforced at startup before any model file is loaded:
 
 ### Hadamard Metadata (`prism.hadamard.*`), Stock `Q2_0` Re-blocking, and SI Patches
 
-Sonder Inference builds a single SHA-pinned `llama.cpp` `v1.0.0` engine (`cmake/llamacpp-pin.json`) with SI's own configure-time patch series (`third_party/ggml-patches/`). Separate `llama.cpp` forks, the Prism router, `local-fast`, and external local-checkout overrides (`-LlamaCppSourceDir`, `--llamacpp-src`, `FETCHCONTENT_SOURCE_DIR_LLAMACPP`) are retired.
+Sonder Inference builds a single SHA-pinned `llama.cpp` `v1.1.1` engine (`cmake/llamacpp-pin.json`) with SI's own configure-time patch series (`third_party/ggml-patches/`). Separate `llama.cpp` forks, the Prism router, `local-fast`, and external local-checkout overrides (`-LlamaCppSourceDir`, `--llamacpp-src`, `FETCHCONTENT_SOURCE_DIR_LLAMACPP`) are retired.
 
 - `gguf_header.cpp` records `prism_hadamard = true`, captures `prism_hadamard_transform` and `prism_hadamard_block_size`, and streams past large sign arrays without bloating `GgufModelInfo::metadata`.
 - Pinned `llama.cpp` `v1.0.0` natively executes `prism.hadamard.*` (v1 and v2, including `tied_output`) and FWHT on CPU, CUDA, and Vulkan for stock `Q2_0` (type `42`, group 64) and `Q1_0` (type `41`) GGUFs. For those stock files, `prism_hadamard` is `true` and `requires_prism_runtime` is `false`.
@@ -57,7 +57,7 @@ Sonder Inference builds a single SHA-pinned `llama.cpp` `v1.0.0` engine (`cmake/
 Build the native `llamacpp` GPU presets directly against the pinned archive (or pass a local mirror tarball via `-DSONDER_LLAMACPP_URL` for offline builds):
 
 ```powershell
-# Windows one-liner (enters VS x64 DevShell, builds & tests pinned v1.0.0 + ggml-patches):
+# Windows one-liner (enters VS x64 DevShell, builds & tests pinned v1.1.1 + ggml-patches):
 powershell -NoProfile -File scripts\build.ps1 `
   -Preset windows-cuda-blackwell `
   -Jobs 8 -Test
@@ -69,9 +69,9 @@ powershell -NoProfile -File scripts\build.ps1 `
   --preset linux-cuda-blackwell \
   --jobs 8 --test
 
-# Offline build using a local copy of the SHA-pinned v1.0.0 archive:
+# Offline build using a local copy of the SHA-pinned v1.1.1 archive:
 cmake --preset linux-cuda-rtx \
-  -DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.0.0.tar.gz
+  -DSONDER_LLAMACPP_URL=/path/to/llama.cpp-v1.1.1.tar.gz
 ```
 
 Both wrapper scripts also forward CMake cache flags (`-ExtraCMakeArgs @('-DSONDER_WARNINGS_AS_ERRORS=ON')` in `scripts/build.ps1`; `-- -DSONDER_WARNINGS_AS_ERRORS=ON` or `-D...` in `scripts/build.sh`). For WSL/Linux CI or CPU-only direct verification without GPU toolchains, use `--preset linux-llamacpp` (`SONDER_WITH_LLAMA_CPP=ON`, `RelWithDebInfo`).

@@ -4,10 +4,10 @@
   "tracks": {
     "mainline": {
       "repository": "https://github.com/ggml-org/llama.cpp",
-      "tag": "v1.0.0",
-      "commit": "b1b770d90d94cad9e9ea5b993bdbc383a522fb28",
-      "url": "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.0.0.tar.gz",
-      "sha256": "3f5f750e36326aea4d65c7623e7d597a33e395d65f4d76e5e0532171f252532b",
+      "tag": "v1.1.1",
+      "commit": "1579b02545274244eb159d204218d8dfab37baf0",
+      "url": "https://github.com/ggml-org/llama.cpp/archive/refs/tags/v1.1.1.tar.gz",
+      "sha256": "fc070bab744397dba8bff7caf1b14346ff6305418da6a456ac5b74e293e4ed7b",
       "patch_dir": "third_party/ggml-patches",
       "patches": [
         {
