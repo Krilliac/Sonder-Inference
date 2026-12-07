@@ -19,6 +19,12 @@
 //     `context_limit`) the request ends as StopReason::max_tokens (what it
 //     would have done without a budget) instead of an error, and the closer is
 //     neither injected nor delivered.
+//   * Then the optional admit_close hook sees the continuation the resumed run
+//     would carry past the phase-1 prompt (generated + closer). A forced
+//     template grammar that cannot take the closer there (the trip landed
+//     where the grammar no longer allows "</think>") refuses it: the request
+//     also ends as StopReason::max_tokens, the reasoning cap honoured, with
+//     nothing injected, delivered or run.
 //   * The flush and closer hooks deliver chunks themselves and report how many
 //     (each took the next chunk index). Those count in `chunks`, and the
 //     resumed phase's indices start after them, so the stream stays contiguous
@@ -29,6 +35,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,6 +61,11 @@ struct BudgetResumeHooks {
     std::function<BudgetDelivery()> flush_pending;
     // Deliver injected closer text (visible and/or reasoning).
     std::function<BudgetDelivery(std::string_view visible, std::string_view reasoning)> deliver;
+    // Optional (empty = admit). Called once, after the max_tokens / context checks and before any
+    // closer delivery, with `continuation` = the re-fed tokens followed by the closer (exactly what
+    // the resumed prompt appends to the phase-1 prompt; valid only during the call). False refuses
+    // the close: the request ends as StopReason::max_tokens without delivering or running anything.
+    std::function<bool(std::span<const std::int32_t> continuation)> admit_close;
     // Decode the resumed prompt with the given max_tokens, forwarding chunks to `on_chunk`.
     std::function<Result<GenerateStats>(std::vector<std::int32_t> prompt, std::int32_t max_tokens,
                                         const TokenCallback& on_chunk)>
@@ -103,6 +115,16 @@ inline Result<GenerateStats> ResumeAfterReasoningBudget(BudgetResumeArgs args, c
     if (remaining <= 0) {
         stats.stop_reason = StopReason::max_tokens;  // closer neither injected nor delivered
         return stats;
+    }
+    if (hooks.admit_close) {
+        std::vector<std::int32_t> continuation;
+        continuation.reserve(args.generated.size() + closer.size());
+        continuation.insert(continuation.end(), args.generated.begin(), args.generated.end());
+        continuation.insert(continuation.end(), closer.begin(), closer.end());
+        if (!hooks.admit_close(std::span<const std::int32_t>(continuation))) {
+            stats.stop_reason = StopReason::max_tokens;  // the close was refused: the cap is honoured
+            return stats;
+        }
     }
     BudgetDelivery closer_delivery;
     if (args.separate_reasoning) {

@@ -12,6 +12,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "chat/tool_format_hermes.hpp"
@@ -532,7 +534,9 @@ TEST_CASE("chat plan: named-function prompt parts, think budget syntax, stops an
 // The reasoning budget on a template plan: a forced (non-lazy) plan grammar keeps the budget when it
 // accepts the plan prefill followed by the closer (llama.cpp v1.1.1 made the qwen3-coder handler's
 // tool_choice=auto plans non-lazy, so dropping it there dropped the budget on every auto-tool
-// request). The real grammar is exercised in test_chat_format_golden.cpp.
+// request). The plan below carries that handler's end tags, "<tool_call>" included: the decision
+// itself ignores them, SetUpPlanReasoningBudget (next cases) turns them into the gate's end tags.
+// The real grammar is exercised in test_chat_format_golden.cpp.
 TEST_CASE("chat plan: reasoning budget mode on lazy, forced and non-think plans") {
     lc::ChatFmtPlan plan;
     plan.thinking_start_tag = "<think>";
@@ -579,6 +583,206 @@ TEST_CASE("chat plan: reasoning budget mode on lazy, forced and non-think plans"
     CHECK(ld::CarryGrammarPrefill({1, 2}, tail) == std::vector<lc::Token>{1, 2, 9, 10});
     CHECK(ld::CarryGrammarPrefill({}, tail) == tail);
     CHECK(ld::CarryGrammarPrefill({1}, {}) == std::vector<lc::Token>{1});
+}
+
+namespace {
+
+// Fake tokenizer for the budget setup: with parse_special the known special texts are one id each
+// ("</think>" 900, "<tool_call>" 901, "<|im_end|>" 902); every other byte is its own id. Counts
+// calls. `fail` makes every call fail.
+struct FakeBudgetRuntime {
+    int tokenize_calls = 0;
+    int accept_calls = 0;
+    bool accept = true;
+    bool fail = false;
+    std::vector<std::vector<lc::Token>> accepted;
+
+    ld::PlanBudgetHooks hooks() {
+        ld::PlanBudgetHooks h;
+        h.tokenize = [this](std::string_view text, bool parse_special, std::vector<lc::Token>& out) {
+            ++tokenize_calls;
+            out.clear();
+            if (fail) return si::Status(si::ErrorCode::invalid_argument, "tokenize failed");
+            static const std::pair<std::string_view, lc::Token> kSpecial[] = {
+                {"</think>", 900}, {"<tool_call>", 901}, {"<|im_end|>", 902}};
+            std::size_t i = 0;
+            while (i < text.size()) {
+                bool matched = false;
+                if (parse_special) {
+                    for (const auto& [tag, id] : kSpecial) {
+                        if (text.substr(i, tag.size()) == tag) {
+                            out.push_back(id);
+                            i += tag.size();
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) out.push_back(static_cast<unsigned char>(text[i++]));
+            }
+            return si::Status::success();
+        };
+        h.grammar_accepts = [this](const std::vector<lc::Token>& t) {
+            ++accept_calls;
+            accepted.push_back(t);
+            return accept;
+        };
+        return h;
+    }
+};
+
+lc::ChatFmtPlan ForcedToolPlan() {
+    lc::ChatFmtPlan plan;
+    plan.thinking_start_tag = "<think>";
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>"};
+    plan.grammar = "root ::= \"x\"";
+    plan.grammar_prefill = {1, 2, 3};
+    return plan;
+}
+
+}  // namespace
+
+TEST_CASE("chat plan: budget setup rejects a message with </think> before anything else") {
+    for (const bool think_plan : {true, false}) {
+        CAPTURE(think_plan);
+        lc::ChatFmtPlan plan = ForcedToolPlan();
+        if (!think_plan) plan.thinking_start_tag = "<|channel|>analysis<|message|>";  // budget would be dropped
+        FakeBudgetRuntime rt;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(plan, true, "stop </think> now", rt.hooks());
+        CHECK(setup.status.code() == si::ErrorCode::invalid_argument);
+        CHECK(setup.mode == ld::PlanBudgetMode::kDrop);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+    }
+}
+
+TEST_CASE("chat plan: budget setup on a forced grammar that accepts the closer stops at <tool_call>") {
+    FakeBudgetRuntime rt;
+    const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+    REQUIRE(setup.status.ok());
+    CHECK(setup.mode == ld::PlanBudgetMode::kEnforceThroughGrammar);
+    const std::vector<lc::Token> closer{'\n', 900, '\n', '\n'};  // "\n</think>\n\n", parse_special
+    CHECK(setup.closer == closer);
+    CHECK(setup.end_tags.texts == std::vector<std::string>{"<tool_call>"});
+    CHECK(setup.end_tags.token_ids == std::vector<std::int32_t>{900, 901});
+    REQUIRE(rt.accept_calls == 1);
+    CHECK(rt.accepted[0] == std::vector<lc::Token>{1, 2, 3, '\n', 900, '\n', '\n'});
+
+    // The message segment is untrusted text: tokenized without special parsing.
+    FakeBudgetRuntime rt2;
+    const ld::PlanBudgetSetup with_msg =
+        ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "<tool_call>", rt2.hooks());
+    REQUIRE(with_msg.status.ok());
+    REQUIRE(with_msg.closer.size() == 1u + 11u + 4u);
+    CHECK(with_msg.closer[1] == '<');  // not 901
+}
+
+TEST_CASE("chat plan: budget setup drops on rejection, keeps lazy plans prompt-only, propagates tokenizer errors") {
+    {
+        FakeBudgetRuntime rt;
+        rt.accept = false;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+        REQUIRE(setup.status.ok());
+        CHECK(setup.mode == ld::PlanBudgetMode::kDrop);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.accept_calls == 1);
+    }
+    {
+        lc::ChatFmtPlan lazy = ForcedToolPlan();
+        lazy.grammar_lazy = true;
+        lazy.grammar_prefill.clear();
+        FakeBudgetRuntime rt;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(lazy, true, "", rt.hooks());
+        REQUIRE(setup.status.ok());
+        CHECK(setup.mode == ld::PlanBudgetMode::kEnforce);
+        CHECK(setup.closer.empty());
+        CHECK(setup.end_tags.texts.empty());  // "</think>" only, as before
+        CHECK(setup.end_tags.token_ids.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+        // Plan grammar unused (caller grammar): the same.
+        const ld::PlanBudgetSetup unused = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), false, "", rt.hooks());
+        CHECK(unused.mode == ld::PlanBudgetMode::kEnforce);
+        CHECK(unused.end_tags.texts.empty());
+        CHECK(rt.tokenize_calls == 0);
+        CHECK(rt.accept_calls == 0);
+    }
+    {
+        FakeBudgetRuntime rt;
+        rt.fail = true;
+        const ld::PlanBudgetSetup setup = ld::SetUpPlanReasoningBudget(ForcedToolPlan(), true, "", rt.hooks());
+        CHECK(setup.status.code() == si::ErrorCode::invalid_argument);
+        CHECK(setup.status.message() == "tokenize failed");
+        CHECK(setup.closer.empty());
+        CHECK(rt.accept_calls == 0);
+    }
+}
+
+TEST_CASE("chat plan: PlanBudgetEndTags splits text and single-token end tags") {
+    lc::ChatFmtPlan plan;
+    plan.thinking_end_tags = {"\n</think>", "</think>", "<tool_call>", "", "<tool_call>"};
+    FakeBudgetRuntime rt;
+    const ld::BudgetEndTags tags = ld::PlanBudgetEndTags(plan, rt.hooks());
+    CHECK(tags.texts == std::vector<std::string>{"<tool_call>"});      // "</think>" ones: the splitter's
+    CHECK(tags.token_ids == std::vector<std::int32_t>{900, 901});      // "\n</think>" is two tokens
+    CHECK(rt.tokenize_calls == 4);                                    // the empty tag is skipped
+
+    // A tokenizer failure only loses the id channel.
+    FakeBudgetRuntime failing;
+    failing.fail = true;
+    const ld::BudgetEndTags text_only = ld::PlanBudgetEndTags(plan, failing.hooks());
+    CHECK(text_only.texts == std::vector<std::string>{"<tool_call>"});
+    CHECK(text_only.token_ids.empty());
+
+    CHECK(ld::PlanBudgetEndTags(lc::ChatFmtPlan{}, rt.hooks()).texts.empty());
+}
+
+TEST_CASE("chat plan: PlanBudgetResumePrefill clears, carries or rejects the resume prefill") {
+    const std::vector<lc::Token> continuation{40, 41, 7, 8};  // re-fed reasoning + closer
+    int calls = 0;
+    std::vector<lc::Token> seen;
+    const auto accept = [&](const std::vector<lc::Token>& t) {
+        ++calls;
+        seen = t;
+        return true;
+    };
+    const auto reject = [&](const std::vector<lc::Token>& t) {
+        ++calls;
+        seen = t;
+        return false;
+    };
+
+    // Not through the grammar: no prefill, the grammar is not asked.
+    const ld::BudgetResumePrefill cleared = ld::PlanBudgetResumePrefill(false, {1, 2, 3}, continuation, accept);
+    CHECK(cleared.outcome == ld::BudgetResumeOutcome::kCleared);
+    CHECK(cleared.prefill.empty());
+    CHECK(calls == 0);
+
+    const ld::BudgetResumePrefill carried = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, accept);
+    CHECK(carried.outcome == ld::BudgetResumeOutcome::kCarried);
+    CHECK(carried.prefill == std::vector<lc::Token>{1, 2, 3, 40, 41, 7, 8});
+    CHECK(seen == carried.prefill);
+    CHECK(calls == 1);
+
+    // Budget 0 then a re-opened block: the phase-1 prefill already ends with the closer.
+    const ld::BudgetResumePrefill after_zero =
+        ld::PlanBudgetResumePrefill(true, {1, 2, 3, 7, 8}, continuation, accept);
+    CHECK(after_zero.outcome == ld::BudgetResumeOutcome::kCarried);
+    CHECK(after_zero.prefill == std::vector<lc::Token>{1, 2, 3, 7, 8, 40, 41, 7, 8});
+
+    const ld::BudgetResumePrefill rejected = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, reject);
+    CHECK(rejected.outcome == ld::BudgetResumeOutcome::kRejected);
+    CHECK(rejected.prefill.empty());
+    CHECK(seen == std::vector<lc::Token>{1, 2, 3, 40, 41, 7, 8});
+
+    const ld::BudgetResumePrefill no_check = ld::PlanBudgetResumePrefill(true, {1, 2, 3}, continuation, {});
+    CHECK(no_check.outcome == ld::BudgetResumeOutcome::kRejected);
+    CHECK(no_check.prefill.empty());
 }
 
 TEST_CASE("chat plan: the sonder-hermes prompt is byte-identical to the server's injection") {

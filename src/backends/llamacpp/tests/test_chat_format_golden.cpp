@@ -682,18 +682,18 @@ SamplingParams PlanSampling(const ChatFmtPlan& plan) {
     return sp;
 }
 
-// Strict: the plan's non-lazy grammar, built from its root, accepts `tokens` in order.
+// Strict: the plan's non-lazy grammar, built from its root, accepts `tokens` in order. The same
+// accept-only probe the backend's reasoning-budget decisions use (ProbeGrammarAccepts).
 bool GrammarAccepts(const LlamaCppBackend& be, const ChatFmtPlan& plan, const std::vector<Token>& tokens) {
-    std::vector<std::uint8_t> mask;
-    return be.ProbeGrammarMask(PlanSampling(plan), tokens, mask).ok();
+    return be.ProbeGrammarAccepts(PlanSampling(plan), tokens).ok();
 }
 
 // The mask after `prefill` given as SamplingParams::grammar_prefill, which production pre-accepts
 // token by token and, if the grammar rejects one, silently replaces with a grammar rebuilt from its
 // root (llamacpp_backend.cpp BuildSampler, PrefillGrammarWithRetry). The same tokens must pass a
-// strict accept (ProbeGrammarMask's `accepted`, the same TryAcceptPrefillToken step), so the
-// prefill loop succeeds and the rebuild is not taken, and the production mask must equal the strict
-// one. `moves_from_root`: the grammar models the generation prompt (tool_choice=required), so the
+// strict accept (ProbeGrammarMask's `accepted`: the TryAcceptPrefillToken step the prefill loop
+// runs, shared with ProbeGrammarAccepts and so with the backend's budget checks), so the prefill
+// loop succeeds and the rebuild is not taken, and the production mask must equal the strict one. `moves_from_root`: the grammar models the generation prompt (tool_choice=required), so the
 // prefilled mask must differ from the root mask. An auto plan's grammar is a scanner (v1.1.1
 // common/peg-parser.cpp build_grammar, lazy && scans: root = text until a trigger start, optional),
 // for which the prefill is scanned text and the two masks coincide. Returns {} after a failed check.
@@ -989,7 +989,181 @@ void CheckBudgetClosesThroughGrammar(const char* fixture) {
     }
 }
 
+// The closer tokens BuildBudgetCloseSegments(message) injects, tokenized as the backend does.
+std::vector<Token> BudgetCloser(const LlamaCppBackend& be, std::string_view message) {
+    std::vector<Token> closer;
+    for (const auto& seg : ld::BuildBudgetCloseSegments(message)) {
+        const std::vector<Token> piece = Toks(be, seg.text, seg.parse_special);
+        closer.insert(closer.end(), piece.begin(), piece.end());
+    }
+    return closer;
+}
+
+ld::PlanBudgetHooks RealBudgetHooks(const LlamaCppBackend& be, const ChatFmtPlan& plan) {
+    ld::PlanBudgetHooks h;
+    h.tokenize = [&be](std::string_view text, bool parse_special, std::vector<Token>& out) {
+        const Status s = be.Tokenize(text, false, out, parse_special);
+        return s.ok() ? sonder::inference::Status::success()
+                      : sonder::inference::Status(sonder::inference::ErrorCode::internal, s.message);
+    };
+    h.grammar_accepts = [&be, &plan](const std::vector<Token>& t) { return GrammarAccepts(be, plan, t); };
+    return h;
+}
+
+struct GateRun {
+    std::string stream;
+    std::size_t consumed = 0;
+};
+
+// Feeds `tokens` to `gate` as run_tokens does, each token's text rendered as the backend renders
+// preserved specials (TokenToPiece special=true; every token here is plain text or a preserved tag).
+GateRun DriveRealTokens(const LlamaCppBackend& be, ld::BudgetTokenGate& gate, const std::vector<Token>& tokens) {
+    GateRun run;
+    for (const Token t : tokens) {
+        std::string piece;
+        REQUIRE(be.TokenToPiece(t, piece, /*special=*/true).ok());
+        const ld::BudgetTokenGate::Step step = gate.OnEvent(t, piece, 0);
+        ++run.consumed;
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDrop) break;
+        run.stream.append(step.text);
+        if (step.verdict == ld::BudgetTokenGate::Verdict::kDeliverThenStop) break;
+    }
+    if (!gate.tripped()) run.stream += gate.TakeHeld();
+    return run;
+}
+
+// Reviewer R2-1: the qwen3-coder handler's tool_choice=auto grammar (forced since v1.1.1) ends
+// reasoning at "<tool_call>" as well as at "</think>". A budget that only knew "</think>" kept
+// counting inside the tool call, tripped there, and the resume injected the closer where the
+// grammar no longer allows it: rejected (the request then failed with an internal error after
+// streaming), or, inside a string argument, silently accepted as argument text. With the plan's end
+// tags (PlanBudgetEndTags) the gate stops counting at "<tool_call>", so it never trips inside the
+// call. Measured, not assumed: the tool_choice=required grammar of the same handler does NOT end
+// the think block at "<tool_call>" (it is reasoning text there until "</think>", then the call is
+// mandatory), so for required plans the closer after "<tool_call>..." is accepted and the old trip
+// was harmless; the gate still stops counting at the plan's end tag (upstream parity:
+// common/reasoning-budget.cpp matches every thinking end tag whatever the grammar).
+void CheckBudgetEndsAtToolCall(const char* fixture) {
+    for (const bool required : {false, true}) {
+        CAPTURE(required);
+        LlamaCppBackend be;
+        std::string src;
+        const std::string err = LoadCase(Find(fixture), be, src);
+        REQUIRE_MESSAGE(err.empty(), err);
+        ChatFmtRequest req = CaseB();
+        if (required) req.tool_choice = ChatFmtToolChoice::kRequired;
+        ChatFmtPlan plan;
+        std::unique_ptr<ChatFmtStream> stream;
+        REQUIRE(be.PlanChat(req, plan, stream).ok());
+        REQUIRE_FALSE(plan.grammar_lazy);
+        REQUIRE(ld::PlanSupportsThinkBudget(plan));
+        const std::vector<Token>& prefill = plan.grammar_prefill;
+        const std::vector<Token> closer = BudgetCloser(be, "");
+
+        // The plan's end tags, as the backend builds them for this plan.
+        const ld::PlanBudgetSetup setup =
+            ld::SetUpPlanReasoningBudget(plan, /*plan_grammar_used=*/true, "", RealBudgetHooks(be, plan));
+        REQUIRE(setup.status.ok());
+        REQUIRE(setup.mode == ld::PlanBudgetMode::kEnforceThroughGrammar);
+        CHECK(setup.closer == closer);
+        CHECK(std::find(setup.end_tags.texts.begin(), setup.end_tags.texts.end(), "<tool_call>") !=
+              setup.end_tags.texts.end());
+        // The id channel holds "<tool_call>" only where it is one token. In the bundled qwen35
+        // vocab-only fixture it is not (4 tokens, and the v1.1.1 plans list no preserved tokens),
+        // so here the text channel alone has to catch it.
+        const std::vector<Token> tag_ids = Toks(be, "<tool_call>", true);
+        const bool tag_is_one_token = tag_ids.size() == 1u;
+        CHECK((std::find(setup.end_tags.token_ids.begin(), setup.end_tags.token_ids.end(), tag_ids[0]) !=
+               setup.end_tags.token_ids.end()) == tag_is_one_token);
+
+        // (15) The grammar takes "<tool_call>..." straight from the reasoning block. The auto
+        // grammar is then inside a call and refuses the closer; the required grammar still reads it
+        // as reasoning text and takes the closer.
+        const std::vector<Token> call_head = Toks(be, "<tool_call>\n<function=get_weather>", true);
+        CHECK(GrammarAccepts(be, plan, Concat(prefill, call_head)));
+        CHECK(GrammarAccepts(be, plan, Concat(Concat(prefill, call_head), closer)) == required);
+        // (16) Inside a string argument (auto) the closer is just argument text: accepted, and it
+        // would have corrupted the call. Documents why the gate must not trip there at all. (For
+        // required it is accepted as reasoning text, as in (15).)
+        const std::vector<Token> in_string =
+            Toks(be, "<tool_call>\n<function=get_weather>\n<parameter=location>\n", true);
+        CHECK(GrammarAccepts(be, plan, Concat(Concat(prefill, in_string), closer)));
+
+        // (17) A real-vocab stream whose budget lands inside the call.
+        const std::vector<Token> reasoning = Toks(be, "The user wants the weather in Paris.", false);
+        const std::vector<Token> call = Toks(be,
+                                             "<tool_call>\n<function=get_weather>\n<parameter=location>\nParis\n"
+                                             "</parameter>\n</function>\n</tool_call>",
+                                             true);
+        // How many leading call tokens it takes to spell "<tool_call>" (1 where it is one token).
+        std::size_t tag_tokens = 0;
+        {
+            std::string spelled;
+            while (tag_tokens < call.size() && spelled.find("<tool_call>") == std::string::npos) {
+                std::string piece;
+                REQUIRE(be.TokenToPiece(call[tag_tokens++], piece, true).ok());
+                spelled += piece;
+            }
+            REQUIRE(spelled.find("<tool_call>") != std::string::npos);
+        }
+        REQUIRE(call.size() > tag_tokens + 3u);
+        const std::vector<Token> tokens = Concat(reasoning, call);
+        // Two tokens past the tag: with "</think>" alone the trip lands inside the call.
+        const auto budget = static_cast<std::int64_t>(reasoning.size() + tag_tokens + 2u);
+        std::string expected_text;
+        for (const Token t : tokens) {
+            std::string piece;
+            REQUIRE(be.TokenToPiece(t, piece, true).ok());
+            expected_text += piece;
+        }
+        const ld::BudgetEndTags only_texts{setup.end_tags.texts, {}};
+        const ld::BudgetEndTags only_ids{{}, setup.end_tags.token_ids};
+        std::vector<const ld::BudgetEndTags*> variants{&setup.end_tags, &only_texts};
+        if (tag_is_one_token) variants.push_back(&only_ids);
+        for (const ld::BudgetEndTags* tags : variants) {
+            CAPTURE(tags == &only_texts);
+            CAPTURE(tags == &only_ids);
+            ld::BudgetTokenGate gate(budget, /*start_in_thinking=*/true, 256, *tags);
+            const GateRun run = DriveRealTokens(be, gate, tokens);
+            CHECK_FALSE(gate.tripped());
+            CHECK(gate.controller().finished());
+            // Everything before the token that completes the tag is reasoning; that token is not.
+            CHECK(gate.controller().thinking_tokens() ==
+                  static_cast<std::int64_t>(reasoning.size() + tag_tokens - 1u));
+            CHECK(run.consumed == tokens.size());
+            CHECK(run.stream == expected_text);
+        }
+        // "</think>" only (the bug): it trips inside the call. On the auto plan the close cannot go
+        // through the grammar there, so the backend now refuses it (admit_close ->
+        // StopReason::max_tokens) instead of failing after streaming; on the required plan the
+        // grammar still takes it (see (15)).
+        ld::BudgetTokenGate old_gate(budget, true, 256, {});
+        DriveRealTokens(be, old_gate, tokens);
+        REQUIRE(old_gate.tripped());
+        const std::vector<Token> generated = old_gate.TakeResumeTokens();
+        REQUIRE(generated.size() > reasoning.size() + tag_tokens);  // the trip is inside the call
+        CHECK(std::equal(reasoning.begin(), reasoning.end(), generated.begin()));
+        CHECK(std::equal(call.begin(), call.begin() + static_cast<std::ptrdiff_t>(tag_tokens),
+                         generated.begin() + static_cast<std::ptrdiff_t>(reasoning.size())));
+        const ld::BudgetResumePrefill resume =
+            ld::PlanBudgetResumePrefill(true, prefill, Concat(generated, closer),
+                                        [&](const std::vector<Token>& t) { return GrammarAccepts(be, plan, t); });
+        CHECK(resume.outcome ==
+              (required ? ld::BudgetResumeOutcome::kCarried : ld::BudgetResumeOutcome::kRejected));
+    }
+}
+
 }  // namespace
+
+TEST_CASE("chat_format golden: reasoning budget ends at <tool_call> on a forced tool plan, qwen3.5-4b") {
+    CheckBudgetEndsAtToolCall("qwen3.5-4b");
+}
+TEST_CASE("chat_format golden: reasoning budget ends at <tool_call> on a forced tool plan, qwen3.8-27b") {
+    CheckBudgetEndsAtToolCall("qwen3.8-27b");
+}
+TEST_CASE("chat_format golden: reasoning budget ends at <tool_call> on a forced tool plan, stand-in") {
+    CheckBudgetEndsAtToolCall("sonder-reasoning-standin");
+}
 
 TEST_CASE("chat_format golden: reasoning budget closes through a forced tool plan grammar, qwen3.5-4b") {
     CheckBudgetClosesThroughGrammar("qwen3.5-4b");

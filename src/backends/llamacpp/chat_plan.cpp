@@ -6,6 +6,8 @@
 #include <utility>
 #include <vector>
 
+#include "reasoning_budget_controller.hpp"
+
 namespace sonder::inference::llamacpp_detail {
 
 namespace lc = sonder::backends::llamacpp;
@@ -250,6 +252,72 @@ std::vector<lc::Token> CarryGrammarPrefill(const std::vector<lc::Token>& plan_pr
     out.reserve(plan_prefill.size() + continuation.size());
     out.insert(out.end(), plan_prefill.begin(), plan_prefill.end());
     out.insert(out.end(), continuation.begin(), continuation.end());
+    return out;
+}
+
+PlanBudgetSetup SetUpPlanReasoningBudget(const lc::ChatFmtPlan& plan, bool plan_grammar_used, std::string_view message,
+                                         const PlanBudgetHooks& hooks) {
+    PlanBudgetSetup out;
+    if (BudgetMessageContainsCloseTag(message)) {
+        out.status = Status(ErrorCode::invalid_argument, "reasoning_budget_message must not contain </think>");
+        return out;
+    }
+    const bool forced = plan_grammar_used && !plan.grammar.empty() && !plan.grammar_lazy && PlanSupportsThinkBudget(plan);
+    if (forced) {
+        if (!hooks.tokenize) {
+            out.status = Status(ErrorCode::internal, "reasoning budget: no tokenizer for the budget closer");
+            return out;
+        }
+        for (const ChatPromptSegment& seg : BuildBudgetCloseSegments(message)) {
+            std::vector<lc::Token> piece;
+            if (Status s = hooks.tokenize(seg.text, seg.parse_special, piece); !s.ok()) {
+                out.status = std::move(s);
+                out.closer.clear();
+                return out;
+            }
+            out.closer.insert(out.closer.end(), piece.begin(), piece.end());
+        }
+    }
+    out.mode = DecidePlanReasoningBudget(plan, plan_grammar_used, out.closer, hooks.grammar_accepts);
+    if (out.mode == PlanBudgetMode::kEnforceThroughGrammar) {
+        out.end_tags = PlanBudgetEndTags(plan, hooks);
+    } else {
+        out.closer.clear();
+    }
+    return out;
+}
+
+BudgetEndTags PlanBudgetEndTags(const lc::ChatFmtPlan& plan, const PlanBudgetHooks& hooks) {
+    BudgetEndTags out;
+    for (const std::string& tag : plan.thinking_end_tags) {
+        if (tag.empty()) continue;
+        if (hooks.tokenize) {
+            std::vector<lc::Token> ids;
+            if (hooks.tokenize(tag, /*parse_special=*/true, ids).ok() && ids.size() == 1u &&
+                std::find(out.token_ids.begin(), out.token_ids.end(), ids[0]) == out.token_ids.end()) {
+                out.token_ids.push_back(ids[0]);
+            }
+        }
+        if (tag.find("</think>") == std::string::npos &&
+            std::find(out.texts.begin(), out.texts.end(), tag) == out.texts.end()) {
+            out.texts.push_back(tag);
+        }
+    }
+    return out;
+}
+
+BudgetResumePrefill PlanBudgetResumePrefill(bool close_through_grammar, const std::vector<lc::Token>& phase1_prefill,
+                                            std::span<const lc::Token> continuation,
+                                            const std::function<bool(const std::vector<lc::Token>&)>& grammar_accepts) {
+    BudgetResumePrefill out;
+    if (!close_through_grammar) return out;  // kCleared
+    std::vector<lc::Token> prefill = CarryGrammarPrefill(phase1_prefill, continuation);
+    if (!grammar_accepts || !grammar_accepts(prefill)) {
+        out.outcome = BudgetResumeOutcome::kRejected;
+        return out;
+    }
+    out.outcome = BudgetResumeOutcome::kCarried;
+    out.prefill = std::move(prefill);
     return out;
 }
 

@@ -4298,23 +4298,46 @@ Status LlamaCppBackend::Tokenize(std::string_view text, bool add_special, std::v
     });
 }
 
+namespace {
+
+// Shared by ProbeGrammarMask and ProbeGrammarAccepts: validates `accepted`, builds the sampler for
+// `params` (the same errors Generate() reports) and feeds `accepted` to its grammar sampler with
+// the strict per-token step (TryAcceptPrefillToken: no rebuild on rejection, EOG-safe). On success
+// `grammar` holds the advanced grammar sampler, or null when `params` has no grammar. The caller
+// checks that a model is loaded. No full-vocab allocation.
+Status BuildGrammarAndAccept(const SamplingParams& params, const llama_vocab* vocab, int32_t n_vocab,
+                             std::span<const Token> accepted, SamplerPtr& grammar) {
+    grammar.reset();
+    if (Status v = ValidateTokenIds(accepted, n_vocab, "accepted"); !v.ok()) return v;
+    SamplerPtr chain;
+    if (Status s = BuildSampler(params, vocab, n_vocab, 0, chain, grammar); !s.ok()) return s;
+    if (!grammar) return Status::Ok();
+    for (const Token t : accepted) {
+        if (!TryAcceptPrefillToken(grammar.get(), t, n_vocab)) {
+            grammar.reset();
+            return Status::Error(ErrorCode::kDecodeFailed, "accepted tokens violate the grammar");
+        }
+    }
+    return Status::Ok();
+}
+
+}  // namespace
+
+Status LlamaCppBackend::ProbeGrammarAccepts(const SamplingParams& params, std::span<const Token> accepted) const {
+    if (!IsLoaded()) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
+    SamplerPtr grammar;
+    return BuildGrammarAndAccept(params, impl_->vocab, llama_vocab_n_tokens(impl_->vocab), accepted, grammar);
+}
+
 Status LlamaCppBackend::ProbeGrammarMask(const SamplingParams& params, std::span<const Token> accepted,
                                          std::vector<std::uint8_t>& allowed) const {
     allowed.clear();
     if (!IsLoaded()) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
     const int32_t n_vocab = llama_vocab_n_tokens(impl_->vocab);
-    if (Status v = ValidateTokenIds(accepted, n_vocab, "accepted"); !v.ok()) return v;
-    SamplerPtr chain;
     SamplerPtr grammar;
-    if (Status s = BuildSampler(params, impl_->vocab, n_vocab, 0, chain, grammar); !s.ok()) return s;
+    if (Status s = BuildGrammarAndAccept(params, impl_->vocab, n_vocab, accepted, grammar); !s.ok()) return s;
     allowed.assign(static_cast<std::size_t>(n_vocab), 1);
     if (!grammar) return Status::Ok();
-    for (const Token t : accepted) {
-        if (!TryAcceptPrefillToken(grammar.get(), t, n_vocab)) {
-            allowed.clear();
-            return Status::Error(ErrorCode::kDecodeFailed, "accepted tokens violate the grammar");
-        }
-    }
     std::vector<llama_token_data> cand(static_cast<std::size_t>(n_vocab));
     for (int32_t i = 0; i < n_vocab; ++i) cand[static_cast<std::size_t>(i)] = llama_token_data{i, 0.0F, 0.0F};
     llama_token_data_array arr{cand.data(), cand.size(), -1, false};

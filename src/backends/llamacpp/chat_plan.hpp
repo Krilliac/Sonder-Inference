@@ -20,6 +20,7 @@
 #include <vector>
 
 #include "chat/tool_format_hermes.hpp"
+#include "reasoning_budget_end_tags.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/backend.hpp"
 #include "sonder/inference/error.hpp"
@@ -147,8 +148,10 @@ struct ChatGrammarChoice {
 [[nodiscard]] std::vector<ChatPromptSegment> SegmentsFromPlanParts(
     const std::vector<sonder::backends::llamacpp::ChatFmtPromptPart>& parts);
 
-// The reasoning budget (ResolveReasoningBudget / BudgetTokenGate) recognises <think> ... </think>
-// only, so it is enforced on a template plan only when that is the plan's own syntax (5.3 step 5).
+// The reasoning budget (ResolveReasoningBudget / BudgetTokenGate) opens its block at <think> and
+// injects "</think>" as the closer, so it is enforced on a template plan only when that is the
+// plan's own syntax (5.3 step 5). Other end tags of such a plan (e.g. "<tool_call>") only end the
+// counting (PlanBudgetEndTags).
 [[nodiscard]] bool PlanSupportsThinkBudget(const sonder::backends::llamacpp::ChatFmtPlan& plan) noexcept;
 
 // How a reasoning budget runs on a template plan (5.3 step 5).
@@ -163,7 +166,10 @@ struct ChatGrammarChoice {
 //                          the generation prompt). The grammar then resumes just after </think>,
 //                          as upstream common_sampler feeds the reasoning budget's forced end
 //                          tokens to the grammar. Without that the resumed run would rebuild the
-//                          grammar from its root (it expects the generation prompt again).
+//                          grammar from its root (it expects the generation prompt again). Such a
+//                          grammar can also leave reasoning at the plan's other thinking_end_tags
+//                          (qwen3-coder: "<tool_call>"), so the budget gate stops counting at
+//                          every one of them (PlanBudgetEndTags), as upstream's end matcher does.
 enum class PlanBudgetMode : std::uint8_t { kDrop, kEnforce, kEnforceThroughGrammar };
 
 // `grammar_accepts(tokens)` reports whether the plan grammar, built from its root, accepts
@@ -180,6 +186,65 @@ enum class PlanBudgetMode : std::uint8_t { kDrop, kEnforce, kEnforceThroughGramm
 [[nodiscard]] std::vector<sonder::backends::llamacpp::Token> CarryGrammarPrefill(
     const std::vector<sonder::backends::llamacpp::Token>& plan_prefill,
     std::span<const sonder::backends::llamacpp::Token> continuation);
+
+// Runtime access SetUpPlanReasoningBudget / PlanBudgetEndTags need. Both callables are synchronous
+// and not retained.
+//   tokenize(text, parse_special, out): the loaded vocab's tokenizer, add_special=false; fills `out`.
+//   grammar_accepts(tokens): strict check that the plan grammar, built from its root, accepts
+//                            `tokens` in order (no rebuild on rejection).
+struct PlanBudgetHooks {
+    std::function<Status(std::string_view text, bool parse_special,
+                         std::vector<sonder::backends::llamacpp::Token>& out)>
+        tokenize;
+    std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)> grammar_accepts;
+};
+
+// How the reasoning budget runs for one template-route request. `closer` (the tokenized
+// BuildBudgetCloseSegments) and `end_tags` are set only for kEnforceThroughGrammar; `status` not ok
+// means the request fails with it (mode is then kDrop and nothing else is set).
+struct PlanBudgetSetup {
+    Status status = Status::success();
+    PlanBudgetMode mode = PlanBudgetMode::kDrop;
+    std::vector<sonder::backends::llamacpp::Token> closer;
+    BudgetEndTags end_tags;
+};
+
+// The reasoning-budget decision for a template plan, in this order:
+//   1. a `message` containing "</think>" -> invalid_argument (no hook is called; the same check the
+//      legacy path makes, now made before the plan can drop the budget);
+//   2. a forced plan grammar (plan grammar used, non-empty, not lazy, <think> syntax): the closer
+//      is tokenized segment by segment with each segment's parse_special; a tokenizer error is
+//      returned as `status`;
+//   3. mode = DecidePlanReasoningBudget(plan, plan_grammar_used, closer, hooks.grammar_accepts);
+//   4. kEnforceThroughGrammar -> end_tags = PlanBudgetEndTags(plan, hooks); any other mode clears
+//      the closer.
+[[nodiscard]] PlanBudgetSetup SetUpPlanReasoningBudget(const sonder::backends::llamacpp::ChatFmtPlan& plan,
+                                                       bool plan_grammar_used, std::string_view message,
+                                                       const PlanBudgetHooks& hooks);
+
+// The plan's thinking_end_tags as budget end tags: every non-empty tag that tokenizes
+// (parse_special=true) to exactly one token adds that id to token_ids (a tokenizer failure just
+// skips the id channel for that tag); every tag that does not contain "</think>" is added to texts.
+// Both lists are deduplicated and keep the plan's order.
+[[nodiscard]] BudgetEndTags PlanBudgetEndTags(const sonder::backends::llamacpp::ChatFmtPlan& plan,
+                                              const PlanBudgetHooks& hooks);
+
+// The grammar prefill of the run that resumes after a budget trip.
+//   kCleared  not a through-grammar plan: no prefill (as before; `grammar_accepts` not called);
+//   kCarried  CarryGrammarPrefill(phase1_prefill, continuation), strictly accepted by the grammar;
+//   kRejected the grammar refuses that sequence (or there is no `grammar_accepts`): the close
+//             cannot go through the grammar here, the caller refuses it (StopReason::max_tokens).
+// `phase1_prefill` is the grammar prefill phase 1 ran with (the plan prefill, already followed by
+// the closer on a budget-0 prompt) and `continuation` the re-fed tokens plus the closer.
+enum class BudgetResumeOutcome : std::uint8_t { kCleared, kCarried, kRejected };
+struct BudgetResumePrefill {
+    BudgetResumeOutcome outcome = BudgetResumeOutcome::kCleared;
+    std::vector<sonder::backends::llamacpp::Token> prefill;
+};
+[[nodiscard]] BudgetResumePrefill PlanBudgetResumePrefill(
+    bool close_through_grammar, const std::vector<sonder::backends::llamacpp::Token>& phase1_prefill,
+    std::span<const sonder::backends::llamacpp::Token> continuation,
+    const std::function<bool(const std::vector<sonder::backends::llamacpp::Token>&)>& grammar_accepts);
 
 // The caller's stop sequences followed by the plan's additional stops not already present.
 [[nodiscard]] std::vector<std::string> MergeStopSequences(const std::vector<std::string>& caller,

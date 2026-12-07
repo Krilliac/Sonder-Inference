@@ -705,6 +705,54 @@ TEST_CASE("llamacpp grammar prefill: requires a non-lazy grammar (vocab-only)") 
     be.Unload();
 }
 
+TEST_CASE("llamacpp ProbeGrammarAccepts: agrees with ProbeGrammarMask without computing a mask (vocab-only)") {
+    {
+        LlamaCppBackend unloaded;
+        const std::vector<Token> none;
+        CHECK(unloaded.ProbeGrammarAccepts(HelloParams(), none).code == ErrorCode::kNotLoaded);
+    }
+    LlamaCppBackend be;
+    LoadedBpeBackend(be);
+    std::vector<Token> hello;
+    REQUIRE(be.Tokenize("hello", false, hello).ok());
+    std::vector<Token> hello_abc;
+    REQUIRE(be.Tokenize("helloabc", false, hello_abc).ok());
+    std::vector<Token> wrong;
+    REQUIRE(be.Tokenize("xyz", false, wrong).ok());
+    std::vector<Token> lazy_ok;
+    REQUIRE(be.Tokenize("<tool_call>abc", false, lazy_ok).ok());
+    std::vector<Token> lazy_bad;
+    REQUIRE(be.Tokenize("<tool_call>1", false, lazy_bad).ok());
+
+    struct Case {
+        SamplingParams params;
+        std::vector<Token> tokens;
+        bool accepted;
+    };
+    const std::vector<Case> cases{
+        {HelloParams(), {}, true},          {HelloParams(), hello, true},          {HelloParams(), hello_abc, true},
+        {HelloParams(), wrong, false},      {LazyToolCallParams(), lazy_ok, true}, {LazyToolCallParams(), lazy_bad, false},
+        {SamplingParams{}, wrong, true},  // no grammar: every sequence is accepted
+    };
+    for (std::size_t i = 0; i < cases.size(); ++i) {
+        CAPTURE(i);
+        const Case& c = cases[i];
+        std::vector<std::uint8_t> mask;
+        const Status via_mask = be.ProbeGrammarMask(c.params, c.tokens, mask);
+        const Status via_accept = be.ProbeGrammarAccepts(c.params, c.tokens);
+        CHECK(via_accept.ok() == c.accepted);
+        CHECK(via_accept.ok() == via_mask.ok());
+        CHECK(via_accept.code == via_mask.code);
+        if (!c.accepted) CHECK(via_accept.code == ErrorCode::kDecodeFailed);
+    }
+    // Invalid inputs fail the same way as the mask probe.
+    CHECK(be.ProbeGrammarAccepts(HelloParams(), std::vector<Token>{-1}).code == ErrorCode::kInvalidArgument);
+    SamplingParams bad = HelloParams();
+    bad.grammar = "root ::= (";
+    CHECK(be.ProbeGrammarAccepts(bad, hello).code == ErrorCode::kInvalidArgument);
+    be.Unload();
+}
+
 TEST_CASE("llamacpp lazy grammar: a replay failure is deterministic, so a restored retry cannot recover (vocab-only)") {
     LlamaCppBackend be;
     LoadedBpeBackend(be);
