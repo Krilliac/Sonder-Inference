@@ -618,6 +618,8 @@ const sonder::cli::CommandSpec& bench_cli_spec() {
             "llamacpp: disable KV prefix cache reuse across requests"},
            {"threads", cli::OptionKind::value, "N", "llamacpp: CPU threads (default: 0 = backend default)"},
            {"gpu-layers", cli::OptionKind::value, "N", "llamacpp: offloaded layers (default: -1 = all; 0 = CPU)"},
+           {"device", cli::OptionKind::value, "ID",
+            "llamacpp: target device id (e.g. gpu:0, gpu:1, cpu:0; default: auto from --gpu-layers)"},
            {"ollama-url", cli::OptionKind::value, "URL",
             "Ollama base URL (default: http://127.0.0.1:11434, loopback only)"},
            {"llamaserver-url", cli::OptionKind::value, "URL",
@@ -952,8 +954,8 @@ bool parse_bench_cli_args(const std::vector<std::string>& args, BenchCliArgs& ou
         return false;
     }
 
-    for (const char* option :
-         {"ctx-size", "batch-size", "ubatch-size", "slots", "kv-cache-type", "flash-attn", "threads", "gpu-layers"}) {
+    for (const char* option : {"ctx-size", "batch-size", "ubatch-size", "slots", "kv-cache-type", "flash-attn",
+                               "threads", "gpu-layers", "device"}) {
         if (a.values.count(option) != 0 && out.backend != "llamacpp") {
             error = std::string("--") + option + " requires --backend llamacpp";
             return false;
@@ -1013,6 +1015,13 @@ bool parse_bench_cli_args(const std::vector<std::string>& args, BenchCliArgs& ou
             return false;
         }
         out.gpu_layers_explicit = true;
+    }
+    if (auto v = a.get("device")) {
+        if (v->empty()) {
+            error = "--device must not be empty";
+            return false;
+        }
+        out.device_id = *v;
     }
 
     const auto ollama_url = a.get("ollama-url");

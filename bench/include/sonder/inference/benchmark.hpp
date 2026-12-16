@@ -115,6 +115,7 @@ struct BenchCliArgs {
     std::int32_t threads = 0;
     std::int32_t gpu_layers = -1;
     bool gpu_layers_explicit = false;
+    std::string device_id;
     std::string ollama_url;
     std::string llamaserver_url;
     std::string llamaserver_config;

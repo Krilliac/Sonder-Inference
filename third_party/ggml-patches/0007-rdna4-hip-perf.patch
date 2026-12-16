@@ -1,0 +1,357 @@
+diff --git a/ggml/src/ggml-cuda/mmvf.cu b/ggml/src/ggml-cuda/mmvf.cu
+--- a/ggml/src/ggml-cuda/mmvf.cu
++++ b/ggml/src/ggml-cuda/mmvf.cu
+@@ -446,6 +446,104 @@
+         GGML_UNUSED_VARS(use_scale, use_gate_scale, x_scale, gate_scale);
+     }
+ }
++
++#if defined(GGML_USE_HIP)
++// RDNA4 (gfx1200/gfx1201) Wave32 16-byte vectorized warp-per-row FP16 GEMV.
++// Uses coalesced uint4 (8x fp16 = 16 B/lane = 512 B/wave) weight loads, float4
++// activation loads, FP32 accumulation, multi-row activation reuse, and pure
++// warp-shuffle reduction with zero LDS traffic and zero __syncthreads() barriers.
++template <int ncols_dst, int nwarps, int rows_per_warp>
++__launch_bounds__(32 * nwarps, 4)
++static __global__ void mul_mat_vec_f16_rdna4(
++        const half * __restrict__ x_ptr, const float * __restrict__ y_ptr, float * __restrict__ dst_ptr,
++        const int ncols, const int nrows,
++        const int stride_row, const int stride_col_y, const int stride_col_dst,
++        const uint3 channel_ratio, const int64_t stride_channel_x, const int64_t stride_channel_y, const int64_t stride_channel_dst,
++        const uint3 sample_ratio,  const int64_t stride_sample_x,  const int64_t stride_sample_y,  const int64_t stride_sample_dst) {
++    const int lane        = threadIdx.x;
++    const int warp        = threadIdx.y;
++    const int row_base    = (blockIdx.x * nwarps + warp) * rows_per_warp;
++    if (row_base >= nrows) {
++        return;
++    }
++
++    const int channel_dst = blockIdx.y;
++    const int sample_dst  = blockIdx.z;
++    const int channel_x   = fastdiv((uint32_t) channel_dst, channel_ratio);
++    const int sample_x    = fastdiv((uint32_t) sample_dst,  sample_ratio);
++
++    const half  * x_base = x_ptr   + int64_t(sample_x)   * stride_sample_x   + int64_t(channel_x)   * stride_channel_x;
++    const float * y_base = y_ptr   + int64_t(sample_dst) * stride_sample_y   + int64_t(channel_dst) * stride_channel_y;
++    float       * d_base = dst_ptr + int64_t(sample_dst) * stride_sample_dst + int64_t(channel_dst) * stride_channel_dst;
++
++    const uint4 * xr[rows_per_warp];
++#pragma unroll
++    for (int r = 0; r < rows_per_warp; ++r) {
++        const int row_clamped = (row_base + r < nrows) ? (row_base + r) : (nrows - 1);
++        xr[r] = reinterpret_cast<const uint4 *>(x_base + int64_t(row_clamped) * stride_row);
++    }
++
++    float acc[rows_per_warp][ncols_dst];
++#pragma unroll
++    for (int r = 0; r < rows_per_warp; ++r) {
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            acc[r][j] = 0.0f;
++        }
++    }
++
++    const int ncols8 = ncols >> 3;
++    for (int c8 = lane; c8 < ncols8; c8 += 32) {
++        half2 xv[rows_per_warp][4];
++#pragma unroll
++        for (int r = 0; r < rows_per_warp; ++r) {
++            const uint4 raw = xr[r][c8];
++            xv[r][0] = *reinterpret_cast<const half2 *>(&raw.x);
++            xv[r][1] = *reinterpret_cast<const half2 *>(&raw.y);
++            xv[r][2] = *reinterpret_cast<const half2 *>(&raw.z);
++            xv[r][3] = *reinterpret_cast<const half2 *>(&raw.w);
++        }
++
++#pragma unroll
++        for (int j = 0; j < ncols_dst; ++j) {
++            const float4 * y4 = reinterpret_cast<const float4 *>(y_base + int64_t(j) * stride_col_y);
++            const float4 ylo = y4[2 * c8];
++            const float4 yhi = y4[2 * c8 + 1];
++#pragma unroll
++            for (int r = 0; r < rows_per_warp; ++r) {
++                const float2 a0 = __half22float2(xv[r][0]);
++                const float2 a1 = __half22float2(xv[r][1]);
++                const float2 a2 = __half22float2(xv[r][2]);
++                const float2 a3 = __half22float2(xv[r][3]);
++                float s = acc[r][j];
++                s = fmaf(a0.x, ylo.x, s);
++                s = fmaf(a0.y, ylo.y, s);
++                s = fmaf(a1.x, ylo.z, s);
++                s = fmaf(a1.y, ylo.w, s);
++                s = fmaf(a2.x, yhi.x, s);
++                s = fmaf(a2.y, yhi.y, s);
++                s = fmaf(a3.x, yhi.z, s);
++                s = fmaf(a3.y, yhi.w, s);
++                acc[r][j] = s;
++            }
++        }
++    }
++
++#pragma unroll
++    for (int r = 0; r < rows_per_warp; ++r) {
++        const int row = row_base + r;
++        if (row < nrows) {
++#pragma unroll
++            for (int j = 0; j < ncols_dst; ++j) {
++                const float value = warp_reduce_sum<32>(acc[r][j]);
++                if (lane == 0) {
++                    d_base[int64_t(j) * stride_col_dst + row] = value;
++                }
++            }
++        }
++    }
++}
++#endif // defined(GGML_USE_HIP)
+ 
+ template<typename T, typename type_acc, int ncols_dst, int block_size, bool is_multi_token_id = false, typename T_y = float>
+ static void mul_mat_vec_f_switch_fusion(
+@@ -515,6 +613,30 @@
+     }
+ 
+     const bool has_fusion = fusion.gate != nullptr || fusion.x_bias != nullptr || fusion.gate_bias != nullptr;
++
++#if defined(GGML_USE_HIP)
++    if constexpr (std::is_same_v<T, half> && std::is_same_v<T_y, float> && !is_multi_token_id) {
++        const int cc = ggml_cuda_info().devices[device].cc;
++        if (GGML_CUDA_CC_IS_RDNA4(cc) && warp_size == 32 && !has_fusion && ids == nullptr &&
++            fusion.x_scale == nullptr && fusion.gate_scale == nullptr &&
++            ncols >= 256 && ncols % 8 == 0 && stride_row % 8 == 0 && stride_col_y % 8 == 0 &&
++            stride_channel_x % 8 == 0 && stride_sample_x % 8 == 0 &&
++            stride_channel_y % 4 == 0 && stride_sample_y % 4 == 0 &&
++            (reinterpret_cast<uintptr_t>(x) % 16u == 0u) && (reinterpret_cast<uintptr_t>(y) % 16u == 0u)) {
++            constexpr int nwarps = 4;
++            constexpr int rows_per_warp = (ncols_dst <= 4) ? 2 : 1;
++            constexpr int rows_per_block = nwarps * rows_per_warp;
++            const dim3 rdna4_blocks((nrows + rows_per_block - 1) / rows_per_block, nchannels_dst, nsamples_or_ntokens);
++            const dim3 rdna4_threads(32, nwarps, 1);
++            const ggml_cuda_kernel_launch_params lp = {rdna4_blocks, rdna4_threads, 0, stream};
++            ggml_cuda_kernel_launch(mul_mat_vec_f16_rdna4<ncols_dst, nwarps, rows_per_warp>, lp,
++                x, y, dst, int(ncols), int(nrows), int(stride_row), int(stride_col_y), int(stride_col_dst),
++                channel_ratio_fd, stride_channel_x, stride_channel_y, stride_channel_dst,
++                sample_ratio_fd, stride_sample_x, stride_sample_y, stride_sample_dst);
++            return;
++        }
++    }
++#endif
+ 
+     const int nbytes_shared = warp_size*sizeof(float) + (has_fusion ? warp_size*sizeof(float) : 0);
+     const dim3 block_nums(nrows, nchannels_dst, nsamples_or_ntokens);
+diff --git a/ggml/src/ggml-cuda/mmvq.cu b/ggml/src/ggml-cuda/mmvq.cu
+--- a/ggml/src/ggml-cuda/mmvq.cu
++++ b/ggml/src/ggml-cuda/mmvq.cu
+@@ -521,10 +521,12 @@
+         }
+     }
+     if (table_id == MMVQ_PARAMETERS_RDNA4) {
+-        // nwarps=8 benefits types with simple vec_dot on RDNA4 (ncols_dst=1).
+-        // Types with complex vec_dot (Q3_K, IQ2_*, IQ3_*) regress due to register
+-        // pressure and lookup table contention at higher thread counts.
++        // When K fits in strictly < 1 single-warp iteration (e.g. K=1024 on QK=256 types),
++        // 1 warp avoids 87-94% idle warps, LDS reduction, and __syncthreads() overhead.
+         if (ncols_dst == 1) {
++            if (small_k) {
++                return 1;
++            }
+             switch (type) {
+                 case GGML_TYPE_Q4_0:
+                 case GGML_TYPE_Q4_1:
+@@ -541,6 +543,9 @@
+                 default:
+                     return 1;
+             }
++        }
++        if (ncols_dst <= 4) {
++            return type == GGML_TYPE_Q8_0 ? 1 : 2;
+         }
+         return 1;
+     }
+@@ -673,6 +678,15 @@
+                 return 1;
+         }
+     }
++    if (table_id == MMVQ_PARAMETERS_RDNA4) {
++        if (ncols_dst == 1) {
++            return small_k ? 2 : 1;
++        }
++        if (ncols_dst <= 8) {
++            return 2;
++        }
++        return 1;
++    }
+     if (table_id == MMVQ_PARAMETERS_ORIN) {
+         switch (ncols_dst) {
+             case 1:
+@@ -879,23 +893,25 @@
+     __shared__ float tmp_shared[nwarps-1 > 0 ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+     [[maybe_unused]] __shared__ float tmp_shared_gate[(has_fusion && (nwarps-1 > 0)) ? nwarps-1 : 1][ncols_dst][rows_per_cuda_block][warp_size];
+ 
+-    if (threadIdx.y > 0) {
++    if constexpr (nwarps > 1) {
++        if (threadIdx.y > 0) {
+ #pragma unroll
+-        for (int j = 0; j < ncols_dst; ++j) {
++            for (int j = 0; j < ncols_dst; ++j) {
+ #pragma unroll
+-            for (int i = 0; i < rows_per_cuda_block; ++i) {
+-                tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
+-                if constexpr (has_fusion) {
+-                    if (use_gate) {
+-                        tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                for (int i = 0; i < rows_per_cuda_block; ++i) {
++                    tmp_shared[threadIdx.y-1][j][i][threadIdx.x] = tmp[j][i];
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            tmp_shared_gate[threadIdx.y-1][j][i][threadIdx.x] = tmp_gate[j][i];
++                        }
+                     }
+                 }
+             }
+         }
+-    }
+-    __syncthreads();
+-    if (threadIdx.y > 0) {
+-        return;
++        __syncthreads();
++        if (threadIdx.y > 0) {
++            return;
++        }
+     }
+ 
+     dst += sample_dst*stride_sample_dst + channel_dst*stride_channel_dst + row0;
+@@ -905,12 +921,14 @@
+     for (int j = 0; j < ncols_dst; ++j) {
+ #pragma unroll
+         for (int i = 0; i < rows_per_cuda_block; ++i) {
++            if constexpr (nwarps > 1) {
+ #pragma unroll
+-            for (int l = 0; l < nwarps-1; ++l) {
+-                tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
+-                if constexpr (has_fusion) {
+-                    if (use_gate) {
+-                        tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
++                for (int l = 0; l < nwarps-1; ++l) {
++                    tmp[j][i] += tmp_shared[l][j][i][threadIdx.x];
++                    if constexpr (has_fusion) {
++                        if (use_gate) {
++                            tmp_gate[j][i] += tmp_shared_gate[l][j][i][threadIdx.x];
++                        }
+                     }
+                 }
+             }
+@@ -1261,6 +1279,12 @@
+                     std::find(iq_slow_turing.begin(), iq_slow_turing.end(), type) != iq_slow_turing.end()) {
+                 use = false;
+             }
++        } else if (GGML_CUDA_CC_IS_RDNA4(cc)) {
++            // Use 1-warp 2-row small_k on RDNA4 when K fits in <= 1 single-warp iteration
++            // (e.g. K=1024 on Q4_K where blocks_per_row_x==4 == blocks_per_iter_1warp, so
++            // nwarps=8 wastes 87.5% of threads), excluding LUT-heavy IQ4_XS.
++            use = (c_ncols_dst == 1) && !has_ids && (nrows_x % 2 == 0) && (nwarps > 1) &&
++                  (type != GGML_TYPE_IQ4_XS) && (blocks_per_row_x <= blocks_per_iter_1warp);
+         } else if ((ncols_dst == 1 && std::find(iq_slow_other.begin(), iq_slow_other.end(), type) != iq_slow_other.end()) ||
+                 (is_nvidia_pascal_older && std::find(slow_pascal.begin(), slow_pascal.end(), type) != slow_pascal.end()) ||
+                 GGML_CUDA_CC_IS_RDNA(cc)) {
+diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
+--- a/ggml/src/ggml-cuda/argmax.cu
++++ b/ggml/src/ggml-cuda/argmax.cu
+@@ -12,11 +12,33 @@
+     int   argmax = -1;
+     const float * rowx = x + row * ncols;
+ 
+-    for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
+-        const float val = rowx[col];
+-        if (val > maxval) {
+-            maxval = val;
+-            argmax = col;
++    const bool aligned4 = (reinterpret_cast<uintptr_t>(rowx) % 16u == 0u);
++    if (aligned4 && ncols >= 4) {
++        const int32_t ncols4 = int32_t(ncols >> 2);
++        const float4 * rowx4 = reinterpret_cast<const float4 *>(rowx);
++        for (int32_t col4 = threadIdx.x; col4 < ncols4; col4 += blockDim.x) {
++            const float4 v = rowx4[col4];
++            const int32_t base = col4 << 2;
++            if (v.x > maxval) { maxval = v.x; argmax = base;     }
++            if (v.y > maxval) { maxval = v.y; argmax = base + 1; }
++            if (v.z > maxval) { maxval = v.z; argmax = base + 2; }
++            if (v.w > maxval) { maxval = v.w; argmax = base + 3; }
++        }
++        const int32_t tail = ncols4 << 2;
++        for (int32_t col = tail + threadIdx.x; col < ncols; col += blockDim.x) {
++            const float val = rowx[col];
++            if (val > maxval) {
++                maxval = val;
++                argmax = col;
++            }
++        }
++    } else {
++        for (int32_t col = threadIdx.x; col < ncols; col += blockDim.x) {
++            const float val = rowx[col];
++            if (val > maxval) {
++                maxval = val;
++                argmax = col;
++            }
+         }
+     }
+ 
+@@ -24,7 +46,7 @@
+     for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+         const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+         const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-        if (val > maxval) {
++        if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+             maxval = val;
+             argmax = col;
+         }
+@@ -48,12 +70,15 @@
+             if (lane_id < n_warps) {
+                 maxval = shared_maxval[lane_id];
+                 argmax = shared_argmax[lane_id];
++            } else {
++                maxval = -FLT_MAX;
++                argmax = -1;
+             }
+ #pragma unroll
+             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-                if (val > maxval) {
++                if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+                     maxval = val;
+                     argmax = col;
+                 }
+diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
+--- a/ggml/src/ggml-cuda/fattn-common.cuh
++++ b/ggml/src/ggml-cuda/fattn-common.cuh
+@@ -1477,7 +1477,7 @@
+     //     multiple sequences of possibly different lengths, or kv_rows lists that end with padding.
+     // The scan reads ncols1 mask rows per tile, including the last tile.
+     const bool scan_mask = !bias_indexed && !use_sparse && mask && mask->ne[2] == 1 && mask->ne[1]/ncols1 >= ntiles_x &&
+-        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= 1024 || Q->ne[3] > 1 || kv_rows);
++        n_kv_cols % FATTN_KQ_STRIDE == 0 && (Q->ne[1] >= (GGML_CUDA_CC_IS_RDNA4(cc) ? 256 : 1024) || Q->ne[3] > 1 || kv_rows);
+     if (scan_mask) {
+         const int64_t s31 = mask->nb[1] / sizeof(half2);
+         const int64_t s33 = mask->nb[3] / sizeof(half2);
+@@ -1515,17 +1515,20 @@
+         // Stream-K splits the work before the mask scan is applied, so skipped KV tiles make the blocks uneven.
+         const bool prefer_whole_tiles = GGML_CUDA_CC_IS_NVIDIA(cc) && cc == GGML_CUDA_CC_GB10 && async_kv_preload && scan_mask;
+ 
+-        auto should_use_stream_k = [prefer_whole_tiles](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
++        auto should_use_stream_k = [prefer_whole_tiles, scan_mask, nsm](const int cc, const int ntiles_dst, const int max_blocks, const int DKQ) {
+             const int tiles_nwaves             = (ntiles_dst + max_blocks - 1) / max_blocks;
+             const int tiles_efficiency_percent = 100 * ntiles_dst / (max_blocks*tiles_nwaves);
+ 
+             if (prefer_whole_tiles && tiles_efficiency_percent >= 75) {
++                return false;
++            }
++            if (GGML_CUDA_CC_IS_RDNA4(cc) && ntiles_dst >= 2*nsm && (scan_mask || tiles_efficiency_percent >= 65)) {
+                 return false;
+             }
+             if (GGML_CUDA_CC_IS_NVIDIA(cc) && cc >= GGML_CUDA_CC_ADA_LOVELACE) {
+                 return true;
+             }
+-            if (amd_wmma_available(cc) && DKQ == 64) {
++            if (amd_wmma_available(cc) && !GGML_CUDA_CC_IS_RDNA4(cc) && DKQ == 64) {
+                 return true; // TODO better configuration
+             }
+             return tiles_efficiency_percent < 75;

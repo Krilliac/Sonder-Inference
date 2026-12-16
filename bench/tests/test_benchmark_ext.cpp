@@ -1624,16 +1624,18 @@ TEST_CASE("parse_bench_cli_args: llamacpp batch, slots, KV cache, flash-attn, an
     CHECK(parsed.flash_attention == "auto");
     CHECK(parsed.prefix_cache);
     CHECK_FALSE(parsed.gpu_layers_explicit);
+    CHECK(parsed.device_id.empty());
 
     // Explicit tuning flags parse cleanly on llamacpp backend.
     REQUIRE_MESSAGE(bench::parse_bench_cli_args(
-                        {"--backend", "llamacpp", "--model", "m.gguf", "--gpu-layers", "-1", "--batch-size", "2048",
-                         "--ubatch-size", "1024", "--slots", "4", "--kv-cache-type", "f8_e4m3", "--flash-attn", "on",
-                         "--no-prefix-cache"},
+                        {"--backend", "llamacpp", "--model", "m.gguf", "--gpu-layers", "-1", "--device", "gpu:0",
+                         "--batch-size", "2048", "--ubatch-size", "1024", "--slots", "4", "--kv-cache-type", "f8_e4m3",
+                         "--flash-attn", "on", "--no-prefix-cache"},
                         parsed, error),
                     error);
     CHECK(parsed.gpu_layers == -1);
     CHECK(parsed.gpu_layers_explicit);
+    CHECK(parsed.device_id == "gpu:0");
     CHECK(parsed.batch_size == 2048u);
     CHECK(parsed.ubatch_size == 1024u);
     CHECK(parsed.slots == 4u);
@@ -1641,7 +1643,13 @@ TEST_CASE("parse_bench_cli_args: llamacpp batch, slots, KV cache, flash-attn, an
     CHECK(parsed.flash_attention == "on");
     CHECK_FALSE(parsed.prefix_cache);
 
-    // Reject ubatch > batch, invalid slots, invalid flash-attn, and non-llamacpp usage.
+    // Reject ubatch > batch, invalid slots, invalid flash-attn, empty device, and non-llamacpp usage.
+    CHECK_FALSE(bench::parse_bench_cli_args({"--model", "m.gguf", "--device", ""}, parsed, error));
+    CHECK(error.find("--device") != std::string::npos);
+
+    CHECK_FALSE(bench::parse_bench_cli_args({"--backend", "mock", "--model", "mock:tiny", "--device", "gpu:0"}, parsed,
+                                            error));
+    CHECK(error.find("--device") != std::string::npos);
     CHECK_FALSE(bench::parse_bench_cli_args({"--model", "m.gguf", "--batch-size", "512", "--ubatch-size", "1024"},
                                             parsed, error));
     CHECK(error.find("ubatch-size") != std::string::npos);
