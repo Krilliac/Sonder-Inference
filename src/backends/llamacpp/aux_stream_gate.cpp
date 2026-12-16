@@ -3,6 +3,7 @@
 #include "sonder/backends/llamacpp/aux_stream_gate.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cmath>
@@ -135,6 +136,11 @@ struct TransparentStringHash {
 std::mutex& GetSyncObserverMutex() {
     static std::mutex mu;
     return mu;
+}
+
+std::atomic<bool>& GetHasSyncObserverFlag() {
+    static std::atomic<bool> flag{false};
+    return flag;
 }
 
 AuxContextSyncObserver& GetSyncObserverSlot() {
@@ -608,17 +614,32 @@ struct DecodeAwareAuxGate::Impl {
         std::int64_t aux_credit_ns = 0;
         bool handoff_armed = false;
         std::chrono::steady_clock::time_point handoff_deadline{};
+        std::atomic<std::size_t> waiting_aux_atomic{0};
     };
 
     mutable std::mutex table_mu;
     AuxGateConfig cfg{};
+    std::atomic<bool> cfg_enabled{true};
+    std::atomic<bool> cfg_gate_cpu{false};
+    std::atomic<double> cfg_max_aux_duty_cycle{kDefaultMaxAuxDutyCycle};
+    std::atomic<std::uint32_t> cfg_max_decode_hold_ms{kDefaultMaxDecodeHoldMs};
+    std::atomic<std::uint32_t> cfg_handoff_pickup_timeout_ms{kDefaultHandoffPickupTimeoutMs};
     ClockFn clock_fn;
     std::vector<std::unique_ptr<DomainState>> domains;
     std::unordered_map<std::string, std::size_t, TransparentStringHash, std::equal_to<>> domain_by_name;
 
+    void PublishAtomicCfgLocked() noexcept {
+        cfg_enabled.store(cfg.enabled, std::memory_order_release);
+        cfg_gate_cpu.store(cfg.gate_cpu_domain, std::memory_order_release);
+        cfg_max_aux_duty_cycle.store(cfg.max_aux_duty_cycle, std::memory_order_release);
+        cfg_max_decode_hold_ms.store(cfg.max_decode_hold_ms, std::memory_order_release);
+        cfg_handoff_pickup_timeout_ms.store(cfg.handoff_pickup_timeout_ms, std::memory_order_release);
+    }
+
     Impl(AuxGateConfig c, ClockFn clk)
         : cfg(ValidateAuxGateConfig(c).ok() ? c : AuxGateConfig{}),
           clock_fn(clk ? std::move(clk) : ClockFn(&DefaultSteadyClockNs)) {
+        PublishAtomicCfgLocked();
         (void)GetOrCreateDomainIndex("default");
     }
 
@@ -672,6 +693,7 @@ Status DecodeAwareAuxGate::Reconfigure(const AuxGateConfig& config) {
     {
         std::lock_guard<std::mutex> lock(impl_->table_mu);
         impl_->cfg = config;
+        impl_->PublishAtomicCfgLocked();
         doms.reserve(impl_->domains.size());
         for (const auto& d : impl_->domains) {
             doms.push_back(d.get());
@@ -746,13 +768,38 @@ void DecodeAwareAuxGate::DecodeSessionScope::Release() noexcept {
     dom->cv.notify_all();
 }
 
+DecodeAwareAuxGate::DomainHandle DecodeAwareAuxGate::ResolveDomain(std::string_view domain) {
+    DomainHandle h;
+    if (!impl_) return h;
+    const std::string_view key_view = Impl::NormalizeDomainView(domain);
+    std::lock_guard<std::mutex> lock(impl_->table_mu);
+    const auto it = impl_->domain_by_name.find(key_view);
+    if (it != impl_->domain_by_name.end()) {
+        h.index = it->second;
+    } else {
+        h.index = impl_->domains.size();
+        impl_->domains.push_back(std::make_unique<Impl::DomainState>());
+        impl_->domain_by_name.emplace(std::string(key_view), h.index);
+    }
+    h.state = impl_->domains[h.index].get();
+    h.is_cpu = (key_view == "cpu");
+    return h;
+}
+
+bool DecodeAwareAuxGate::HasWaitingAuxSlices(const DomainHandle& handle) const noexcept {
+    if (!handle.valid()) return false;
+    const auto* dom = static_cast<const Impl::DomainState*>(handle.state);
+    return dom->waiting_aux_atomic.load(std::memory_order_acquire) > 0u;
+}
+
 DecodeAwareAuxGate::DecodeStepScope::DecodeStepScope(DecodeAwareAuxGate* gate, std::size_t domain_idx,
-                                                     std::int64_t start_ns) noexcept
-    : gate_(gate), domain_idx_(domain_idx), start_ns_(start_ns) {}
+                                                     void* domain_state, std::int64_t start_ns) noexcept
+    : gate_(gate), domain_idx_(domain_idx), domain_state_(domain_state), start_ns_(start_ns) {}
 
 DecodeAwareAuxGate::DecodeStepScope::DecodeStepScope(DecodeStepScope&& other) noexcept
     : gate_(std::exchange(other.gate_, nullptr)),
       domain_idx_(other.domain_idx_),
+      domain_state_(std::exchange(other.domain_state_, nullptr)),
       start_ns_(other.start_ns_),
       synced_(std::exchange(other.synced_, false)) {}
 
@@ -762,6 +809,7 @@ DecodeAwareAuxGate::DecodeStepScope& DecodeAwareAuxGate::DecodeStepScope::operat
         Release();
         gate_ = std::exchange(other.gate_, nullptr);
         domain_idx_ = other.domain_idx_;
+        domain_state_ = std::exchange(other.domain_state_, nullptr);
         start_ns_ = other.start_ns_;
         synced_ = std::exchange(other.synced_, false);
     }
@@ -778,18 +826,21 @@ void DecodeAwareAuxGate::DecodeStepScope::MarkSynchronized() noexcept {
 
 void DecodeAwareAuxGate::DecodeStepScope::Release() noexcept {
     DecodeAwareAuxGate* g = std::exchange(gate_, nullptr);
+    void* raw_dom = std::exchange(domain_state_, nullptr);
     const bool was_synced = std::exchange(synced_, false);
     if (g == nullptr || !g->impl_) return;
-    AuxGateConfig cfg{};
-    Impl::DomainState* dom = nullptr;
-    {
+    auto* dom = static_cast<Impl::DomainState*>(raw_dom);
+    if (dom == nullptr) {
         std::lock_guard<std::mutex> tlock(g->impl_->table_mu);
-        cfg = g->impl_->cfg;
         if (domain_idx_ < g->impl_->domains.size()) {
             dom = g->impl_->domains[domain_idx_].get();
         }
     }
     if (dom == nullptr) return;
+
+    const bool enabled = g->impl_->cfg_enabled.load(std::memory_order_acquire);
+    const double max_duty = g->impl_->cfg_max_aux_duty_cycle.load(std::memory_order_relaxed);
+    const std::uint32_t handoff_ms = g->impl_->cfg_handoff_pickup_timeout_ms.load(std::memory_order_relaxed);
 
     const std::int64_t end_ns = g->impl_->NowNs();
     const std::int64_t step_ns = std::max<std::int64_t>(0, end_ns - start_ns_);
@@ -803,8 +854,8 @@ void DecodeAwareAuxGate::DecodeStepScope::Release() noexcept {
         --dom->stats.in_flight_decode_steps;
     }
 
-    if (cfg.enabled) {
-        const double d = std::clamp(cfg.max_aux_duty_cycle, 1e-6, kMaxAllowedAuxDutyCycle);
+    if (enabled) {
+        const double d = std::clamp(max_duty, 1e-6, kMaxAllowedAuxDutyCycle);
         const double ratio = d / (1.0 - d);
         const auto proportional_ns = static_cast<std::int64_t>(std::llround(static_cast<double>(step_ns) * ratio));
         const std::int64_t add_ns = std::max<std::int64_t>(1LL, proportional_ns);
@@ -815,10 +866,12 @@ void DecodeAwareAuxGate::DecodeStepScope::Release() noexcept {
             dom->aux_credit_ns > 0) {
             dom->handoff_armed = true;
             dom->handoff_deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg.handoff_pickup_timeout_ms);
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(handoff_ms);
         }
     }
-    dom->cv.notify_all();
+    if (dom->stats.waiting_aux_slices > 0u || dom->stats.in_flight_aux_slices > 0u || dom->handoff_armed) {
+        dom->cv.notify_all();
+    }
 }
 
 DecodeAwareAuxGate::AuxSliceScope::AuxSliceScope(DecodeAwareAuxGate* gate, std::size_t domain_idx,
@@ -913,27 +966,20 @@ DecodeAwareAuxGate::DecodeSessionScope DecodeAwareAuxGate::EnterDecodeSession(st
     return DecodeSessionScope(this, idx);
 }
 
-DecodeAwareAuxGate::DecodeStepScope DecodeAwareAuxGate::EnterDecodeStep(std::string_view domain) {
-    const std::string_view key_view = Impl::NormalizeDomainView(domain);
-    const std::size_t idx = impl_->GetOrCreateDomainIndex(key_view);
-    AuxGateConfig cfg{};
-    Impl::DomainState* dom = nullptr;
-    {
-        std::lock_guard<std::mutex> tlock(impl_->table_mu);
-        cfg = impl_->cfg;
-        dom = impl_->domains[idx].get();
-    }
-    if (Impl::IsBypassedCpuDomain(cfg, key_view)) {
+DecodeAwareAuxGate::DecodeStepScope DecodeAwareAuxGate::EnterDecodeStep(const DomainHandle& handle) {
+    if (!impl_ || !handle.valid()) {
         return DecodeStepScope();
     }
-
+    const bool enabled = impl_->cfg_enabled.load(std::memory_order_acquire);
+    if (handle.is_cpu && !impl_->cfg_gate_cpu.load(std::memory_order_acquire)) {
+        return DecodeStepScope();
+    }
+    auto* dom = static_cast<Impl::DomainState*>(handle.state);
     std::unique_lock<std::mutex> lock(dom->mu);
-    if (cfg.enabled) {
+    if (enabled && (dom->handoff_armed || dom->stats.in_flight_aux_slices > 0u)) {
         const std::int64_t hold_begin_ns = impl_->NowNs();
         bool waited = false;
 
-        // 1. Honor a freshly armed inter-step handoff reservation so a woken aux slice
-        //    can claim its slot before the decode thread re-enters llama_decode.
         if (dom->handoff_armed && dom->stats.waiting_aux_slices > 0u &&
             dom->stats.in_flight_aux_slices == 0u) {
             waited = true;
@@ -946,13 +992,11 @@ DecodeAwareAuxGate::DecodeStepScope DecodeAwareAuxGate::EnterDecodeStep(std::str
             }
         }
 
-        // 2. Wait for any in-flight AuxSliceScope (whose caller synchronizes device
-        //    execution via llama_synchronize or CudaPriorityStream::Synchronize before
-        //    releasing the scope) up to max_decode_hold_ms.
         if (dom->stats.in_flight_aux_slices > 0u) {
             waited = true;
+            const std::uint32_t hold_ms = impl_->cfg_max_decode_hold_ms.load(std::memory_order_relaxed);
             const auto hold_deadline =
-                std::chrono::steady_clock::now() + std::chrono::milliseconds(cfg.max_decode_hold_ms);
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(hold_ms);
             const bool drained = dom->cv.wait_until(lock, hold_deadline, [&] {
                 return dom->stats.in_flight_aux_slices == 0u;
             });
@@ -973,7 +1017,11 @@ DecodeAwareAuxGate::DecodeStepScope DecodeAwareAuxGate::EnterDecodeStep(std::str
     if (dom->stats.in_flight_aux_slices > 0u) {
         ++dom->stats.aux_slices_overlapped_decode;
     }
-    return DecodeStepScope(this, idx, impl_->NowNs());
+    return DecodeStepScope(this, handle.index, dom, impl_->NowNs());
+}
+
+DecodeAwareAuxGate::DecodeStepScope DecodeAwareAuxGate::EnterDecodeStep(std::string_view domain) {
+    return EnterDecodeStep(ResolveDomain(domain));
 }
 
 DecodeAwareAuxGate::AuxSliceScope DecodeAwareAuxGate::AcquireAuxSlice(
@@ -1023,11 +1071,13 @@ DecodeAwareAuxGate::AuxSliceScope DecodeAwareAuxGate::AcquireAuxSlice(
     const std::int64_t wait_begin_ns = impl_->NowNs();
     const auto steady_wait_begin = std::chrono::steady_clock::now();
     ++dom->stats.waiting_aux_slices;
+    dom->waiting_aux_atomic.store(dom->stats.waiting_aux_slices, std::memory_order_release);
     struct WaitingGuard {
         Impl::DomainState* dom = nullptr;
         ~WaitingGuard() noexcept {
             if (dom != nullptr && dom->stats.waiting_aux_slices > 0u) {
                 --dom->stats.waiting_aux_slices;
+                dom->waiting_aux_atomic.store(dom->stats.waiting_aux_slices, std::memory_order_release);
                 if (dom->stats.waiting_aux_slices == 0u && dom->handoff_armed) {
                     dom->handoff_armed = false;
                     dom->cv.notify_all();
@@ -1170,11 +1220,15 @@ std::shared_ptr<DecodeAwareAuxGate> DefaultProcessAuxGate() {
 
 void SetAuxContextSyncObserverForTest(AuxContextSyncObserver observer) {
     std::lock_guard<std::mutex> lock(GetSyncObserverMutex());
+    GetHasSyncObserverFlag().store(static_cast<bool>(observer), std::memory_order_release);
     GetSyncObserverSlot() = std::move(observer);
 }
 
 void NotifyAuxContextSynchronized(const DecodeAwareAuxGate* gate, std::string_view domain,
                                   bool is_aux_slice) {
+    if (!GetHasSyncObserverFlag().load(std::memory_order_acquire)) {
+        return;
+    }
     AuxContextSyncObserver copy;
     {
         std::lock_guard<std::mutex> lock(GetSyncObserverMutex());

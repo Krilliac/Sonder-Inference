@@ -99,6 +99,49 @@ int main(int argc, char** argv) {
         native.context_length = parsed.context_length;
         native.threads = parsed.threads;
         native.gpu_layers = parsed.gpu_layers;
+        native.kv_cache_type_k = parsed.kv_cache_type;
+        native.kv_cache_type_v = parsed.kv_cache_type;
+        native.flash_attention = parsed.flash_attention;
+        native.prefix_cache = parsed.prefix_cache;
+        const bool gpu_requested = (parsed.gpu_layers != 0);
+        if (parsed.batch_size > 0) {
+            native.batch_size = parsed.batch_size;
+        } else if (gpu_requested) {
+            native.batch_size =
+                parsed.context_length > 0 ? std::min<std::uint32_t>(2048u, parsed.context_length) : 2048u;
+        } else {
+            native.batch_size = 512u;
+        }
+        if (parsed.ubatch_size > 0) {
+            native.ubatch_size = parsed.ubatch_size;
+        } else if (gpu_requested && native.batch_size >= 1024u) {
+            native.ubatch_size = 1024u;
+        } else {
+            native.ubatch_size = 0u;
+        }
+        if (parsed.slots > 0) {
+            native.slots = parsed.slots;
+        } else {
+            std::uint32_t auto_slots = static_cast<std::uint32_t>(std::max(1, opts.concurrency));
+            if (!list_models && !dry_run && !corpus_path.empty()) {
+                if (auto peek = si::bench::load_corpus(corpus_path); peek.ok()) {
+                    for (const auto& p : peek.value().prompts) {
+                        if (!opts.prompt_ids.empty() &&
+                            std::find(opts.prompt_ids.begin(), opts.prompt_ids.end(), p.id) == opts.prompt_ids.end()) {
+                            continue;
+                        }
+                        if (p.is_fanout()) {
+                            auto_slots =
+                                std::max<std::uint32_t>(auto_slots, static_cast<std::uint32_t>(p.children.size()));
+                        }
+                    }
+                }
+            }
+            native.slots = std::clamp<std::uint32_t>(auto_slots, 1u, 16u);
+        }
+        if (si::Status vs = si::validate_llamacpp_options(native); !vs.ok()) {
+            return usage_error(vs.to_string());
+        }
         (void)engine.register_backend(si::make_llamacpp_backend(std::move(native)));
 #else
         return usage_error("this build does not include the llamacpp backend "
@@ -200,7 +243,16 @@ int main(int argc, char** argv) {
 
     si::ModelLoadOptions lo;
     lo.model = model_name;
+    if (backend_name == "llamacpp") {
+        lo.device_id = (parsed.gpu_layers == 0) ? "cpu:0" : "gpu:0";
+    }
     auto model = engine.load_model(backend_name, lo);
+    if (!model.ok() && backend_name == "llamacpp" && lo.device_id == "gpu:0" && !parsed.gpu_layers_explicit &&
+        model.status().code() == si::ErrorCode::unsupported) {
+        std::cerr << "[sonder-bench] no GPU backend available; falling back to cpu:0\n";
+        lo.device_id = "cpu:0";
+        model = engine.load_model(backend_name, lo);
+    }
     if (!model.ok()) {
         std::cerr << "error: load_model: " << model.status().to_string() << "\n";
         return kExitBackend;

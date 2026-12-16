@@ -285,6 +285,19 @@ public:
     [[nodiscard]] bool IsDecodeActive(std::string_view domain = "default") const;
     [[nodiscard]] bool IsDecodeStepInFlight(std::string_view domain = "default") const;
 
+    // Opaque cached handle to a domain entry (valid for the lifetime of this gate).
+    // Eliminates per-step table mutex acquisition and string hashing on the hot path.
+    struct DomainHandle {
+        std::size_t index = 0;
+        void* state = nullptr;
+        bool is_cpu = false;
+
+        [[nodiscard]] bool valid() const noexcept { return state != nullptr; }
+    };
+
+    [[nodiscard]] DomainHandle ResolveDomain(std::string_view domain);
+    [[nodiscard]] bool HasWaitingAuxSlices(const DomainHandle& handle) const noexcept;
+
     class DecodeSessionScope {
     public:
         DecodeSessionScope() = default;
@@ -321,10 +334,12 @@ public:
 
     private:
         friend class DecodeAwareAuxGate;
-        DecodeStepScope(DecodeAwareAuxGate* gate, std::size_t domain_idx, std::int64_t start_ns) noexcept;
+        DecodeStepScope(DecodeAwareAuxGate* gate, std::size_t domain_idx, void* domain_state,
+                        std::int64_t start_ns) noexcept;
 
         DecodeAwareAuxGate* gate_ = nullptr;
         std::size_t domain_idx_ = 0;
+        void* domain_state_ = nullptr;
         std::int64_t start_ns_ = 0;
         bool synced_ = false;
     };
@@ -364,6 +379,7 @@ public:
 
     [[nodiscard]] DecodeSessionScope EnterDecodeSession(std::string_view domain = "default");
     [[nodiscard]] DecodeStepScope EnterDecodeStep(std::string_view domain = "default");
+    [[nodiscard]] DecodeStepScope EnterDecodeStep(const DomainHandle& handle);
     [[nodiscard]] AuxSliceScope AcquireAuxSlice(std::string_view domain = "default",
                                                 const std::function<bool()>& should_cancel = {});
 

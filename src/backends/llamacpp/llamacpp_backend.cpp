@@ -722,6 +722,70 @@ bool TrySetSampler(llama_context* ctx, llama_seq_id seq_id, llama_sampler* sampl
         return false;
     }
 }
+
+bool TryResetSampler(llama_sampler* sampler) noexcept {
+    if (sampler == nullptr) return false;
+    try {
+        llama_sampler_reset(sampler);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+struct CachedSlotSamplerKey {
+    bool greedy = true;
+    float temperature = 0.0F;
+    std::int32_t top_k = 0;
+    float typical_p = 1.0F;
+    float top_p = 1.0F;
+    float min_p = 0.0F;
+    std::uint32_t seed = 0;
+    bool penalties_active = false;
+    std::int32_t repeat_last_n = 0;
+    float repeat_penalty = 1.0F;
+    float presence_penalty = 0.0F;
+    float frequency_penalty = 0.0F;
+    std::vector<std::pair<Token, float>> logit_bias;
+
+    static CachedSlotSamplerKey From(const SamplingParams& p, int32_t n_vocab, int32_t n_ctx) {
+        CachedSlotSamplerKey k;
+        k.logit_bias = p.logit_bias;
+        const int32_t last_n = p.repeat_last_n < 0 ? n_ctx : p.repeat_last_n;
+        k.penalties_active =
+            (p.repeat_penalty != 1.0F || p.presence_penalty != 0.0F || p.frequency_penalty != 0.0F) && last_n > 0;
+        if (k.penalties_active) {
+            k.repeat_last_n = last_n;
+            k.repeat_penalty = p.repeat_penalty;
+            k.presence_penalty = p.presence_penalty;
+            k.frequency_penalty = p.frequency_penalty;
+        }
+        k.greedy = (p.temperature <= 0.0F);
+        if (!k.greedy) {
+            k.temperature = p.temperature;
+            k.top_k = p.top_k > 0 ? ClampTopK(p.top_k, n_vocab) : 0;
+            k.typical_p = p.typical_p < 1.0F ? p.typical_p : 1.0F;
+            k.top_p = p.top_p < 1.0F ? p.top_p : 1.0F;
+            k.min_p = p.min_p > 0.0F ? p.min_p : 0.0F;
+            k.seed = p.seed;
+        }
+        return k;
+    }
+
+    bool operator==(const CachedSlotSamplerKey& o) const noexcept {
+        return greedy == o.greedy && temperature == o.temperature && top_k == o.top_k && typical_p == o.typical_p &&
+               top_p == o.top_p && min_p == o.min_p && seed == o.seed && penalties_active == o.penalties_active &&
+               repeat_last_n == o.repeat_last_n && repeat_penalty == o.repeat_penalty &&
+               presence_penalty == o.presence_penalty && frequency_penalty == o.frequency_penalty &&
+               logit_bias == o.logit_bias;
+    }
+};
+
+struct SlotBackendSamplerEntry {
+    CachedSlotSamplerKey key;
+    SamplerPtr sampler;
+    bool attached = false;
+};
 #endif
 
 int32_t TryDecode(llama_context* ctx, llama_batch batch, Status* err_out = nullptr) noexcept {
@@ -1024,6 +1088,13 @@ struct LlamaCppBackend::Impl {
     std::vector<PrefixSlotMeta> slots;
     std::vector<std::uint8_t> slot_busy;
     std::vector<bool> slot_mtp_synced;
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+    // Persistent per-slot GPU backend samplers kept attached across requests so
+    // matching sampling configs reuse the live sampler via llama_sampler_reset()
+    // instead of firing llama_set_sampler() -> sched_reserve() -> CUDA graph
+    // invalidation on every request arrival and completion.
+    std::vector<SlotBackendSamplerEntry> slot_backend_samplers;
+#endif
     std::vector<sonder::inference::SwaRollbackGuard> slot_swa_guards;
     std::uint64_t swa_window = 0;
     std::uint64_t swa_retained_slack = 0;
@@ -1128,6 +1199,7 @@ struct LlamaCppBackend::Impl {
     // Decode-aware auxiliary execution gate and resolved device domain (NAT-12).
     std::shared_ptr<DecodeAwareAuxGate> aux_gate;
     std::string aux_domain = "cpu";
+    DecodeAwareAuxGate::DomainHandle aux_domain_handle{};
 
     // Optional libmtmd multimodal projector context (`mmproj_path`).
 #if defined(SONDER_LLAMACPP_HAS_MTMD)
@@ -1549,6 +1621,119 @@ struct LlamaCppBackend::Impl {
 #endif
     }
 
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+    void DetachSlotBackendSampler(std::size_t slot_idx, llama_seq_id slot_id) noexcept {
+        if (slot_idx >= slot_backend_samplers.size()) return;
+        auto& entry = slot_backend_samplers[slot_idx];
+        if (entry.attached && ctx != nullptr) {
+            (void)TrySetSampler(ctx, slot_id, nullptr);
+        }
+        entry.attached = false;
+        entry.sampler.reset();
+    }
+
+    void ReleaseSlotBackendSamplers() noexcept {
+        for (std::size_t i = 0; i < slot_backend_samplers.size(); ++i) {
+            auto& entry = slot_backend_samplers[i];
+            if (entry.attached && ctx != nullptr) {
+                const llama_seq_id sid =
+                    (i < slots.size()) ? static_cast<llama_seq_id>(slots[i].id) : static_cast<llama_seq_id>(i);
+                (void)TrySetSampler(ctx, sid, nullptr);
+            }
+            entry.attached = false;
+            entry.sampler.reset();
+        }
+        slot_backend_samplers.clear();
+    }
+
+    static bool IsRequestEligibleForCachedGpuSampler(const SamplingParams& sp,
+                                                     SpeculativeVerificationMode verify_mode) noexcept {
+        return sp.grammar.empty() && sp.llguidance_json_schema.empty() && sp.preserved_tokens.empty() &&
+               sp.grammar_prefill.empty() && !sp.grammar_lazy && !sp.compute_logprobs && sp.telemetry_top_k <= 0 &&
+               verify_mode != SpeculativeVerificationMode::StochasticRejection;
+    }
+
+    Status AcquireSlotSampler(std::size_t slot_idx, llama_seq_id slot_id, const SamplingParams& sp, int32_t n_vocab,
+                              int32_t n_ctx, SamplerPtr& local_sampler, SamplerPtr& grammar_sampler,
+                              llama_sampler*& active_sampler_out, bool& gpu_sampled_out) {
+        local_sampler.reset();
+        grammar_sampler.reset();
+        active_sampler_out = nullptr;
+        gpu_sampled_out = false;
+
+        const bool want_gpu = IsRequestEligibleForCachedGpuSampler(sp, effective_spec_verification_mode);
+        if (want_gpu && slot_idx < slot_backend_samplers.size()) {
+            const CachedSlotSamplerKey key = CachedSlotSamplerKey::From(sp, n_vocab, n_ctx);
+            auto& entry = slot_backend_samplers[slot_idx];
+            if (entry.attached && entry.sampler != nullptr && entry.key == key && TryResetSampler(entry.sampler.get())) {
+                active_sampler_out = entry.sampler.get();
+                gpu_sampled_out = true;
+                return Status::Ok();
+            }
+            DetachSlotBackendSampler(slot_idx, slot_id);
+            SamplerPtr built;
+            if (Status st = BuildSampler(sp, vocab, n_vocab, n_ctx, built, grammar_sampler, /*already_validated=*/true);
+                !st.ok()) {
+                return st;
+            }
+            if (!grammar_sampler && TrySetSampler(ctx, slot_id, built.get())) {
+                entry.key = key;
+                entry.sampler = std::move(built);
+                entry.attached = true;
+                active_sampler_out = entry.sampler.get();
+                gpu_sampled_out = true;
+                return Status::Ok();
+            }
+            local_sampler = std::move(built);
+            active_sampler_out = local_sampler.get();
+            gpu_sampled_out = false;
+            return Status::Ok();
+        }
+
+        DetachSlotBackendSampler(slot_idx, slot_id);
+        if (Status st = BuildSampler(sp, vocab, n_vocab, n_ctx, local_sampler, grammar_sampler,
+                                     /*already_validated=*/true);
+            !st.ok()) {
+            return st;
+        }
+        active_sampler_out = local_sampler.get();
+        if (!grammar_sampler && !sp.compute_logprobs && sp.telemetry_top_k <= 0 &&
+            effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
+            gpu_sampled_out = TrySetSampler(ctx, slot_id, local_sampler.get());
+        }
+        return Status::Ok();
+    }
+#endif
+
+    Status TokenToPieceFast(Token token, int32_t n_vocab, std::string& out, bool special) const noexcept {
+        out.clear();
+        if (token < 0 || token >= n_vocab) {
+            return Status::Error(ErrorCode::kInvalidArgument, "token id out of vocabulary range");
+        }
+        char stack_buf[64];
+        int32_t n = llama_token_to_piece(vocab, token, stack_buf, static_cast<int32_t>(sizeof(stack_buf)), 0, special);
+        if (n >= 0) {
+            out.assign(stack_buf, static_cast<std::size_t>(n));
+            return Status::Ok();
+        }
+        try {
+            out.resize(static_cast<std::size_t>(-n));
+            n = llama_token_to_piece(vocab, token, out.data(), static_cast<int32_t>(out.size()), 0, special);
+            if (n < 0) {
+                out.clear();
+                return Status::Error(ErrorCode::kTokenizeFailed, "llama_token_to_piece failed");
+            }
+            out.resize(static_cast<std::size_t>(n));
+            return Status::Ok();
+        } catch (const std::exception& ex) {
+            out.clear();
+            return ExceptionToStatus(ErrorCode::kTokenizeFailed, "llama_token_to_piece", &ex);
+        } catch (...) {
+            out.clear();
+            return ExceptionToStatus(ErrorCode::kTokenizeFailed, "llama_token_to_piece", nullptr);
+        }
+    }
+
     void Release() noexcept {
         // Waits for PlanChat / InitChatTemplates calls in flight (see model_life_mu); a call that
         // starts meanwhile blocks until Release is done and then finds no template set.
@@ -1616,6 +1801,9 @@ struct LlamaCppBackend::Impl {
             ctx_outputs_max_per_seq = 0;
             batch_allocated = false;
         }
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+        ReleaseSlotBackendSamplers();
+#endif
         if (ctx != nullptr) {
             llama_free(ctx);
             ctx = nullptr;
@@ -1669,6 +1857,7 @@ struct LlamaCppBackend::Impl {
         batch_planner_config = BatchPlannerConfig{};
         aux_gate.reset();
         aux_domain = "cpu";
+        aux_domain_handle = {};
     }
 
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
@@ -2748,6 +2937,31 @@ struct LlamaCppBackend::Impl {
             llama_synchronize(primary_ctx);
         }
         if (secondary_ctx != nullptr && secondary_ctx != primary_ctx) {
+            llama_synchronize(secondary_ctx);
+        }
+        if (step_active) {
+            step_scope->MarkSynchronized();
+            NotifyAuxContextSynchronized(aux_gate.get(), aux_domain, /*is_aux_slice=*/false);
+        }
+        if (slice_active) {
+            slice_scope->MarkSynchronized();
+            NotifyAuxContextSynchronized(aux_gate.get(), aux_domain, /*is_aux_slice=*/true);
+        }
+    }
+
+    // Marks the active aux-gate scope synchronized when the caller already
+    // synchronized `primary_ctx` via `llama_get_sampled_token_ith` /
+    // `llama_get_logits_ith` (both call `llama_context::synchronize()`),
+    // eliminating a redundant second `cudaStreamSynchronize()` per decode step.
+    void RecordContextAlreadySyncedForAuxGate(DecodeAwareAuxGate::DecodeStepScope* step_scope,
+                                              DecodeAwareAuxGate::AuxSliceScope* slice_scope,
+                                              llama_context* secondary_ctx = nullptr) {
+        const bool step_active = (step_scope != nullptr && step_scope->active());
+        const bool slice_active = (slice_scope != nullptr && slice_scope->acquired());
+        if (!step_active && !slice_active) {
+            return;
+        }
+        if (secondary_ctx != nullptr) {
             llama_synchronize(secondary_ctx);
         }
         if (step_active) {
@@ -3895,6 +4109,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     } else {
         impl_->aux_gate = DefaultProcessAuxGate();
     }
+    impl_->aux_domain_handle = impl_->aux_gate->ResolveDomain(impl_->aux_domain);
 
     if (!options.vocab_only) {
         std::uint64_t model_n_swa = 0;
@@ -4017,6 +4232,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->slots.resize(n_slots);
         impl_->slot_busy.assign(n_slots, 0u);
         impl_->slot_mtp_synced.assign(n_slots, false);
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+        impl_->slot_backend_samplers.resize(n_slots);
+#endif
         impl_->swa_window = model_n_swa;
         impl_->swa_retained_slack = static_cast<std::uint64_t>(llama_n_ubatch(impl_->ctx));
         impl_->swa_compact_active =
@@ -5694,21 +5912,35 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     const auto n_ctx = static_cast<int64_t>(EffectiveCtxSeq(ctx));
     const auto n_prompt = static_cast<int64_t>(request.prompt.size());
 
-    // Build and validate the sampler chain (and separate GBNF grammar for fast
-    // grammar-based rejection sampling) upfront so an invalid grammar fails fast
-    // without wasting prefill compute.
+    // Build and validate non-cached sampler chains (grammars, preserved tokens,
+    // logprobs, etc.) upfront so an invalid grammar fails fast without wasting
+    // slot selection or prefill compute. Eligible GPU-sampled requests defer
+    // acquisition until `slot_idx` is known so they can reuse the persistent
+    // per-slot backend sampler without triggering `sched_reserve()`.
     SamplerPtr sampler;
     SamplerPtr grammar_sampler;
-    if (Status s = BuildSampler(request.sampling, vocab, n_vocab, static_cast<int32_t>(n_ctx), sampler,
-                                grammar_sampler, /*already_validated=*/true);
-        !s.ok()) {
-        return fail(s.code, s.message);
-    }
-    if (Status s = SeedSamplerFromPrompt(sampler.get(), request.sampling,
-                                         std::span<const llama_token>(request.prompt.data(), request.prompt.size()),
-                                         static_cast<int32_t>(n_ctx));
-        !s.ok()) {
-        return fail(s.code, s.message);
+    llama_sampler* active_sampler = nullptr;
+    bool sampler_built_upfront = false;
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+    const bool defer_slot_sampler =
+        IsRequestEligibleForCachedGpuSampler(request.sampling, effective_spec_verification_mode);
+#else
+    const bool defer_slot_sampler = false;
+#endif
+    if (!defer_slot_sampler) {
+        if (Status s = BuildSampler(request.sampling, vocab, n_vocab, static_cast<int32_t>(n_ctx), sampler,
+                                    grammar_sampler, /*already_validated=*/true);
+            !s.ok()) {
+            return fail(s.code, s.message);
+        }
+        if (Status s = SeedSamplerFromPrompt(sampler.get(), request.sampling,
+                                             std::span<const llama_token>(request.prompt.data(), request.prompt.size()),
+                                             static_cast<int32_t>(n_ctx));
+            !s.ok()) {
+            return fail(s.code, s.message);
+        }
+        active_sampler = sampler.get();
+        sampler_built_upfront = true;
     }
 
     abort_requested.store(false, std::memory_order_relaxed);
@@ -6109,14 +6341,32 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     }
 
-    // Bind GPU backend sampling when supported. Disabled when a grammar,
-    // per-token logprobs, or stochastic rejection verification is active so
-    // raw logits remain readable on CPU.
+    // Bind (or reuse persistent cached) GPU backend sampling when supported.
+    // Disabled when a grammar, per-token logprobs, or stochastic rejection
+    // verification is active so raw logits remain readable on CPU.
     [[maybe_unused]] bool target_gpu_sampled = false;
+    [[maybe_unused]] bool clear_local_gpu_sampler = false;
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
-    if (!grammar_sampler && !request.sampling.compute_logprobs && request.sampling.telemetry_top_k <= 0 &&
-        effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
-        target_gpu_sampled = TrySetSampler(ctx, slot_id, sampler.get());
+    if (!sampler_built_upfront) {
+        if (Status s = AcquireSlotSampler(slot_idx, slot_id, request.sampling, n_vocab, static_cast<int32_t>(n_ctx),
+                                          sampler, grammar_sampler, active_sampler, target_gpu_sampled);
+            !s.ok()) {
+            return fail(s.code, s.message);
+        }
+        if (Status s = SeedSamplerFromPrompt(active_sampler, request.sampling,
+                                             std::span<const llama_token>(request.prompt.data(), request.prompt.size()),
+                                             static_cast<int32_t>(n_ctx));
+            !s.ok()) {
+            return fail(s.code, s.message);
+        }
+        clear_local_gpu_sampler = (target_gpu_sampled && sampler != nullptr);
+    } else {
+        DetachSlotBackendSampler(slot_idx, slot_id);
+        if (!grammar_sampler && !request.sampling.compute_logprobs && request.sampling.telemetry_top_k <= 0 &&
+            effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
+            target_gpu_sampled = TrySetSampler(ctx, slot_id, sampler.get());
+            clear_local_gpu_sampler = target_gpu_sampled;
+        }
     }
     struct ClearTargetSampler {
         llama_context* c = nullptr;
@@ -6127,7 +6377,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 (void)TrySetSampler(c, sid, nullptr);
             }
         }
-    } clear_target_sampler{ctx, slot_id, target_gpu_sampled};
+    } clear_target_sampler{ctx, slot_id, clear_local_gpu_sampler};
 #endif
     result.backend_sampling_active = target_gpu_sampled;
     std::uint64_t telemetry_token_ordinal = 0;
@@ -6137,8 +6387,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         const Clock::time_point t_samp = stage_prof ? Clock::now() : Clock::time_point{};
         const bool want_cands = ShouldCollectTelemetryCandidates(request.sampling, telemetry_token_ordinal,
                                                                  telemetry_candidates_emitted);
-        const Token tok = SampleTokenAt(idx, request.sampling, sampler.get(), grammar_sampler.get(), target_gpu_sampled,
-                                        n_vocab, out_lp, want_cands);
+        const Token tok = SampleTokenAt(idx, request.sampling, active_sampler, grammar_sampler.get(),
+                                        target_gpu_sampled, n_vocab, out_lp, want_cands);
         if (stage_prof) {
             add_stage_ms(result.stage_timings.sampling_ms, MsSince(t_samp));
         }
@@ -6257,8 +6507,21 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                     "media_blobs provided but this build has no libmtmd support");
 #endif
     } else {
+        // Hold one DecodeStepScope across consecutive main-decode prefill chunks
+        // whenever no auxiliary slice is waiting, avoiding inter-chunk GPU stalls
+        // (`llama_synchronize`) between 512-token prompt chunks while still
+        // yielding immediately at chunk boundaries when aux work arrives.
+        DecodeAwareAuxGate::DecodeStepScope pipelined_prefill_guard;
         for (int64_t off = prefill_start_offset; off < n_prompt;) {
             if (cancelled()) {
+                SyncContextForAuxGate(ctx, &pipelined_prefill_guard, nullptr,
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+                                      use_mtp ? ctx_dft : nullptr
+#else
+                                      nullptr
+#endif
+                );
+                pipelined_prefill_guard.Release();
                 result.stop_reason = StopReason::kCancelled;
                 result.prefill_ms = MsSince(prefill_start);
                 return result;
@@ -6281,6 +6544,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             if (Status s = ValidateBatchBounds(n, batch_cap, static_cast<int32_t>(n_ubatch),
                                                /*require_ubatch_fit=*/false);
                 !s.ok()) {
+                SyncContextForAuxGate(ctx, &pipelined_prefill_guard, nullptr);
+                pipelined_prefill_guard.Release();
                 return fail(s.code, s.message);
             }
             BatchClear(batch);
@@ -6289,7 +6554,6 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 BatchAdd(batch, request.prompt[static_cast<std::size_t>(off + j)],
                          static_cast<llama_pos>(cur_pos + j), slot_id, is_last_prompt_tok);
             }
-            DecodeAwareAuxGate::DecodeStepScope prefill_step_guard;
             DecodeAwareAuxGate::AuxSliceScope prefill_slice_guard;
             if (gate_active) {
                 if (is_aux_workload) {
@@ -6299,13 +6563,20 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                         result.prefill_ms = MsSince(prefill_start);
                         return result;
                     }
-                } else {
-                    prefill_step_guard = aux_gate->EnterDecodeStep(aux_domain);
+                } else if (!pipelined_prefill_guard.active()) {
+                    pipelined_prefill_guard = aux_gate->EnterDecodeStep(aux_domain_handle);
                 }
             }
             Status decode_err;
             int32_t rc = 0;
             bool mtp_prefill_ok = true;
+            const bool is_final_chunk = (step_end == n_prompt);
+            const bool ckpt_due_at_step =
+                next_ckpt_idx < planned_ckpts.size() &&
+                static_cast<std::size_t>(step_end) == planned_ckpts[next_ckpt_idx];
+            const bool need_chunk_boundary_sync =
+                is_aux_workload || is_final_chunk || (capture_offset == step_end) || ckpt_due_at_step ||
+                (gate_active && aux_gate->HasWaitingAuxSlices(aux_domain_handle));
             {
                 ScopedGgmlCudaStreamPriority cuda_prio_guard(exec_stream_prio);
                 rc = DecodeMainContext(batch, GraphEvalKind::kPrefill, &decode_err);
@@ -6313,12 +6584,19 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 if (rc == 0 && use_mtp && !MtpProcessPrefill(batch, slot_id)) {
                     mtp_prefill_ok = false;
                 }
-                SyncContextForAuxGate(ctx, &prefill_step_guard, &prefill_slice_guard, use_mtp ? ctx_dft : nullptr);
+                if (need_chunk_boundary_sync || rc != 0 || !mtp_prefill_ok) {
+                    SyncContextForAuxGate(ctx, &pipelined_prefill_guard, &prefill_slice_guard,
+                                          use_mtp ? ctx_dft : nullptr);
+                }
 #else
-                SyncContextForAuxGate(ctx, &prefill_step_guard, &prefill_slice_guard);
+                if (need_chunk_boundary_sync || rc != 0 || !mtp_prefill_ok) {
+                    SyncContextForAuxGate(ctx, &pipelined_prefill_guard, &prefill_slice_guard);
+                }
 #endif
             }
-            prefill_step_guard.Release();
+            if (need_chunk_boundary_sync || rc != 0 || !mtp_prefill_ok) {
+                pipelined_prefill_guard.Release();
+            }
             prefill_slice_guard.Release();
             if (rc == 2) {
                 if (!llama_memory_seq_rm(mem, slot_id, static_cast<llama_pos>(cur_pos), -1)) {
@@ -6384,6 +6662,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 sp.in_prefill = true;
                 const SafePointDecision dec = request.on_safe_point(sp);
                 if (dec.action != SuspendAction::kContinue) {
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+                    SyncContextForAuxGate(ctx, &pipelined_prefill_guard, nullptr, use_mtp ? ctx_dft : nullptr);
+#else
+                    SyncContextForAuxGate(ctx, &pipelined_prefill_guard, nullptr);
+#endif
+                    pipelined_prefill_guard.Release();
                     result.suspended = true;
                     result.suspend_action = dec.action;
                     if (slot_idx < slots.size()) {
@@ -6464,15 +6748,15 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     if (request.max_new_tokens == 0) return finish(StopReason::kMaxTokens);
     if (cancelled()) return finish(StopReason::kCancelled);
 
+    std::string piece_buf;
     auto emit_token = [&](Token tok, TokenLogprobInfo&& lp, bool& keep_going) -> Status {
-        std::string piece;
         const bool special = !request.render_special_tokens.empty() &&
                              std::binary_search(request.render_special_tokens.begin(),
                                                 request.render_special_tokens.end(), tok);
-        if (Status s = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece, special); !s.ok()) return s;
+        if (Status s = TokenToPieceFast(tok, n_vocab, piece_buf, special); !s.ok()) return s;
         TokenEvent ev;
         ev.token = tok;
-        PushTokenPiece(utf8, piece, ev);
+        PushTokenPiece(utf8, piece_buf, ev);
         ev.index = result.generated_tokens;
         if (lp.valid) {
             ev.has_logprob = true;
@@ -6601,7 +6885,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                     return finish(StopReason::kCancelled);
                 }
             } else {
-                step_gpu_guard = aux_gate->EnterDecodeStep(aux_domain);
+                step_gpu_guard = aux_gate->EnterDecodeStep(aux_domain_handle);
             }
         }
         std::optional<ScopedGgmlCudaStreamPriority> step_prio_guard(std::in_place, exec_stream_prio);
@@ -6760,11 +7044,22 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             (stage_prof && !draft_tokens.empty()) ? Clock::now() : Clock::time_point{};
         Status decode_err;
         const int32_t rc = DecodeMainContext(batch, GraphEvalKind::kDecode, &decode_err);
+        // Fast path: non-speculative single-token decode without MTP samples
+        // inside the gate scope so `SampleTokenAt` (`llama_get_sampled_token_ith`
+        // / `llama_get_logits_ith`) performs the single `ctx->synchronize()`.
+        const bool sample_sync_single = (rc == 0 && draft_tokens.empty() && !use_mtp);
+        Token next_tok_presampled = LLAMA_TOKEN_NULL;
+        TokenLogprobInfo step_lp_presampled;
+        if (sample_sync_single) {
+            next_tok_presampled = sample_target(0, collect_token_probs ? &step_lp_presampled : nullptr);
+            RecordContextAlreadySyncedForAuxGate(&step_gpu_guard, &step_aux_guard);
+        } else {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
-        SyncContextForAuxGate(ctx, &step_gpu_guard, &step_aux_guard, use_mtp ? ctx_dft : nullptr);
+            SyncContextForAuxGate(ctx, &step_gpu_guard, &step_aux_guard, use_mtp ? ctx_dft : nullptr);
 #else
-        SyncContextForAuxGate(ctx, &step_gpu_guard, &step_aux_guard);
+            SyncContextForAuxGate(ctx, &step_gpu_guard, &step_aux_guard);
 #endif
+        }
         step_prio_guard.reset();
         step_gpu_guard.Release();
         step_aux_guard.Release();
@@ -6828,7 +7123,9 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             ++pos;
 
             TokenLogprobInfo step_lp;
-            const Token next_tok = sample_target(0, collect_token_probs ? &step_lp : nullptr);
+            const Token next_tok = sample_sync_single
+                                       ? (step_lp = std::move(step_lp_presampled), next_tok_presampled)
+                                       : sample_target(0, collect_token_probs ? &step_lp : nullptr);
             if (next_tok == LLAMA_TOKEN_NULL) {
                 result.status =
                     Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
@@ -6873,7 +7170,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         // fix is upstream ggml-org/llama.cpp#32934 (transactional trigger activation, unmerged,
         // not in the b11195 pin). The batch worker's per-slot verification behaves the same way.
         const bool sample_deadlock = !VerifySpeculativeBatch(
-            draft_tokens, no_proposal_dists, request.sampling, sampler.get(), grammar_sampler.get(),
+            draft_tokens, no_proposal_dists, request.sampling, active_sampler, grammar_sampler.get(),
             target_gpu_sampled, n_vocab, verify_rng, accepted_tokens, accepted_lps, n_accepted, result,
             telemetry_token_ordinal, telemetry_candidates_emitted);
         if (stage_prof) {
@@ -7014,7 +7311,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 ++new_pos;
                 ++committed_drafts;
             }
-            if (!keep_going) {
+            if (!keep_going || cancelled()) {
                 (void)rollback_rejected(new_pos, committed_drafts);
                 return finish(StopReason::kCancelled);
             }
@@ -7061,6 +7358,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         int64_t pos = 0;
         Token cur_tok = LLAMA_TOKEN_NULL;
         SamplerPtr sampler;
+        llama_sampler* active_sampler = nullptr;
         SamplerPtr grammar_sampler;
         Utf8StreamBuffer utf8;
         Clock::time_point prefill_start{};
@@ -7381,7 +7679,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
     auto detach_gpu_sampler = [&](ActiveBatchSlot& s) {
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
-        if (s.target_gpu_sampled) {
+        // Only detach non-cached local GPU samplers; cached per-slot samplers
+        // remain attached across requests to preserve CUDA graphs.
+        if (s.target_gpu_sampled && s.sampler != nullptr) {
             (void)TrySetSampler(ctx, s.slot_id, nullptr);
             s.target_gpu_sampled = false;
         }
@@ -7433,15 +7733,15 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
     };
 
+    std::string batch_piece_buf;
     auto emit_slot_token = [&](ActiveBatchSlot& s, Token tok, TokenLogprobInfo&& lp, bool& keep_going) -> Status {
-        std::string piece;
         const std::vector<Token>& special_ids = s.task->req->render_special_tokens;
         const bool special =
             !special_ids.empty() && std::binary_search(special_ids.begin(), special_ids.end(), tok);
-        if (Status st = owner.load(std::memory_order_acquire)->TokenToPiece(tok, piece, special); !st.ok()) return st;
+        if (Status st = TokenToPieceFast(tok, n_vocab, batch_piece_buf, special); !st.ok()) return st;
         TokenEvent ev;
         ev.token = tok;
-        PushTokenPiece(s.utf8, piece, ev);
+        PushTokenPiece(s.utf8, batch_piece_buf, ev);
         ev.index = s.result.generated_tokens;
         if (lp.valid) {
             ev.has_logprob = true;
@@ -7597,6 +7897,19 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const std::uint64_t verify_seed =
             req.sampling.seed == 0xFFFFFFFFU ? std::random_device{}() : static_cast<std::uint64_t>(req.sampling.seed);
         s->verify_rng.seed(verify_seed ^ 0x517CC1B727220A95ULL);
+#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
+        // Acquire (or reuse cached persistent) GPU backend sampler for this slot
+        // so consecutive requests with identical sampling params reset via
+        // `llama_sampler_reset()` instead of calling `llama_set_sampler()` and
+        // invalidating CUDA graphs.
+        if (Status st = AcquireSlotSampler(s->slot_idx, s->slot_id, req.sampling, n_vocab, static_cast<int32_t>(n_ctx),
+                                           s->sampler, s->grammar_sampler, s->active_sampler, s->target_gpu_sampled);
+            !st.ok()) {
+            s->result.status = std::move(st);
+            finish_slot(*s, StopReason::kError);
+            return nullptr;
+        }
+#else
         if (Status st = BuildSampler(req.sampling, vocab, n_vocab, static_cast<int32_t>(n_ctx), s->sampler,
                                      s->grammar_sampler, /*already_validated=*/true);
             !st.ok()) {
@@ -7604,7 +7917,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             finish_slot(*s, StopReason::kError);
             return nullptr;
         }
-        if (Status st = SeedSamplerFromPrompt(s->sampler.get(), req.sampling,
+        s->active_sampler = s->sampler.get();
+#endif
+        if (Status st = SeedSamplerFromPrompt(s->active_sampler, req.sampling,
                                               std::span<const llama_token>(req.prompt.data(), req.prompt.size()),
                                               static_cast<int32_t>(n_ctx));
             !st.ok()) {
@@ -7612,17 +7927,6 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             finish_slot(*s, StopReason::kError);
             return nullptr;
         }
-#if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
-        // Attach the backend GPU sampler ONCE for the entire lifetime of this
-        // request (matching llama-server's per-seq_id lifecycle). Never detach
-        // mid-request: llama_sampler_chain_backend_init marks chain stages with
-        // is_backend=true, so detaching and calling CPU llama_sampler_sample()
-        // later would skip stages and trip GGML_ASSERT(cur_p.selected >= 0).
-        if (!s->grammar_sampler && !req.sampling.compute_logprobs && req.sampling.telemetry_top_k <= 0 &&
-            effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
-            s->target_gpu_sampled = TrySetSampler(ctx, s->slot_id, s->sampler.get());
-        }
-#endif
         s->result.backend_sampling_active = s->target_gpu_sampled;
 
         std::size_t lcp = options.prefix_cache ? sel.matched_prefix : 0u;
@@ -8233,7 +8537,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             continue;
                         }
                     } else {
-                        fast_prefill_step_guard = aux_gate->EnterDecodeStep(aux_domain);
+                        fast_prefill_step_guard = aux_gate->EnterDecodeStep(aux_domain_handle);
                     }
                 }
                 auto decode_start = Clock::now();
@@ -8343,7 +8647,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     const bool first_want_cands = ShouldCollectTelemetryCandidates(
                         req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
                     const Token first_tok = SampleTokenAt(
-                        batch.n_tokens - 1, req.sampling, s.sampler.get(), s.grammar_sampler.get(),
+                        batch.n_tokens - 1, req.sampling, s.active_sampler, s.grammar_sampler.get(),
                         s.target_gpu_sampled, n_vocab,
                         (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &first_lp : nullptr,
                         first_want_cands);
@@ -8482,7 +8786,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         continue;
                     }
                 } else {
-                    fast_dec_step_guard = aux_gate->EnterDecodeStep(aux_domain);
+                    fast_dec_step_guard = aux_gate->EnterDecodeStep(aux_domain_handle);
                 }
             }
             std::optional<ScopedGgmlCudaStreamPriority> fast_dec_prio_guard(std::in_place, exec_stream_prio);
@@ -8643,12 +8947,29 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 decode_start = Clock::now();
                 rc = DecodeMainContext(batch, GraphEvalKind::kDecode, &decode_err);
             }
+            const bool fast_sample_sync_single = (rc == 0 && draft_tokens.empty() && !s.mtp_enabled);
+            Token fast_presampled_tok = LLAMA_TOKEN_NULL;
+            TokenLogprobInfo fast_presampled_lp;
+            if (fast_sample_sync_single) {
+                const Clock::time_point samp_start = slot_stage_prof ? Clock::now() : Clock::time_point{};
+                const bool step_want_cands = ShouldCollectTelemetryCandidates(
+                    req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
+                fast_presampled_tok = SampleTokenAt(
+                    0, req.sampling, s.active_sampler, s.grammar_sampler.get(), s.target_gpu_sampled, n_vocab,
+                    (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &fast_presampled_lp : nullptr,
+                    step_want_cands);
+                if (slot_stage_prof) {
+                    add_stage_ms(s.result.stage_timings.sampling_ms, MsSince(samp_start));
+                }
+                RecordContextAlreadySyncedForAuxGate(&fast_dec_step_guard, &fast_dec_slice_guard);
+            } else {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
-            SyncContextForAuxGate(ctx, &fast_dec_step_guard, &fast_dec_slice_guard,
-                                  s.mtp_enabled ? ctx_dft : nullptr);
+                SyncContextForAuxGate(ctx, &fast_dec_step_guard, &fast_dec_slice_guard,
+                                      s.mtp_enabled ? ctx_dft : nullptr);
 #else
-            SyncContextForAuxGate(ctx, &fast_dec_step_guard, &fast_dec_slice_guard);
+                SyncContextForAuxGate(ctx, &fast_dec_step_guard, &fast_dec_slice_guard);
 #endif
+            }
             fast_dec_prio_guard.reset();
             fast_dec_step_guard.Release();
             fast_dec_slice_guard.Release();
@@ -8726,15 +9047,21 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 AdvanceSwaSlot(s.slot_idx, mem, s.slot_id, static_cast<std::uint64_t>(s.pos));
 
                 TokenLogprobInfo step_lp;
-                const Clock::time_point samp_start = slot_stage_prof ? Clock::now() : Clock::time_point{};
-                const bool step_want_cands = ShouldCollectTelemetryCandidates(
-                    req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
-                const Token next_tok = SampleTokenAt(
-                    0, req.sampling, s.sampler.get(), s.grammar_sampler.get(), s.target_gpu_sampled, n_vocab,
-                    (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &step_lp : nullptr,
-                    step_want_cands);
-                if (slot_stage_prof) {
-                    add_stage_ms(s.result.stage_timings.sampling_ms, MsSince(samp_start));
+                Token next_tok = LLAMA_TOKEN_NULL;
+                if (fast_sample_sync_single) {
+                    step_lp = std::move(fast_presampled_lp);
+                    next_tok = fast_presampled_tok;
+                } else {
+                    const Clock::time_point samp_start = slot_stage_prof ? Clock::now() : Clock::time_point{};
+                    const bool step_want_cands = ShouldCollectTelemetryCandidates(
+                        req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
+                    next_tok = SampleTokenAt(
+                        0, req.sampling, s.active_sampler, s.grammar_sampler.get(), s.target_gpu_sampled, n_vocab,
+                        (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &step_lp : nullptr,
+                        step_want_cands);
+                    if (slot_stage_prof) {
+                        add_stage_ms(s.result.stage_timings.sampling_ms, MsSince(samp_start));
+                    }
                 }
                 if (next_tok == LLAMA_TOKEN_NULL) {
                     s.result.status =
@@ -8787,7 +9114,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             const std::span<const std::vector<double>> no_proposal_dists{};
             const Clock::time_point spec_samp_start = slot_stage_prof ? Clock::now() : Clock::time_point{};
             const bool sample_deadlock = !VerifySpeculativeBatch(
-                draft_tokens, no_proposal_dists, req.sampling, s.sampler.get(), s.grammar_sampler.get(),
+                draft_tokens, no_proposal_dists, req.sampling, s.active_sampler, s.grammar_sampler.get(),
                 s.target_gpu_sampled, n_vocab, s.verify_rng, accepted_tokens, accepted_lps, n_accepted, s.result,
                 s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
             if (slot_stage_prof) {
@@ -8933,7 +9260,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     ++new_pos;
                     ++committed_drafts;
                 }
-                if (!keep_going) {
+                if (!keep_going || s.IsCancelled()) {
                     (void)rollback_rejected(new_pos, committed_drafts);
                     finish_slot(s, StopReason::kCancelled);
                     slot_finished = true;
@@ -9236,7 +9563,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                                 ShouldCollectTelemetryCandidates(req.sampling, slot_proj_ord, slot_proj_emitted);
                             TokenLogprobInfo lp;
                             const Token sampled = SampleTokenAt(
-                                s->batch_start_idx + static_cast<int32_t>(j), req.sampling, s->sampler.get(),
+                                s->batch_start_idx + static_cast<int32_t>(j), req.sampling, s->active_sampler,
                                 s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
                                 collect_slot_lp ? &lp : nullptr, want_cands);
                             if (sampled == LLAMA_TOKEN_NULL) {
@@ -9261,7 +9588,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                                 ShouldCollectTelemetryCandidates(req.sampling, slot_proj_ord, slot_proj_emitted);
                             TokenLogprobInfo bonus_lp;
                             const Token bonus = SampleTokenAt(
-                                s->batch_start_idx + static_cast<int32_t>(k_i), req.sampling, s->sampler.get(),
+                                s->batch_start_idx + static_cast<int32_t>(k_i), req.sampling, s->active_sampler,
                                 s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
                                 collect_slot_lp ? &bonus_lp : nullptr, want_cands);
                             if (bonus == LLAMA_TOKEN_NULL) {
@@ -9634,7 +9961,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (is_aux_workload) {
                 batch_slice_guard = aux_gate->AcquireAuxSlice(aux_domain, batch_abort_fn);
             } else {
-                batch_step_guard = aux_gate->EnterDecodeStep(aux_domain);
+                batch_step_guard = aux_gate->EnterDecodeStep(aux_domain_handle);
             }
         }
         std::optional<ScopedGgmlCudaStreamPriority> batch_prio_guard(std::in_place, exec_stream_prio);
@@ -9744,7 +10071,35 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             decode_start = Clock::now();
             rc = DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
         }
-        SyncContextForAuxGate(ctx, &batch_step_guard, &batch_slice_guard);
+        outcomes.clear();
+        bool batch_sampled_any = false;
+        if (rc == 0) {
+            // Extract every slot's sampled token + optional logprobs while the
+            // gate scope is still held so `llama_get_sampled_token_ith` /
+            // `llama_get_logits_ith` performs the single `ctx->synchronize()`.
+            for (const PlannedBatchItem& item : plan.items) {
+                SampledStepOutcome out;
+                out.slot_index = item.slot_index;
+                ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
+                if (s != nullptr && s->task != nullptr && s->batch_logit_idx >= 0) {
+                    out.has_sample = true;
+                    batch_sampled_any = true;
+                    const auto& slot_sp = s->task->req->sampling;
+                    const bool slot_want_cands = ShouldCollectTelemetryCandidates(
+                        slot_sp, s->telemetry_token_ordinal, s->telemetry_candidates_emitted);
+                    out.tok = SampleTokenAt(s->batch_logit_idx, slot_sp, s->active_sampler,
+                                            s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
+                                            (slot_sp.compute_logprobs || slot_sp.telemetry_top_k > 0) ? &out.lp : nullptr,
+                                            slot_want_cands);
+                }
+                outcomes.push_back(std::move(out));
+            }
+        }
+        if (batch_sampled_any) {
+            RecordContextAlreadySyncedForAuxGate(&batch_step_guard, &batch_slice_guard);
+        } else {
+            SyncContextForAuxGate(ctx, &batch_step_guard, &batch_slice_guard);
+        }
         batch_prio_guard.reset();
         batch_step_guard.Release();
         batch_slice_guard.Release();
@@ -9799,28 +10154,6 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 exec_kv = detail::SaturatingAddI64(exec_kv, std::max<std::int64_t>(0, item.pos_start));
             }
             step_cost_estimator.Observe(StepCostObservation{exec_decode, exec_prefill, exec_kv, decode_call_ms});
-        }
-
-        // Extract every slot's sampled token + optional logprobs from this step's
-        // logits BEFORE invoking user callbacks or mutating context state.
-        // Keep `outcomes` strictly 1:1 aligned with `plan.items` so indexing
-        // `outcomes[idx]` can never go out of bounds.
-        outcomes.clear();
-        for (const PlannedBatchItem& item : plan.items) {
-            SampledStepOutcome out;
-            out.slot_index = item.slot_index;
-            ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
-            if (s != nullptr && s->task != nullptr && s->batch_logit_idx >= 0) {
-                out.has_sample = true;
-                const auto& slot_sp = s->task->req->sampling;
-                const bool slot_want_cands = ShouldCollectTelemetryCandidates(
-                    slot_sp, s->telemetry_token_ordinal, s->telemetry_candidates_emitted);
-                out.tok = SampleTokenAt(s->batch_logit_idx, slot_sp, s->sampler.get(),
-                                        s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
-                                        (slot_sp.compute_logprobs || slot_sp.telemetry_top_k > 0) ? &out.lp : nullptr,
-                                        slot_want_cands);
-            }
-            outcomes.push_back(std::move(out));
         }
 
         // Advance each planned slot and stream tokens to callbacks.
