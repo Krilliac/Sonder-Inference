@@ -1111,6 +1111,111 @@ TEST_CASE("C ABI v1.x session embed returns deterministic vectors and validates 
           SONDER_ERROR_INVALID_ARGUMENT);
 }
 
+TEST_CASE("C ABI v1.x tool_definition stride/reserved and embed_stats struct_size contract") {
+    sonder_engine_options eo;
+    sonder_engine_options_init(&eo);
+    eo.telemetry_level = SONDER_TELEMETRY_OFF;
+    sonder_engine* raw_engine = nullptr;
+    REQUIRE(sonder_engine_create(&eo, &raw_engine) == SONDER_OK);
+    const std::unique_ptr<sonder_engine, decltype(&sonder_engine_destroy)> engine(raw_engine, &sonder_engine_destroy);
+    REQUIRE(sonder_engine_register_mock_backend(engine.get()) == SONDER_OK);
+
+    sonder_model* raw_model = nullptr;
+    REQUIRE(sonder_model_load(engine.get(), "mock", "mock:tiny", &raw_model) == SONDER_OK);
+    const std::unique_ptr<sonder_model, decltype(&sonder_model_release)> model(raw_model, &sonder_model_release);
+
+    sonder_session* raw_session = nullptr;
+    REQUIRE(sonder_session_create(engine.get(), model.get(), nullptr, &raw_session) == SONDER_OK);
+    const std::unique_ptr<sonder_session, decltype(&sonder_session_destroy)> session(raw_session,
+                                                                                     &sonder_session_destroy);
+
+    const sonder_chat_message msg{sizeof(sonder_chat_message), "user", "What is the weather in Austin?"};
+    const sonder_chat_message* messages[] = {&msg};
+
+    // 1) Non-zero sonder_tool_definition.reserved must be rejected.
+    {
+        const sonder_tool_definition bad_reserved{
+            sizeof(sonder_tool_definition),
+            1,
+            "get_weather",
+            "desc",
+            "{}",
+        };
+        sonder_request_metadata meta{};
+        meta.struct_size = sizeof(sonder_request_metadata);
+        meta.tools = &bad_reserved;
+        meta.tool_count = 1;
+        CHECK(sonder_session_chat_ex(session.get(), messages, 1, &meta, nullptr, nullptr, nullptr) ==
+              SONDER_ERROR_INVALID_ARGUMENT);
+    }
+
+    // 2) Extended ABI-v1 sonder_tool_definition array (stride > sizeof(sonder_tool_definition))
+    //    must be stepped by element struct_size, not fixed sizeof(sonder_tool_definition).
+    {
+        struct ExtendedToolDef {
+            sonder_tool_definition base;
+            uint64_t future_a;
+            uint64_t future_b;
+        };
+        static_assert(sizeof(ExtendedToolDef) > sizeof(sonder_tool_definition));
+        static_assert(sizeof(ExtendedToolDef) % alignof(sonder_tool_definition) == 0);
+
+        // future_a = 16 (< sizeof(sonder_tool_definition)) ensures fixed-stride indexing
+        // reads offset 32 as a bogus small struct_size instead of crashing on RED.
+        const ExtendedToolDef ext_tools[2] = {
+            {{sizeof(ExtendedToolDef), 0, "first_tool", "First", "{}"}, 16u, 0u},
+            {{sizeof(ExtendedToolDef), 0, "get_weather", "Weather",
+              R"({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]})"},
+             16u,
+             0u},
+        };
+        sonder_request_metadata meta{};
+        meta.struct_size = sizeof(sonder_request_metadata);
+        meta.tools = &ext_tools[0].base;
+        meta.tool_count = 2;
+        meta.tool_choice_mode = SONDER_TOOL_CHOICE_FUNCTION;
+        meta.tool_choice_function = "get_weather";
+
+        std::string observed_tool;
+        const auto on_chunk = [](void* user, const sonder_chunk_event* ev) -> int {
+            if (ev->kind == SONDER_CHUNK_TOOL_CALL_DELTA && ev->tool_call_name) {
+                *static_cast<std::string*>(user) = ev->tool_call_name;
+            }
+            return 0;
+        };
+        CHECK(sonder_session_chat_ex(session.get(), messages, 1, &meta, on_chunk, &observed_tool, nullptr) ==
+              SONDER_OK);
+        CHECK(observed_tool == "get_weather");
+
+        // Non-uniform struct_size across array elements must be rejected.
+        ExtendedToolDef mismatch_tools[2] = {ext_tools[0], ext_tools[1]};
+        mismatch_tools[1].base.struct_size = sizeof(sonder_tool_definition);
+        meta.tools = &mismatch_tools[0].base;
+        CHECK(sonder_session_chat_ex(session.get(), messages, 1, &meta, nullptr, nullptr, nullptr) ==
+              SONDER_ERROR_INVALID_ARGUMENT);
+    }
+
+    // 3) sonder_session_embed with larger caller out_stats->struct_size must report
+    //    the actual populated struct_size (sizeof(sonder_embed_stats)) and leave the
+    //    extended caller tail untouched rather than echoing the larger size.
+    {
+        struct ExtendedEmbedStats {
+            sonder_embed_stats base;
+            uint64_t sentinel;
+        };
+        static_assert(sizeof(ExtendedEmbedStats) > sizeof(sonder_embed_stats));
+
+        ExtendedEmbedStats ext{};
+        ext.base.struct_size = sizeof(ExtendedEmbedStats);
+        ext.sentinel = 0xDEADBEEFCAFEBABEULL;
+        const char* inputs[] = {"hello world"};
+        REQUIRE(sonder_session_embed(session.get(), inputs, 1, nullptr, nullptr, nullptr, &ext.base) == SONDER_OK);
+        CHECK(ext.base.struct_size == sizeof(sonder_embed_stats));
+        CHECK(ext.base.embedding_count == 1u);
+        CHECK(ext.sentinel == 0xDEADBEEFCAFEBABEULL);
+    }
+}
+
 namespace {
 struct LogprobCollector {
     int text_events = 0;

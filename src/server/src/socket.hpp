@@ -116,6 +116,9 @@ std::uint64_t descriptor_limit() noexcept;
 // > 0 bytes read, 0 orderly close, -1 error, -2 would block.
 long long recv_some(native_socket s, char* buf, std::size_t len);
 
+// > 0 bytes sent, -1 error, -2 would block. Never blocks.
+long long send_some(native_socket s, const char* data, std::size_t len);
+
 // Sends everything, waiting while the peer's window is full. Fails with
 // timeout when no progress is possible for `stall_timeout`, cancelled when
 // `*stop` becomes true, io_error when the peer is gone.

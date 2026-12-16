@@ -571,10 +571,50 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
     return PreDispatchResult{true, route.route, std::move(body)};
 }
 
-Exchange reject_overloaded_socket(Socket& client, const std::string& reason, const std::atomic<bool>& hard_stop) {
+bool step_pending_overload_reject(PendingOverloadReject& pending, std::chrono::steady_clock::time_point now) {
+    constexpr std::uint64_t kMaxDrainBytes = 64u * 1024u;
+    constexpr std::chrono::milliseconds kIdleTimeout{100};
+    if (!pending.socket.valid()) {
+        return false;
+    }
+    if (!pending.write_shutdown) {
+        while (pending.sent < pending.response.size()) {
+            const long long n = send_some(pending.socket.get(), pending.response.data() + pending.sent,
+                                          pending.response.size() - pending.sent);
+            if (n > 0) {
+                pending.sent += static_cast<std::size_t>(n);
+                continue;
+            }
+            if (n == -2) {
+                return now < pending.deadline;
+            }
+            return false;
+        }
+        pending.socket.shutdown_write();
+        pending.write_shutdown = true;
+        pending.response.clear();
+    }
+    char buf[4096];
+    while (pending.drained < kMaxDrainBytes) {
+        const long long n = recv_some(pending.socket.get(), buf, sizeof(buf));
+        if (n > 0) {
+            pending.drained += static_cast<std::uint64_t>(n);
+            pending.idle_deadline = now + kIdleTimeout;
+            continue;
+        }
+        if (n == 0 || n == -1) {
+            return false;
+        }
+        return now < pending.deadline && now < pending.idle_deadline;
+    }
+    return false;
+}
+
+Exchange reject_overloaded_socket(Socket client, const std::string& reason, PendingOverloadReject* out_pending) {
+    const auto now = std::chrono::steady_clock::now();
     Exchange ex;
     ex.sock = client.get();
-    ex.started = std::chrono::steady_clock::now();
+    ex.started = now;
     ex.request_id = make_id("http");
     ApiError e = make_error(503, "overloaded", reason);
     e.retry_after = 1;
@@ -582,10 +622,18 @@ Exchange reject_overloaded_socket(Socket& client, const std::string& reason, con
     h.emplace_back("Retry-After", "1");
     const std::string body = json::Value(error_body(e)).dump();
     h.emplace_back("Content-Length", std::to_string(body.size()));
-    (void)send_all(ex.sock, format_head(503, h) + body, std::chrono::milliseconds(200), &hard_stop);
+    std::string wire = format_head(503, h) + body;
     ex.status = 503;
-    client.shutdown_write();
-    drain_input(ex.sock, 64u * 1024u, std::chrono::milliseconds(200), std::chrono::milliseconds(100), &hard_stop);
+
+    PendingOverloadReject state;
+    state.socket = std::move(client);
+    state.response = std::move(wire);
+    state.deadline = now + std::chrono::milliseconds(200);
+    state.idle_deadline = now + std::chrono::milliseconds(100);
+    const bool keep = step_pending_overload_reject(state, now);
+    if (keep && out_pending != nullptr) {
+        *out_pending = std::move(state);
+    }
     return ex;
 }
 

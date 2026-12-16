@@ -2,6 +2,7 @@
 // from 127.0.0.1 inside the test process. No external host is contacted.
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <future>
@@ -318,6 +319,63 @@ TEST_CASE("cancellation during handshake") {
     auto res = net::http_request_buffered(req, body, source.token());
     REQUIRE_FALSE(res.ok());
     CHECK(res.status().code() == ErrorCode::cancelled);
+}
+
+TEST_CASE("oversized handshake record stream fails with protocol_error before timeout") {
+    tls_test::init_sockets();
+    tls_test::sock_t listener = ::socket(AF_INET, SOCK_STREAM, 0);
+    REQUIRE(listener != tls_test::kBad);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    REQUIRE(::bind(listener, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+    REQUIRE(::listen(listener, 2) == 0);
+    socklen_t len = sizeof(addr);
+    REQUIRE(::getsockname(listener, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+    const std::uint16_t port = ntohs(addr.sin_port);
+
+    std::atomic<bool> stop{false};
+    std::thread peer([listener, &stop] {
+        tls_test::sock_t c = ::accept(listener, nullptr, nullptr);
+        if (c == tls_test::kBad) return;
+        char ch[4096];
+        (void)::recv(c, ch, sizeof(ch), 0);
+        // 300 KiB of zero-length TLS 1.2 Handshake records (0x16 0x03 0x03 0x00 0x00),
+        // which Schannel consumes with SEC_I_CONTINUE_NEEDED unless handshake bytes are capped.
+        std::string flood;
+        flood.reserve(60000u * 5u);
+        for (int i = 0; i < 60000; ++i) {
+            flood.append("\x16\x03\x03\x00\x00", 5);
+        }
+        std::size_t off = 0;
+        while (off < flood.size() && !stop.load()) {
+            const auto chunk = std::min<std::size_t>(16384u, flood.size() - off);
+            const auto n = ::send(c, flood.data() + off, static_cast<int>(chunk), 0);
+            if (n <= 0) break;
+            off += static_cast<std::size_t>(n);
+        }
+        for (int i = 0; i < 40 && !stop.load(); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+        tls_test::close_sock(c);
+    });
+
+    auto req = tls_get(port);
+    req.tls.insecure_skip_verify = true;
+    req.tls.handshake_timeout = std::chrono::milliseconds(1500);
+    std::string body;
+    const auto t0 = std::chrono::steady_clock::now();
+    auto res = fetch(req, body);
+    const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+    stop.store(true);
+    tls_test::close_sock(listener);
+    peer.join();
+
+    REQUIRE_FALSE(res.ok());
+    CHECK(res.status().code() == ErrorCode::protocol_error);
+    CHECK(elapsed < std::chrono::milliseconds(1000));
 }
 
 #if defined(SONDER_HAS_OLLAMA_BACKEND)

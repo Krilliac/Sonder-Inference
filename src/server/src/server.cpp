@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <mutex>
 #include <set>
 #include <string>
@@ -150,6 +151,11 @@ struct Server::Impl {
     std::mutex stopped_mu;
     std::condition_variable stopped_cv;
     bool stopped = false;
+
+    // Accept-thread-only bounded drainer for rejected (503) sockets so
+    // lingering closes never block accept_loop under unauthenticated bursts.
+    static constexpr std::size_t kMaxPendingRejects = 64;
+    std::deque<PendingOverloadReject> pending_rejects;
 
     // ------------------------------------------------------------- logging
 
@@ -1839,8 +1845,34 @@ struct Server::Impl {
         }
     }
 
-    void reject_overloaded(Socket client, const std::string& reason) {
-        const Exchange ex = reject_overloaded_socket(client, reason, hard_stop);
+    void poll_pending_rejects() {
+        if (pending_rejects.empty()) {
+            return;
+        }
+        if (stopping.load() || hard_stop.load()) {
+            pending_rejects.clear();
+            return;
+        }
+        const auto now = std::chrono::steady_clock::now();
+        for (auto it = pending_rejects.begin(); it != pending_rejects.end();) {
+            if (step_pending_overload_reject(*it, now)) {
+                ++it;
+            } else {
+                it = pending_rejects.erase(it);
+            }
+        }
+    }
+
+    void reject_overloaded(Socket client, const std::string& reason, bool allow_linger = true) {
+        PendingOverloadReject pending;
+        const Exchange ex =
+            reject_overloaded_socket(std::move(client), reason, allow_linger ? &pending : nullptr);
+        if (allow_linger && pending.socket.valid()) {
+            if (pending_rejects.size() >= kMaxPendingRejects) {
+                pending_rejects.pop_front();
+            }
+            pending_rejects.push_back(std::move(pending));
+        }
         record_http_response(ex.status);
         access_log(ex);
     }
@@ -1857,7 +1889,10 @@ struct Server::Impl {
         bool exhausted_reported = false;
         bool failure_reported = false;
         while (!stopping.load()) {
-            const auto w = wait_socket(listener.get(), false, std::chrono::milliseconds(100), &stopping);
+            const auto wait_ms =
+                pending_rejects.empty() ? std::chrono::milliseconds(100) : std::chrono::milliseconds(10);
+            const auto w = wait_socket(listener.get(), false, wait_ms, &stopping);
+            poll_pending_rejects();
             reap_finished();
             if (w != WaitResult::ready) {
                 continue;
@@ -1869,6 +1904,8 @@ struct Server::Impl {
                     break;
                 }
                 if (a.status == AcceptStatus::out_of_descriptors) {
+                    // Release any lingering rejected sockets first to reclaim FDs immediately.
+                    pending_rejects.clear();
                     if (!exhausted_reported) {
                         exhausted_reported = true;
                         log_message("warning",
@@ -1880,7 +1917,8 @@ struct Server::Impl {
                         reserve.release();
                         Accepted spare = accept_client(listener);
                         if (spare.status == AcceptStatus::accepted) {
-                            reject_overloaded(std::move(spare.socket), "out of file descriptors");
+                            reject_overloaded(std::move(spare.socket), "out of file descriptors",
+                                              /*allow_linger=*/false);
                         }
                         const bool reacquired = reserve.acquire();
                         if (spare.status == AcceptStatus::accepted && reacquired) {
@@ -1944,8 +1982,10 @@ struct Server::Impl {
                     log_message("warning", "cannot allocate connection slot; connection dropped");
                 }
             }
+            poll_pending_rejects();
             reap_finished();
         }
+        pending_rejects.clear();
         listener.close();
     }
 

@@ -287,6 +287,10 @@ struct GenerateRequest {
     std::uint32_t telemetry_candidates_stride = 1;
     std::uint32_t telemetry_candidates_max_events = 0;  // 0 = uncapped
     bool telemetry_capture_text = false;
+    // Set when the caller opted out of text capture (X-Sonder-No-Capture: 1).
+    // Backends with shared KV prefix caches or global speculative token tables
+    // must not retain this request's prompt/output tokens after completion.
+    bool no_cache_retain = false;
     // Optional fill-in-the-middle prompt (see FimPrompt). Requires Capability::fim and a model
     // whose vocabulary has FIM tokens; `prompt` then carries the prefix for accounting only.
     std::optional<FimPrompt> fim = std::nullopt;
@@ -637,6 +641,8 @@ struct ChatRequest {
     std::uint32_t telemetry_candidates_stride = 1;
     std::uint32_t telemetry_candidates_max_events = 0;  // 0 = uncapped
     bool telemetry_capture_text = false;
+    // Same meaning as GenerateRequest::no_cache_retain.
+    bool no_cache_retain = false;
     // Same meaning as GenerateRequest::priority_rank / allow_preempt_spill:
     // higher rank = less urgent = preferred physical-preemption victim.
     int priority_rank = 0;

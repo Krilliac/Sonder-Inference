@@ -82,6 +82,7 @@ private:
                                          GgufCompatOverlay& out_overlay,
                                          std::string* error_out);
 
+    std::filesystem::path temp_dir_path_;
     std::filesystem::path temp_meta_path_;
     std::vector<std::string> split_paths_;
     GgufCompatInspection inspection_;

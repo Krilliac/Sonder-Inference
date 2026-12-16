@@ -275,3 +275,46 @@ TEST_CASE("log sink: a blocked log sink never blocks health, the accept loop or 
     // the sink is not entered again, so the gate may go out of scope.
     CHECK(eventually([&] { return gate.inside.load() == 0; }, std::chrono::milliseconds(5000)));
 }
+
+TEST_CASE("capacity: unauthenticated overloaded burst does not stall accept_loop") {
+    auto o = Fixture::defaults();
+    o.max_connections = 1;
+    Fixture f(o);
+
+    // Hold the single connection slot with a live SSE stream (non-evictable).
+    Conn stream(f.port);
+    stream.send(build_request("GET", "/v1/telemetry/sse?since=now", f.port));
+    std::string acc;
+    REQUIRE(stream.read_until(acc, "retry: 2000"));
+
+    // Open a burst of silent TCP connections that send no bytes and stay open.
+    // A synchronous drain_input() on accept_loop blocks >= 100 ms per rejected
+    // socket (>= 1200 ms for 12 sockets); non-blocking rejection must complete
+    // well before 700 ms.
+    const auto t0 = std::chrono::steady_clock::now();
+    std::vector<Conn> burst;
+    burst.reserve(12);
+    for (int i = 0; i < 12; ++i) {
+        burst.emplace_back(f.port);
+    }
+
+    // A client arriving right behind the burst must receive 503 promptly
+    // rather than stalling behind 12 * 100 ms synchronous drains.
+    const auto budget = std::chrono::milliseconds(700);
+    const Reply probe = bounded_get(f.port, "/v1/sonder/health", budget);
+    const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0);
+    INFO("burst + probe took " << took.count() << " ms (status=" << probe.status << ")");
+    CHECK(probe.status == 503);
+    CHECK(took < budget);
+
+    // Burst sockets themselves also receive the 503 overloaded reply.
+    for (auto& c : burst) {
+        const Reply r = parse_reply(c.read_all(std::chrono::milliseconds(2000)));
+        CHECK(r.status == 503);
+    }
+
+    // Releasing the occupied slot immediately allows normal 200 responses again.
+    stream.close();
+    CHECK(eventually([&] { return bounded_get(f.port, "/v1/sonder/health", std::chrono::milliseconds(1000)).status == 200; },
+                     std::chrono::milliseconds(3000)));
+}

@@ -624,9 +624,13 @@ if(SONDER_WITH_LLGUIDANCE)
         SOURCE_DIR        "${_sonder_llg_src}"
         BUILD_IN_SOURCE   TRUE
         CONFIGURE_COMMAND ""
-        BUILD_COMMAND     "${SONDER_CARGO_EXECUTABLE}" build --release --package llguidance
+        BUILD_COMMAND     "${SONDER_CARGO_EXECUTABLE}" build --release --locked --package llguidance
         INSTALL_COMMAND   ""
-        UPDATE_COMMAND    ""
+        UPDATE_COMMAND    "${CMAKE_COMMAND}"
+                          "-DGIT_EXECUTABLE=${GIT_EXECUTABLE}"
+                          "-DSOURCE_DIR=${_sonder_llg_src}"
+                          "-DEXPECTED_TAG=${SONDER_LLGUIDANCE_GIT_TAG}"
+                          -P "${SONDER_LLAMACPP_REPO_ROOT}/cmake/UpdateLlguidancePin.cmake"
         BUILD_BYPRODUCTS  "${_sonder_llg_lib}" "${_sonder_llg_out}/llguidance.h"
     )
     add_library(sonder_llguidance STATIC IMPORTED)

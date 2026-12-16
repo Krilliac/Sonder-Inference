@@ -833,6 +833,169 @@ class CheckTests(unittest.TestCase):
                            ])
             self.assertEqual(self.run_check("--manifest", str(m), "--root", str(root)), 0)
 
+    def test_llguidance_pin_drift_and_non_sha_are_detected(self) -> None:
+        llg_sha = "1" * 40
+        other_sha = "2" * 40
+        cmake_template = (
+            'set(SONDER_LLGUIDANCE_GIT_REPOSITORY "https://github.com/guidance-ai/llguidance")\n'
+            'set(SONDER_LLGUIDANCE_GIT_TAG "{tag}")\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            m = Path(d) / "pin.json"
+            write_manifest(m, "a" * 40, "b" * 64, tag="v1.0.0",
+                           patch_dir="third_party/ggml-patches", patches=[])
+
+            # Matching 40-hex commit in CMakeLists.txt and LICENSE_REVIEW.md passes.
+            ok_root = self._docs_root(
+                Path(d) / "ok",
+                "### llama.cpp / GGML\n- revision/tag: `v1.0.0`\n"
+                f"### llguidance (optional, `SONDER_WITH_LLGUIDANCE=ON`)\n- commit `{llg_sha}`\n",
+                "llama.cpp is pinned at `v1.0.0`.\n",
+            )
+            cm_ok = ok_root / "src" / "backends" / "llamacpp" / "CMakeLists.txt"
+            cm_ok.parent.mkdir(parents=True)
+            cm_ok.write_text(cmake_template.format(tag=llg_sha), encoding="utf-8")
+            self.assertEqual(self.run_check("--manifest", str(m), "--root", str(ok_root)), 0)
+
+            # Drifted commit between CMakeLists.txt and LICENSE_REVIEW.md fails.
+            cm_ok.write_text(cmake_template.format(tag=other_sha), encoding="utf-8")
+            self.assertEqual(self.run_check("--manifest", str(m), "--root", str(ok_root)), 1)
+
+            # Non-SHA mutable tag/branch in SONDER_LLGUIDANCE_GIT_TAG fails.
+            cm_ok.write_text(cmake_template.format(tag="main"), encoding="utf-8")
+            self.assertEqual(self.run_check("--manifest", str(m), "--root", str(ok_root)), 1)
+
+
+LLGUIDANCE_BEGIN = "# --- llguidance begin"
+LLGUIDANCE_END = "# --- llguidance end ---"
+
+
+class CMakeLlguidancePinTests(unittest.TestCase):
+    """Exercise the real llguidance ExternalProject block offline against a local git repo and stub cargo."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        if shutil.which("cmake") is None or shutil.which("git") is None:
+            raise unittest.SkipTest("cmake or git not available")
+        text = CMAKE_FILE.read_text(encoding="utf-8").replace("\r\n", "\n")
+        a, b = text.index(LLGUIDANCE_BEGIN), text.index(LLGUIDANCE_END)
+        assert a < b, "llguidance markers missing from llamacpp CMakeLists"
+        cls.block = text[a:b]
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = Path(self._tmp.name)
+        # Local git repo with two commits (commit_a and commit_b).
+        self.remote = self.tmp / "llguidance-remote"
+        self.remote.mkdir()
+        git(self.remote, "init", "-q")
+        (self.remote / "Cargo.toml").write_text("[package]\nname = \"llguidance\"\nversion = \"1.0.1\"\n", encoding="utf-8")
+        (self.remote / "Cargo.lock").write_text("# lock v1\n", encoding="utf-8")
+        git(self.remote, "add", "-A")
+        git(self.remote, "-c", "core.autocrlf=false", "commit", "-q", "-m", "commit A")
+        self.commit_a = git(self.remote, "rev-parse", "HEAD")
+
+        (self.remote / "Cargo.lock").write_text("# lock v2\n", encoding="utf-8")
+        git(self.remote, "add", "-A")
+        git(self.remote, "-c", "core.autocrlf=false", "commit", "-q", "-m", "commit B")
+        self.commit_b = git(self.remote, "rev-parse", "HEAD")
+
+        # Stub cargo that logs argv + checked-out git HEAD and writes expected byproducts.
+        self.cargo_log = self.tmp / "cargo-log.jsonl"
+        self.cargo_py = self.tmp / "stub_cargo.py"
+        self.cargo_py.write_text(
+            "import json, os, pathlib, subprocess, sys\n"
+            f"log = pathlib.Path({str(self.cargo_log)!r})\n"
+            "head = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()\n"
+            "with log.open('a', encoding='utf-8') as f:\n"
+            "    f.write(json.dumps({'args': sys.argv[1:], 'head': head}) + '\\n')\n"
+            "out = pathlib.Path('target/release')\n"
+            "out.mkdir(parents=True, exist_ok=True)\n"
+            "(out / 'llguidance.h').write_text('/* stub */\\n', encoding='utf-8')\n"
+            "lib = 'llguidance.lib' if os.name == 'nt' else 'libllguidance.a'\n"
+            "(out / lib).write_bytes(b'stub')\n",
+            encoding="utf-8",
+        )
+        if os.name == "nt":
+            self.cargo_exe = self.tmp / "stub_cargo.cmd"
+            self.cargo_exe.write_text(
+                f'@echo off\r\n"{sys.executable}" "{self.cargo_py}" %*\r\n',
+                encoding="utf-8",
+            )
+        else:
+            self.cargo_exe = self.tmp / "stub_cargo.sh"
+            self.cargo_exe.write_text(
+                f'#!/bin/sh\nexec "{sys.executable}" "{self.cargo_py}" "$@"\n',
+                encoding="utf-8",
+            )
+            self.cargo_exe.chmod(0o755)
+
+        self.src = self.tmp / "src"
+        self.src.mkdir()
+        self.build = self.tmp / "build"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _write_project(self, tag: str) -> None:
+        patched_block = re.sub(
+            r'set\(SONDER_LLGUIDANCE_GIT_REPOSITORY\s+"[^"]+"\)',
+            f'set(SONDER_LLGUIDANCE_GIT_REPOSITORY "{self.remote.as_posix()}")',
+            self.block,
+            count=1,
+        )
+        patched_block = re.sub(
+            r'set\(SONDER_LLGUIDANCE_GIT_TAG\s+"[^"]+"\)',
+            f'set(SONDER_LLGUIDANCE_GIT_TAG "{tag}")',
+            patched_block,
+            count=1,
+        )
+        langs = "NONE" if os.name == "nt" else "C"
+        (self.src / "CMakeLists.txt").write_text(
+            f"cmake_minimum_required(VERSION 3.21)\nproject(llg_mini LANGUAGES {langs})\n"
+            f'set(SONDER_LLAMACPP_REPO_ROOT "{REPO_ROOT.as_posix()}")\n'
+            f'set(llamacpp_SOURCE_DIR "{(self.tmp / "no_upstream").as_posix()}")\n'
+            "set(SONDER_WITH_LLGUIDANCE ON)\n"
+            "set(SONDER_LLAMACPP_FEATURE_DEFS \"\")\n"
+            "set(SONDER_LLAMACPP_PRIVATE_INCLUDES \"\")\n"
+            + patched_block,
+            encoding="utf-8",
+        )
+
+    def _configure_and_build(self) -> None:
+        cfg_cmd = [
+            "cmake", "-S", str(self.src), "-B", str(self.build),
+            f"-DSONDER_CARGO_EXECUTABLE={self.cargo_exe.as_posix()}",
+        ]
+        if shutil.which("ninja") is not None:
+            cfg_cmd.extend(["-G", "Ninja"])
+        r_cfg = subprocess.run(cfg_cmd, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r_cfg.returncode, 0, r_cfg.stdout + r_cfg.stderr)
+        r_bld = subprocess.run(
+            ["cmake", "--build", str(self.build), "--target", "sonder_llguidance_ext"],
+            capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(r_bld.returncode, 0, r_bld.stdout + r_bld.stderr)
+
+    def test_cargo_uses_locked_and_pin_bump_updates_reused_checkout(self) -> None:
+        self._write_project(self.commit_a)
+        self._configure_and_build()
+
+        records = [json.loads(line) for line in self.cargo_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertGreaterEqual(len(records), 1)
+        self.assertIn("--locked", records[-1]["args"], f"cargo build missing --locked: {records[-1]['args']}")
+        self.assertEqual(records[-1]["head"], self.commit_a)
+
+        # Bump SONDER_LLGUIDANCE_GIT_TAG in the same reused build tree: HEAD must advance to commit_b.
+        self._write_project(self.commit_b)
+        self._configure_and_build()
+
+        checkout_head = git(self.build / "llguidance" / "source", "rev-parse", "HEAD")
+        self.assertEqual(checkout_head, self.commit_b, "reused build tree stayed on stale llguidance checkout")
+        records = [json.loads(line) for line in self.cargo_log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        self.assertEqual(records[-1]["head"], self.commit_b)
+        self.assertIn("--locked", records[-1]["args"])
+
 
 class BuildWrapperForkRetirementTests(unittest.TestCase):
     def test_build_scripts_retire_local_fork_source_dir_flags(self) -> None:

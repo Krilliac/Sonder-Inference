@@ -6,18 +6,30 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
 #include <system_error>
 #include <utility>
 #include <vector>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <process.h>
+#include <windows.h>
 #else
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -48,14 +60,126 @@ std::uint64_t CurrentPid() noexcept {
 #endif
 }
 
-std::filesystem::path MakeTempOverlayPath() {
+std::uint64_t NextOverlayNonce() noexcept {
     static std::atomic<std::uint64_t> counter{0};
     const std::uint64_t seq = counter.fetch_add(1, std::memory_order_relaxed);
-    const auto ticks =
-        static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-    const std::string filename = "sonder-gguf-compat-" + std::to_string(CurrentPid()) + "-" +
-                                 std::to_string(ticks) + "-" + std::to_string(seq) + ".gguf";
-    return std::filesystem::temp_directory_path() / filename;
+    try {
+        std::random_device rd;
+        const std::uint64_t r =
+            (static_cast<std::uint64_t>(rd()) << 32u) ^ static_cast<std::uint64_t>(rd());
+        return r ^ (seq * 0x9e3779b97f4a7c15ULL);
+    } catch (...) {
+        const auto ticks =
+            static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+        return ticks ^ (seq * 0x9e3779b97f4a7c15ULL) ^ 0x51a7c9e2f03b8d11ULL;
+    }
+}
+
+// Creates a dedicated per-overlay private subdirectory inside temp_directory_path()
+// (mode 0700 on POSIX) and exclusively pre-creates `overlay.gguf` inside it
+// (O_CREAT|O_EXCL|O_NOFOLLOW mode 0600 on POSIX; CREATE_NEW on Windows) so model
+// metadata/vocabularies are never exposed world-readable in a shared temp directory.
+bool CreatePrivateOverlayFile(std::filesystem::path& out_dir, std::filesystem::path& out_file,
+                              std::string* error_out) {
+    out_dir.clear();
+    out_file.clear();
+
+    std::filesystem::path base;
+    try {
+        base = std::filesystem::temp_directory_path();
+    } catch (const std::exception& ex) {
+        if (error_out != nullptr) {
+            *error_out = std::string("gguf_compat: failed to resolve temp directory: ") + ex.what();
+        }
+        return false;
+    }
+
+    const std::uint64_t pid = CurrentPid();
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const std::uint64_t nonce = NextOverlayNonce();
+        char dir_name[80];
+        std::snprintf(dir_name, sizeof(dir_name), "sonder-gguf-compat-%llu-%016llx",
+                      static_cast<unsigned long long>(pid),
+                      static_cast<unsigned long long>(nonce));
+        std::filesystem::path candidate_dir = base / dir_name;
+        std::filesystem::path candidate_file = candidate_dir / "overlay.gguf";
+
+#if defined(_WIN32)
+        if (!::CreateDirectoryW(candidate_dir.c_str(), nullptr)) {
+            if (::GetLastError() == ERROR_ALREADY_EXISTS) {
+                continue;
+            }
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to create private temporary directory";
+            }
+            return false;
+        }
+        HANDLE h = ::CreateFileW(candidate_file.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                                 FILE_ATTRIBUTE_TEMPORARY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            std::error_code rm_ec;
+            std::filesystem::remove(candidate_dir, rm_ec);
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to create exclusive temporary overlay file";
+            }
+            return false;
+        }
+        ::CloseHandle(h);
+        out_dir = std::move(candidate_dir);
+        out_file = std::move(candidate_file);
+        return true;
+#else
+        if (::mkdir(candidate_dir.c_str(), 0700) != 0) {
+            if (errno == EEXIST) {
+                continue;
+            }
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to create private temporary directory";
+            }
+            return false;
+        }
+        if (::chmod(candidate_dir.c_str(), 0700) != 0) {
+            std::error_code rm_ec;
+            std::filesystem::remove(candidate_dir, rm_ec);
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to restrict temporary directory permissions";
+            }
+            return false;
+        }
+        int flags = O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+        flags |= O_NOFOLLOW;
+#endif
+        const int fd = ::open(candidate_file.c_str(), flags, 0600);
+        if (fd < 0) {
+            std::error_code rm_ec;
+            std::filesystem::remove(candidate_dir, rm_ec);
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to create exclusive temporary overlay file";
+            }
+            return false;
+        }
+        const int chmod_rc = ::fchmod(fd, 0600);
+        ::close(fd);
+        if (chmod_rc != 0) {
+            std::error_code rm_ec;
+            std::filesystem::remove(candidate_file, rm_ec);
+            std::filesystem::remove(candidate_dir, rm_ec);
+            if (error_out != nullptr) {
+                *error_out = "gguf_compat: failed to restrict temporary overlay file permissions";
+            }
+            return false;
+        }
+        out_dir = std::move(candidate_dir);
+        out_file = std::move(candidate_file);
+        return true;
+#endif
+    }
+
+    if (error_out != nullptr) {
+        *error_out = "gguf_compat: exhausted private temporary overlay directory attempts";
+    }
+    return false;
 }
 
 GgufCompatInspection InspectGgufContext(const gguf_context* ctx) {
@@ -137,9 +261,11 @@ GgufCompatInspection InspectGgufContext(const gguf_context* ctx) {
 GgufCompatOverlay::~GgufCompatOverlay() noexcept { Reset(); }
 
 GgufCompatOverlay::GgufCompatOverlay(GgufCompatOverlay&& other) noexcept
-    : temp_meta_path_(std::move(other.temp_meta_path_)),
+    : temp_dir_path_(std::move(other.temp_dir_path_)),
+      temp_meta_path_(std::move(other.temp_meta_path_)),
       split_paths_(std::move(other.split_paths_)),
       inspection_(std::move(other.inspection_)) {
+    other.temp_dir_path_.clear();
     other.temp_meta_path_.clear();
     other.split_paths_.clear();
     other.inspection_ = {};
@@ -148,9 +274,11 @@ GgufCompatOverlay::GgufCompatOverlay(GgufCompatOverlay&& other) noexcept
 GgufCompatOverlay& GgufCompatOverlay::operator=(GgufCompatOverlay&& other) noexcept {
     if (this != &other) {
         Reset();
+        temp_dir_path_ = std::move(other.temp_dir_path_);
         temp_meta_path_ = std::move(other.temp_meta_path_);
         split_paths_ = std::move(other.split_paths_);
         inspection_ = std::move(other.inspection_);
+        other.temp_dir_path_.clear();
         other.temp_meta_path_.clear();
         other.split_paths_.clear();
         other.inspection_ = {};
@@ -163,6 +291,11 @@ void GgufCompatOverlay::Reset() noexcept {
         std::error_code ec;
         std::filesystem::remove(temp_meta_path_, ec);
         temp_meta_path_.clear();
+    }
+    if (!temp_dir_path_.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(temp_dir_path_, ec);
+        temp_dir_path_.clear();
     }
     split_paths_.clear();
     inspection_ = {};
@@ -276,13 +409,9 @@ bool PrepareGgufCompatOverlay(const std::string& model_path, GgufCompatOverlay& 
                           fixup.normalized.size());
     }
 
+    std::filesystem::path temp_dir;
     std::filesystem::path temp_path;
-    try {
-        temp_path = MakeTempOverlayPath();
-    } catch (const std::exception& ex) {
-        if (error_out != nullptr) {
-            *error_out = std::string("gguf_compat: failed to resolve temp directory: ") + ex.what();
-        }
+    if (!CreatePrivateOverlayFile(temp_dir, temp_path, error_out)) {
         return false;
     }
 
@@ -290,12 +419,17 @@ bool PrepareGgufCompatOverlay(const std::string& model_path, GgufCompatOverlay& 
     if (!gguf_write_to_file(patched.get(), temp_utf8.c_str(), /*only_meta=*/true)) {
         std::error_code ec;
         std::filesystem::remove(temp_path, ec);
+        std::filesystem::remove(temp_dir, ec);
         if (error_out != nullptr) {
             *error_out = "gguf_compat: failed to write temporary metadata overlay: " + temp_utf8;
         }
         return false;
     }
+#if !defined(_WIN32)
+    (void)::chmod(temp_path.c_str(), 0600);
+#endif
 
+    out_overlay.temp_dir_path_ = std::move(temp_dir);
     out_overlay.temp_meta_path_ = std::move(temp_path);
     out_overlay.split_paths_.reserve(1 + orig_splits.size());
     out_overlay.split_paths_.push_back(temp_utf8);

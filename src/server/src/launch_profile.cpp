@@ -323,7 +323,11 @@ public:
         const auto* v = object_.find(key);
         if (!v) return {};
         if (!v->is_number() || !std::isfinite(v->as_double())) return bad(where_, std::string("'") + key + "' must be a number");
-        out = static_cast<float>(v->as_double());
+        const double d = v->as_double();
+        if (std::fabs(d) > static_cast<double>(std::numeric_limits<float>::max())) {
+            return bad(where_, std::string("'") + key + "' is out of range");
+        }
+        out = static_cast<float>(d);
         return {};
     }
     Status number(const char* key, std::optional<double>& out) const {

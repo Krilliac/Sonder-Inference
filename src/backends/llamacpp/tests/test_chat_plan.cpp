@@ -1006,6 +1006,133 @@ TEST_CASE("chat plan: BuildJinjaChatPrompt keeps media sentinels in input parts 
     CHECK(fp.status.code() == si::ErrorCode::invalid_argument);
 }
 
+TEST_CASE("chat plan: BuildJinjaChatPrompt multimodal sentinel avoids tools, reasoning_content, and fixed seed (M08-04)") {
+    lc::LlamaCppBackend be;
+    std::string src;
+    const std::string err = chat_format_test::LoadCase(TemplateNamed("qwen3.5-4b"), be, src);
+    REQUIRE_MESSAGE(err.empty(), err);
+    const ld::PlanChatFn plan_chat = [&be](const lc::ChatFmtRequest& r, lc::ChatFmtPlan& p,
+                                           std::unique_ptr<lc::ChatFmtStream>& s) { return be.PlanChat(r, p, s); };
+
+    const std::string legacy_first_sentinel = "SNDRMM51a7c9e2f03b8d11M_0_END";
+    const std::vector<std::uint8_t> img = {0x89, 0x50, 0x4E, 0x47, 0x01};
+
+    // 1. Real Jinja template with legacy deterministic sentinel inside tools description & schema.
+    {
+        si::ChatRequest mm;
+        si::ChatMessage msg;
+        msg.role = "user";
+        msg.parts = {si::TextContentPart{"describe "}, si::ImageContentPart{si::MediaContent{"image/png", img}}};
+        mm.messages.push_back(std::move(msg));
+
+        si::ToolDefinition tool;
+        tool.name = "lookup";
+        tool.description = "Mentions " + legacy_first_sentinel + " in description";
+        tool.parameters_json = R"({"type":"object","properties":{"q":{"type":"string","description":")" +
+                               legacy_first_sentinel + R"("}}})";
+        mm.tools.push_back(std::move(tool));
+
+        ld::JinjaChatPrompt p = ld::BuildJinjaChatPrompt(mm, mm.tools, ld::ToolGrammarMode::kLazy, plan_chat);
+        REQUIRE_MESSAGE(p.status.ok(), p.status.message());
+        REQUIRE(p.media_blobs.size() == 1u);
+        int images = 0;
+        std::string all_text;
+        for (const auto& part : p.media_prompt_parts) {
+            if (part.media_index.has_value()) {
+                ++images;
+            } else {
+                all_text += part.text;
+            }
+        }
+        CHECK(images == 1);
+        CHECK(all_text.find(legacy_first_sentinel) != std::string::npos);
+    }
+
+    // 2. Template rendering assistant reasoning_content and tool fields as is_input=true must not collide.
+    {
+        const ld::PlanChatFn echo_all_inputs = [](const lc::ChatFmtRequest& r, lc::ChatFmtPlan& p,
+                                                  std::unique_ptr<lc::ChatFmtStream>&) {
+            p.parts.clear();
+            for (const auto& t : r.tools) {
+                p.parts.push_back(lc::ChatFmtPromptPart{"<tool>", /*is_input=*/false});
+                p.parts.push_back(lc::ChatFmtPromptPart{t.name + ":" + t.description + ":" + t.parameters_json,
+                                                        /*is_input=*/true});
+                p.parts.push_back(lc::ChatFmtPromptPart{"</tool>", /*is_input=*/false});
+            }
+            for (const auto& m : r.messages) {
+                if (!m.reasoning_content.empty()) {
+                    p.parts.push_back(lc::ChatFmtPromptPart{"<think>", /*is_input=*/false});
+                    p.parts.push_back(lc::ChatFmtPromptPart{m.reasoning_content, /*is_input=*/true});
+                    p.parts.push_back(lc::ChatFmtPromptPart{"</think>", /*is_input=*/false});
+                }
+                p.parts.push_back(lc::ChatFmtPromptPart{m.content, /*is_input=*/true});
+            }
+            return lc::Status::Ok();
+        };
+
+        si::ChatRequest mm;
+        si::ChatMessage u0;
+        u0.role = "user";
+        u0.content = "first";
+        si::ChatMessage a0;
+        a0.role = "assistant";
+        a0.content = "answer";
+        a0.reasoning_content = "thought " + legacy_first_sentinel + " end";
+        si::ChatMessage u1;
+        u1.role = "user";
+        u1.parts = {si::TextContentPart{"see "}, si::ImageContentPart{si::MediaContent{"image/png", img}}};
+        mm.messages = {std::move(u0), std::move(a0), std::move(u1)};
+
+        si::ToolDefinition tool;
+        tool.name = "tool_" + legacy_first_sentinel;
+        tool.description = "desc_" + legacy_first_sentinel;
+        tool.parameters_json = R"({"type":"object","title":")" + legacy_first_sentinel + R"("})";
+        mm.tools.push_back(std::move(tool));
+
+        ld::JinjaChatPrompt p = ld::BuildJinjaChatPrompt(mm, mm.tools, ld::ToolGrammarMode::kLazy, echo_all_inputs);
+        REQUIRE_MESSAGE(p.status.ok(), p.status.message());
+        int images = 0;
+        for (const auto& part : p.media_prompt_parts) {
+            if (part.media_index.has_value()) ++images;
+        }
+        CHECK(images == 1);
+    }
+
+    // 3. Sentinel prefix must be unpredictable (not the fixed legacy constant, and distinct across calls).
+    {
+        std::vector<si::ChatMessage> msgs(1);
+        msgs[0].role = "user";
+        msgs[0].content = "hello";
+        const std::string p1 = ld::ChooseChatMediaSentinelPrefix(msgs);
+        const std::string p2 = ld::ChooseChatMediaSentinelPrefix(msgs);
+        CHECK(p1 != "SNDRMM51a7c9e2f03b8d11M");
+        CHECK(p1 != p2);
+    }
+
+    // 4. Forced-seed collision check proves reasoning_content and all tool fields are actively scanned.
+    {
+        constexpr std::uint64_t kSeedLo = 0x1122334455667788ULL;
+        constexpr std::uint64_t kSeedHi = 0x99aabbccddeeff00ULL;
+        const std::string first = ld::ChooseChatMediaSentinelPrefixWithSeed({}, {}, kSeedLo, kSeedHi);
+        CHECK(first == "SNDRMM99aabbccddeeff001122334455667788M");
+
+        // Collision in reasoning_content forces re-roll.
+        std::vector<si::ChatMessage> r_msgs(1);
+        r_msgs[0].role = "assistant";
+        r_msgs[0].reasoning_content = "prefix " + first + " suffix";
+        CHECK(ld::ChooseChatMediaSentinelPrefixWithSeed(r_msgs, {}, kSeedLo, kSeedHi) != first);
+
+        // Collision in each tool field forces re-roll.
+        for (int field = 0; field < 3; ++field) {
+            si::ToolDefinition t;
+            t.name = (field == 0) ? ("fn_" + first) : "fn";
+            t.description = (field == 1) ? ("desc " + first) : "desc";
+            t.parameters_json = (field == 2) ? (R"({"title":")" + first + R"("})") : "{}";
+            CHECK(ld::ChooseChatMediaSentinelPrefixWithSeed({}, {t}, kSeedLo, kSeedHi) != first);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Token ids through the reasoning-budget pipeline (SI #235), composed from the same parts
 // run_tokens wires: ChatTokenTrack fed every event before the BudgetTokenGate, the gate, the stop

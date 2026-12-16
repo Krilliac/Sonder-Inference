@@ -738,6 +738,54 @@ TEST_CASE("serve_main: a wildcard bind names the bind address and the local URL"
     fs::remove(token, ec);
 }
 
+TEST_CASE("serve_main: --ready-file uses exclusive random temp file and never clobbers pre-existing .tmp") {
+    const auto ready = temp_path("ready-excl.json");
+    const fs::path decoy = fs::path(ready.string() + ".tmp");
+    {
+        std::ofstream(decoy, std::ios::binary) << "sentinel-do-not-clobber";
+        std::ofstream(ready, std::ios::binary) << "stale-ready";
+    }
+    std::ostringstream out;
+    std::string err_text;
+    std::promise<int> done;
+    auto finished = done.get_future();
+    std::thread runner([&] {
+        std::ostringstream local_err;
+        const int rc = srv::serve_main(
+            {"--backend", "mock", "--model", "mock:tiny", "--port", "0", "--ready-file", ready.string()}, out,
+            local_err);
+        err_text = local_err.str();
+        done.set_value(rc);
+    });
+    JoinRunner join_runner{runner};
+
+    // Wait until the stale content is replaced by valid ready JSON (or server exits).
+    const bool replaced = eventually(
+        [&] {
+            if (finished.wait_for(std::chrono::seconds(0)) == std::future_status::ready) return true;
+            const std::string text = read_ready_file(ready, std::chrono::milliseconds(200));
+            return !text.empty() && text != "stale-ready";
+        },
+        std::chrono::milliseconds(15000));
+    REQUIRE(replaced);
+    REQUIRE(finished.wait_for(std::chrono::seconds(0)) != std::future_status::ready);
+
+    const auto doc = json::parse(read_ready_file(ready));
+    REQUIRE(doc.ok());
+    CHECK(doc.value().find("url") != nullptr);
+    // The pre-existing predictable <path>.tmp file must remain completely untouched.
+    CHECK(fs::exists(decoy));
+    CHECK(read_file(decoy) == "sentinel-do-not-clobber");
+
+    srv::request_shutdown();
+    REQUIRE(finished.wait_for(std::chrono::seconds(20)) == std::future_status::ready);
+    CHECK(finished.get() == 0);
+    runner.join();
+    CHECK_FALSE(fs::exists(ready));
+    std::error_code ec;
+    fs::remove(decoy, ec);
+}
+
 #if defined(_WIN32)
 TEST_CASE("serve_main tests: a ready file held open for delete is read once it is released") {
     const auto path = temp_path("held-for-delete.json");
