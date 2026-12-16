@@ -103,7 +103,7 @@ int main(int argc, char** argv) {
         native.kv_cache_type_v = parsed.kv_cache_type;
         native.flash_attention = parsed.flash_attention;
         native.prefix_cache = parsed.prefix_cache;
-        const bool gpu_requested = (parsed.gpu_layers != 0);
+        const bool gpu_requested = (parsed.gpu_layers != 0) && (parsed.device_id.rfind("cpu", 0) != 0);
         if (parsed.batch_size > 0) {
             native.batch_size = parsed.batch_size;
         } else if (gpu_requested) {
@@ -244,11 +244,11 @@ int main(int argc, char** argv) {
     si::ModelLoadOptions lo;
     lo.model = model_name;
     if (backend_name == "llamacpp") {
-        lo.device_id = (parsed.gpu_layers == 0) ? "cpu:0" : "gpu:0";
+        lo.device_id = !parsed.device_id.empty() ? parsed.device_id : ((parsed.gpu_layers == 0) ? "cpu:0" : "gpu:0");
     }
     auto model = engine.load_model(backend_name, lo);
-    if (!model.ok() && backend_name == "llamacpp" && lo.device_id == "gpu:0" && !parsed.gpu_layers_explicit &&
-        model.status().code() == si::ErrorCode::unsupported) {
+    if (!model.ok() && backend_name == "llamacpp" && parsed.device_id.empty() && lo.device_id == "gpu:0" &&
+        !parsed.gpu_layers_explicit && model.status().code() == si::ErrorCode::unsupported) {
         std::cerr << "[sonder-bench] no GPU backend available; falling back to cpu:0\n";
         lo.device_id = "cpu:0";
         model = engine.load_model(backend_name, lo);
