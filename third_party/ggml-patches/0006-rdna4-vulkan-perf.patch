@@ -173,3 +173,15 @@ diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/mul_mm.comp b/ggml/src/ggml-vul
                  }
              }
          }
+diff --git a/ggml/src/ggml-vulkan/vulkan-shaders/argmax.comp b/ggml/src/ggml-vulkan/vulkan-shaders/argmax.comp
+--- a/ggml/src/ggml-vulkan/vulkan-shaders/argmax.comp
++++ b/ggml/src/ggml-vulkan/vulkan-shaders/argmax.comp
+@@ -46,7 +46,7 @@
+     barrier();
+     [[unroll]] for (int s = int(BLOCK_SIZE) / 2; s > 0; s >>= 1) {
+         if (col < s && col + s < p.KX) {
+-            if (tmpmax[col] < tmpmax[col + s]) {
++            if (tmpmax[col] < tmpmax[col + s] || (tmpmax[col] == tmpmax[col + s] && tmp[col + s] < tmp[col])) {
+                 tmpmax[col] = tmpmax[col + s];
+                 tmp[col] = tmp[col + s];
+             }

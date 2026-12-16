@@ -319,7 +319,7 @@ TEST_CASE("argmax: small, 32K, and 152K vocab parity, negative values, unaligned
 
     const std::int64_t sizes[] = {13, 1024, 32768, 151936};
     for (const std::int64_t ne0 : sizes) {
-        constexpr std::int64_t kRows = 4;
+        constexpr std::int64_t kRows = 5;
         std::vector<float> input(static_cast<std::size_t>(ne0 * kRows), -50.0f);
         DetRng rng(static_cast<std::uint32_t>(ne0 * 31 + 7));
         for (float& x : input) {
@@ -329,16 +329,20 @@ TEST_CASE("argmax: small, 32K, and 152K vocab parity, negative values, unaligned
         // Row 0: unique max at index 0.
         // Row 1: unique max at last element (ne0 - 1, tests odd/unaligned tail).
         // Row 2: all-negative row with unique max in the middle.
-        // Row 3: two tied maxima inside the first 16 elements (CPU uses >= while
-        // GPU backends use >; both must return an index achieving the exact max,
-        // and GPUs must pick the lowest index 3).
-        const std::int64_t expected_idx[kRows] = {0, ne0 - 1, ne0 / 2, 3};
+        // Row 3: two tied maxima inside warp 0 (indices 3 and 11).
+        // Row 4: cross-warp tied maxima (indices 131 in warp 1 and 259 in warp 2
+        //        for ne0 >= 1024); both Vulkan and HIP/CUDA must return 131.
+        const std::int64_t expected_idx[kRows] = {0, ne0 - 1, ne0 / 2, 3, (ne0 >= 1024 ? 131 : 2)};
         input[static_cast<std::size_t>(0 * ne0 + expected_idx[0])] = 42.25f;
         input[static_cast<std::size_t>(1 * ne0 + expected_idx[1])] = 19.75f;
         input[static_cast<std::size_t>(2 * ne0 + expected_idx[2])] = -0.125f;
         input[static_cast<std::size_t>(3 * ne0 + expected_idx[3])] = 7.5f;
         if (ne0 > 11) {
             input[static_cast<std::size_t>(3 * ne0 + 11)] = 7.5f;
+        }
+        input[static_cast<std::size_t>(4 * ne0 + expected_idx[4])] = 7.5f;
+        if (ne0 >= 1024) {
+            input[static_cast<std::size_t>(4 * ne0 + 259)] = 7.5f;
         }
 
         const std::vector<std::int32_t> cpu_out = RunArgmax(cpu.get(), input, ne0, kRows);
@@ -347,6 +351,12 @@ TEST_CASE("argmax: small, 32K, and 152K vocab parity, negative values, unaligned
         }
         CHECK((cpu_out[3] == 3 || cpu_out[3] == 11));
         CHECK(input[static_cast<std::size_t>(3 * ne0 + cpu_out[3])] == 7.5f);
+        if (ne0 >= 1024) {
+            CHECK((cpu_out[4] == 131 || cpu_out[4] == 259));
+        } else {
+            CHECK(cpu_out[4] == 2);
+        }
+        CHECK(input[static_cast<std::size_t>(4 * ne0 + cpu_out[4])] == 7.5f);
 
         for (const auto& gpu : gpus) {
             CAPTURE(gpu.name);
@@ -357,6 +367,8 @@ TEST_CASE("argmax: small, 32K, and 152K vocab parity, negative values, unaligned
             }
             CHECK(gpu_out[3] == 3);
             CHECK(input[static_cast<std::size_t>(3 * ne0 + gpu_out[3])] == 7.5f);
+            CHECK(gpu_out[4] == static_cast<std::int32_t>(expected_idx[4]));
+            CHECK(input[static_cast<std::size_t>(4 * ne0 + gpu_out[4])] == 7.5f);
         }
     }
 }

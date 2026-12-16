@@ -303,6 +303,23 @@ diff --git a/ggml/src/ggml-cuda/argmax.cu b/ggml/src/ggml-cuda/argmax.cu
              maxval = val;
              argmax = col;
          }
+@@ -48,12 +70,15 @@
+             if (lane_id < n_warps) {
+                 maxval = shared_maxval[lane_id];
+                 argmax = shared_argmax[lane_id];
++            } else {
++                maxval = -FLT_MAX;
++                argmax = -1;
+             }
+ #pragma unroll
+             for (int offset = WARP_SIZE/2; offset > 0; offset >>= 1) {
+                 const float val = ggml_cuda_shfl_xor(maxval, offset, WARP_SIZE);
+                 const int   col = ggml_cuda_shfl_xor(argmax, offset, WARP_SIZE);
+-                if (val > maxval) {
++                if (val > maxval || (val == maxval && col >= 0 && (argmax < 0 || col < argmax))) {
+                     maxval = val;
+                     argmax = col;
+                 }
 diff --git a/ggml/src/ggml-cuda/fattn-common.cuh b/ggml/src/ggml-cuda/fattn-common.cuh
 --- a/ggml/src/ggml-cuda/fattn-common.cuh
 +++ b/ggml/src/ggml-cuda/fattn-common.cuh
