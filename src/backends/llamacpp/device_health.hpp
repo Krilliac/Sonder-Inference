@@ -36,6 +36,7 @@
 //   Text from prompts, logs, or exception what() messages is NEVER inspected or treated as a fault signal.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -157,6 +158,9 @@ public:
     bool RegisterAlias(std::string_view alias, std::string_view canonical_device);
 
     // Non-blocking fail-fast admission checks.
+    [[nodiscard]] bool HasAnyUnhealthyFast() const noexcept {
+        return has_unhealthy_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] DeviceHealthError CheckDevice(std::string_view device) const;
     [[nodiscard]] DeviceHealthError CheckDevices(std::span<const std::string> devices) const;
     [[nodiscard]] sonder::inference::Status CheckDevicesStatus(std::span<const std::string> devices) const;
@@ -238,6 +242,7 @@ private:
     bool overflow_latch_ = false;
     DeviceFaultReason overflow_reason_ = DeviceFaultReason::kNone;
     std::int32_t overflow_status_ = 0;
+    std::atomic<bool> has_unhealthy_{false};
 };
 
 // Binding registry connecting LlamaCppBackend instances to a DeviceHealthTracker without

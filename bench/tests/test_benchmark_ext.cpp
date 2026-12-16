@@ -1610,4 +1610,54 @@ TEST_CASE("speculation clamping denominator parity saturation and failed or canc
         CHECK(pp0.find("cached_prompt_tokens_total")->as_uint() == 20u);
     }
 }
+
+TEST_CASE("parse_bench_cli_args: llamacpp batch, slots, KV cache, flash-attn, and prefix-cache options") {
+    bench::BenchCliArgs parsed;
+    std::string error;
+
+    // Defaults keep auto batch/ubatch/slots/kv/flash-attn and prefix_cache=true.
+    REQUIRE_MESSAGE(bench::parse_bench_cli_args({"--model", "m.gguf"}, parsed, error), error);
+    CHECK(parsed.batch_size == 0u);
+    CHECK(parsed.ubatch_size == 0u);
+    CHECK(parsed.slots == 0u);
+    CHECK(parsed.kv_cache_type == "auto");
+    CHECK(parsed.flash_attention == "auto");
+    CHECK(parsed.prefix_cache);
+    CHECK_FALSE(parsed.gpu_layers_explicit);
+
+    // Explicit tuning flags parse cleanly on llamacpp backend.
+    REQUIRE_MESSAGE(bench::parse_bench_cli_args(
+                        {"--backend", "llamacpp", "--model", "m.gguf", "--gpu-layers", "-1", "--batch-size", "2048",
+                         "--ubatch-size", "1024", "--slots", "4", "--kv-cache-type", "f8_e4m3", "--flash-attn", "on",
+                         "--no-prefix-cache"},
+                        parsed, error),
+                    error);
+    CHECK(parsed.gpu_layers == -1);
+    CHECK(parsed.gpu_layers_explicit);
+    CHECK(parsed.batch_size == 2048u);
+    CHECK(parsed.ubatch_size == 1024u);
+    CHECK(parsed.slots == 4u);
+    CHECK(parsed.kv_cache_type == "f8_e4m3");
+    CHECK(parsed.flash_attention == "on");
+    CHECK_FALSE(parsed.prefix_cache);
+
+    // Reject ubatch > batch, invalid slots, invalid flash-attn, and non-llamacpp usage.
+    CHECK_FALSE(bench::parse_bench_cli_args({"--model", "m.gguf", "--batch-size", "512", "--ubatch-size", "1024"},
+                                            parsed, error));
+    CHECK(error.find("ubatch-size") != std::string::npos);
+
+    CHECK_FALSE(bench::parse_bench_cli_args({"--model", "m.gguf", "--slots", "17"}, parsed, error));
+    CHECK(error.find("slots") != std::string::npos);
+
+    CHECK_FALSE(bench::parse_bench_cli_args({"--model", "m.gguf", "--flash-attn", "maybe"}, parsed, error));
+    CHECK(error.find("flash-attn") != std::string::npos);
+
+    CHECK_FALSE(bench::parse_bench_cli_args({"--backend", "mock", "--model", "mock:tiny", "--batch-size", "1024"},
+                                            parsed, error));
+    CHECK(error.find("--batch-size") != std::string::npos);
+
+    CHECK_FALSE(bench::parse_bench_cli_args({"--backend", "mock", "--model", "mock:tiny", "--no-prefix-cache"},
+                                            parsed, error));
+    CHECK(error.find("--no-prefix-cache") != std::string::npos);
+}
 }

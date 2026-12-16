@@ -2,6 +2,7 @@
 #include "device_health.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <future>
 #include <ios>
 #include <limits>
@@ -28,12 +29,14 @@ std::string AsciiLower(std::string_view s) {
 struct BackendHealthBinding {
     const LlamaCppBackend* backend = nullptr;
     std::shared_ptr<DeviceHealthTracker> tracker;
-    std::vector<std::string> gpu_devices;
+    std::shared_ptr<const std::vector<std::string>> gpu_devices;
+    bool all_device_names_valid = true;
 };
 
 struct BindingRegistry {
     std::mutex mutex;
     std::vector<BackendHealthBinding> entries;
+    std::atomic<std::size_t> count{0};
 };
 
 BindingRegistry& GetBindingRegistry() {
@@ -266,6 +269,9 @@ DeviceHealthError DeviceHealthTracker::CheckDevice(std::string_view device) cons
     if (!IsValidDeviceName(device)) {
         return DeviceHealthError{DeviceHealthErrorKind::kInvalidDevice, {}, DeviceFaultReason::kNone, 0};
     }
+    if (!has_unhealthy_.load(std::memory_order_acquire)) {
+        return DeviceHealthError{};
+    }
     std::lock_guard<std::mutex> lock(mutex_);
     std::string key;
     const std::string display = ResolveCanonicalDisplayLocked(device, key);
@@ -353,6 +359,7 @@ bool DeviceHealthTracker::RecordFaultLocked(std::string_view device, DeviceFault
             overflow_latch_ = true;
             overflow_reason_ = reason;
             overflow_status_ = raw_status;
+            has_unhealthy_.store(true, std::memory_order_release);
             enqueue_event(display, reason);
         }
         return true;
@@ -360,6 +367,7 @@ bool DeviceHealthTracker::RecordFaultLocked(std::string_view device, DeviceFault
 
     enqueue_event(display, reason);
     unhealthy_.push_back(UnhealthyRecord{std::move(key), std::move(display), reason, raw_status, 1u});
+    has_unhealthy_.store(true, std::memory_order_release);
     return true;
 }
 
@@ -475,6 +483,7 @@ sonder::inference::Status DeviceHealthTracker::RecoverDevice(std::string_view de
     unhealthy_.erase(std::remove_if(unhealthy_.begin(), unhealthy_.end(),
                                     [&key](const UnhealthyRecord& r) { return r.key == key; }),
                      unhealthy_.end());
+    has_unhealthy_.store(!unhealthy_.empty() || overflow_latch_, std::memory_order_release);
     return sonder::inference::Status::success();
 }
 
@@ -484,6 +493,7 @@ void DeviceHealthTracker::RecoverAll() noexcept {
     overflow_latch_ = false;
     overflow_reason_ = DeviceFaultReason::kNone;
     overflow_status_ = 0;
+    has_unhealthy_.store(false, std::memory_order_release);
 }
 
 std::vector<std::pair<std::string, sonder::inference::json::Object>> DeviceHealthTracker::DrainTelemetryEvents() {
@@ -505,16 +515,26 @@ std::size_t DeviceHealthTracker::PendingTelemetryEventCount() const noexcept {
 void BindBackendDeviceHealth(const LlamaCppBackend* backend, std::shared_ptr<DeviceHealthTracker> tracker,
                              std::vector<std::string> gpu_devices) {
     if (backend == nullptr) return;
+    bool all_valid = true;
+    for (const std::string& d : gpu_devices) {
+        if (!DeviceHealthTracker::IsValidDeviceName(d)) {
+            all_valid = false;
+            break;
+        }
+    }
+    auto shared_devs = std::make_shared<const std::vector<std::string>>(std::move(gpu_devices));
     auto& reg = GetBindingRegistry();
     std::lock_guard<std::mutex> lock(reg.mutex);
     for (auto& entry : reg.entries) {
         if (entry.backend == backend) {
             entry.tracker = std::move(tracker);
-            entry.gpu_devices = std::move(gpu_devices);
+            entry.gpu_devices = std::move(shared_devs);
+            entry.all_device_names_valid = all_valid;
             return;
         }
     }
-    reg.entries.push_back(BackendHealthBinding{backend, std::move(tracker), std::move(gpu_devices)});
+    reg.entries.push_back(BackendHealthBinding{backend, std::move(tracker), std::move(shared_devs), all_valid});
+    reg.count.store(reg.entries.size(), std::memory_order_release);
 }
 
 void MoveBackendDeviceHealth(const LlamaCppBackend* from, const LlamaCppBackend* to) noexcept {
@@ -527,9 +547,10 @@ void MoveBackendDeviceHealth(const LlamaCppBackend* from, const LlamaCppBackend*
     for (auto& entry : reg.entries) {
         if (entry.backend == from) {
             entry.backend = to;
-            return;
+            break;
         }
     }
+    reg.count.store(reg.entries.size(), std::memory_order_release);
 }
 
 void UnbindBackendDeviceHealth(const LlamaCppBackend* backend) noexcept {
@@ -539,15 +560,17 @@ void UnbindBackendDeviceHealth(const LlamaCppBackend* backend) noexcept {
     reg.entries.erase(std::remove_if(reg.entries.begin(), reg.entries.end(),
                                      [backend](const BackendHealthBinding& b) { return b.backend == backend; }),
                       reg.entries.end());
+    reg.count.store(reg.entries.size(), std::memory_order_release);
 }
 
 bool HasBoundBackendDeviceTracker(const LlamaCppBackend* backend) noexcept {
     if (backend == nullptr) return false;
     auto& reg = GetBindingRegistry();
+    if (reg.count.load(std::memory_order_acquire) == 0u) return false;
     std::lock_guard<std::mutex> lock(reg.mutex);
     for (const auto& entry : reg.entries) {
         if (entry.backend == backend) {
-            return entry.tracker != nullptr && !entry.gpu_devices.empty();
+            return entry.tracker != nullptr && entry.gpu_devices != nullptr && !entry.gpu_devices->empty();
         }
     }
     return false;
@@ -555,10 +578,11 @@ bool HasBoundBackendDeviceTracker(const LlamaCppBackend* backend) noexcept {
 
 DeviceHealthError CheckBoundBackendDeviceHealth(const LlamaCppBackend* backend) {
     if (backend == nullptr) return {};
+    auto& reg = GetBindingRegistry();
+    if (reg.count.load(std::memory_order_acquire) == 0u) return {};
     std::shared_ptr<DeviceHealthTracker> tracker;
-    std::vector<std::string> devices;
+    std::shared_ptr<const std::vector<std::string>> devices;
     {
-        auto& reg = GetBindingRegistry();
         std::lock_guard<std::mutex> lock(reg.mutex);
         for (const auto& entry : reg.entries) {
             if (entry.backend == backend) {
@@ -568,30 +592,53 @@ DeviceHealthError CheckBoundBackendDeviceHealth(const LlamaCppBackend* backend) 
             }
         }
     }
-    if (!tracker || devices.empty()) {
+    if (!tracker || !devices || devices->empty()) {
         return {};
     }
-    return tracker->CheckDevices(devices);
+    return tracker->CheckDevices(*devices);
 }
 
 std::int32_t RunBoundBackendDecode(const LlamaCppBackend* backend, const std::function<std::int32_t()>& fn) {
     if (!fn) return 0;
+    auto& reg = GetBindingRegistry();
+    if (backend == nullptr || reg.count.load(std::memory_order_acquire) == 0u) {
+        return fn();
+    }
     std::shared_ptr<DeviceHealthTracker> tracker;
-    std::vector<std::string> devices;
-    if (backend != nullptr) {
-        auto& reg = GetBindingRegistry();
+    std::shared_ptr<const std::vector<std::string>> devices;
+    bool all_valid = false;
+    {
         std::lock_guard<std::mutex> lock(reg.mutex);
         for (const auto& entry : reg.entries) {
             if (entry.backend == backend) {
                 tracker = entry.tracker;
                 devices = entry.gpu_devices;
+                all_valid = entry.all_device_names_valid;
                 break;
             }
         }
     }
-    if (tracker && !devices.empty()) {
+    if (tracker && devices && !devices->empty()) {
+        if (all_valid && !tracker->HasAnyUnhealthyFast()) {
+            std::int32_t rc = 0;
+            try {
+                rc = fn();
+            } catch (const std::bad_alloc&) {
+                throw;
+            } catch (const std::system_error& sys_err) {
+                (void)tracker->ObserveSystemErrorForDevices(*devices, sys_err.code());
+                return kDeviceUnhealthyDecodeSentinel;
+            } catch (...) {
+                (void)tracker->ObserveSystemErrorForDevices(*devices, -1);
+                return kDeviceUnhealthyDecodeSentinel;
+            }
+            if (ClassifyDecodeStatus(rc) != DeviceFaultReason::kNone) {
+                (void)tracker->ObserveDecodeStatusForDevices(*devices, rc);
+            }
+            return rc;
+        }
         std::int32_t rc = 0;
-        (void)tracker->ExecuteDecodeGuarded(devices, fn, &rc);
+        (void)tracker->ExecuteDecodeGuarded(*devices, fn, &rc);
         return rc;
     }
     return fn();

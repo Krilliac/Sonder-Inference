@@ -604,6 +604,18 @@ const sonder::cli::CommandSpec& bench_cli_spec() {
           {{"backend", cli::OptionKind::value, "NAME", "llamacpp | ollama | llamaserver | mock (default: llamacpp)"},
            {"ctx-size", cli::OptionKind::value, "N",
             "llamacpp: context tokens (default: 4096; 0 = model training context)"},
+           {"batch-size", cli::OptionKind::value, "N",
+            "llamacpp: logical prefill batch size (default: 0 = auto: 2048 GPU / 512 CPU)"},
+           {"ubatch-size", cli::OptionKind::value, "N",
+            "llamacpp: physical micro-batch size (default: 0 = auto: 1024 GPU / 512 CPU)"},
+           {"slots", cli::OptionKind::value, "N",
+            "llamacpp: KV slots for continuous batching, 0 = auto from concurrency/fan-out, 1..16"},
+           {"kv-cache-type", cli::OptionKind::value, "TYPE",
+            "llamacpp: KV cache element type (default: auto; e.g. f8_e4m3, f16, q8_0)"},
+           {"flash-attn", cli::OptionKind::value, "MODE",
+            "llamacpp: Flash Attention mode: auto | on | off (default: auto)"},
+           {"no-prefix-cache", cli::OptionKind::flag, "",
+            "llamacpp: disable KV prefix cache reuse across requests"},
            {"threads", cli::OptionKind::value, "N", "llamacpp: CPU threads (default: 0 = backend default)"},
            {"gpu-layers", cli::OptionKind::value, "N", "llamacpp: offloaded layers (default: -1 = all; 0 = CPU)"},
            {"ollama-url", cli::OptionKind::value, "URL",
@@ -940,26 +952,67 @@ bool parse_bench_cli_args(const std::vector<std::string>& args, BenchCliArgs& ou
         return false;
     }
 
-    for (const char* option : {"ctx-size", "threads", "gpu-layers"}) {
+    for (const char* option :
+         {"ctx-size", "batch-size", "ubatch-size", "slots", "kv-cache-type", "flash-attn", "threads", "gpu-layers"}) {
         if (a.values.count(option) != 0 && out.backend != "llamacpp") {
             error = std::string("--") + option + " requires --backend llamacpp";
             return false;
         }
+    }
+    if (a.has("no-prefix-cache") && out.backend != "llamacpp") {
+        error = "--no-prefix-cache requires --backend llamacpp";
+        return false;
     }
     if (auto v = a.get("ctx-size");
         v && !cli::parse_integer<std::uint32_t>("ctx-size", *v, 0, std::numeric_limits<std::int32_t>::max(),
                                               out.context_length, error)) {
         return false;
     }
+    if (auto v = a.get("batch-size");
+        v && !cli::parse_integer<std::uint32_t>("batch-size", *v, 0, 4194304u, out.batch_size, error)) {
+        return false;
+    }
+    if (auto v = a.get("ubatch-size");
+        v && !cli::parse_integer<std::uint32_t>("ubatch-size", *v, 0, 4194304u, out.ubatch_size, error)) {
+        return false;
+    }
+    if (out.batch_size > 0 && out.ubatch_size > out.batch_size) {
+        error = "--ubatch-size must be <= --batch-size";
+        return false;
+    }
+    if (auto v = a.get("slots");
+        v && !cli::parse_integer<std::uint32_t>("slots", *v, 0, 16u, out.slots, error)) {
+        return false;
+    }
+    if (auto v = a.get("kv-cache-type")) {
+        if (v->empty()) {
+            error = "--kv-cache-type must not be empty";
+            return false;
+        }
+        out.kv_cache_type = *v;
+    }
+    if (auto v = a.get("flash-attn")) {
+        std::string lower;
+        lower.reserve(v->size());
+        for (unsigned char ch : *v) lower.push_back(static_cast<char>(std::tolower(ch)));
+        if (lower != "auto" && lower != "on" && lower != "off" && lower != "enabled" && lower != "disabled") {
+            error = "invalid --flash-attn '" + *v + "' (expected auto, on, or off)";
+            return false;
+        }
+        out.flash_attention = *v;
+    }
+    out.prefix_cache = !a.has("no-prefix-cache");
     if (auto v = a.get("threads");
         v && !cli::parse_integer<std::int32_t>("threads", *v, 0, std::numeric_limits<std::int32_t>::max(),
                                              out.threads, error)) {
         return false;
     }
-    if (auto v = a.get("gpu-layers");
-        v && !cli::parse_integer<std::int32_t>("gpu-layers", *v, -1, std::numeric_limits<std::int32_t>::max(),
-                                             out.gpu_layers, error)) {
-        return false;
+    if (auto v = a.get("gpu-layers")) {
+        if (!cli::parse_integer<std::int32_t>("gpu-layers", *v, -1, std::numeric_limits<std::int32_t>::max(),
+                                              out.gpu_layers, error)) {
+            return false;
+        }
+        out.gpu_layers_explicit = true;
     }
 
     const auto ollama_url = a.get("ollama-url");

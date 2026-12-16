@@ -106,8 +106,15 @@ struct BenchCliArgs {
     bool help = false;
     std::string backend = "llamacpp";
     std::uint32_t context_length = 4096;
+    std::uint32_t batch_size = 0;   // 0 = auto (2048 GPU / 512 CPU, clamped to context_length)
+    std::uint32_t ubatch_size = 0;  // 0 = auto (1024 on GPU when batch_size >= 1024, else default)
+    std::uint32_t slots = 0;        // 0 = auto from concurrency & corpus fan-out width (1..16)
+    std::string kv_cache_type = "auto";
+    std::string flash_attention = "auto";
+    bool prefix_cache = true;
     std::int32_t threads = 0;
     std::int32_t gpu_layers = -1;
+    bool gpu_layers_explicit = false;
     std::string ollama_url;
     std::string llamaserver_url;
     std::string llamaserver_config;

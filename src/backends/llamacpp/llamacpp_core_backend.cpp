@@ -2135,6 +2135,12 @@ private:
             deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability);
         };
 
+        const bool has_stop_filter =
+            !sampling.stop.empty() || (chat_gen != nullptr && !chat_gen->additional_stops.empty()) ||
+            (execution_resume != nullptr &&
+             (!execution_resume->stop_filter_pending.empty() || execution_resume->stop_filter_stopped));
+        std::string stop_visible_buf;
+
         const lc::GenerateResult r = runtime_.Generate(
             req,
             [&](const lc::TokenEvent& ev) {
@@ -2162,7 +2168,11 @@ private:
                         top_lps.push_back(TopLogprob{std::move(piece), tok_lp});
                     }
                 }
-                const std::string visible_text = stop.Push(event_text);
+                std::string_view visible_text = event_text;
+                if (has_stop_filter) {
+                    stop_visible_buf = stop.Push(event_text);
+                    visible_text = stop_visible_buf;
+                }
                 SampledTokenProbability sampled_prob;
                 const SampledTokenProbability* sampled_prob_ptr = nullptr;
                 if (!visible_text.empty() && !callback_stopped && ev.has_sampled_probability && ev.token >= 0) {
@@ -2181,7 +2191,7 @@ private:
                 }
                 deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr);
                 if (budget_verdict == BudgetVerdict::kDeliverThenStop) return false;  // resumed below
-                return !callback_stopped && !stop.matched();
+                return !callback_stopped && (!has_stop_filter || !stop.matched());
             },
             [&] { return cancel.cancelled(); });
 
