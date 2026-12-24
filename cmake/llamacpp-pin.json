@@ -51,6 +51,12 @@
           "sha256": "52bb018cf49ca37a57351d338de9158ffc334d0c4fec84fd9a6920d304889f12",
           "summary": "AMD RDNA4 (gfx1200/gfx1201) ROCm/HIP inference optimizations in ggml-cuda/{mmvf.cu,mmvq.cu,argmax.cu,fattn-common.cuh}: (1) HIP-only (#if defined(GGML_USE_HIP)) Wave32 16-byte vectorized uint4/float4 FP16 GEMV kernel (mul_mat_vec_f16_rdna4, nwarps=4, rows_per_warp=2 for ncols_dst<=4 else 1) with multi-row activation reuse and zero-LDS warp-shuffle reduction for aligned unfused RDNA4 F16 decode and batch<=4; (2) RDNA4 MMVQ dispatch tuning (1-warp 2-row small_k when blocks_per_row_x <= blocks_per_iter_1warp excluding IQ4_XS; nwarps=2 for non-Q8_0 quants at ncols_dst<=4; if constexpr (nwarps > 1) barrier elision); (3) vectorized float4 loads and deterministic lowest-index tie-breaking across both intra-warp and cross-warp reductions (with inactive-lane reset) in argmax.cu; (4) RDNA4 FlashAttention causal mask-scan threshold (>=256 tokens) and whole-tile scheduling over Stream-K. Zero behavior change on NVIDIA CUDA builds except the argmax float4 + deterministic tie-break and if constexpr (nwarps > 1) guard.",
           "upstream": "sonder-owned"
+        },
+        {
+          "file": "0008-glm4moe-value-residual.patch",
+          "sha256": "023615fc36bdcd69c888f26df7fa61c4a5d09beb9697fa4d43adf7b8d391027f",
+          "summary": "Mirror optional ResFormer value residual support from patch 0004 onto the glm4moe architecture (v = lam*v + (1-lam)*v_first, v_first being layer 0's V) so SI can load and quantize Orrery FlexOlmo MoE value-residual GGUFs: glm4moe.attention.value_residual plus F32 rank-1 blk.<i>.attn_v_residual.weight [1] for i = 1..L-1 in src/models/glm4-moe.cpp, finiteness check in src/llama-model.cpp, and arch-generalized override/pruning protection in src/llama-quant.cpp (refuses V/QKV biases, fewer than 2 layers, nextn_predict_layers > 0, wrong rank/dtype/shape, non-finite values, layer pruning, and conflicting overrides). Models without the flag load and run unchanged.",
+          "upstream": "sonder-owned"
         }
       ],
       "expected_features": [

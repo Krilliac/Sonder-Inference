@@ -18,20 +18,23 @@ sonder-infer serve --backend llamacpp --model ./orrery-1b-q8_0.gguf
 ### Value residual (ResFormer)
 
 An Orrery preset with a value residual (`v = lam*v + (1-lam)*v_first`, `v_first` being layer 0's V,
-before the mix) is exported on the same `qwen3` architecture with this contract, which stock llama.cpp
-does not know. Sonder Inference carries it as SI patch 0004
-(`third_party/ggml-patches/0004-qwen3-value-residual.patch`); a build without it refuses such files.
+before the mix) is exported on `qwen3` (dense GQA) or `glm4moe` (FlexOlmo MoE with shared expert)
+using this contract, which stock llama.cpp does not know. Sonder Inference carries it as SI patch
+0004 (`third_party/ggml-patches/0004-qwen3-value-residual.patch`) for `qwen3` and SI patch 0008
+(`third_party/ggml-patches/0008-glm4moe-value-residual.patch`) for `glm4moe`; a build without those
+patches refuses such files.
 
-- GGUF bool `qwen3.attention.value_residual = true`.
+- GGUF bool `<arch>.attention.value_residual = true` (`<arch>` is `qwen3` or `glm4moe`).
 - One F32 tensor `blk.<i>.attn_v_residual.weight` of shape `[1]` (rank 1) for every layer `i = 1..L-1`
   (layer 0 has none): the scalar `lam` of that layer. The attention uses
   `v = lam*v + (1-lam)*v_first`, so `lam = 1` is plain attention.
 - The loader refuses: a missing, extra, wrong-type, wrong-shape, wrong-rank or non-finite coefficient;
-  a V or fused QKV bias; fewer than 2 layers; `nextn_predict_layers > 0`; the flag or the tensors on
-  the qwen3 subclass `vllm-decision2`. The quantizer keeps the scalars F32 and refuses pruning layers,
-  `value_residual` / `block_count` overrides and conflicting duplicate overrides on such a model.
-- Checkpoints with features that do not map to `qwen3` and are not covered by this contract are
-  refused by Orrery's exporter, never silently converted.
+  a V or fused QKV bias; fewer than 2 layers; `nextn_predict_layers > 0`; and (for `qwen3`) the flag
+  or the tensors on the `qwen3` subclass `vllm-decision2`. The quantizer keeps the scalars F32 and
+  refuses pruning layers, `value_residual` / `block_count` overrides and conflicting duplicate
+  overrides on such a model.
+- Checkpoints with features that do not map to `qwen3` or `glm4moe` and are not covered by this
+  contract are refused by Orrery's exporter, never silently converted.
 
 ## Tokens
 
