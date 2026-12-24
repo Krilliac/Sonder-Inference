@@ -16,6 +16,9 @@
 #  sonder.llamacpp.qwen3 value residual* SI patch 0004 (test_qwen3_value_residual.cpp): tiny
 #                             random-weight qwen3 GGUFs, load, lam=1 identity, lam!=1 divergence, refusals,
 #                             and the quantizer cases (`qwen3 value residual quantizer: ...`).
+#  sonder.llamacpp.glm4moe value residual* SI patch 0008 (test_glm4moe_value_residual.cpp): tiny
+#                             random-weight glm4moe GGUFs (pure MoE and hybrid leading-dense), load,
+#                             lam=1 identity, lam!=1 divergence, refusals, and quantizer cases.
 #  sonder.llamacpp.integration real model via SONDER_TEST_GGUF=<file.gguf>;
 #                             reported as Skipped (exit 77) when unset.
 #  sonder.llamacpp.moe_cache_trace LLAMA_MOE_CACHE_TRACE from the process environment reaches the
