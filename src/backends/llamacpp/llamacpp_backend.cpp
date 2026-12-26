@@ -55,6 +55,7 @@
 #include "radix_cache.hpp"
 #include "request_guards.hpp"
 #include "routed_moe_swiglu.hpp"
+#include "live_cpu_moe.hpp"
 #include "shared_prefix_gqa_decode.hpp"
 #include "spec_controller.hpp"
 #include "speculation_transition.hpp"
@@ -965,6 +966,23 @@ std::size_t TryStateSeqGetData(llama_context* ctx, std::uint8_t* dst, std::size_
     }
 }
 
+// Measure only state transfer, excluding queue wait, allocation and callbacks.
+void CaptureSpill(llama_context* ctx, llama_seq_id id, std::size_t budget, GenerateResult& result) {
+    const auto size = llama_state_seq_get_size(ctx, id);
+    if (!size || size > std::min(budget, kMaxSequenceStateBytes)) return;
+    auto& blob = result.suspended_state_blob;
+    blob.resize(size);
+    const auto start = Clock::now();
+    const auto wrote = TryStateSeqGetData(ctx, blob.data(), size, id);
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count();
+    if (!wrote || wrote > size) {
+        blob.clear();
+        return;
+    }
+    blob.resize(wrote);
+    if (ns > 0) result.spill_ns = static_cast<std::uint64_t>(ns);
+}
+
 std::size_t TryStateSeqSetData(llama_context* ctx, const std::uint8_t* src, std::size_t size,
                                llama_seq_id seq_id) noexcept {
     try {
@@ -1261,6 +1279,8 @@ struct LlamaCppBackend::Impl {
     std::uint64_t swa_window = 0;
     std::uint64_t swa_retained_slack = 0;
     bool swa_compact_active = false;
+    mutable std::mutex swa_rollback_diag_mu;
+    SwaRollbackDiagnostics swa_rollback_diag{};
     // Target KV position corresponding to the currently captured `mtp_pending_h[slot_idx]`
     // (-1 when not captured or invalidated after drift/reset).
     std::vector<int64_t> slot_mtp_pending_h_pos;
@@ -1362,6 +1382,7 @@ struct LlamaCppBackend::Impl {
     mutable std::mutex fused_q4_moe_mu;
     FusedQ4CpuMoeDiagnostics fused_q4_moe_diag{};
     std::atomic<std::uint64_t> stat_fused_q4_moe_executed{0};
+    std::shared_ptr<LiveCpuMoe> live_cpu_moe;
 
     // Wave-16 lane07 Rank 6: AdaptiveBudgetDecision physical batch planner diagnostics.
     mutable std::mutex batch_planner_diag_mu;
@@ -1728,7 +1749,20 @@ struct LlamaCppBackend::Impl {
             slot_swa_guards[slot_idx].ObserveBackendPosMin(
                 static_cast<std::int64_t>(llama_memory_seq_pos_min(mem, slot_id)));
         }
-        return slot_swa_guards[slot_idx].CheckAndApplyRollback(target_pos);
+        const bool ok = slot_swa_guards[slot_idx].CheckAndApplyRollback(target_pos);
+        if (swa_compact_active) {
+            std::uint64_t checks = 0;
+            std::uint64_t rejections = 0;
+            for (const auto& g : slot_swa_guards) {
+                checks += g.rollback_checks();
+                rejections += g.rollback_rejections();
+            }
+            std::lock_guard<std::mutex> lk(swa_rollback_diag_mu);
+            swa_rollback_diag.compact_active = true;
+            swa_rollback_diag.rollback_checks = checks;
+            swa_rollback_diag.rollback_rejections = rejections;
+        }
+        return ok;
     }
 
     bool CanCloneSwaSource(std::size_t src_idx, llama_memory_t mem, llama_seq_id src_sid,
@@ -2032,6 +2066,7 @@ struct LlamaCppBackend::Impl {
             llama_free(ctx);
             ctx = nullptr;
         }
+        live_cpu_moe.reset();
         if (model != nullptr) {
             try {
                 NotifyChatSeamTestEvent(ChatSeamTestEvent::kModelFreeing);
@@ -2065,6 +2100,10 @@ struct LlamaCppBackend::Impl {
         swa_window = 0;
         swa_retained_slack = 0;
         swa_compact_active = false;
+        {
+            std::lock_guard<std::mutex> lk(swa_rollback_diag_mu);
+            swa_rollback_diag = {};
+        }
         slot_mtp_pending_h_pos.clear();
         slot_checkpoints.clear();
         checkpoint_host_tier.Clear();
@@ -4858,6 +4897,18 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     std::vector<ggml_backend_dev_t> device_buf;
     std::vector<float> tensor_split_buf;
     llama_model_params mp = MakeModelParams(effective_options, resolved_devices, device_buf, tensor_split_buf);
+    const bool moe_cpu = options.n_gpu_layers == 0 &&
+        std::all_of(resolved_devices.begin(), resolved_devices.end(), [](void* d) {
+            return ggml_backend_dev_type(static_cast<ggml_backend_dev_t>(d)) == GGML_BACKEND_DEVICE_TYPE_CPU;
+        }) && std::all_of(override_buffers.begin(), override_buffers.end(), [](void* buft) {
+            return buft == ggml_backend_cpu_buffer_type();
+        });
+    if (options.enable_fused_q4_cpu_moe_swiglu && moe_cpu && !options.moe_cache_mib &&
+        !options.vocab_only && HasRoutedMoeAvx2Support()) {
+        // Opt-in fused Q4 CPU MoE disables CPU_REPACK pre-load so native contiguous Q4_0
+        // buffers remain directly readable by InstallCpuMoe().
+        mp.use_extra_bufts = false;
+    }
     // Null-terminated list; patterns point into `options`, which outlives the load.
     std::vector<llama_model_tensor_buft_override> overrides;
     if (!options.tensor_overrides.empty()) {
@@ -5175,17 +5226,22 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
         impl_->slot_backend_samplers.resize(n_slots);
 #endif
-        // Wave-16 lane07 Rank 2: consume `options.enable_fused_q4_cpu_moe_swiglu` during Load.
-        // ggml CPU execution uses ggml's internal tensor buffer layout; until a packed
-        // RoutedMoePair/RoutedMoePanel conversion is proven compatible for the loaded model,
-        // keep verified fallback to ggml and record requested/effective/executed/fallback_reason.
         {
-            const bool cpu_only = (options.n_gpu_layers == 0);
-            const bool has_avx2 = HasRoutedMoeAvx2Support();
-            constexpr bool kLayoutCompatible = false;
-            FusedQ4CpuMoeDiagnostics diag = EvaluateFusedQ4CpuMoeEligibility(
-                options.enable_fused_q4_cpu_moe_swiglu, cpu_only, has_avx2, kLayoutCompatible);
+            const bool requested = options.enable_fused_q4_cpu_moe_swiglu;
+            const bool avx2 = HasRoutedMoeAvx2Support();
+            std::string reason;
             impl_->stat_fused_q4_moe_executed.store(0u, std::memory_order_relaxed);
+            if (requested && moe_cpu && avx2 && options.moe_cache_mib) {
+                reason = "moe_cache_active";
+            } else if (requested && moe_cpu && avx2) {
+                const int resolved_threads = llama_n_threads(impl_->ctx);
+                const int moe_threads = resolved_threads > 0 ? resolved_threads : options.n_threads;
+                impl_->live_cpu_moe = InstallCpuMoe(impl_->ctx, moe_threads,
+                                                   impl_->stat_fused_q4_moe_executed, reason);
+            }
+            const bool layout_compatible = static_cast<bool>(impl_->live_cpu_moe);
+            auto diag = EvaluateFusedQ4CpuMoeEligibility(requested, moe_cpu, avx2, layout_compatible);
+            if (!reason.empty()) diag.fallback_reason = std::move(reason);
             std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
             impl_->fused_q4_moe_diag = std::move(diag);
         }
@@ -5196,6 +5252,12 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->slot_swa_guards.resize(n_slots);
         for (auto& guard : impl_->slot_swa_guards) {
             guard.Configure(options.swa_kv_mode, impl_->swa_window, impl_->swa_retained_slack, swa_qualified);
+            guard.ResetCounters();
+        }
+        {
+            std::lock_guard<std::mutex> lk(impl_->swa_rollback_diag_mu);
+            impl_->swa_rollback_diag = {};
+            impl_->swa_rollback_diag.compact_active = impl_->swa_compact_active;
         }
         impl_->slot_mtp_pending_h_pos.assign(n_slots, -1);
         impl_->slot_checkpoints.assign(n_slots, {});
@@ -5407,6 +5469,11 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         }
     }
 
+    if (options.vocab_only) {
+        std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
+        impl_->fused_q4_moe_diag = {options.enable_fused_q4_cpu_moe_swiglu, false, 0,
+                                   options.enable_fused_q4_cpu_moe_swiglu ? "vocab_only" : "disabled"};
+    }
     impl_->requested_spec_verification_mode = options.spec_verification_mode;
     impl_->effective_spec_verification_mode = ResolveSpeculativeVerificationMode(
         options.spec_verification_mode, impl_->active_spec, /*proposer_has_probabilities=*/false);
@@ -5839,6 +5906,14 @@ CplmDiagnostics LlamaCppBackend::GetCplmDiagnostics() const noexcept {
     out.total_touched_vocab = impl_->stat_cplm_touched_vocab_total.load(std::memory_order_relaxed);
     out.max_touched_vocab = impl_->stat_cplm_touched_vocab_max.load(std::memory_order_relaxed);
     out.last_touched_vocab = impl_->stat_cplm_touched_vocab_last.load(std::memory_order_relaxed);
+    return out;
+}
+
+SwaRollbackDiagnostics LlamaCppBackend::GetSwaRollbackDiagnostics() const noexcept {
+    SwaRollbackDiagnostics out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->swa_rollback_diag_mu);
+    out = impl_->swa_rollback_diag;
     return out;
 }
 
@@ -7026,12 +7101,19 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     } else if (has_restore) {
         llama_memory_clear(mem, true);
         ResetAllSlots();
+        const auto restore_start = Clock::now();
         Status rst = owner.load(std::memory_order_acquire)->RestoreSequenceState(request.restore_state,
                                                                                  request.max_capture_bytes);
         if (rst.ok()) {
             const int64_t restored_pos = llama_memory_seq_pos_max(mem, 0) + 1;
             if (restored_pos == static_cast<int64_t>(request.restore_tokens)) {
                 result.state_restored = true;
+                const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now() - restore_start).count();
+                if (ns > 0) {
+                    result.restore_ns = static_cast<std::uint64_t>(ns);
+                    result.restored_bytes = request.restore_state.size();
+                }
                 prefill_start_offset = static_cast<int64_t>(request.restore_tokens);
                 if (!slots.empty()) {
                     slots[0].tokens.assign(request.prompt.begin(),
@@ -7767,18 +7849,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                     }
                     result.suspended_token_position = result.suspended_tokens.size();
                     if (dec.action == SuspendAction::kYieldSpill) {
-                        const std::size_t state_sz = llama_state_seq_get_size(ctx, slot_id);
-                        const std::size_t cap = std::min(dec.max_spill_bytes, kMaxSequenceStateBytes);
-                        if (state_sz > 0 && state_sz <= cap) {
-                            result.suspended_state_blob.resize(state_sz);
-                            const std::size_t wrote = TryStateSeqGetData(
-                                ctx, result.suspended_state_blob.data(), result.suspended_state_blob.size(), slot_id);
-                            if (wrote > 0 && wrote <= state_sz) {
-                                result.suspended_state_blob.resize(wrote);
-                            } else {
-                                result.suspended_state_blob.clear();
-                            }
-                        }
+                        CaptureSpill(ctx, slot_id, dec.max_spill_bytes, result);
                     }
                     invalidate_slot();
                     result.physical_slot_reclaimed = (llama_memory_seq_pos_max(mem, slot_id) < 0);
@@ -7938,18 +8009,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             result.suspended_tokens.push_back(pending_tok);
         }
         if (dec.action == SuspendAction::kYieldSpill) {
-            const std::size_t state_sz = llama_state_seq_get_size(ctx, slot_id);
-            const std::size_t cap = std::min(dec.max_spill_bytes, kMaxSequenceStateBytes);
-            if (state_sz > 0 && state_sz <= cap) {
-                result.suspended_state_blob.resize(state_sz);
-                const std::size_t wrote = TryStateSeqGetData(
-                    ctx, result.suspended_state_blob.data(), result.suspended_state_blob.size(), slot_id);
-                if (wrote > 0 && wrote <= state_sz) {
-                    result.suspended_state_blob.resize(wrote);
-                } else {
-                    result.suspended_state_blob.clear();
-                }
-            }
+            CaptureSpill(ctx, slot_id, dec.max_spill_bytes, result);
         }
         invalidate_slot();
         result.physical_slot_reclaimed = (llama_memory_seq_pos_max(mem, slot_id) < 0);
@@ -9046,18 +9106,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             s.result.suspended_tokens.push_back(s.cur_tok);
         }
         if (action == SuspendAction::kYieldSpill && s.slot_valid) {
-            const std::size_t state_sz = llama_state_seq_get_size(ctx, s.slot_id);
-            const std::size_t cap = std::min(max_spill_bytes, kMaxSequenceStateBytes);
-            if (state_sz > 0 && state_sz <= cap) {
-                s.result.suspended_state_blob.resize(state_sz);
-                const std::size_t wrote = TryStateSeqGetData(
-                    ctx, s.result.suspended_state_blob.data(), s.result.suspended_state_blob.size(), s.slot_id);
-                if (wrote > 0 && wrote <= state_sz) {
-                    s.result.suspended_state_blob.resize(wrote);
-                } else {
-                    s.result.suspended_state_blob.clear();
-                }
-            }
+            CaptureSpill(ctx, s.slot_id, max_spill_bytes, s.result);
             if (!s.no_cache_retain && options.prefix_cache && radix_cache.enabled() && s.slot_idx < slots.size() &&
                 slots[s.slot_idx].tokens.size() >= kMinL2SnapshotTokens) {
                 SnapshotSlotToL2(s.slot_idx, s.slot_id);

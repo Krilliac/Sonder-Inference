@@ -494,6 +494,11 @@ struct BackendTimings {
     std::optional<double> predicted_ms = std::nullopt;
     std::optional<std::uint64_t> draft_n = std::nullopt;
     std::optional<std::uint64_t> draft_n_accepted = std::nullopt;
+    // Direct backend physical state transfers. Zero denotes no measurement.
+    std::uint64_t spill_bytes = 0;
+    std::uint64_t spill_ns = 0;
+    std::uint64_t restore_bytes = 0;
+    std::uint64_t restore_ns = 0;
 };
 
 enum class StopReason { none, max_tokens, stop_sequence, end_of_sequence, cancelled, callback, error, tool_calls, suspended };

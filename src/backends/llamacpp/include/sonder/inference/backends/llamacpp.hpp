@@ -93,7 +93,7 @@ struct LlamaCppBackendOptions {
     bool enable_cplm_q8_pointer_keys = false;
     // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
     bool enable_cplm_q8_projections = false;
-    // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
+    // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
     // Bounded pending queue limits forwarded into LoadOptions (0 = backend default).
     std::size_t max_pending_requests = 0;

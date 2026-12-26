@@ -210,6 +210,10 @@ void PopulateGenerateStats(const sonder::backends::llamacpp::GenerateResult& res
     BackendTimings timings;
     timings.prompt_n = evaluated;
     timings.cache_n = cached;
+    timings.spill_bytes = result.suspended_state_blob.size();
+    timings.spill_ns = result.spill_ns;
+    timings.restore_bytes = result.restored_bytes;
+    timings.restore_ns = result.restore_ns;
     timings.prompt_ms = prefill_ms;
     timings.predicted_n = generated;
     timings.predicted_ms = decode_ms;
@@ -578,6 +582,7 @@ struct RuntimeState {
         snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
         snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
         snap.cplm = runtime.GetCplmDiagnostics();
+        snap.swa_rollback = runtime.GetSwaRollbackDiagnostics();
         std::lock_guard<std::mutex> lock(mutex);
         const bool is_active = std::any_of(active_models.begin(), active_models.end(),
                                            [model_id](const ActiveModelEntry& e) noexcept {
@@ -1035,6 +1040,7 @@ struct RuntimeState {
                 const auto& fused_q4_moe = agg.fused_q4_moe;
                 const auto& batch_planner = agg.batch_planner;
                 const auto& cplm = agg.cplm;
+                const auto& swa_rollback = agg.swa_rollback;
                 diag.set("queue", json::Object{
                     {"pending_requests", static_cast<std::uint64_t>(queue_stats.pending_requests)},
                     {"pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.pending_prompt_bytes)},
@@ -1110,6 +1116,11 @@ struct RuntimeState {
                     }
                 }
                 diag.set("cplm", std::move(cplm_obj));
+                if (swa_rollback.compact_active) {
+                    diag.set("swa_rollback", json::Object{
+                        {"rollback_checks", swa_rollback.rollback_checks},
+                        {"rollback_rejections", swa_rollback.rollback_rejections}});
+                }
             } else if (has_any_lex_receipt) {
                 json::Object cplm_obj;
                 for (const ActiveModelEntry& e : active_models) {

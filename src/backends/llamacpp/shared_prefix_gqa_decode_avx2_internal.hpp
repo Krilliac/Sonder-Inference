@@ -109,6 +109,18 @@ extern "C" {
 extern const GgmlQ8SharedPrefixMath g_ggml_q8_shared_prefix_math;
 }
 
+// Immutable tables are owned by the baseline translation unit. SIMD workers borrow them
+// concurrently, with no mutation, allocation, ownership transfer or thread affinity.
+// External loads prevent MSVC from emitting selectable AVX2 constant COMDAT sections.
+struct SharedPrefixAvx2Constants {
+    float fp32[23];
+    int i32[9];
+    int lanes[2][8];
+    std::uint32_t fir_sign_masks[4];
+    std::uint32_t quiet_nan;
+};
+extern const SharedPrefixAvx2Constants g_shared_prefix_avx2_constants;
+
 namespace detail {
 
 void Avx2GgmlQ4SharedPrefixScan(const GgmlQ8ScanDesc& s) noexcept;

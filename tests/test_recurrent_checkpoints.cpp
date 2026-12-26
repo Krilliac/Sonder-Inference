@@ -936,4 +936,59 @@ TEST_CASE("disabled scheduling, native chat, and capture failures leave clean st
 #endif
 }
 
+#if defined(SONDER_HAS_KV_CACHE) && defined(SONDER_HAS_SCHEDULER)
+TEST_CASE("wave15e_request_runtime_preemption_cost_multi_writer_and_cached_skip") {
+    TelemetryBus bus;
+    TelemetryContext ctx;
+    SchedulingOptions sched;
+    sched.kv_block_size_tokens = 4;
+    sched.kv_num_blocks = 32;
+    sched.mode = SchedulerMode::account;
+    auto runtime = detail::make_request_runtime(sched, bus, ctx);
+    REQUIRE(runtime != nullptr);
+
+    const auto d0 = runtime->preemption_cost_diagnostics();
+    CHECK(d0.age_us == -1);
+    CHECK(d0.updates == 0u);
+    CHECK(d0.rejected_updates == 0u);
+
+    // Fully cached input and zero-byte/zero-ns transfers must not update the model.
+    GenerateStats cached_only;
+    cached_only.token_counts_from_backend = true;
+    cached_only.prompt_tokens = 128;
+    cached_only.cached_tokens = 128;
+    cached_only.prompt_eval_ns = 1000000;
+    BackendTimings empty_t;
+    cached_only.backend_timings = empty_t;
+    runtime->observe_backend_costs(cached_only);
+    CHECK(runtime->preemption_cost_diagnostics().updates == 0u);
+    CHECK(runtime->preemption_cost_diagnostics().rejected_updates == 0u);
+
+    // Two concurrent writers: 96 accepted updates each (= 192 total), plus 1 invalid rejection.
+    std::vector<std::thread> writers;
+    writers.emplace_back([&] {
+        for (int i = 0; i < 96; ++i) {
+            runtime->observe_preemption_cost(detail::PreemptionCostMetric::prefill, 1000u, 1000000u);
+        }
+    });
+    writers.emplace_back([&] {
+        for (int i = 0; i < 96; ++i) {
+            runtime->observe_preemption_cost(detail::PreemptionCostMetric::spill, 4096u, 1000u);
+        }
+        runtime->observe_preemption_cost(detail::PreemptionCostMetric::restore, 4096u, 0u);
+    });
+    for (auto& t : writers) t.join();
+
+    const auto d1 = runtime->preemption_cost_diagnostics();
+    CHECK(d1.updates == 192u);
+    CHECK(d1.rejected_updates == 1u);
+    CHECK(d1.age_us >= 0);
+    CHECK(d1.prefill_tokens_per_sec == doctest::Approx(1.0e6));
+    CHECK(d1.spill_bandwidth_bytes_per_sec == doctest::Approx(4.096e9));
+
+    runtime.reset();
+    bus.shutdown();
+}
+#endif
+
 }  // TEST_SUITE("recurrent_checkpoints")

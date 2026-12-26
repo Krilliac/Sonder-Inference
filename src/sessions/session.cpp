@@ -1311,7 +1311,7 @@ Result<GenerateStats> run_sonder_sampling(
     const ExecutionCheckpointRecord* exact_resume, std::optional<std::int32_t> max_additional_tokens,
     ExecutionCheckpointRecord* out_continuation, SuspendedExecutionState* out_suspended,
     std::vector<TokenId>& out_generated_tokens, std::vector<std::string>& out_generated_pieces,
-    StageTimings* stage_timings = nullptr) {
+    StageTimings* stage_timings = nullptr, detail::RequestRuntime* runtime = nullptr) {
     namespace smp = sampling;
     GenerateStats stats;
     stats.prompt_tokens = stream.prompt_tokens().size();
@@ -1335,9 +1335,17 @@ Result<GenerateStats> run_sonder_sampling(
         // Restore backend stream state (spill blob) or replay generated tokens (recompute).
         bool restored_stream = false;
         if (!exact_resume->backend_state_blob.empty()) {
+            const auto restore_started = std::chrono::steady_clock::now();
             Status rst = stream.restore_state(exact_resume->backend_state_blob,
                                               exact_resume->backend_state_token_position);
+            const auto restore_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - restore_started).count();
             if (rst.ok()) {
+                if (runtime && restore_ns > 0) {
+                    runtime->observe_preemption_cost(detail::PreemptionCostMetric::restore,
+                        static_cast<std::uint64_t>(exact_resume->backend_state_blob.size()),
+                        static_cast<std::uint64_t>(restore_ns));
+                }
                 restored_stream = true;
                 stats.cached_tokens = exact_resume->backend_state_token_position;
             } else if (rst.code() != ErrorCode::unsupported) {
@@ -1404,8 +1412,16 @@ Result<GenerateStats> run_sonder_sampling(
                                           bool do_suspend) {
         std::vector<std::uint8_t> stream_blob;
         if (!do_suspend || suspend_act == SuspendAction::yield_spill) {
-            if (auto cap = stream.capture_state(max_spill_bytes); cap.ok()) {
+            const auto spill_started = std::chrono::steady_clock::now();
+            auto cap = stream.capture_state(max_spill_bytes);
+            const auto spill_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - spill_started).count();
+            if (cap.ok()) {
                 stream_blob = std::move(cap).value();
+                if (runtime && !stream_blob.empty() && spill_ns > 0) {
+                    runtime->observe_preemption_cost(detail::PreemptionCostMetric::spill,
+                        static_cast<std::uint64_t>(stream_blob.size()), static_cast<std::uint64_t>(spill_ns));
+                }
             }
         }
         const bool reclaimed = do_suspend ? stream.reclaim_physical_state() : false;
@@ -3236,7 +3252,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             generated = run_sonder_sampling(*stream, backend_model, sampling, token, bus, ctx, gate, produced, deliver,
                                             poll_safe_point, request_options, exact_resume, max_additional_tokens,
                                             &captured_continuation, &suspended_state, generated_tokens_accum,
-                                            generated_pieces_accum, stage_profiling ? &session_stages : nullptr);
+                                            generated_pieces_accum, stage_profiling ? &session_stages : nullptr, runtime);
             has_captured_continuation = generated.ok();
 #endif
         } else {
@@ -3473,6 +3489,9 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         result.stats = generated.value();
     }
     result.outcome = outcome;
+
+    if (runtime && generated.ok() && outcome == RequestOutcome::completed)
+        runtime->observe_backend_costs(result.stats);
 
     const bool was_suspended = (outcome == RequestOutcome::completed && result.stats.stop_reason == StopReason::suspended);
     if (was_suspended) {

@@ -235,7 +235,7 @@ struct LoadOptions {
     bool enable_cplm_q8_pointer_keys = false;
     // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
     bool enable_cplm_q8_projections = false;
-    // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
+    // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
@@ -745,6 +745,11 @@ struct GenerateResult {
     // `max_pending_requests` or `max_pending_prompt_bytes` was exceeded.
     bool queue_overloaded = false;
 
+    // Successful physical checkpoint transfers. Zero time = unavailable.
+    std::uint64_t spill_ns = 0;
+    std::uint64_t restore_ns = 0;
+    std::uint64_t restored_bytes = 0;
+
     [[nodiscard]] double decode_tokens_per_second() const noexcept;
     [[nodiscard]] double prefill_tokens_per_second() const noexcept;
     [[nodiscard]] double spec_accept_rate() const noexcept;
@@ -986,6 +991,14 @@ struct CplmDiagnostics {
     std::uint64_t last_touched_vocab = 0;
 };
 
+// Cumulative per-loaded-context compact sliding-window rollback diagnostics (W19-N04).
+// `compact_active` is false when compact SWA is unavailable/inactive (omitted from status JSON).
+struct SwaRollbackDiagnostics {
+    bool compact_active = false;
+    std::uint64_t rollback_checks = 0;
+    std::uint64_t rollback_rejections = 0;
+};
+
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
 struct PrefixCheckpointCounters {
     std::uint64_t checkpoints_planned = 0;
@@ -1023,6 +1036,7 @@ struct ModelBackendStatsSnapshot {
     FusedQ4CpuMoeDiagnostics fused_q4_moe{};
     BatchPlannerDiagnostics batch_planner{};
     CplmDiagnostics cplm{};
+    SwaRollbackDiagnostics swa_rollback{};
 };
 
 // Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
@@ -1084,6 +1098,12 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q4_moe.executed += s.fused_q4_moe.executed;
         if (!s.fused_q4_moe.fallback_reason.empty()) {
             agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
+        }
+
+        if (s.swa_rollback.compact_active) {
+            agg.swa_rollback.compact_active = true;
+            agg.swa_rollback.rollback_checks += s.swa_rollback.rollback_checks;
+            agg.swa_rollback.rollback_rejections += s.swa_rollback.rollback_rejections;
         }
 
         agg.batch_planner.planned_steps += s.batch_planner.planned_steps;
@@ -1368,6 +1388,7 @@ public:
     [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
     [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
     [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
+    [[nodiscard]] SwaRollbackDiagnostics GetSwaRollbackDiagnostics() const noexcept;
 
 private:
     struct Impl;

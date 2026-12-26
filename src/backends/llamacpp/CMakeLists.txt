@@ -681,6 +681,7 @@ add_library(sonder_backend_llamacpp STATIC
     routed_predispatch.cpp
     routed_predispatch_avx2.cpp
     routed_cpu_moe.cpp
+    live_cpu_moe.cpp
 )
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
    AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
