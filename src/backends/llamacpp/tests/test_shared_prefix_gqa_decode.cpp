@@ -1673,4 +1673,301 @@ TEST_CASE("llamacpp shared-prefix gqa: Wave-12 2D Split-K determinism, uneven ti
     }
 }
 
+TEST_CASE("shared_prefix_gqa_decode: Wave-13A FIR-Had32-Q4_0 orthogonality, SSE, KL, and Split-K parity") {
+    constexpr std::size_t kDim = 128u;
+
+    // 1. Structural & logical K+V byte accounting (20L x 4KV x 4096 x 128D, N=16, 64-tok suffix).
+    REQUIRE(sizeof(SharedKvBlockQ4_0) == 18u);
+    {
+        SharedPrefixGqaGeometry geom{16u, 16u, 4u, 128u, 4096u, 256u};
+        std::vector<std::size_t> suf_lens(16u, 64u);
+        const std::size_t uncoal_20 = 20u * ComputeUncoalescedKvBytesBf16(geom, suf_lens);
+        const std::size_t fused_q4_20 = 20u * ComputeFusedKvBytesQ4_0(geom, suf_lens);
+        const std::size_t prefix_q4_20 = 20u * 4u * 4096u * 4u * 2u * sizeof(SharedKvBlockQ4_0);
+        CHECK(prefix_q4_20 == 45u * 1024u * 1024u);  // 45 MiB logical K+V
+        CHECK(uncoal_20 == 2600u * 1024u * 1024u);   // 2600 MiB
+        CHECK(fused_q4_20 == 85u * 1024u * 1024u);   // 85 MiB (45 prefix + 40 suffix)
+        const double ratio = static_cast<double>(uncoal_20) / static_cast<double>(fused_q4_20);
+        CHECK(ratio == doctest::Approx(30.588235).epsilon(1e-4));
+    }
+
+    // 2. Orthogonality ||T^T T x - x||_2 < 1e-5 and AVX2 == scalar transform parity.
+    {
+        std::mt19937 rng(13401u);
+        std::normal_distribution<float> dist(0.0F, 1.5F);
+        float max_rt = 0.0F;
+        float max_avx_diff = 0.0F;
+        for (int trial = 0; trial < 32; ++trial) {
+            alignas(32) float x[kDim], y_avx[kDim], y_scl[kDim], rt[kDim];
+            for (std::size_t i = 0; i < kDim; ++i) x[i] = dist(rng);
+            ApplyFirHad32Transform128(x, y_avx, /*inverse=*/false, /*use_fir_interleave=*/true, true);
+            ApplyFirHad32Transform128(x, y_scl, /*inverse=*/false, /*use_fir_interleave=*/true, false);
+            ApplyFirHad32Transform128(y_avx, rt, /*inverse=*/true, /*use_fir_interleave=*/true, true);
+            double norm2 = 0.0;
+            for (std::size_t i = 0; i < kDim; ++i) {
+                const double d = static_cast<double>(rt[i]) - x[i];
+                norm2 += d * d;
+                max_avx_diff = std::max(max_avx_diff, std::fabs(y_avx[i] - y_scl[i]));
+            }
+            max_rt = std::max(max_rt, static_cast<float>(std::sqrt(norm2)));
+        }
+        CHECK(max_rt < 1e-5F);
+        CHECK(max_avx_diff < 1e-5F);
+    }
+
+    // 3. Blockwise adaptive SSE (alpha=0) <= fixed alpha=1.0 SSE & exact AVX2 == scalar pack parity.
+    {
+        std::mt19937 rng(13402u);
+        std::student_t_distribution<float> td(5.0F);
+        constexpr std::size_t kRows = 256u;
+        std::vector<std::uint16_t> bf(kRows * kDim);
+        for (std::size_t i = 0; i < bf.size(); ++i) bf[i] = Fp32ToBf16Rne(td(rng));
+        std::vector<SharedKvBlockQ4_0> q4_fixed_avx(kRows * 4u);
+        std::vector<SharedKvBlockQ4_0> q4_adapt_avx(kRows * 4u);
+        std::vector<SharedKvBlockQ4_0> q4_adapt_scl(kRows * 4u);
+        QuantizeSharedKvBf16ToQ4_0(bf.data(), 1u, kRows, kDim, q4_fixed_avx.data(), true, true, 1.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(bf.data(), 1u, kRows, kDim, q4_adapt_avx.data(), true, true, 0.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(bf.data(), 1u, kRows, kDim, q4_adapt_scl.data(), true, true, 0.0F, false);
+
+        for (std::size_t b = 0; b < q4_adapt_avx.size(); ++b) {
+            CHECK(q4_adapt_avx[b].d_f16 == q4_adapt_scl[b].d_f16);
+            CHECK(std::memcmp(q4_adapt_avx[b].qs, q4_adapt_scl[b].qs, 16u) == 0);
+        }
+
+        auto block_sse = [&](const SharedKvBlockQ4_0& blk, const float* ref32) {
+            const float d = Fp16ToFp32(blk.d_f16);
+            double sse = 0.0;
+            for (std::size_t j = 0; j < 16u; ++j) {
+                const float lo = static_cast<float>(static_cast<int>(blk.qs[j] & 0x0Fu) - 8) * d;
+                const float hi = static_cast<float>(static_cast<int>(blk.qs[j] >> 4u) - 8) * d;
+                const double e0 = static_cast<double>(lo) - ref32[j];
+                const double e1 = static_cast<double>(hi) - ref32[j + 16u];
+                sse += e0 * e0 + e1 * e1;
+            }
+            return sse;
+        };
+        double tot_fixed = 0.0;
+        double tot_adapt = 0.0;
+        for (std::size_t r = 0; r < kRows; ++r) {
+            float in[kDim], tx[kDim];
+            for (std::size_t d = 0; d < kDim; ++d) in[d] = Bf16ToFp32(bf[r * kDim + d]);
+            ApplyFirHad32Transform128(in, tx, false, true, false);
+            for (std::size_t b = 0; b < 4u; ++b) {
+                const double sf = block_sse(q4_fixed_avx[r * 4u + b], tx + b * 32u);
+                const double sa = block_sse(q4_adapt_avx[r * 4u + b], tx + b * 32u);
+                CHECK(sa <= sf + 1e-6);
+                tot_fixed += sf;
+                tot_adapt += sa;
+            }
+        }
+        CHECK(tot_adapt < tot_fixed);
+    }
+
+    // 4. >=30% lower mean softmax KL than plain Had32-Q4_0 on anisotropic RoPE synthetic data.
+    {
+        std::mt19937 rng(13403u);
+        std::student_t_distribution<float> td(5.0F);
+        std::uniform_real_distribution<float> uni(0.0F, 1.0F);
+        constexpr std::size_t kLen = 512u;
+        constexpr std::size_t kQ = 32u;
+        std::vector<float> k_fp(kLen * kDim), q_fp(kQ * kDim);
+        std::vector<std::uint16_t> k_bf(kLen * kDim);
+
+        auto apply_rope = [&](float* x, std::size_t pos) {
+            for (std::size_t i = 0; i < 64u; ++i) {
+                const float inv_f = std::pow(10000.0F, -static_cast<float>(2u * i) / 128.0F);
+                const float ang = static_cast<float>(pos) * inv_f;
+                const float c = std::cos(ang);
+                const float s = std::sin(ang);
+                const float a = x[i];
+                const float b = x[i + 64u];
+                x[i] = a * c - b * s;
+                x[i + 64u] = b * c + a * s;
+            }
+        };
+        for (std::size_t t = 0; t < kLen; ++t) {
+            float* row = k_fp.data() + t * kDim;
+            const float burst = (uni(rng) < 0.015F) ? 4.0F : 1.0F;
+            const float bos = (t < 4u) ? 5.0F : 1.0F;
+            for (std::size_t i = 0; i < 64u; ++i) {
+                const float aniso = 1.0F + 4.0F * std::exp(-static_cast<float>(i) / 10.0F);
+                row[i] = td(rng) * aniso * burst * bos * 0.4F;
+                row[i + 64u] = td(rng) * aniso * burst * bos * 0.4F;
+            }
+            apply_rope(row, t);
+            for (std::size_t d = 0; d < kDim; ++d) k_bf[t * kDim + d] = Fp32ToBf16Rne(row[d]);
+        }
+        for (std::size_t q = 0; q < kQ; ++q) {
+            float* row = q_fp.data() + q * kDim;
+            for (std::size_t i = 0; i < 64u; ++i) {
+                const float aniso = 1.0F + 3.0F * std::exp(-static_cast<float>(i) / 10.0F);
+                row[i] = td(rng) * aniso * 0.4F;
+                row[i + 64u] = td(rng) * aniso * 0.4F;
+            }
+            apply_rope(row, kLen + q);
+        }
+
+        std::vector<SharedKvBlockQ4_0> k_plain(kLen * 4u);
+        std::vector<SharedKvBlockQ4_0> k_fir(kLen * 4u);
+        QuantizeSharedKvBf16ToQ4_0(k_bf.data(), 1u, kLen, kDim, k_plain.data(), true, false, 1.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(k_bf.data(), 1u, kLen, kDim, k_fir.data(), true, true, 0.0F, true);
+
+        auto decode_rows = [&](const std::vector<SharedKvBlockQ4_0>& blks, bool fir) {
+            std::vector<float> out(kLen * kDim);
+            for (std::size_t r = 0; r < kLen; ++r) {
+                float tx[kDim];
+                for (std::size_t b = 0; b < 4u; ++b) {
+                    const auto& blk = blks[r * 4u + b];
+                    const float d = Fp16ToFp32(blk.d_f16);
+                    for (std::size_t j = 0; j < 16u; ++j) {
+                        tx[b * 32u + j] = static_cast<float>(static_cast<int>(blk.qs[j] & 0x0Fu) - 8) * d;
+                        tx[b * 32u + j + 16u] = static_cast<float>(static_cast<int>(blk.qs[j] >> 4u) - 8) * d;
+                    }
+                }
+                ApplyFirHad32Transform128(tx, out.data() + r * kDim, true, fir, false);
+            }
+            return out;
+        };
+        const auto dec_plain = decode_rows(k_plain, false);
+        const auto dec_fir = decode_rows(k_fir, true);
+        const double scale = 1.0 / std::sqrt(static_cast<double>(kDim));
+
+        auto mean_kl = [&](const std::vector<float>& dec) {
+            double total_kl = 0.0;
+            std::vector<double> s_ref(kLen), s_hat(kLen), p(kLen);
+            for (std::size_t q = 0; q < kQ; ++q) {
+                double m_ref = -1e300;
+                double m_hat = -1e300;
+                for (std::size_t t = 0; t < kLen; ++t) {
+                    double dr = 0.0;
+                    double dh = 0.0;
+                    for (std::size_t d = 0; d < kDim; ++d) {
+                        const double qv = q_fp[q * kDim + d];
+                        dr += qv * Bf16ToFp32(k_bf[t * kDim + d]);
+                        dh += qv * dec[t * kDim + d];
+                    }
+                    s_ref[t] = dr * scale;
+                    s_hat[t] = dh * scale;
+                    m_ref = std::max(m_ref, s_ref[t]);
+                    m_hat = std::max(m_hat, s_hat[t]);
+                }
+                double z_ref = 0.0;
+                double z_hat = 0.0;
+                for (std::size_t t = 0; t < kLen; ++t) {
+                    p[t] = std::exp(s_ref[t] - m_ref);
+                    z_ref += p[t];
+                    z_hat += std::exp(s_hat[t] - m_hat);
+                }
+                const double log_z_ref = m_ref + std::log(z_ref);
+                const double log_z_hat = m_hat + std::log(z_hat);
+                for (std::size_t t = 0; t < kLen; ++t) {
+                    const double pt = p[t] / z_ref;
+                    total_kl += pt * ((s_ref[t] - log_z_ref) - (s_hat[t] - log_z_hat));
+                }
+            }
+            return total_kl / static_cast<double>(kQ);
+        };
+        const double kl_plain = mean_kl(dec_plain);
+        const double kl_fir = mean_kl(dec_fir);
+        const double reduction = 1.0 - (kl_fir / std::max(kl_plain, 1e-12));
+        MESSAGE("FIR-Had32-Q4_0 KL=" << kl_fir << " vs Had32-Q4_0 KL=" << kl_plain << " reduction=" << (reduction * 100.0) << "%");
+        CHECK(reduction >= 0.30);
+    }
+
+    // 5. 1T vs 4T Split-K equivalence and AVX2 vs scalar equivalence (with private BF16 suffix!).
+    {
+        SharedPrefixGqaGeometry geom{8u, 16u, 4u, kDim, 1024u, 256u};
+        const auto q = MakeRandomBf16(geom.num_agents * geom.num_q_heads * kDim, 13404u);
+        const auto k_bf = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * kDim, 13405u);
+        const auto v_bf = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * kDim, 13406u);
+        std::vector<SharedKvBlockQ4_0> k_q4(geom.num_kv_heads * geom.shared_len * 4u);
+        std::vector<SharedKvBlockQ4_0> v_q4(geom.num_kv_heads * geom.shared_len * 4u);
+        QuantizeSharedKvBf16ToQ4_0(k_bf.data(), geom.num_kv_heads, geom.shared_len, kDim, k_q4.data(), true, true, 0.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(v_bf.data(), geom.num_kv_heads, geom.shared_len, kDim, v_q4.data(), true, true, 0.0F, true);
+
+        std::vector<std::vector<std::uint16_t>> ks(geom.num_agents);
+        std::vector<std::vector<std::uint16_t>> vs(geom.num_agents);
+        std::vector<const std::uint16_t*> kp(geom.num_agents);
+        std::vector<const std::uint16_t*> vp(geom.num_agents);
+        std::vector<std::size_t> suf_lens(geom.num_agents, 19u);
+        for (std::size_t a = 0; a < geom.num_agents; ++a) {
+            ks[a] = MakeRandomBf16(geom.num_kv_heads * suf_lens[a] * kDim, static_cast<std::uint32_t>(13500u + a));
+            vs[a] = MakeRandomBf16(geom.num_kv_heads * suf_lens[a] * kDim, static_cast<std::uint32_t>(13600u + a));
+            kp[a] = ks[a].data();
+            vp[a] = vs[a].data();
+        }
+
+        const std::size_t out_n = geom.num_agents * geom.num_q_heads * kDim;
+        std::vector<float> out_1t_avx(out_n), out_1t_scl(out_n), out_4t_avx(out_n), out_8t_splitk(out_n);
+        GqaDecodeThreadPool pool4(4u);
+        GqaDecodeThreadPool pool8(8u);  // 8 threads > 4 KV heads triggers Split-K!
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ4_0(geom, q.data(), k_q4.data(), v_q4.data(), kp, vp, suf_lens,
+                                                 nullptr, out_1t_avx.data(), true, true, nullptr, true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ4_0(geom, q.data(), k_q4.data(), v_q4.data(), kp, vp, suf_lens,
+                                                 nullptr, out_1t_scl.data(), true, true, nullptr, false));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ4_0(geom, q.data(), k_q4.data(), v_q4.data(), kp, vp, suf_lens,
+                                                 nullptr, out_4t_avx.data(), true, true, &pool4, true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ4_0(geom, q.data(), k_q4.data(), v_q4.data(), kp, vp, suf_lens,
+                                                 nullptr, out_8t_splitk.data(), true, true, &pool8, true));
+        for (std::size_t i = 0; i < out_n; ++i) {
+            CHECK(out_1t_avx[i] == doctest::Approx(out_1t_scl[i]).epsilon(1e-4));
+            CHECK(out_4t_avx[i] == doctest::Approx(out_1t_avx[i]).epsilon(1e-5));
+            CHECK(out_8t_splitk[i] == doctest::Approx(out_1t_avx[i]).epsilon(1e-4));
+        }
+    }
+
+    // 6. Round-2 regression: FP16 scale overflow on |x| in (524032, 595491] (alpha=1.0 -> +/-Inf -> 0*Inf=NaN)
+    //    plus alpha range & ComputeFusedKvBytesQ4_0 dim guards.
+    {
+        std::vector<std::uint16_t> bf_big(32u, Fp32ToBf16Rne(1.0F));
+        bf_big[0] = Fp32ToBf16Rne(560000.0F);
+        SharedKvBlockQ4_0 blk_avx{};
+        SharedKvBlockQ4_0 blk_scl{};
+        // Plain Q4_0 (no Hadamard) keeps x[0] = 560000.0F directly in the block extremum.
+        QuantizeSharedKvBf16ToQ4_0(bf_big.data(), 1u, 1u, 32u, &blk_avx,
+                                   /*apply_hadamard32=*/false, /*use_fir_interleave=*/false, 0.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(bf_big.data(), 1u, 1u, 32u, &blk_scl,
+                                   /*apply_hadamard32=*/false, /*use_fir_interleave=*/false, 0.0F, false);
+        CHECK(blk_avx.d_f16 == blk_scl.d_f16);
+        CHECK(std::memcmp(blk_avx.qs, blk_scl.qs, 16u) == 0);
+        // Scale must be strictly finite (alpha=0.88 gives -61600 <= 65504, avoiding Inf/NaN!).
+        const float d_avx = Fp16ToFp32(blk_avx.d_f16);
+        CHECK(std::isfinite(d_avx));
+        CHECK(std::fabs(d_avx) < 65504.0F);
+        for (std::size_t j = 0; j < 16u; ++j) {
+            const float lo = static_cast<float>(static_cast<int>(blk_avx.qs[j] & 0x0Fu) - 8) * d_avx;
+            const float hi = static_cast<float>(static_cast<int>(blk_avx.qs[j] >> 4u) - 8) * d_avx;
+            CHECK(std::isfinite(lo));
+            CHECK(std::isfinite(hi));
+        }
+
+        // All-3-overflow extreme finite input (|x| = 1e6F) must clamp to finite +/-65504.0F (zero Inf/NaN).
+        std::vector<std::uint16_t> bf_huge(32u, Fp32ToBf16Rne(0.0F));
+        bf_huge[0] = Fp32ToBf16Rne(1000000.0F);
+        SharedKvBlockQ4_0 blk_h_avx{};
+        SharedKvBlockQ4_0 blk_h_scl{};
+        QuantizeSharedKvBf16ToQ4_0(bf_huge.data(), 1u, 1u, 32u, &blk_h_avx, false, false, 0.0F, true);
+        QuantizeSharedKvBf16ToQ4_0(bf_huge.data(), 1u, 1u, 32u, &blk_h_scl, false, false, 0.0F, false);
+        CHECK(std::isfinite(Fp16ToFp32(blk_h_avx.d_f16)));
+        CHECK(blk_h_avx.d_f16 == blk_h_scl.d_f16);
+        CHECK(std::fabs(Fp16ToFp32(blk_h_avx.d_f16)) == doctest::Approx(65504.0F));
+
+        // Invalid alpha guard leaves sentinel block untouched.
+        SharedKvBlockQ4_0 sentinel{};
+        sentinel.d_f16 = 0x1234u;
+        QuantizeSharedKvBf16ToQ4_0(bf_big.data(), 1u, 1u, 32u, &sentinel, false, false, -0.1F, true);
+        CHECK(sentinel.d_f16 == 0x1234u);
+        QuantizeSharedKvBf16ToQ4_0(bf_big.data(), 1u, 1u, 32u, &sentinel, false, false, 1.5F, true);
+        CHECK(sentinel.d_f16 == 0x1234u);
+        QuantizeSharedKvBf16ToQ4_0(bf_big.data(), 1u, 1u, 32u, &sentinel, false, false,
+                                   std::numeric_limits<float>::quiet_NaN(), true);
+        CHECK(sentinel.d_f16 == 0x1234u);
+
+        // ComputeFusedKvBytesQ4_0 rejects head_dim == 0 or not divisible by 32.
+        std::vector<std::size_t> suf1(1u, 4u);
+        CHECK(ComputeFusedKvBytesQ4_0(SharedPrefixGqaGeometry{1u, 1u, 1u, 0u, 16u, 16u}, suf1) == 0u);
+        CHECK(ComputeFusedKvBytesQ4_0(SharedPrefixGqaGeometry{1u, 1u, 1u, 48u, 16u, 16u}, suf1) == 0u);
+    }
+}
+
 }  // namespace sonder::backends::llamacpp

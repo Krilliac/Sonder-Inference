@@ -536,4 +536,187 @@ SONDER_CPLM_AVX2_TARGET bool Avx2CplmCsrFindU16(const std::uint16_t* keys, std::
 #endif
 }
 
+#if SONDER_CPLM_HAS_AVX2
+
+namespace {
+
+SONDER_CPLM_AVX2_TARGET inline __m256 CplmSafeReciprocal(float d) noexcept {
+    const __m256 scale = _mm256_set1_ps(d);
+    const __m256 abs_scale = _mm256_andnot_ps(_mm256_set1_ps(-0.0F), scale);
+    const __m256 tiny = _mm256_cmp_ps(abs_scale, _mm256_set1_ps(1.17549435e-38F), _CMP_LT_OQ);
+    const __m256 denom = _mm256_blendv_ps(scale, _mm256_set1_ps(1.0F), tiny);
+    return _mm256_andnot_ps(tiny, _mm256_div_ps(_mm256_set1_ps(1.0F), denom));
+}
+
+SONDER_CPLM_AVX2_TARGET inline __m256i CplmQuant8Codes(__m256 x, __m256 inv) noexcept {
+    const __m256 r = _mm256_min_ps(_mm256_set1_ps(127.0F),
+                                   _mm256_max_ps(_mm256_set1_ps(-127.0F), _mm256_mul_ps(x, inv)));
+    return _mm256_cvttps_epi32(_mm256_round_ps(r, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+}
+
+SONDER_CPLM_AVX2_TARGET inline int CplmInt8Dot32(__m256i a, __m256i b) noexcept {
+    // VPSIGNB computes |a| (unsigned uint8 in [0, 127]) and sign(a) * b (signed int8 in [-127, 127]).
+    // Max pair sum magnitude is 2 * 127^2 = 32258 < 32767 (strictly overflow-free in int16/int32).
+    const __m256i pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
+    const __m256i quads = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(quads), _mm256_extracti128_si256(quads, 1));
+    s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
+    return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1)));
+}
+
+}  // namespace
+
+#endif  // SONDER_CPLM_HAS_AVX2
+
+SONDER_CPLM_AVX2_TARGET void Avx2CplmPackQ8_0(const float* src, std::size_t num_blocks32,
+                                              CplmPointerBlockQ8_0* dst) noexcept {
+    if (src == nullptr || dst == nullptr) {
+        return;
+    }
+#if SONDER_CPLM_HAS_AVX2
+    const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    for (std::size_t b = 0; b < num_blocks32; ++b) {
+        const float* x = src + b * 32u;
+        const __m256 v0 = _mm256_loadu_ps(x + 0u);
+        const __m256 v1 = _mm256_loadu_ps(x + 8u);
+        const __m256 v2 = _mm256_loadu_ps(x + 16u);
+        const __m256 v3 = _mm256_loadu_ps(x + 24u);
+
+        // Sign-stripped IEEE-754 bits are strictly monotonic as signed int32:
+        // finite <= 0x7F7FFFFF, +/-Inf == 0x7F800000, NaN >= 0x7F800001.
+        const __m256i a01 = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), abs_mask),
+                                             _mm256_and_si256(_mm256_castps_si256(v1), abs_mask));
+        const __m256i a23 = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v2), abs_mask),
+                                             _mm256_and_si256(_mm256_castps_si256(v3), abs_mask));
+        const __m256i a0123 = _mm256_max_epi32(a01, a23);
+        const __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(a0123), _mm256_extracti128_si256(a0123, 1));
+        const __m128i m64 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+        const __m128i m32 = _mm_max_epi32(m64, _mm_shuffle_epi32(m64, 0xB1));
+        const std::uint32_t max_bits = static_cast<std::uint32_t>(_mm_cvtsi128_si32(m32));
+        if (max_bits >= 0x7F800000u) {
+            dst[b].d = BitsToFloatCplm(0x7FC00000u);
+            std::memset(dst[b].qs, 0, sizeof(dst[b].qs));
+            continue;
+        }
+        const float d = BitsToFloatCplm(max_bits) / 127.0F;
+        const __m256 inv = CplmSafeReciprocal(d);
+        const __m256i ab = _mm256_packs_epi32(CplmQuant8Codes(v0, inv), CplmQuant8Codes(v1, inv));
+        const __m256i ce = _mm256_packs_epi32(CplmQuant8Codes(v2, inv), CplmQuant8Codes(v3, inv));
+        const __m256i packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(ab, ce), order);
+        dst[b].d = d;
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst[b].qs), packed);
+    }
+#else
+    for (std::size_t b = 0; b < num_blocks32; ++b) {
+        const float* x = src + b * 32u;
+        float amax = 0.0F;
+        bool nonfinite = false;
+        for (std::size_t i = 0; i < 32u; ++i) {
+            if (!IsFiniteCplm(x[i])) {
+                nonfinite = true;
+                break;
+            }
+            const float ax = x[i] < 0.0F ? -x[i] : x[i];
+            if (ax > amax) amax = ax;
+        }
+        if (nonfinite) {
+            dst[b].d = BitsToFloatCplm(0x7FC00000u);
+            std::memset(dst[b].qs, 0, sizeof(dst[b].qs));
+            continue;
+        }
+        const float d = amax / 127.0F;
+        const float inv = (d >= 1.17549435e-38F) ? (1.0F / d) : 0.0F;
+        dst[b].d = d;
+        for (std::size_t i = 0; i < 32u; ++i) {
+            float r = x[i] * inv;
+            if (r > 127.0F) r = 127.0F;
+            if (r < -127.0F) r = -127.0F;
+            // Round to nearest even (matching _MM_FROUND_TO_NEAREST_INT).
+            const float floor_v = static_cast<float>(static_cast<int>(r));
+            const float diff = r - floor_v;
+            int q = static_cast<int>(floor_v);
+            if (diff > 0.5F) {
+                ++q;
+            } else if (diff == 0.5F && (q & 1) != 0) {
+                ++q;
+            } else if (diff < -0.5F) {
+                --q;
+            } else if (diff == -0.5F && (q & 1) != 0) {
+                --q;
+            }
+            if (q > 127) q = 127;
+            if (q < -127) q = -127;
+            dst[b].qs[i] = static_cast<std::int8_t>(q);
+        }
+    }
+#endif
+}
+
+SONDER_CPLM_AVX2_TARGET float Avx2CplmDotQ8_0(const CplmPointerBlockQ8_0* a, const CplmPointerBlockQ8_0* b,
+                                              std::size_t num_blocks32) noexcept {
+    if (a == nullptr || b == nullptr) {
+        return 0.0F;
+    }
+#if SONDER_CPLM_HAS_AVX2
+    float sum = 0.0F;
+    for (std::size_t i = 0; i < num_blocks32; ++i) {
+        const __m256i va = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(a[i].qs));
+        const __m256i vb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b[i].qs));
+        sum += static_cast<float>(CplmInt8Dot32(va, vb)) * (a[i].d * b[i].d);
+    }
+    return sum;
+#else
+    float sum = 0.0F;
+    for (std::size_t i = 0; i < num_blocks32; ++i) {
+        int acc = 0;
+        for (std::size_t j = 0; j < 32u; ++j) {
+            acc += static_cast<int>(a[i].qs[j]) * static_cast<int>(b[i].qs[j]);
+        }
+        sum += static_cast<float>(acc) * (a[i].d * b[i].d);
+    }
+    return sum;
+#endif
+}
+
+SONDER_CPLM_AVX2_TARGET void Avx2CplmPointerDotsQ8_0(const CplmPointerBlockQ8_0* q_blocks,
+                                                     const CplmPointerBlockQ8_0* keys, std::size_t n_keys,
+                                                     std::size_t num_blocks32, float scale,
+                                                     float* out_scores) noexcept {
+    if (q_blocks == nullptr || keys == nullptr || out_scores == nullptr || n_keys == 0u) {
+        return;
+    }
+#if SONDER_CPLM_HAS_AVX2
+    if (num_blocks32 == 2u) {
+        // Fast path for the canonical 64-D CPLM pointer key (72 B/key/stream).
+        const __m256i q0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_blocks[0].qs));
+        const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_blocks[1].qs));
+        const __m256i q0_abs = _mm256_sign_epi8(q0, q0);
+        const __m256i q1_abs = _mm256_sign_epi8(q1, q1);
+        const __m256i ones = _mm256_set1_epi16(1);
+        const float qd0 = q_blocks[0].d;
+        const float qd1 = q_blocks[1].d;
+        for (std::size_t j = 0; j < n_keys; ++j) {
+            const CplmPointerBlockQ8_0* k = keys + j * 2u;
+            const __m256i k0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(k[0].qs));
+            const __m256i k1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(k[1].qs));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(q0_abs, _mm256_sign_epi8(k0, q0)), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(q1_abs, _mm256_sign_epi8(k1, q1)), ones);
+            __m128i s0 = _mm_add_epi32(_mm256_castsi256_si128(p0), _mm256_extracti128_si256(p0, 1));
+            s0 = _mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0x4E));
+            const int d0 = _mm_cvtsi128_si32(_mm_add_epi32(s0, _mm_shuffle_epi32(s0, 0xB1)));
+            __m128i s1 = _mm_add_epi32(_mm256_castsi256_si128(p1), _mm256_extracti128_si256(p1, 1));
+            s1 = _mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0x4E));
+            const int d1 = _mm_cvtsi128_si32(_mm_add_epi32(s1, _mm_shuffle_epi32(s1, 0xB1)));
+            out_scores[j] = scale * (static_cast<float>(d0) * (qd0 * k[0].d) +
+                                     static_cast<float>(d1) * (qd1 * k[1].d));
+        }
+        return;
+    }
+#endif
+    for (std::size_t j = 0; j < n_keys; ++j) {
+        out_scores[j] = scale * Avx2CplmDotQ8_0(q_blocks, keys + j * num_blocks32, num_blocks32);
+    }
+}
+
 }  // namespace sonder::backends::llamacpp::detail

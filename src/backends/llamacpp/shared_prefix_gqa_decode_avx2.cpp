@@ -9,13 +9,17 @@
 #include <immintrin.h>
 #define SONDER_HAS_X86_AVX2_INTRINSICS 1
 #define SONDER_AVX2_TARGET __attribute__((target("avx2,fma")))
+#define SONDER_AVX2_F16C_TARGET __attribute__((target("avx2,fma,f16c")))
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #include <immintrin.h>
+#include <intrin.h>
 #define SONDER_HAS_X86_AVX2_INTRINSICS 1
 #define SONDER_AVX2_TARGET
+#define SONDER_AVX2_F16C_TARGET
 #else
 #define SONDER_HAS_X86_AVX2_INTRINSICS 0
 #define SONDER_AVX2_TARGET
+#define SONDER_AVX2_F16C_TARGET
 #endif
 
 namespace sonder::backends::llamacpp::detail {
@@ -1329,6 +1333,296 @@ SONDER_AVX2_TARGET void Avx2AxpyQ8_0Single(float w, const SharedKvBlockQ8_0* v_b
     }
 }
 
+namespace {
+
+SONDER_AVX2_TARGET inline __m256 FirFlipSigns(__m256 v, std::uint32_t bits) noexcept {
+    const __m256i shift = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256i mask = _mm256_sllv_epi32(_mm256_set1_epi32(static_cast<int>(bits)), shift);
+    return _mm256_xor_ps(v, _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_srli_epi32(mask, 31), 31)));
+}
+
+SONDER_AVX2_TARGET inline void FirPanel8x4(const float* x, float* y, bool inverse) noexcept {
+    if (!inverse) {
+        const __m256 a = _mm256_loadu_ps(x + 0);
+        const __m256 b = _mm256_loadu_ps(x + 8);
+        const __m256 c = _mm256_loadu_ps(x + 16);
+        const __m256 d = _mm256_loadu_ps(x + 24);
+        const __m256 u = _mm256_unpacklo_ps(a, b);
+        const __m256 v = _mm256_unpackhi_ps(a, b);
+        const __m256 w = _mm256_unpacklo_ps(c, d);
+        const __m256 z = _mm256_unpackhi_ps(c, d);
+        const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+        _mm256_storeu_ps(y + 0, _mm256_permutevar8x32_ps(_mm256_shuffle_ps(u, w, 0x44), order));
+        _mm256_storeu_ps(y + 32, _mm256_permutevar8x32_ps(_mm256_shuffle_ps(u, w, 0xEE), order));
+        _mm256_storeu_ps(y + 64, _mm256_permutevar8x32_ps(_mm256_shuffle_ps(v, z, 0x44), order));
+        _mm256_storeu_ps(y + 96, _mm256_permutevar8x32_ps(_mm256_shuffle_ps(v, z, 0xEE), order));
+    } else {
+        const __m256 a = _mm256_loadu_ps(x + 0);
+        const __m256 b = _mm256_loadu_ps(x + 32);
+        const __m256 c = _mm256_loadu_ps(x + 64);
+        const __m256 d = _mm256_loadu_ps(x + 96);
+        const __m256 u = _mm256_unpacklo_ps(a, b);
+        const __m256 v = _mm256_unpackhi_ps(a, b);
+        const __m256 w = _mm256_unpacklo_ps(c, d);
+        const __m256 z = _mm256_unpackhi_ps(c, d);
+        const __m256 h0 = _mm256_shuffle_ps(u, w, 0x44);
+        const __m256 h1 = _mm256_shuffle_ps(u, w, 0xEE);
+        const __m256 h2 = _mm256_shuffle_ps(v, z, 0x44);
+        const __m256 h3 = _mm256_shuffle_ps(v, z, 0xEE);
+        _mm256_storeu_ps(y + 0, _mm256_permute2f128_ps(h0, h1, 0x20));
+        _mm256_storeu_ps(y + 8, _mm256_permute2f128_ps(h2, h3, 0x20));
+        _mm256_storeu_ps(y + 16, _mm256_permute2f128_ps(h0, h1, 0x31));
+        _mm256_storeu_ps(y + 24, _mm256_permute2f128_ps(h2, h3, 0x31));
+    }
+}
+
+SONDER_AVX2_F16C_TARGET inline std::uint16_t Fp32ToFp16RneAvx(float x) noexcept {
+    return static_cast<std::uint16_t>(_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT)));
+}
+
+SONDER_AVX2_F16C_TARGET inline float Fp16ToFp32Avx(std::uint16_t h) noexcept {
+    return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(h)));
+}
+
+SONDER_AVX2_TARGET inline __m128i NarrowQ4Nibbles(__m256i a, __m256i b, __m256i c, __m256i d) noexcept {
+    const __m256i ab = _mm256_packs_epi32(a, b);
+    const __m256i cd = _mm256_packs_epi32(c, d);
+    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i bytes = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(ab, cd), order);
+    return _mm_or_si128(_mm256_castsi256_si128(bytes),
+                        _mm_slli_epi16(_mm256_extracti128_si256(bytes, 1), 4));
+}
+
+SONDER_AVX2_TARGET inline __m256 SafeReciprocalQ4(float d) noexcept {
+    const __m256 scale = _mm256_set1_ps(d);
+    const __m256 abs_scale = _mm256_andnot_ps(_mm256_set1_ps(-0.0F), scale);
+    const __m256 zero = _mm256_cmp_ps(abs_scale, _mm256_set1_ps(1.17549435e-38F), _CMP_LT_OQ);
+    return _mm256_andnot_ps(zero, _mm256_div_ps(_mm256_set1_ps(1.0F),
+                                                _mm256_blendv_ps(scale, _mm256_set1_ps(1.0F), zero)));
+}
+
+SONDER_AVX2_TARGET inline __m256i CodeQ4(__m256 x, __m256 inv) noexcept {
+    const __m256 u = _mm256_add_ps(_mm256_mul_ps(x, inv), _mm256_set1_ps(8.5F));
+    return _mm256_cvttps_epi32(_mm256_max_ps(_mm256_set1_ps(0.0F), _mm256_min_ps(_mm256_set1_ps(15.0F), u)));
+}
+
+SONDER_AVX2_TARGET inline __m256 ResidualQ4(__m256 x, __m256i u, __m256 d) noexcept {
+    return _mm256_fmsub_ps(_mm256_sub_ps(_mm256_cvtepi32_ps(u), _mm256_set1_ps(8.0F)), d, x);
+}
+
+struct Q4Trial {
+    __m128i bytes;
+    std::uint16_t d;
+    float sse;
+};
+
+SONDER_AVX2_TARGET inline Q4Trial ChooseQ4Trial(Q4Trial a, Q4Trial b) noexcept {
+    // Reject non-finite a.sse whenever b.sse is finite; preserve a on ties.
+    const bool a_fin = IsFiniteBits(FloatToBitsLocal(a.sse));
+    const bool b_fin = IsFiniteBits(FloatToBitsLocal(b.sse));
+    if (!a_fin && b_fin) {
+        return b;
+    }
+    if (a_fin && !b_fin) {
+        return a;
+    }
+    const __m128 sel = _mm_cmplt_ps(_mm_set1_ps(b.sse), _mm_set1_ps(a.sse));
+    const __m128i m = _mm_castps_si128(sel);
+    const __m128i code = _mm_blendv_epi8(a.bytes, b.bytes, m);
+    const __m128i sc = _mm_blendv_epi8(_mm_cvtsi32_si128(a.d), _mm_cvtsi32_si128(b.d), m);
+    return {code, static_cast<std::uint16_t>(_mm_cvtsi128_si32(sc)),
+            _mm_cvtss_f32(_mm_blendv_ps(_mm_set_ss(a.sse), _mm_set_ss(b.sse), sel))};
+}
+
+SONDER_AVX2_F16C_TARGET inline Q4Trial EvalQ4Trial(__m256 a, __m256 b, __m256 c, __m256 e, float scale) noexcept {
+    std::uint16_t h = Fp32ToFp16RneAvx(scale);
+    const bool overflowed = ((h & 0x7C00u) == 0x7C00u);
+    if (overflowed) {
+        // Clamp non-finite FP16 scale to signed max finite binary16 (+/-65504.0F) so
+        // 0 * Inf = NaN can never poison trial selection or unpacked outputs.
+        h = static_cast<std::uint16_t>((h & 0x8000u) | 0x7BFFu);
+        scale = Fp16ToFp32Avx(h);
+    }
+    const __m256 inv = SafeReciprocalQ4(scale);
+    const __m256i ia = CodeQ4(a, inv);
+    const __m256i ib = CodeQ4(b, inv);
+    const __m256i ic = CodeQ4(c, inv);
+    const __m256i ie = CodeQ4(e, inv);
+    if (overflowed) {
+        return {NarrowQ4Nibbles(ia, ib, ic, ie), h, BitsToFloatLocal(0x7F800000u)};
+    }
+    const __m256 d = _mm256_set1_ps(Fp16ToFp32Avx(h));
+    a = ResidualQ4(a, ia, d);
+    b = ResidualQ4(b, ib, d);
+    c = ResidualQ4(c, ic, d);
+    e = ResidualQ4(e, ie, d);
+    __m256 err = _mm256_fmadd_ps(a, a, _mm256_mul_ps(b, b));
+    err = _mm256_fmadd_ps(c, c, _mm256_fmadd_ps(e, e, err));
+    return {NarrowQ4Nibbles(ia, ib, ic, ie), h, HorizontalSum256(err)};
+}
+
+SONDER_AVX2_F16C_TARGET inline void PackQ4Block32(const float* x, SharedKvBlockQ4_0* out, float alpha) noexcept {
+    const __m256 a = _mm256_loadu_ps(x + 0);
+    const __m256 b = _mm256_loadu_ps(x + 8);
+    const __m256 c = _mm256_loadu_ps(x + 16);
+    const __m256 e = _mm256_loadu_ps(x + 24);
+    const __m256 neg0 = _mm256_set1_ps(-0.0F);
+    const __m256 ma = _mm256_andnot_ps(neg0, a);
+    const __m256 mb = _mm256_andnot_ps(neg0, b);
+    const __m256 mc = _mm256_andnot_ps(neg0, c);
+    const __m256 me = _mm256_andnot_ps(neg0, e);
+
+    // Check non-finite via sign-stripped int32 max.
+    const __m256i i_max = _mm256_max_epi32(
+        _mm256_max_epi32(_mm256_castps_si256(ma), _mm256_castps_si256(mb)),
+        _mm256_max_epi32(_mm256_castps_si256(mc), _mm256_castps_si256(me)));
+    const __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(i_max), _mm256_extracti128_si256(i_max, 1));
+    const __m128i m64 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    const __m128i m32 = _mm_max_epi32(m64, _mm_shuffle_epi32(m64, 0xB1));
+    const std::uint32_t max_bits = static_cast<std::uint32_t>(_mm_cvtsi128_si32(m32));
+    if (max_bits >= 0x7F800000u) {
+        out->d_f16 = 0x7E00u;  // quiet NaN in binary16
+        std::memset(out->qs, 0, sizeof(out->qs));
+        return;
+    }
+
+    const __m256 peak_v = _mm256_set1_ps(BitsToFloatLocal(max_bits));
+    const unsigned mask =
+        static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(ma, peak_v, _CMP_EQ_OQ))) |
+        (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(mb, peak_v, _CMP_EQ_OQ))) << 8u) |
+        (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(mc, peak_v, _CMP_EQ_OQ))) << 16u) |
+        (static_cast<unsigned>(_mm256_movemask_ps(_mm256_cmp_ps(me, peak_v, _CMP_EQ_OQ))) << 24u);
+    unsigned first = 0u;
+    if (mask != 0u) {
+#if defined(_MSC_VER)
+        unsigned long idx = 0ul;
+        (void)_BitScanForward(&idx, static_cast<unsigned long>(mask));
+        first = static_cast<unsigned>(idx);
+#elif defined(__GNUC__) || defined(__clang__)
+        first = static_cast<unsigned>(__builtin_ctz(mask));
+#else
+        while (((mask >> first) & 1u) == 0u) ++first;
+#endif
+    }
+    const float d = x[first] * (-0.125F);
+    Q4Trial best = EvalQ4Trial(a, b, c, e, d * (alpha == 0.0F ? 1.0F : alpha));
+    if (alpha == 0.0F) {
+        const Q4Trial second = EvalQ4Trial(a, b, c, e, d * 0.94F);
+        const Q4Trial third = EvalQ4Trial(a, b, c, e, d * 0.88F);
+        best = ChooseQ4Trial(ChooseQ4Trial(best, second), third);
+    }
+    out->d_f16 = best.d;
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out->qs), best.bytes);
+}
+
+SONDER_AVX2_TARGET inline void WidenInt8x16ToFp32(__m128i q, __m256 d, float* dst) noexcept {
+    _mm256_storeu_ps(dst + 0, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q)), d));
+    _mm256_storeu_ps(dst + 8, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8))), d));
+}
+
+}  // namespace
+
+SONDER_AVX2_TARGET void Avx2FirHad32Transform128(const float* src128, float* dst128, bool inverse,
+                                                 bool use_fir_interleave) noexcept {
+    alignas(32) float tmp[128];
+    const float* in = src128;
+    if (use_fir_interleave && !inverse) {
+        for (int i = 0; i < 4; ++i) {
+            FirPanel8x4(src128 + 32 * i, tmp + 8 * i, false);
+        }
+        in = tmp;
+    }
+    float* out = (use_fir_interleave && inverse) ? tmp : dst128;
+    for (int i = 0; i < 4; ++i) {
+        const std::uint32_t m = use_fir_interleave ? kFirHad32SignMasks[i] : 0u;
+        __m256 a = _mm256_loadu_ps(in + 32 * i + 0);
+        __m256 b = _mm256_loadu_ps(in + 32 * i + 8);
+        __m256 c = _mm256_loadu_ps(in + 32 * i + 16);
+        __m256 d = _mm256_loadu_ps(in + 32 * i + 24);
+        if (inverse) {
+            Avx2Fwht32Regs(a, b, c, d);
+        }
+        if (use_fir_interleave) {
+            a = FirFlipSigns(a, m);
+            b = FirFlipSigns(b, m >> 8u);
+            c = FirFlipSigns(c, m >> 16u);
+            d = FirFlipSigns(d, m >> 24u);
+        }
+        if (!inverse) {
+            Avx2Fwht32Regs(a, b, c, d);
+        }
+        _mm256_storeu_ps(out + 32 * i + 0, a);
+        _mm256_storeu_ps(out + 32 * i + 8, b);
+        _mm256_storeu_ps(out + 32 * i + 16, c);
+        _mm256_storeu_ps(out + 32 * i + 24, d);
+    }
+    if (use_fir_interleave && inverse) {
+        for (int i = 0; i < 4; ++i) {
+            FirPanel8x4(tmp + 8 * i, dst128 + 32 * i, true);
+        }
+    }
+}
+
+SONDER_AVX2_F16C_TARGET void Avx2QuantizeRowBf16ToQ4_0(const std::uint16_t* src_bf16, std::size_t num_rows,
+                                                  std::size_t head_dim, SharedKvBlockQ4_0* dst_blocks,
+                                                  bool apply_hadamard32, bool use_fir_interleave,
+                                                  float alpha) noexcept {
+    if (src_bf16 == nullptr || dst_blocks == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    const std::size_t blocks_per_row = head_dim / 32u;
+    if (use_fir_interleave && apply_hadamard32 && head_dim == 128u) {
+        alignas(32) float in[128];
+        alignas(32) float x[128];
+        for (std::size_t r = 0; r < num_rows; ++r) {
+            const std::uint16_t* src = src_bf16 + r * 128u;
+            for (std::size_t d = 0; d < 128u; d += 8u) {
+                _mm256_store_ps(in + d, LoadBf16x8AsFp32(src + d));
+            }
+            Avx2FirHad32Transform128(in, x, /*inverse=*/false, /*use_fir_interleave=*/true);
+            for (std::size_t b = 0; b < 4u; ++b) {
+                PackQ4Block32(x + b * 32u, dst_blocks + r * 4u + b, alpha);
+            }
+        }
+        return;
+    }
+    for (std::size_t r = 0; r < num_rows; ++r) {
+        const std::uint16_t* row = src_bf16 + r * head_dim;
+        SharedKvBlockQ4_0* out_row = dst_blocks + r * blocks_per_row;
+        for (std::size_t b = 0; b < blocks_per_row; ++b) {
+            alignas(32) float blk[32];
+            const std::uint16_t* src = row + b * 32u;
+            __m256 v0 = LoadBf16x8AsFp32(src + 0);
+            __m256 v1 = LoadBf16x8AsFp32(src + 8);
+            __m256 v2 = LoadBf16x8AsFp32(src + 16);
+            __m256 v3 = LoadBf16x8AsFp32(src + 24);
+            if (apply_hadamard32) {
+                Avx2Fwht32Regs(v0, v1, v2, v3);
+            }
+            _mm256_store_ps(blk + 0, v0);
+            _mm256_store_ps(blk + 8, v1);
+            _mm256_store_ps(blk + 16, v2);
+            _mm256_store_ps(blk + 24, v3);
+            PackQ4Block32(blk, out_row + b, alpha);
+        }
+    }
+}
+
+SONDER_AVX2_F16C_TARGET void Avx2UnpackQ4_0ToFp32(const SharedKvBlockQ4_0* src_blocks, float* dst_fp32,
+                                             std::size_t num_blocks) noexcept {
+    const __m256i nibble_mask = _mm256_set1_epi8(15);
+    const __m256i zero_point = _mm256_set1_epi8(8);
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src_blocks[b].qs));
+        const __m256i both = _mm256_inserti128_si256(_mm256_castsi128_si256(bytes), _mm_srli_epi16(bytes, 4), 1);
+        const __m256i signedq = _mm256_sub_epi8(_mm256_and_si256(both, nibble_mask), zero_point);
+        const __m256 d = _mm256_set1_ps(Fp16ToFp32Avx(src_blocks[b].d_f16));
+        float* dst = dst_fp32 + b * 32u;
+        WidenInt8x16ToFp32(_mm256_castsi256_si128(signedq), d, dst);
+        WidenInt8x16ToFp32(_mm256_extracti128_si256(signedq, 1), d, dst + 16);
+    }
+}
+
 #else
 
 void Avx2Fwht32InPlace(float*, std::size_t) noexcept {}
@@ -1374,6 +1668,10 @@ float Avx2DotQ8_0Single(const float*, const SharedKvBlockQ8_0*, std::size_t, flo
 void Avx2AxpyQ8_0Batch4(float, float, float, float, const SharedKvBlockQ8_0*, std::size_t, float*, float*, float*,
                         float*) noexcept {}
 void Avx2AxpyQ8_0Single(float, const SharedKvBlockQ8_0*, std::size_t, float*) noexcept {}
+void Avx2FirHad32Transform128(const float*, float*, bool, bool) noexcept {}
+void Avx2QuantizeRowBf16ToQ4_0(const std::uint16_t*, std::size_t, std::size_t, SharedKvBlockQ4_0*, bool, bool,
+                                float) noexcept {}
+void Avx2UnpackQ4_0ToFp32(const SharedKvBlockQ4_0*, float*, std::size_t) noexcept {}
 
 #endif
 

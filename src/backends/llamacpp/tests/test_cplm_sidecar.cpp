@@ -2784,4 +2784,245 @@ TEST_CASE("cplm sidecar: Wave-12 orrery_cplm_use_dirichlet_backoff schema and ex
     }
 }
 
+TEST_CASE("cplm_sidecar: Wave-13A opt-in Q8_0 pointer ring, AVX2 VPSIGNB/VPMADDUBSW parity, and rollback") {
+    constexpr std::size_t kDc = 64u;
+    constexpr std::size_t kD = 64u;
+    constexpr std::size_t kV = 256u;
+    constexpr std::int32_t kSep = 15;
+
+    // 1. Struct layout & memory budget check (72 B/key/stream -> 576 KiB @ 4096 keys both streams).
+    REQUIRE(sizeof(CplmPointerBlockQ8_0) == 36u);
+
+    // 2. Reject non-multiple-of-32 dim cleanly when use_q8_pointer_keys=true.
+    {
+        CplmConfig bad_cfg{};
+        bad_cfg.dim = 16u;
+        bad_cfg.hidden_size = 16u;
+        bad_cfg.vocab_size = 32u;
+        bad_cfg.use_q8_pointer_keys = true;
+        CplmWeights bw{};
+        bw.q_sym_proj.assign(16u * 16u, 0.01F);
+        bw.k_sym_proj.assign(16u * 16u, 0.01F);
+        bw.q_sym_norm.assign(16u, 1.0F);
+        bw.k_sym_norm.assign(16u, 1.0F);
+        bw.w_copy_sym.assign(16u, 0.01F);
+        bw.k_sym_sink.assign(16u, 0.1F);
+        CplmHead bh;
+        std::string berr;
+        CHECK_FALSE(CplmHead::BuildFromWeights(bad_cfg, std::move(bw), bh, berr));
+    }
+
+    // 3. Exact AVX2 vs scalar Q8_0 pack/dot/sweep equivalence + Cauchy-Schwarz error bound.
+    {
+        std::mt19937 rng(13101u);
+        std::normal_distribution<float> dist(0.0F, 1.0F);
+        constexpr std::size_t kNKeys = 128u;
+        constexpr std::size_t kBpk = kDc / 32u;
+        std::vector<float> fp_q(kDc);
+        std::vector<float> fp_keys(kNKeys * kDc);
+        for (float& x : fp_q) x = dist(rng);
+        for (float& x : fp_keys) x = dist(rng);
+
+        // Edge case: zero block + extreme +/- values.
+        for (std::size_t i = 0; i < 32u; ++i) fp_keys[i] = 0.0F;
+        fp_keys[32u] = 100.0F;
+        fp_keys[33u] = -100.0F;
+
+        std::vector<CplmPointerBlockQ8_0> q8_avx(kNKeys * kBpk);
+        std::vector<CplmPointerBlockQ8_0> q8_scl(kNKeys * kBpk);
+        for (std::size_t j = 0; j < kNKeys; ++j) {
+            QuantizeCplmKeyFp32ToQ8_0(fp_keys.data() + j * kDc, kBpk, q8_avx.data() + j * kBpk, true);
+            QuantizeCplmKeyFp32ToQ8_0(fp_keys.data() + j * kDc, kBpk, q8_scl.data() + j * kBpk, false);
+            for (std::size_t b = 0; b < kBpk; ++b) {
+                CHECK(q8_avx[j * kBpk + b].d == q8_scl[j * kBpk + b].d);
+                for (std::size_t i = 0; i < 32u; ++i) {
+                    CHECK(q8_avx[j * kBpk + b].qs[i] == q8_scl[j * kBpk + b].qs[i]);
+                    CHECK(q8_avx[j * kBpk + b].qs[i] >= -127);
+                    CHECK(q8_avx[j * kBpk + b].qs[i] <= 127);
+                }
+            }
+        }
+
+        const float scale = 1.0F / std::sqrt(static_cast<float>(kDc));
+        std::vector<float> sc_avx(kNKeys, 0.0F);
+        std::vector<float> sc_scl(kNKeys, 0.0F);
+        PointerDotsCplmQ8_0(fp_q.data(), q8_avx.data(), kNKeys, kBpk, scale, sc_avx.data(), true);
+        PointerDotsCplmQ8_0(fp_q.data(), q8_scl.data(), kNKeys, kBpk, scale, sc_scl.data(), false);
+
+        CplmPointerBlockQ8_0 qb[kBpk];
+        QuantizeCplmKeyFp32ToQ8_0(fp_q.data(), kBpk, qb, false);
+
+        double max_bound_ratio = 0.0;
+        for (std::size_t j = 0; j < kNKeys; ++j) {
+            CHECK(sc_avx[j] == doctest::Approx(sc_scl[j]).epsilon(1e-6));
+            // Cauchy-Schwarz bound: |scale| * sum_b (||q_b|| E_kb + ||k_b|| E_qb + E_qb E_kb)
+            double fp_dot = 0.0;
+            double bound = 0.0;
+            for (std::size_t b = 0; b < kBpk; ++b) {
+                const float* qv = fp_q.data() + b * 32u;
+                const float* kv = fp_keys.data() + j * kDc + b * 32u;
+                double qn2 = 0.0;
+                double kn2 = 0.0;
+                for (std::size_t i = 0; i < 32u; ++i) {
+                    fp_dot += static_cast<double>(qv[i]) * kv[i];
+                    qn2 += static_cast<double>(qv[i]) * qv[i];
+                    kn2 += static_cast<double>(kv[i]) * kv[i];
+                }
+                const double eq = std::sqrt(32.0) * (0.50001 * qb[b].d + 1e-6);
+                const double ek = std::sqrt(32.0) * (0.50001 * q8_scl[j * kBpk + b].d + 1e-6);
+                bound += std::sqrt(qn2) * ek + std::sqrt(kn2) * eq + eq * ek;
+            }
+            const double err = std::fabs(static_cast<double>(sc_avx[j]) - fp_dot * scale);
+            const double allow = bound * scale + 2e-5;
+            CHECK(err <= allow);
+            max_bound_ratio = std::max(max_bound_ratio, err / allow);
+        }
+        CHECK(max_bound_ratio < 1.0);
+    }
+
+    // 4. Full CplmSession Q8_0 vs FP32 parity: Append, Score, ScoreLast, non-commit Score,
+    //    <|file_sep|> doc resets, CloneFrom, Truncate rollback, Reserve, and greedy argmax parity.
+    {
+        CplmHead h_fp = BuildSynthHead(kDc, kD, kV, /*ind=*/true, /*ugate=*/true, /*tilt=*/false, 13202u, kSep);
+        CplmConfig cfg_q8 = h_fp.config();
+        cfg_q8.use_q8_pointer_keys = true;
+        CplmHead h_q8;
+        std::string err;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg_q8, h_fp.weights(), h_q8, err), err);
+
+        CplmSession s_fp;
+        CplmSession s_q8;
+        CplmSession s_clone;
+        s_fp.Init(&h_fp);
+        s_q8.Init(&h_q8);
+        s_fp.Reserve(64u);
+        s_q8.Reserve(64u);
+
+        // Build a synthetic sequence with repeated multi-token copy burst + <|file_sep|> reset.
+        const std::vector<std::int32_t> seq = {
+            kSep, 21, 22, 23, 24, 25, 26, 27, 28,
+            21, 22, 23, 24, 25, 26, 27, 28,
+            kSep, 40, 41, 42, 40, 41, 42,
+        };
+        std::mt19937 rng(13203u);
+        std::vector<float> h_vec;
+        std::vector<float> base_logits;
+        std::vector<float> lp_fp(kV);
+        std::vector<float> lp_q8(kV);
+        CplmWorkspace ws_fp;
+        CplmWorkspace ws_q8;
+        CplmScoreResult r_fp{};
+        CplmScoreResult r_q8{};
+
+        int greedy_match = 0;
+        for (std::size_t t = 0; t < seq.size(); ++t) {
+            h_vec = MakeVec(kD, rng, 0.5F);
+            base_logits = MakeVec(kV, rng, 1.0F);
+            // Make a strong base margin on copy targets when repeating to check greedy parity.
+            if (t + 1u < seq.size()) {
+                base_logits[static_cast<std::size_t>(seq[t + 1u])] += 3.0F;
+            }
+            REQUIRE(h_fp.Score(s_fp, ws_fp, h_vec.data(), seq[t], base_logits.data(), nullptr, 0.0F,
+                               lp_fp.data(), r_fp, true, &err));
+            REQUIRE(h_q8.Score(s_q8, ws_q8, h_vec.data(), seq[t], base_logits.data(), nullptr, 0.0F,
+                               lp_q8.data(), r_q8, true, &err));
+            CHECK(s_fp.current_doc_start() == s_q8.current_doc_start());
+            CHECK(s_fp.current_doc_id() == s_q8.current_doc_id());
+            CHECK(s_fp.current_doc_pos() == s_q8.current_doc_pos());
+
+            const auto arg_fp = std::max_element(lp_fp.begin(), lp_fp.end()) - lp_fp.begin();
+            const auto arg_q8 = std::max_element(lp_q8.begin(), lp_q8.end()) - lp_q8.begin();
+            if (arg_fp == arg_q8) ++greedy_match;
+            CHECK(std::fabs(r_fp.copy_gate - r_q8.copy_gate) < 0.02F);
+
+            // Verify non-mutating ScoreLast matches Score.
+            std::vector<float> lp_last(kV);
+            CplmScoreResult r_last{};
+            REQUIRE(h_q8.ScoreLast(s_q8, ws_q8, h_vec.data(), base_logits.data(), nullptr, 0.0F,
+                                   lp_last.data(), r_last, &err));
+            for (std::size_t v = 0; v < kV; ++v) {
+                CHECK(lp_last[v] == doctest::Approx(lp_q8[v]).epsilon(1e-5));
+            }
+        }
+        CHECK(greedy_match == static_cast<int>(seq.size()));
+
+        // Verify memory ratio at L = seq.size().
+        CHECK(s_q8.pointer_key_bytes() == seq.size() * 2u * 72u);
+        CHECK(s_fp.pointer_key_bytes() == seq.size() * 2u * 256u);
+
+        // Verify CloneFrom + Truncate across <|file_sep|> boundary matches fresh replay bitwise.
+        REQUIRE(s_clone.CloneFrom(s_q8, 12u));
+        s_q8.Truncate(12u);
+        CHECK(s_q8.size() == 12u);
+        CHECK(s_q8.current_doc_start() == s_clone.current_doc_start());
+        REQUIRE(s_q8.k_sym_q8().size() == s_clone.k_sym_q8().size());
+        CHECK(std::memcmp(s_q8.k_sym_q8().data(), s_clone.k_sym_q8().data(),
+                          s_q8.k_sym_q8().size() * sizeof(CplmPointerBlockQ8_0)) == 0);
+        CHECK(std::memcmp(s_q8.k_ind_q8().data(), s_clone.k_ind_q8().data(),
+                          s_q8.k_ind_q8().size() * sizeof(CplmPointerBlockQ8_0)) == 0);
+
+        // Non-committing Score leaves session unchanged.
+        h_vec = MakeVec(kD, rng, 0.5F);
+        base_logits = MakeVec(kV, rng, 1.0F);
+        REQUIRE(h_q8.Score(s_q8, ws_q8, h_vec.data(), kSep, base_logits.data(), nullptr, 0.0F,
+                           lp_q8.data(), r_q8, /*commit_to_session=*/false, &err));
+        CHECK(s_q8.size() == 12u);
+        // After <|file_sep|> doc start, induction stream has zero prior keys.
+        CHECK(r_q8.log_w_ind < 0.0F);
+    }
+
+    // 5. Verify CplmSession::Reserve(4096) reserves doc_starts_ capacity and 4096-key Q8 footprint = 576 KiB.
+    {
+        CplmHead h_fp = BuildSynthHead(kDc, kD, 32u, /*ind=*/true, /*ugate=*/false, /*tilt=*/false, 13205u, kSep);
+        CplmConfig cfg_q8 = h_fp.config();
+        cfg_q8.use_q8_pointer_keys = true;
+        CplmHead h_q8;
+        std::string err;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg_q8, h_fp.weights(), h_q8, err), err);
+        CplmSession s;
+        s.Init(&h_q8);
+        s.Reserve(4096u);
+        std::vector<float> h(kD, 0.1F);
+        // Appending 4096 separator tokens would reallocate doc_starts_ if Reserve() omitted it.
+        std::vector<float> qs(kDc);
+        std::vector<float> qi(kDc);
+        for (std::size_t i = 0; i < 4096u; ++i) {
+            REQUIRE(s.Append(h_q8, h.data(), kSep, qs.data(), qi.data(), &err));
+        }
+        CHECK(s.size() == 4096u);
+        CHECK(s.pointer_key_bytes() == 576u * 1024u);  // 4096 * 72 * 2 = 589,824 B = 576 KiB
+    }
+
+    // 6. Round-2 regression: SetUseQ8PointerKeys(true) with dim=48 fails closed on Append,
+    //    non-commit Score, and ScoreLast without clearing use_q8_pointer_keys().
+    {
+        CplmHead h48 = BuildSynthHead(48u, 48u, 64u, /*ind=*/true, /*ugate=*/false, /*tilt=*/false, 13206u, kSep);
+        CplmSession s48;
+        REQUIRE(s48.SetUseQ8PointerKeys(true));
+        std::vector<float> h(48u, 0.1F);
+        std::vector<float> logits(64u, 0.0F);
+        std::vector<float> lp(64u, 0.0F);
+        CplmWorkspace ws;
+        CplmScoreResult res{};
+        std::string err;
+
+        CHECK_FALSE(s48.Append(h48, h.data(), kSep, nullptr, nullptr, &err));
+        CHECK(s48.use_q8_pointer_keys());
+        CHECK(s48.empty());
+        CHECK_FALSE(h48.Score(s48, ws, h.data(), kSep, logits.data(), nullptr, 0.0F,
+                              lp.data(), res, /*commit_to_session=*/false, &err));
+        CHECK_FALSE(h48.ScoreLast(s48, ws, h.data(), logits.data(), nullptr, 0.0F, lp.data(), res, &err));
+
+        // Cross-geometry mismatch guard on non-empty session.
+        CplmSession s_ok;
+        s_ok.Init(&h48);
+        REQUIRE(s_ok.Append(h48, h.data(), kSep, nullptr, nullptr, &err));
+        CplmHead h64 = BuildSynthHead(64u, 64u, 64u, /*ind=*/true, /*ugate=*/false, /*tilt=*/false, 13207u, kSep);
+        std::vector<float> h64v(64u, 0.1F);
+        CHECK_FALSE(h64.Score(s_ok, ws, h64v.data(), 20, logits.data(), nullptr, 0.0F,
+                              lp.data(), res, /*commit_to_session=*/false, &err));
+        CHECK_FALSE(h64.ScoreLast(s_ok, ws, h64v.data(), logits.data(), nullptr, 0.0F, lp.data(), res, &err));
+    }
+}
+
 }  // namespace sonder::backends::llamacpp

@@ -9,6 +9,20 @@
 #include <cstddef>
 #include <cstdint>
 
+namespace sonder::backends::llamacpp {
+
+// 36-byte symmetric INT8 pointer-key block over 32 contiguous channels
+// (`float` FP32 scale `absmax / 127.0f` + 32 RNE `int8_t` codes clamped to `[-127, 127]`).
+// Two blocks per 64-D key = `72 B/key/stream` (`3.56x` smaller than `256 B` FP32).
+// Excluding `-128` keeps `VPSIGNB` + `VPMADDUBSW` strictly overflow-free (`2 * 127^2 = 32258 < 32767`).
+struct alignas(4) CplmPointerBlockQ8_0 {
+    float d = 0.0F;
+    std::int8_t qs[32]{};
+};
+static_assert(sizeof(CplmPointerBlockQ8_0) == 36, "CplmPointerBlockQ8_0 must be tightly packed at 36 bytes");
+
+}  // namespace sonder::backends::llamacpp
+
 namespace sonder::backends::llamacpp::detail {
 
 // Single-precision dot product: sum_{i=0}^{dim-1} a[i] * b[i].
@@ -66,5 +80,18 @@ void Avx2CplmAddToUnseen(float* lp, std::size_t vocab_size, const std::uint32_t*
 bool Avx2CplmCsrFindU16(const std::uint16_t* keys, std::size_t rows,
                         std::size_t lo, std::size_t hi, std::uint16_t query,
                         std::size_t* out_row) noexcept;
+
+// Pure-leaf AVX2 symmetric `Q8_0` pointer-key pack (`[-127, 127]` clamped, FP32 scale).
+void Avx2CplmPackQ8_0(const float* src, std::size_t num_blocks32,
+                      CplmPointerBlockQ8_0* dst) noexcept;
+
+// Pure-leaf AVX2 `VPSIGNB` + `VPMADDUBSW` + `VPMADDWD` dot product over `num_blocks32` blocks.
+float Avx2CplmDotQ8_0(const CplmPointerBlockQ8_0* a, const CplmPointerBlockQ8_0* b,
+                      std::size_t num_blocks32) noexcept;
+
+// Pure-leaf AVX2 `Q8_0` pointer-key sweep: `out_scores[j] = scale * dot(q_blocks, keys[j * num_blocks32 ..])`.
+void Avx2CplmPointerDotsQ8_0(const CplmPointerBlockQ8_0* q_blocks, const CplmPointerBlockQ8_0* keys,
+                             std::size_t n_keys, std::size_t num_blocks32, float scale,
+                             float* out_scores) noexcept;
 
 }  // namespace sonder::backends::llamacpp::detail

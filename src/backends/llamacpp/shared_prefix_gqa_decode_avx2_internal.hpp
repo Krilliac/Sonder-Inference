@@ -20,12 +20,44 @@ struct alignas(2) SharedKvBlockQ8_0 {
 };
 static_assert(sizeof(SharedKvBlockQ8_0) == 34, "SharedKvBlockQ8_0 must be tightly packed at 34 bytes");
 
+// 18-byte ggml `Q4_0` binary16-scale block over 32 contiguous head-dimension channels
+// (`0.5625 B/elem` vs `2.0000 B/elem` BF16 = `3.5556x` prefix compression).
+// Layout: little-endian IEEE binary16 scale `d_f16` + 16 packed bytes
+// `qs[j] = u[j] | (u[j + 16] << 4)`, signed nibble `c = u - 8 in [-8, 7]`.
+struct alignas(2) SharedKvBlockQ4_0 {
+    std::uint16_t d_f16 = 0;
+    std::uint8_t qs[16]{};
+};
+static_assert(sizeof(SharedKvBlockQ4_0) == 18, "SharedKvBlockQ4_0 must be tightly packed at 18 bytes");
+
+// Frozen Wave-11/12 FIR-Had32 deterministic 32-bit sign masks for the 4 RoPE-interleaved bands.
+inline constexpr std::uint32_t kFirHad32SignMasks[4] = {
+    3956060125u,
+    4109384457u,
+    3654357765u,
+    2118016365u,
+};
+
 namespace detail {
 
 // In-register 4-YMM normalized orthogonal 32-point Fast Walsh-Hadamard Transform (`y = H_32 * x / sqrt(32)`).
 void Avx2Fwht32InPlace(float* data, std::size_t num_blocks32) noexcept;
 
 void Avx2Fwht32Copy(const float* src, float* dst, std::size_t num_blocks32) noexcept;
+
+// Orthogonal `FIR-Had32` 128-D transform `T = (I4 x H32) S P` (forward) or `T^T = P^T S (I4 x H32)` (inverse).
+// When `use_fir_interleave` is false, computes plain `(I4 x H32)`.
+void Avx2FirHad32Transform128(const float* src128, float* dst128, bool inverse,
+                              bool use_fir_interleave) noexcept;
+
+// Vectorized BF16 -> (optional `FIR-Had32` / `Had32`) -> ggml `Q4_0` block quantizer with IEEE NaN/Inf fail-safe.
+// `alpha == 0.0F` selects blockwise SSE-minimizing clipping from `{1.0F, 0.94F, 0.88F}`.
+void Avx2QuantizeRowBf16ToQ4_0(const std::uint16_t* src_bf16, std::size_t num_rows, std::size_t head_dim,
+                                SharedKvBlockQ4_0* dst_blocks, bool apply_hadamard32,
+                                bool use_fir_interleave, float alpha) noexcept;
+
+void Avx2UnpackQ4_0ToFp32(const SharedKvBlockQ4_0* src_blocks, float* dst_fp32,
+                          std::size_t num_blocks) noexcept;
 
 // Vectorized BF16 -> (optional 4-YMM FWHT-32) -> symmetric `Q8_0` block quantizer with IEEE NaN/Inf fail-safe.
 void Avx2QuantizeRowBf16ToQ8_0(const std::uint16_t* src_bf16, std::size_t num_blocks32,

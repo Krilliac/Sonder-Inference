@@ -900,6 +900,107 @@ void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
     }
 }
 
+void ScalarUnpackQ4_0ToFp32(const SharedKvBlockQ4_0* src_blocks, float* dst_fp32,
+                            std::size_t num_blocks) noexcept {
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float d = Fp16ToFp32(src_blocks[b].d_f16);
+        float* dst = dst_fp32 + b * 32u;
+        for (std::size_t j = 0; j < 16u; ++j) {
+            const std::uint8_t byte = src_blocks[b].qs[j];
+            dst[j] = static_cast<float>(static_cast<int>(byte & 0x0Fu) - 8) * d;
+            dst[j + 16u] = static_cast<float>(static_cast<int>(byte >> 4u) - 8) * d;
+        }
+    }
+}
+
+void SweepQ4_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
+                                std::size_t num_queries,            // M
+                                const SharedKvBlockQ4_0* k_h,       // [span_len, D / 32]
+                                const SharedKvBlockQ4_0* v_h,       // [span_len, D / 32]
+                                std::size_t span_len,
+                                std::size_t dim,
+                                std::size_t tile_tokens,
+                                float scale,
+                                bool use_avx2_f16c,
+                                float* m_acc,                       // [M]
+                                float* l_acc,                       // [M]
+                                float* o_acc,                       // [M, D]
+                                GqaThreadScratch& scratch) {
+    if (span_len == 0u) {
+        return;
+    }
+    const std::size_t blocks_per_tok = dim / 32u;
+    const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
+    if (use_avx2_f16c && num_queries >= 8u) {
+        const std::size_t eff_tile =
+            (num_queries >= 96u && dim >= 128u) ? std::min<std::size_t>(tile, 64u) : tile;
+        const std::size_t eff_max_tlen = std::min(eff_tile, span_len);
+        const std::size_t m8 = (num_queries / 8u) * 8u;
+        float* q_t_all = EnsureScratchFloats(scratch.q_t, m8 * dim);
+        float* o_t_all = EnsureScratchFloats(scratch.o_t, m8 * dim);
+        float* k_tile_fp32 = EnsureScratchFloats(scratch.k_tile_fp32, eff_max_tlen * dim);
+        float* v_tile_fp32 = EnsureScratchFloats(scratch.v_tile_fp32, eff_max_tlen * dim);
+        float* score_scratch = EnsureScratchFloats(scratch.score_buf, 16u * eff_max_tlen);
+        float* weight_scratch = EnsureScratchFloats(scratch.weight_buf, 4u * eff_max_tlen);
+
+        PackPrepackedQueryAndOutputBlocksAvx2(q_fp32, m_acc, o_acc, m8, dim, q_t_all, o_t_all);
+        for (std::size_t t0 = 0; t0 < span_len; t0 += eff_tile) {
+            const std::size_t tlen = std::min(eff_tile, span_len - t0);
+            detail::Avx2UnpackQ4_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32, tlen * blocks_per_tok);
+            detail::Avx2UnpackQ4_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32, tlen * blocks_per_tok);
+            DispatchPrepackedFp32TileAvx2(q_fp32, q_t_all, num_queries, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                          m_acc, l_acc, o_t_all, o_acc, score_scratch, weight_scratch);
+        }
+        UnpackPrepackedOutputBlocksAvx2(o_t_all, m8, dim, o_acc, /*fuse_inverse_fwht32=*/false);
+        return;
+    }
+
+    const std::size_t eff_tile = std::min<std::size_t>(tile, 64u);
+    const std::size_t max_tlen = std::min(eff_tile, span_len);
+    float* k_tile_fp32 = EnsureScratchFloats(scratch.k_tile_fp32, max_tlen * dim);
+    float* v_tile_fp32 = EnsureScratchFloats(scratch.v_tile_fp32, max_tlen * dim);
+    float* score_buf = EnsureScratchFloats(scratch.score_buf, max_tlen);
+
+    for (std::size_t t0 = 0; t0 < span_len; t0 += eff_tile) {
+        const std::size_t tlen = std::min(eff_tile, span_len - t0);
+        if (use_avx2_f16c) {
+            detail::Avx2UnpackQ4_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32, tlen * blocks_per_tok);
+            detail::Avx2UnpackQ4_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32, tlen * blocks_per_tok);
+        } else {
+            ScalarUnpackQ4_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32, tlen * blocks_per_tok);
+            ScalarUnpackQ4_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32, tlen * blocks_per_tok);
+        }
+        for (std::size_t m = 0; m < num_queries; ++m) {
+            const float* q = q_fp32 + m * dim;
+            float mt = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const float* kt = k_tile_fp32 + t * dim;
+                float s = 0.0F;
+                for (std::size_t d = 0; d < dim; ++d) {
+                    s += q[d] * kt[d];
+                }
+                s *= scale;
+                score_buf[t] = s;
+                mt = MaxPreservingNan(mt, s);
+            }
+            const float mn = MaxPreservingNan(m_acc[m], mt);
+            float* o = o_acc + m * dim;
+            const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
+            float lsum = 0.0F;
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const float w = std::exp(score_buf[t] - mn);
+                lsum += w;
+                const float* vt = v_tile_fp32 + t * dim;
+                for (std::size_t d = 0; d < dim; ++d) {
+                    o[d] += w * vt[d];
+                }
+            }
+            l_acc[m] = a * l_acc[m] + lsum;
+            m_acc[m] = mn;
+        }
+    }
+}
+
 void RunAcrossKvHeads(std::size_t num_kv_heads, GqaDecodeThreadPool* pool,
                       const std::function<void(std::size_t)>& fn) {
     if (pool != nullptr && pool->num_threads() > 1u && num_kv_heads > 1u) {
@@ -1170,6 +1271,292 @@ void MergeOnlineSoftmaxRow(float& m, float& l, float* u,
 bool HasSharedPrefixAvx2FmaSupport() noexcept {
     static const bool supported = DetectAvx2FmaOnce();
     return supported;
+}
+
+[[nodiscard]] bool DetectAvx2FmaF16cOnce() noexcept {
+    if (!HasSharedPrefixAvx2FmaSupport()) {
+        return false;
+    }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    return (ecx & (1u << 29u)) != 0u;  // F16C
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 1);
+    return (info[2] & (1 << 29)) != 0;  // F16C
+#else
+    return false;
+#endif
+}
+
+bool HasSharedPrefixAvx2FmaF16cSupport() noexcept {
+    static const bool supported = DetectAvx2FmaF16cOnce();
+    return supported;
+}
+
+float Fp16ToFp32(std::uint16_t h) noexcept {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16u;
+    const std::uint32_t exp = (h >> 10u) & 0x1Fu;
+    const std::uint32_t mant = h & 0x03FFu;
+    std::uint32_t out = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            out = sign;
+        } else {
+            // Subnormal binary16 -> normal FP32
+            std::uint32_t m = mant;
+            std::int32_t e = -14;
+            while ((m & 0x0400u) == 0u) {
+                m <<= 1u;
+                --e;
+            }
+            m &= 0x03FFu;
+            out = sign | (static_cast<std::uint32_t>(e + 127) << 23u) | (m << 13u);
+        }
+    } else if (exp == 31u) {
+        out = sign | 0x7F800000u | (mant != 0u ? (0x00400000u | (mant << 13u)) : 0u);
+    } else {
+        out = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    }
+    return std::bit_cast<float>(out);
+}
+
+std::uint16_t Fp32ToFp16Rne(float f) noexcept {
+    const std::uint32_t x = std::bit_cast<std::uint32_t>(f);
+    const std::uint32_t sign = (x >> 16u) & 0x8000u;
+    const std::uint32_t exp = (x >> 23u) & 0xFFu;
+    const std::uint32_t mant = x & 0x007FFFFFu;
+    if (exp == 0xFFu) {
+        return static_cast<std::uint16_t>(sign | 0x7C00u | (mant != 0u ? 0x0200u : 0u));
+    }
+    const std::int32_t e = static_cast<std::int32_t>(exp) - 127 + 15;
+    if (e >= 31) {
+        return static_cast<std::uint16_t>(sign | 0x7C00u);
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return static_cast<std::uint16_t>(sign);
+        }
+        const std::uint32_t m = mant | 0x00800000u;
+        const std::uint32_t shift = static_cast<std::uint32_t>(14 - e);
+        const std::uint32_t half = std::uint32_t{1} << (shift - 1u);
+        const std::uint32_t round_mask = (std::uint32_t{1} << shift) - 1u;
+        const std::uint32_t rem = m & round_mask;
+        std::uint32_t sub = m >> shift;
+        if (rem > half || (rem == half && (sub & 1u) != 0u)) {
+            ++sub;
+        }
+        return static_cast<std::uint16_t>(sign | sub);
+    }
+    const std::uint32_t rem = mant & 0x1FFFu;
+    std::uint32_t h = (static_cast<std::uint32_t>(e) << 10u) | (mant >> 13u);
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) != 0u)) {
+        ++h;
+    }
+    return static_cast<std::uint16_t>(sign | h);
+}
+
+namespace {
+
+void ScalarFirHad32Transform128Impl(const float* src128, float* dst128, bool inverse,
+                                    bool use_fir_interleave) noexcept {
+    constexpr float kInvSqrt32 = 0.17677669529663689F;
+    float buf[128];
+    if (use_fir_interleave && !inverse) {
+        // (Px)[32b + 16h + j] = x[b + 4j + 64h]
+        for (std::size_t b = 0; b < 4u; ++b) {
+            for (std::size_t h = 0; h < 2u; ++h) {
+                for (std::size_t j = 0; j < 16u; ++j) {
+                    buf[32u * b + 16u * h + j] = src128[b + 4u * j + 64u * h];
+                }
+            }
+        }
+    } else {
+        std::memcpy(buf, src128, sizeof(buf));
+    }
+
+    auto fwht32 = [&](float* x) noexcept {
+        for (std::size_t len = 1u; len < 32u; len <<= 1u) {
+            const std::size_t step = len << 1u;
+            for (std::size_t i = 0; i < 32u; i += step) {
+                for (std::size_t j = 0; j < len; ++j) {
+                    const float u = x[i + j];
+                    const float v = x[i + j + len];
+                    x[i + j] = u + v;
+                    x[i + j + len] = u - v;
+                }
+            }
+        }
+        for (std::size_t j = 0; j < 32u; ++j) {
+            x[j] *= kInvSqrt32;
+        }
+    };
+
+    for (std::size_t b = 0; b < 4u; ++b) {
+        float* seg = buf + 32u * b;
+        if (inverse) {
+            fwht32(seg);
+        }
+        if (use_fir_interleave) {
+            const std::uint32_t mask = kFirHad32SignMasks[b];
+            for (std::size_t j = 0; j < 32u; ++j) {
+                if (((mask >> j) & 1u) != 0u) {
+                    seg[j] = -seg[j];
+                }
+            }
+        }
+        if (!inverse) {
+            fwht32(seg);
+        }
+    }
+
+    if (use_fir_interleave && inverse) {
+        for (std::size_t b = 0; b < 4u; ++b) {
+            for (std::size_t h = 0; h < 2u; ++h) {
+                for (std::size_t j = 0; j < 16u; ++j) {
+                    dst128[b + 4u * j + 64u * h] = buf[32u * b + 16u * h + j];
+                }
+            }
+        }
+    } else {
+        std::memcpy(dst128, buf, sizeof(buf));
+    }
+}
+
+void ScalarPackQ4Block32(const float* x, SharedKvBlockQ4_0* out, float alpha) noexcept {
+    float amax = 0.0F;
+    std::size_t first = 0u;
+    for (std::size_t i = 0; i < 32u; ++i) {
+        const float v = x[i];
+        if (!std::isfinite(v)) {
+            out->d_f16 = 0x7E00u;
+            std::memset(out->qs, 0, sizeof(out->qs));
+            return;
+        }
+        const float av = std::fabs(v);
+        if (i == 0u || av > amax) {
+            amax = av;
+            first = i;
+        }
+    }
+    const float base_d = x[first] * (-0.125F);
+    auto eval = [&](float scale, SharedKvBlockQ4_0& cand) noexcept -> float {
+        std::uint16_t h = Fp32ToFp16Rne(scale);
+        const bool overflowed = ((h & 0x7C00u) == 0x7C00u);
+        if (overflowed) {
+            // Clamp non-finite FP16 scale to signed max finite binary16 (+/-65504.0F) so
+            // 0 * Inf = NaN can never poison trial selection or unpacked outputs.
+            h = static_cast<std::uint16_t>((h & 0x8000u) | 0x7BFFu);
+            scale = Fp16ToFp32(h);
+        }
+        const float inv = (std::fabs(scale) >= 1.17549435e-38F) ? (1.0F / scale) : 0.0F;
+        const float d_eff = Fp16ToFp32(h);
+        cand.d_f16 = h;
+        std::uint8_t u[32];
+        float sse = 0.0F;
+        for (std::size_t i = 0; i < 32u; ++i) {
+            const float qf = std::clamp(x[i] * inv + 8.5F, 0.0F, 15.0F);
+            const int qi = static_cast<int>(qf);
+            u[i] = static_cast<std::uint8_t>(qi);
+            if (!overflowed) {
+                const float recon = static_cast<float>(qi - 8) * d_eff;
+                const float err = recon - x[i];
+                sse += err * err;
+            }
+        }
+        for (std::size_t j = 0; j < 16u; ++j) {
+            cand.qs[j] = static_cast<std::uint8_t>(u[j] | (u[j + 16u] << 4u));
+        }
+        return overflowed ? std::numeric_limits<float>::infinity() : sse;
+    };
+
+    SharedKvBlockQ4_0 best{};
+    float best_sse = eval(base_d * (alpha == 0.0F ? 1.0F : alpha), best);
+    if (alpha == 0.0F) {
+        constexpr float kAlphas[2] = {0.94F, 0.88F};
+        for (const float a : kAlphas) {
+            SharedKvBlockQ4_0 cand{};
+            const float sse = eval(base_d * a, cand);
+            const bool better = (!std::isfinite(best_sse) && std::isfinite(sse)) || (sse < best_sse);
+            if (better) {
+                best_sse = sse;
+                best = cand;
+            }
+        }
+    }
+    *out = best;
+}
+
+}  // namespace
+
+void ApplyFirHad32Transform128(const float* src128, float* dst128, bool inverse,
+                               bool use_fir_interleave, bool allow_avx2) noexcept {
+    if (src128 == nullptr || dst128 == nullptr) {
+        return;
+    }
+    if (allow_avx2 && HasSharedPrefixAvx2FmaSupport()) {
+        detail::Avx2FirHad32Transform128(src128, dst128, inverse, use_fir_interleave);
+        return;
+    }
+    ScalarFirHad32Transform128Impl(src128, dst128, inverse, use_fir_interleave);
+}
+
+void QuantizeSharedKvBf16ToQ4_0(const std::uint16_t* src_bf16,
+                                std::size_t num_kv_heads,
+                                std::size_t shared_len,
+                                std::size_t head_dim,
+                                SharedKvBlockQ4_0* dst_blocks,
+                                bool apply_hadamard32,
+                                bool use_fir_interleave,
+                                float alpha,
+                                bool allow_avx2) noexcept {
+    if (src_bf16 == nullptr || dst_blocks == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    if (!std::isfinite(alpha) || alpha < 0.0F || alpha > 1.0F) {
+        return;
+    }
+    if (use_fir_interleave && (!apply_hadamard32 || head_dim != 128u)) {
+        return;
+    }
+    std::size_t total_rows = 0u;
+    std::size_t total_blocks = 0u;
+    const std::size_t blocks_per_row = head_dim / 32u;
+    if (!CheckedMul(num_kv_heads, shared_len, &total_rows) ||
+        !CheckedMul(total_rows, blocks_per_row, &total_blocks)) {
+        return;
+    }
+    if (allow_avx2 && HasSharedPrefixAvx2FmaF16cSupport()) {
+        detail::Avx2QuantizeRowBf16ToQ4_0(src_bf16, total_rows, head_dim, dst_blocks,
+                                          apply_hadamard32, use_fir_interleave, alpha);
+        return;
+    }
+    try {
+        std::vector<float> in(head_dim);
+        std::vector<float> tx(head_dim);
+        for (std::size_t r = 0; r < total_rows; ++r) {
+            const std::uint16_t* src = src_bf16 + r * head_dim;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                in[d] = Bf16ToFp32(src[d]);
+            }
+            if (use_fir_interleave) {
+                ScalarFirHad32Transform128Impl(in.data(), tx.data(), /*inverse=*/false, /*use_fir_interleave=*/true);
+            } else {
+                std::memcpy(tx.data(), in.data(), head_dim * sizeof(float));
+                if (apply_hadamard32) {
+                    ApplyNormalizedFwht32InPlace(tx.data(), head_dim, /*allow_avx2=*/false);
+                }
+            }
+            for (std::size_t b = 0; b < blocks_per_row; ++b) {
+                ScalarPackQ4Block32(tx.data() + b * 32u, dst_blocks + r * blocks_per_row + b, alpha);
+            }
+        }
+    } catch (...) {
+        return;
+    }
 }
 
 void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim, bool allow_avx2) noexcept {
@@ -1486,6 +1873,33 @@ std::size_t ComputeFusedKvBytesQ8_0(const SharedPrefixGqaGeometry& geom,
     return out;
 }
 
+std::size_t ComputeFusedKvBytesQ4_0(const SharedPrefixGqaGeometry& geom,
+                                    std::span<const std::size_t> suffix_lens) noexcept {
+    if (geom.head_dim == 0u || (geom.head_dim % 32u) != 0u) {
+        return 0u;
+    }
+    std::size_t suf_tok = 0u;
+    for (std::size_t i = 0; i < geom.num_agents && i < suffix_lens.size(); ++i) {
+        if (!CheckedAdd(suf_tok, suffix_lens[i], &suf_tok)) {
+            return 0u;
+        }
+    }
+    const std::size_t blocks_per_tok = geom.head_dim / 32u;
+    std::size_t shared_blocks = 0u;
+    std::size_t shared_bytes = 0u;
+    std::size_t suffix_elems = 0u;
+    std::size_t suffix_bytes = 0u;
+    std::size_t out = 0u;
+    if (!CheckedMul3(geom.num_kv_heads, geom.shared_len, blocks_per_tok, &shared_blocks) ||
+        !CheckedMul(2u * sizeof(SharedKvBlockQ4_0), shared_blocks, &shared_bytes) ||
+        !CheckedMul3(geom.num_kv_heads, suf_tok, geom.head_dim, &suffix_elems) ||
+        !CheckedMul(2u * sizeof(std::uint16_t), suffix_elems, &suffix_bytes) ||
+        !CheckedAdd(shared_bytes, suffix_bytes, &out)) {
+        return 0u;
+    }
+    return out;
+}
+
 bool ExecuteUncoalescedGqaDecodePerAgentBf16(const SharedPrefixGqaGeometry& geom,
                                              const std::uint16_t* q_agents_bf16,
                                              std::span<const std::uint16_t* const> k_shared_per_agent,
@@ -1782,7 +2196,10 @@ bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
                 }
 
                 for (std::size_t g = 0; g < groups; ++g) {
-                    const float inv_l = 1.0F / l_acc[ag_off + g];
+                    const float l_val = l_acc[ag_off + g];
+                    const float inv_l = (l_val > 0.0F && std::isfinite(l_val))
+                                            ? (1.0F / l_val)
+                                            : (std::isnan(l_val) ? std::numeric_limits<float>::quiet_NaN() : 0.0F);
                     const float* o_src = o_acc + (ag_off + g) * dim;
                     const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
                     if (use_avx2) {
@@ -2022,7 +2439,282 @@ bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
                 }
 
                 for (std::size_t g = 0; g < groups; ++g) {
-                    const float inv_l = 1.0F / l_acc[ag_off + g];
+                    const float l_val = l_acc[ag_off + g];
+                    const float inv_l = (l_val > 0.0F && std::isfinite(l_val))
+                                            ? (1.0F / l_val)
+                                            : (std::isnan(l_val) ? std::numeric_limits<float>::quiet_NaN() : 0.0F);
+                    const float* o_src = o_acc + (ag_off + g) * dim;
+                    const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
+                    if (use_avx2) {
+                        detail::Avx2ScaleAndPackBf16(o_src, inv_l, dim,
+                                                     out_bf16 != nullptr ? (out_bf16 + out_offset) : nullptr,
+                                                     out_fp32 != nullptr ? (out_fp32 + out_offset) : nullptr);
+                    } else {
+                        if (out_fp32 != nullptr) {
+                            float* dst_f = out_fp32 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_f[d] = o_src[d] * inv_l;
+                            }
+                        }
+                        if (out_bf16 != nullptr) {
+                            std::uint16_t* dst_b = out_bf16 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ExecuteSharedPrefixGqaDecodeQ4_0(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const SharedKvBlockQ4_0* k_shared_q4,
+                                      const SharedKvBlockQ4_0* v_shared_q4,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32,
+                                      bool hadamard32_rotated,
+                                      bool fir_interleave,
+                                      GqaDecodeThreadPool* pool,
+                                      bool allow_avx2) noexcept {
+    if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
+                                out_fp32)) {
+        return false;
+    }
+    if ((geom.head_dim % 32u) != 0u) {
+        return false;
+    }
+    if (fir_interleave && (!hadamard32_rotated || geom.head_dim != 128u)) {
+        return false;
+    }
+    if (geom.shared_len > 0u && (k_shared_q4 == nullptr || v_shared_q4 == nullptr)) {
+        return false;
+    }
+
+    try {
+        const std::size_t n_agents = geom.num_agents;
+        const std::size_t h_q = geom.num_q_heads;
+        const std::size_t h_kv = geom.num_kv_heads;
+        const std::size_t groups = h_q / h_kv;
+        const std::size_t m_total = n_agents * groups;
+        const std::size_t dim = geom.head_dim;
+        const std::size_t blocks_per_tok = dim / 32u;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
+        const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+        const bool use_avx2_f16c = allow_avx2 && HasSharedPrefixAvx2FmaF16cSupport();
+
+        auto transform_queries = [&](const float* q_src, float* q_dst, std::size_t rows) noexcept {
+            if (fir_interleave) {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    ApplyFirHad32Transform128(q_src + r * dim, q_dst + r * dim,
+                                              /*inverse=*/false, /*use_fir_interleave=*/true, use_avx2);
+                }
+            } else {
+                std::memcpy(q_dst, q_src, rows * dim * sizeof(float));
+                ApplyNormalizedFwht32InPlace(q_dst, rows * dim, use_avx2);
+            }
+        };
+        auto inverse_transform_outputs = [&](float* o_buf, std::size_t rows) noexcept {
+            if (fir_interleave) {
+                for (std::size_t r = 0; r < rows; ++r) {
+                    float* row = o_buf + r * dim;
+                    alignas(32) float tmp[128];
+                    ApplyFirHad32Transform128(row, tmp, /*inverse=*/true, /*use_fir_interleave=*/true, use_avx2);
+                    std::memcpy(row, tmp, sizeof(tmp));
+                }
+            } else {
+                ApplyNormalizedFwht32InPlace(o_buf, rows * dim, use_avx2);
+            }
+        };
+
+        const std::size_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
+        SplitKPlan sk_plan{};
+        const bool try_splitk =
+            (n_threads > h_kv) && (geom.shared_len >= 512u) &&
+            MakeSplitKPlan(geom, n_threads, /*borrow_fp32=*/(out_fp32 != nullptr), sk_plan) &&
+            (sk_plan.splits > 1u);
+        if (try_splitk) {
+            ScopedGqaScratch arena_guard;
+            float* const arena_ptr = EnsureScratchFloats(arena_guard.get().splitk_arena, sk_plan.floats);
+            const std::size_t arena_cap = arena_guard.get().splitk_arena.size();
+            struct Q4SplitKOps {
+                const SplitKPlan& p;
+                const std::uint16_t* q;
+                const SharedKvBlockQ4_0* k4;
+                const SharedKvBlockQ4_0* v4;
+                std::span<const std::uint16_t* const> ks;
+                std::span<const std::uint16_t* const> vs;
+                std::span<const std::size_t> lens;
+                std::uint16_t* out_bf16;
+                float* out_fp32;
+                float scale;
+                bool hadamard32_rotated;
+                bool fir_interleave;
+                bool use_avx2;
+                bool use_avx2_f16c;
+
+                [[nodiscard]] std::size_t offset(std::size_t h, std::size_t a) const noexcept {
+                    return (a * p.geom.num_q_heads + h * p.groups) * p.geom.head_dim;
+                }
+                [[nodiscard]] float* output(std::size_t h, std::size_t a) const noexcept {
+                    return (out_fp32 != nullptr) ? (out_fp32 + offset(h, a)) : nullptr;
+                }
+                [[nodiscard]] std::size_t suffix_len(std::size_t a) const noexcept { return lens[a]; }
+                void prefix(std::size_t h, SplitKRange span, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t blocks_tok = d / 32u;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_unrot = EnsureScratchFloats(sc.q_unrot, p.rows * d);
+                    float* const q_scan = hadamard32_rotated ? EnsureScratchFloats(sc.q_rot, p.rows * d) : nullptr;
+                    for (std::size_t a = 0; a < p.geom.num_agents; ++a) {
+                        const std::uint16_t* q_src = q + offset(h, a);
+                        float* q_dst = q_unrot + a * stride;
+                        if (use_avx2) {
+                            detail::Avx2UnpackBf16ToFp32(q_src, q_dst, stride);
+                        } else {
+                            for (std::size_t i = 0; i < stride; ++i) {
+                                q_dst[i] = Bf16ToFp32(q_src[i]);
+                            }
+                        }
+                    }
+                    const float* q_for_shared = q_unrot;
+                    if (hadamard32_rotated) {
+                        if (fir_interleave) {
+                            for (std::size_t r = 0; r < p.rows; ++r) {
+                                ApplyFirHad32Transform128(q_unrot + r * d, q_scan + r * d,
+                                                          /*inverse=*/false, /*use_fir_interleave=*/true, use_avx2);
+                            }
+                        } else {
+                            std::memcpy(q_scan, q_unrot, p.rows * d * sizeof(float));
+                            ApplyNormalizedFwht32InPlace(q_scan, p.rows * d, use_avx2);
+                        }
+                        q_for_shared = q_scan;
+                    }
+                    const std::size_t blk_start = (h * p.geom.shared_len + span.begin) * blocks_tok;
+                    RunPackedSplitKPrefix(*this, h, b, sc, [&](SplitKBlock acc) {
+                        SweepQ4_0SpanOnlineSoftmax(q_for_shared, p.rows, k4 + blk_start, v4 + blk_start,
+                                                   span.count, d, p.geom.tile_tokens, scale, use_avx2_f16c,
+                                                   acc.m, acc.l, acc.u, sc);
+                        if (hadamard32_rotated) {
+                            if (fir_interleave) {
+                                for (std::size_t r = 0; r < p.rows; ++r) {
+                                    float* row = acc.u + r * d;
+                                    alignas(32) float tmp[128];
+                                    ApplyFirHad32Transform128(row, tmp, /*inverse=*/true,
+                                                              /*use_fir_interleave=*/true, use_avx2);
+                                    std::memcpy(row, tmp, sizeof(tmp));
+                                }
+                            } else {
+                                ApplyNormalizedFwht32InPlace(acc.u, p.rows * d, use_avx2);
+                            }
+                        }
+                    });
+                }
+                void suffix(std::size_t h, std::size_t a, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_unrot = EnsureScratchFloats(sc.q_unrot, stride);
+                    const std::uint16_t* q_src = q + offset(h, a);
+                    if (use_avx2) {
+                        detail::Avx2UnpackBf16ToFp32(q_src, q_unrot, stride);
+                    } else {
+                        for (std::size_t i = 0; i < stride; ++i) {
+                            q_unrot[i] = Bf16ToFp32(q_src[i]);
+                        }
+                    }
+                    const std::size_t start = h * lens[a] * d;
+                    SweepBf16SpanOnlineSoftmax(q_unrot, p.groups, ks[a] + start, vs[a] + start,
+                                               lens[a], d, p.geom.tile_tokens, scale, use_avx2,
+                                               b.m, b.l, b.u, sc);
+                }
+                void store(std::size_t h, std::size_t a, SplitKBlock b) const noexcept {
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t base_off = offset(h, a);
+                    for (std::size_t j = 0; j < p.groups; ++j) {
+                        StoreSplitKOutputRow(base_off + j * d, d, b.l[j], b.u + j * d,
+                                             use_avx2, out_bf16, out_fp32);
+                    }
+                }
+            };
+            const Q4SplitKOps ops{sk_plan, q_agents_bf16, k_shared_q4, v_shared_q4,
+                                  k_suffix_per_agent, v_suffix_per_agent, suffix_lens,
+                                  out_bf16, out_fp32, scale, hadamard32_rotated, fir_interleave,
+                                  use_avx2, use_avx2_f16c};
+            return RunSplitK(sk_plan, arena_ptr, arena_cap, pool, ops);
+        }
+
+        RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            ScopedGqaScratch scratch_guard;
+            GqaThreadScratch& scratch = scratch_guard.get();
+            const std::size_t q_base_head = kv_idx * groups;
+            float* q_unrot = EnsureScratchFloats(scratch.q_unrot, m_total * dim);
+            float* m_acc = EnsureScratchFloats(scratch.m_acc, m_total);
+            float* l_acc = EnsureScratchFloats(scratch.l_acc, m_total);
+            float* o_acc = EnsureScratchFloats(scratch.o_acc, m_total * dim);
+            for (std::size_t m = 0; m < m_total; ++m) {
+                m_acc[m] = -std::numeric_limits<float>::infinity();
+                l_acc[m] = 0.0F;
+            }
+            std::memset(o_acc, 0, m_total * dim * sizeof(float));
+
+            float* q_scan = (geom.shared_len > 0u && hadamard32_rotated)
+                                ? EnsureScratchFloats(scratch.q_rot, m_total * dim)
+                                : nullptr;
+
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head) * dim;
+                float* q_dst = q_unrot + (ag * groups) * dim;
+                if (use_avx2) {
+                    detail::Avx2UnpackBf16ToFp32(q_src, q_dst, groups * dim);
+                } else {
+                    for (std::size_t i = 0; i < groups * dim; ++i) {
+                        q_dst[i] = Bf16ToFp32(q_src[i]);
+                    }
+                }
+            }
+
+            if (geom.shared_len > 0u) {
+                const float* q_for_shared = q_unrot;
+                if (hadamard32_rotated) {
+                    transform_queries(q_unrot, q_scan, m_total);
+                    q_for_shared = q_scan;
+                }
+                const SharedKvBlockQ4_0* k_sh_h = k_shared_q4 + kv_idx * geom.shared_len * blocks_per_tok;
+                const SharedKvBlockQ4_0* v_sh_h = v_shared_q4 + kv_idx * geom.shared_len * blocks_per_tok;
+                SweepQ4_0SpanOnlineSoftmax(q_for_shared, m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                           geom.tile_tokens, scale, use_avx2_f16c, m_acc, l_acc, o_acc, scratch);
+                if (hadamard32_rotated) {
+                    inverse_transform_outputs(o_acc, m_total);
+                }
+            }
+
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                const std::size_t slen = suffix_lens[ag];
+                const std::size_t ag_off = ag * groups;
+                if (slen > 0u) {
+                    const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    SweepBf16SpanOnlineSoftmax(q_unrot + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc + ag_off,
+                                               l_acc + ag_off, o_acc + ag_off * dim, scratch);
+                }
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const float l_val = l_acc[ag_off + g];
+                    const float inv_l = (l_val > 0.0F && std::isfinite(l_val))
+                                            ? (1.0F / l_val)
+                                            : (std::isnan(l_val) ? std::numeric_limits<float>::quiet_NaN() : 0.0F);
                     const float* o_src = o_acc + (ag_off + g) * dim;
                     const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
                     if (use_avx2) {

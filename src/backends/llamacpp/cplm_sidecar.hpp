@@ -22,6 +22,8 @@
 #include <string>
 #include <vector>
 
+#include "cplm_sidecar_avx2_internal.hpp"
+
 namespace sonder::backends::llamacpp {
 
 inline constexpr std::size_t kMaxCplmHeaderBytes = 16u * 1024u * 1024u;  // 16 MiB JSON header cap
@@ -44,6 +46,7 @@ struct CplmConfig {
     bool use_support_tilt = false;
     bool use_novel_lexical_mem = false;
     bool use_dirichlet_backoff = false;
+    bool use_q8_pointer_keys = false;  // Opt-in 72 B/key/stream symmetric Q8_0 pointer ring (`dim % 32 == 0`).
     double rope_theta = 10000.0;
     float rms_norm_eps = 1.0e-6F;
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
@@ -266,9 +269,18 @@ public:
     void Truncate(std::size_t new_len) noexcept;
     bool CloneFrom(const CplmSession& src, std::size_t prefix_len);
     void Reserve(std::size_t capacity);
+    // Opt-in quantized Q8_0 pointer key storage (`72 B/key/stream` at `dim == 64`).
+    // Fails closed (`false`) if session is non-empty or initialized with `dim % 32 != 0`.
+    bool SetUseQ8PointerKeys(bool enabled) noexcept;
 
     [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
     [[nodiscard]] bool empty() const noexcept { return tokens_.empty(); }
+    [[nodiscard]] bool use_q8_pointer_keys() const noexcept { return use_q8_pointer_keys_; }
+    [[nodiscard]] std::size_t pointer_key_bytes() const noexcept {
+        return use_q8_pointer_keys_
+                   ? (k_sym_q8_.size() + k_ind_q8_.size()) * sizeof(CplmPointerBlockQ8_0)
+                   : (k_sym_.size() + k_ind_.size()) * sizeof(float);
+    }
     [[nodiscard]] std::size_t current_doc_start() const noexcept {
         return doc_starts_.empty() ? 0u : doc_starts_.back();
     }
@@ -283,6 +295,8 @@ public:
     [[nodiscard]] std::span<const std::int32_t> doc_pos() const noexcept { return doc_pos_; }
     [[nodiscard]] std::span<const float> k_sym() const noexcept { return k_sym_; }
     [[nodiscard]] std::span<const float> k_ind() const noexcept { return k_ind_; }
+    [[nodiscard]] std::span<const CplmPointerBlockQ8_0> k_sym_q8() const noexcept { return k_sym_q8_; }
+    [[nodiscard]] std::span<const CplmPointerBlockQ8_0> k_ind_q8() const noexcept { return k_ind_q8_; }
 
     // Appends one position using `head`. Optionally writes projected+RoPE'd `q_sym`/`q_ind`.
     bool Append(const CplmHead& head, const float* h_normed, std::int32_t token_id,
@@ -293,14 +307,18 @@ private:
     friend class CplmHead;
 
     std::size_t dim_ = 0;
+    std::size_t blocks_per_key_ = 0;
     bool use_induction_ = false;
+    bool use_q8_pointer_keys_ = false;
     std::int32_t bos_token_id_ = -1;
     std::vector<std::int32_t> tokens_;
     std::vector<std::int32_t> doc_ids_;
     std::vector<std::int32_t> doc_pos_;
     std::vector<std::size_t> doc_starts_;
-    std::vector<float> k_sym_;  // [L, d_c]
-    std::vector<float> k_ind_;  // [L, d_c] when `use_induction_`
+    std::vector<float> k_sym_;  // [L, d_c] when `!use_q8_pointer_keys_`
+    std::vector<float> k_ind_;  // [L, d_c] when `use_induction_ && !use_q8_pointer_keys_`
+    std::vector<CplmPointerBlockQ8_0> k_sym_q8_;  // [L, d_c / 32] when `use_q8_pointer_keys_`
+    std::vector<CplmPointerBlockQ8_0> k_ind_q8_;  // [L, d_c / 32] when `use_induction_ && use_q8_pointer_keys_`
 };
 
 class CplmHead {
@@ -359,6 +377,7 @@ public:
 private:
     bool Finalize(std::string& err_out);
     bool ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr, const float* k_ind_ptr,
+                       const CplmPointerBlockQ8_0* k_sym_q8_ptr, const CplmPointerBlockQ8_0* k_ind_q8_ptr,
                        std::size_t doc_start, std::size_t doc_len, std::int32_t dp_q,
                        const float* q_sym, const float* q_ind,
                        CplmWorkspace& ws, const float* h_normed,
@@ -381,5 +400,17 @@ private:
     float sink_len_coef_ = 0.0F;
     float ln_vocab_ = 1.0F;
 };
+
+// Public CPU helpers for opt-in `Q8_0` pointer key quantization and `VPSIGNB`/`VPMADDUBSW` scoring.
+// Invariant: `CplmPointerBlockQ8_0::qs` codes MUST lie in `[-127, 127]` (never `-128`) so
+// `VPSIGNB` + `VPMADDUBSW` remains strictly overflow-free (`2 * 127^2 = 32258 < 32767`).
+[[nodiscard]] bool HasCplmPointerAvx2Support() noexcept;
+void QuantizeCplmKeyFp32ToQ8_0(const float* src, std::size_t num_blocks32,
+                               CplmPointerBlockQ8_0* dst, bool allow_avx2 = true) noexcept;
+[[nodiscard]] float DotCplmKeyQ8_0(const CplmPointerBlockQ8_0* a, const CplmPointerBlockQ8_0* b,
+                                    std::size_t num_blocks32, bool allow_avx2 = true) noexcept;
+void PointerDotsCplmQ8_0(const float* q_fp32, const CplmPointerBlockQ8_0* keys, std::size_t n_keys,
+                         std::size_t num_blocks32, float scale, float* out_scores,
+                         bool allow_avx2 = true);
 
 }  // namespace sonder::backends::llamacpp

@@ -64,6 +64,7 @@ sonder_add_module_tests(llamacpp
     test_ggml_rdna4_ops.cpp
     test_shared_prefix_gqa_decode.cpp
     test_cplm_sidecar.cpp
+    test_cplm_tree_spec.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)

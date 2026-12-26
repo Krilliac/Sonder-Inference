@@ -83,6 +83,31 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
 // Reports whether runtime CPU + OS context support AVX2 + FMA (`OSXSAVE` + YMM XCR0 + AVX2 + FMA).
 [[nodiscard]] bool HasSharedPrefixAvx2FmaSupport() noexcept;
 
+// Reports whether runtime CPU + OS context also support F16C (required for hardware FP16 `Q4_0` scales).
+[[nodiscard]] bool HasSharedPrefixAvx2FmaF16cSupport() noexcept;
+
+// Scalar bit-level IEEE binary16 <-> FP32 conversion (RNE rounding, zero UB).
+[[nodiscard]] float Fp16ToFp32(std::uint16_t h) noexcept;
+[[nodiscard]] std::uint16_t Fp32ToFp16Rne(float f) noexcept;
+
+// Orthogonal `FIR-Had32` 128-D transform `T = (I4 x H32) S P` (forward) or `T^T = P^T S (I4 x H32)` (inverse).
+// When `use_fir_interleave` is false, computes plain `(I4 x H32)`. No-op on null pointers.
+void ApplyFirHad32Transform128(const float* src128, float* dst128, bool inverse,
+                               bool use_fir_interleave = true, bool allow_avx2 = true) noexcept;
+
+// Quantizes BF16 shared-prefix KV `[num_kv_heads, shared_len, head_dim]` into 18-byte ggml `Q4_0` blocks.
+// `alpha == 0.0F` selects blockwise SSE-minimizing clipping from `{1.0F, 0.94F, 0.88F}`.
+// When `use_fir_interleave` is true, requires `apply_hadamard32 == true` and `head_dim == 128`.
+void QuantizeSharedKvBf16ToQ4_0(const std::uint16_t* src_bf16,
+                                std::size_t num_kv_heads,
+                                std::size_t shared_len,
+                                std::size_t head_dim,
+                                SharedKvBlockQ4_0* dst_blocks,
+                                bool apply_hadamard32 = true,
+                                bool use_fir_interleave = true,
+                                float alpha = 0.0F,
+                                bool allow_avx2 = true) noexcept;
+
 // ---- Reusable Lightweight Worker Pool for Multi-Head GQA Execution ----
 
 class GqaDecodeThreadPool {
@@ -176,6 +201,9 @@ void MergeOnlineSoftmaxRow(float& m, float& l, float* u,
 [[nodiscard]] std::size_t ComputeFusedKvBytesQ8_0(const SharedPrefixGqaGeometry& geom,
                                                   std::span<const std::size_t> suffix_lens) noexcept;
 
+[[nodiscard]] std::size_t ComputeFusedKvBytesQ4_0(const SharedPrefixGqaGeometry& geom,
+                                                  std::span<const std::size_t> suffix_lens) noexcept;
+
 // Baseline uncoalesced tiled Flash-Decode: each agent sweeps `[0, shared_len)` + `[0, suffix_len_i)`
 // independently (`N` redundant reads of `k_shared_bf16` / `v_shared_bf16`) in ONE thread-pool dispatch.
 bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
@@ -232,6 +260,25 @@ bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
                                       std::uint16_t* out_bf16,
                                       float* out_fp32 = nullptr,
                                       bool hadamard32_rotated = false,
+                                      GqaDecodeThreadPool* pool = nullptr,
+                                      bool allow_avx2 = true) noexcept;
+
+// Standalone CPU L2-tiled single-read shared-prefix multi-agent `FIR-Had32-Q4_0` / `Had32-Q4_0` GQA decode.
+// Reads each `[t0, t1)` tile of 18-byte ggml `Q4_0` K/V (`45 MiB` logical K+V @ 20L x 4KV x 4096 x 128D)
+// ONCE across all `N * (H_q / H_kv)` queries simultaneously, inverse-transforms `T^T` once per partial
+// numerator, and resumes on raw BF16 private suffixes via exact online softmax `(m, l, o)`.
+// Supports full 2D `(H_kv x Split-K)` multi-threading.
+bool ExecuteSharedPrefixGqaDecodeQ4_0(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const SharedKvBlockQ4_0* k_shared_q4,
+                                      const SharedKvBlockQ4_0* v_shared_q4,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32 = nullptr,
+                                      bool hadamard32_rotated = true,
+                                      bool fir_interleave = true,
                                       GqaDecodeThreadPool* pool = nullptr,
                                       bool allow_avx2 = true) noexcept;
 
