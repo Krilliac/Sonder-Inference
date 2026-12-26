@@ -671,9 +671,8 @@ struct TokenEvent {
     float cplm_novel_lex_alpha = 0.0F;
     float cplm_support_tilt = 0.0F;
     float cplm_dirichlet_lam_bi = 0.0F;
+    std::uint64_t cplm_touched_vocab = 0;
 };
-
-// Return false to stop generation (treated as cancellation).
 using TokenCallback = std::function<bool(const TokenEvent&)>;
 // Polled between tokens, between prefill batches, and from llama.cpp's abort
 // callback inside llama_decode; return true to cancel. Must be thread-safe.
@@ -864,6 +863,7 @@ struct ModelInfo {
     std::uint32_t n_ctx = 0;  // context actually allocated (0 when vocab_only)
     std::uint64_t cplm_lexical_resident_bytes = 0;
     std::uint64_t cplm_lexical_allocated_bytes = 0;
+    std::string cplm_lex_receipt_sha256{};
     sonder::inference::ModelArchitecture architecture =
         sonder::inference::ModelArchitecture::attention_only;
 };
@@ -927,6 +927,65 @@ struct SharedPrefixDecodeStats {
     std::uint64_t executed_saved_kv_bytes = 0;
 };
 
+// Diagnostics for `LoadOptions::enable_fused_q4_cpu_moe_swiglu` (Wave-16 lane07 Rank 2).
+struct FusedQ4CpuMoeDiagnostics {
+    bool requested = false;
+    bool effective = false;
+    std::uint64_t executed = 0;
+    std::string fallback_reason{};
+};
+
+// Pure eligibility helper for CPU Q4 MoE SwiGLU fusion (Wave-16 lane07 Rank 2).
+[[nodiscard]] inline FusedQ4CpuMoeDiagnostics EvaluateFusedQ4CpuMoeEligibility(
+    bool requested, bool cpu_only, bool has_avx2, bool layout_compatible) {
+    FusedQ4CpuMoeDiagnostics out{};
+    out.requested = requested;
+    if (!requested) {
+        out.fallback_reason = "disabled";
+        return out;
+    }
+    if (!cpu_only) {
+        out.fallback_reason = "gpu_offload_active";
+        return out;
+    }
+    if (!has_avx2) {
+        out.fallback_reason = "missing_avx2_fma_f16c";
+        return out;
+    }
+    if (!layout_compatible) {
+        out.fallback_reason = "unsupported_model_layout";
+        return out;
+    }
+    out.effective = true;
+    return out;
+}
+
+// Diagnostics from `PlanLatencyAwareBatchStep`'s `AdaptiveBudgetDecision` (Wave-16 lane07 Rank 6).
+struct BatchPlannerDiagnostics {
+    std::uint64_t planned_steps = 0;
+    std::uint64_t observed_steps = 0;
+    std::uint64_t floor_bound_steps = 0;
+    std::uint64_t starvation_floor_steps = 0;
+    std::uint64_t min_chunk_floor_steps = 0;
+    std::uint64_t retry_steps = 0;
+    std::uint64_t aborted_plans = 0;
+    double last_predicted_step_ms = 0.0;
+    double last_observed_step_ms = 0.0;
+    double last_target_itl_ms = 0.0;
+    std::int32_t last_effective_budget = 0;
+    std::int32_t last_prefill_budget = 0;
+    bool last_used_cost_estimator = false;
+    bool last_used_fallback_default = false;
+};
+
+// Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
+struct CplmDiagnostics {
+    std::uint64_t scored_tokens = 0;
+    std::uint64_t total_touched_vocab = 0;
+    std::uint64_t max_touched_vocab = 0;
+    std::uint64_t last_touched_vocab = 0;
+};
+
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
 struct PrefixCheckpointCounters {
     std::uint64_t checkpoints_planned = 0;
@@ -952,6 +1011,109 @@ struct QueueStats {
     std::uint64_t rejected_requests = 0;
     std::uint64_t cancelled_pending_requests = 0;
 };
+
+// Per-model backend stats snapshot keyed by `model_id` (Daybreak Rank 9).
+struct ModelBackendStatsSnapshot {
+    std::uint64_t model_id = 0;
+    QueueStats queue_stats{};
+    PrefixCoalescerStats prefix_coalescer_stats{};
+    SharedPrefixDecodeStats shared_prefix_decode_stats{};
+    PrefixCheckpointCounters prefix_checkpoint_stats{};
+    std::uint64_t kv_observe_dropped = 0;
+    FusedQ4CpuMoeDiagnostics fused_q4_moe{};
+    BatchPlannerDiagnostics batch_planner{};
+    CplmDiagnostics cplm{};
+};
+
+// Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
+[[nodiscard]] inline ModelBackendStatsSnapshot AggregateModelBackendStats(
+    std::span<const ModelBackendStatsSnapshot> snapshots) {
+    ModelBackendStatsSnapshot agg{};
+    for (const ModelBackendStatsSnapshot& s : snapshots) {
+        agg.queue_stats.pending_requests += s.queue_stats.pending_requests;
+        agg.queue_stats.pending_prompt_bytes += s.queue_stats.pending_prompt_bytes;
+        if (s.queue_stats.max_pending_requests > agg.queue_stats.max_pending_requests) {
+            agg.queue_stats.max_pending_requests = s.queue_stats.max_pending_requests;
+        }
+        if (s.queue_stats.max_pending_prompt_bytes > agg.queue_stats.max_pending_prompt_bytes) {
+            agg.queue_stats.max_pending_prompt_bytes = s.queue_stats.max_pending_prompt_bytes;
+        }
+        agg.queue_stats.rejected_requests += s.queue_stats.rejected_requests;
+        agg.queue_stats.cancelled_pending_requests += s.queue_stats.cancelled_pending_requests;
+
+        agg.prefix_coalescer_stats.coalesced_groups += s.prefix_coalescer_stats.coalesced_groups;
+        agg.prefix_coalescer_stats.coalesced_followers += s.prefix_coalescer_stats.coalesced_followers;
+        agg.prefix_coalescer_stats.coalesced_tokens_saved += s.prefix_coalescer_stats.coalesced_tokens_saved;
+        agg.prefix_coalescer_stats.coalesce_fallbacks_timeout += s.prefix_coalescer_stats.coalesce_fallbacks_timeout;
+        agg.prefix_coalescer_stats.coalesce_fallbacks_producer_failed +=
+            s.prefix_coalescer_stats.coalesce_fallbacks_producer_failed;
+
+        agg.shared_prefix_decode_stats.fused_decode_steps += s.shared_prefix_decode_stats.fused_decode_steps;
+        agg.shared_prefix_decode_stats.fused_decode_groups += s.shared_prefix_decode_stats.fused_decode_groups;
+        agg.shared_prefix_decode_stats.active_coalesced_agents +=
+            s.shared_prefix_decode_stats.active_coalesced_agents;
+        if (s.shared_prefix_decode_stats.peak_coalesced_agents >
+            agg.shared_prefix_decode_stats.peak_coalesced_agents) {
+            agg.shared_prefix_decode_stats.peak_coalesced_agents = s.shared_prefix_decode_stats.peak_coalesced_agents;
+        }
+        agg.shared_prefix_decode_stats.cumulative_coalesced_agent_steps +=
+            s.shared_prefix_decode_stats.cumulative_coalesced_agent_steps;
+        agg.shared_prefix_decode_stats.kv_token_reads_saved += s.shared_prefix_decode_stats.kv_token_reads_saved;
+        agg.shared_prefix_decode_stats.executed_kv_token_reads_saved +=
+            s.shared_prefix_decode_stats.executed_kv_token_reads_saved;
+        agg.shared_prefix_decode_stats.planned_saved_kv_bytes += s.shared_prefix_decode_stats.planned_saved_kv_bytes;
+        agg.shared_prefix_decode_stats.executed_saved_kv_bytes += s.shared_prefix_decode_stats.executed_saved_kv_bytes;
+
+        agg.prefix_checkpoint_stats.checkpoints_planned += s.prefix_checkpoint_stats.checkpoints_planned;
+        agg.prefix_checkpoint_stats.checkpoints_captured += s.prefix_checkpoint_stats.checkpoints_captured;
+        agg.prefix_checkpoint_stats.captured_bytes += s.prefix_checkpoint_stats.captured_bytes;
+        agg.prefix_checkpoint_stats.slot_hits += s.prefix_checkpoint_stats.slot_hits;
+        agg.prefix_checkpoint_stats.host_hits += s.prefix_checkpoint_stats.host_hits;
+        agg.prefix_checkpoint_stats.misses += s.prefix_checkpoint_stats.misses;
+        agg.prefix_checkpoint_stats.restored_tokens += s.prefix_checkpoint_stats.restored_tokens;
+        agg.prefix_checkpoint_stats.host_puts += s.prefix_checkpoint_stats.host_puts;
+        agg.prefix_checkpoint_stats.host_evictions += s.prefix_checkpoint_stats.host_evictions;
+        agg.prefix_checkpoint_stats.host_rejected += s.prefix_checkpoint_stats.host_rejected;
+        agg.prefix_checkpoint_stats.host_bytes += s.prefix_checkpoint_stats.host_bytes;
+        agg.prefix_checkpoint_stats.host_entries += s.prefix_checkpoint_stats.host_entries;
+
+        agg.kv_observe_dropped += s.kv_observe_dropped;
+
+        agg.fused_q4_moe.requested = agg.fused_q4_moe.requested || s.fused_q4_moe.requested;
+        agg.fused_q4_moe.effective = agg.fused_q4_moe.effective || s.fused_q4_moe.effective;
+        agg.fused_q4_moe.executed += s.fused_q4_moe.executed;
+        if (!s.fused_q4_moe.fallback_reason.empty()) {
+            agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
+        }
+
+        agg.batch_planner.planned_steps += s.batch_planner.planned_steps;
+        agg.batch_planner.observed_steps += s.batch_planner.observed_steps;
+        agg.batch_planner.floor_bound_steps += s.batch_planner.floor_bound_steps;
+        agg.batch_planner.starvation_floor_steps += s.batch_planner.starvation_floor_steps;
+        agg.batch_planner.min_chunk_floor_steps += s.batch_planner.min_chunk_floor_steps;
+        agg.batch_planner.retry_steps += s.batch_planner.retry_steps;
+        agg.batch_planner.aborted_plans += s.batch_planner.aborted_plans;
+        if (s.batch_planner.observed_steps > 0u) {
+            agg.batch_planner.last_predicted_step_ms = s.batch_planner.last_predicted_step_ms;
+            agg.batch_planner.last_observed_step_ms = s.batch_planner.last_observed_step_ms;
+            agg.batch_planner.last_target_itl_ms = s.batch_planner.last_target_itl_ms;
+            agg.batch_planner.last_effective_budget = s.batch_planner.last_effective_budget;
+            agg.batch_planner.last_prefill_budget = s.batch_planner.last_prefill_budget;
+            agg.batch_planner.last_used_cost_estimator = s.batch_planner.last_used_cost_estimator;
+            agg.batch_planner.last_used_fallback_default = s.batch_planner.last_used_fallback_default;
+        }
+
+        agg.cplm.scored_tokens += s.cplm.scored_tokens;
+        agg.cplm.total_touched_vocab += s.cplm.total_touched_vocab;
+        if (s.cplm.max_touched_vocab > agg.cplm.max_touched_vocab) {
+            agg.cplm.max_touched_vocab = s.cplm.max_touched_vocab;
+        }
+        if (s.cplm.scored_tokens > 0u) {
+            agg.cplm.last_touched_vocab = s.cplm.last_touched_vocab;
+        }
+    }
+    return agg;
+}
 
 // One chat message for chat-template formatting (role: system, user,
 // assistant, tool).
@@ -1203,6 +1365,9 @@ public:
     // Cumulative kv.sequence.usage observations lost to an allocation failure (0 when unloaded).
     [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
+    [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
+    [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
+    [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
 
 private:
     struct Impl;
@@ -1294,6 +1459,7 @@ struct TokenLogprobInfo {
     float cplm_novel_lex_alpha = 0.0F;
     float cplm_support_tilt = 0.0F;
     float cplm_dirichlet_lam_bi = 0.0F;
+    std::uint64_t cplm_touched_vocab = 0;
 };
 
 // Computes exact log-softmax logprob for `chosen_token` and up to `top_k`

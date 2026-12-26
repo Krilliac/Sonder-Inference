@@ -402,19 +402,36 @@ SONDER_RMOE_TARGET void sonder_routed_moe_down_avx2(
 SONDER_RMOE_TARGET void sonder_routed_moe_dense_avx2(
     const float* w, const float* x, int k, float* y, float route, bool add) noexcept {
 #if SONDER_RMOE_HAS_AVX2
+    if (!w || !x || !y || k < 0) {
+        return;
+    }
+    if (k == 0) {
+        const __m256 z = _mm256_setzero_ps();
+        _mm256_storeu_ps(y, add ? _mm256_loadu_ps(y) : z);
+        return;
+    }
     float out[8];
-    for (int r = 0; r < 8; ++r, w += k) {
+    for (int r = 0; r < 8; ++r) {
+        const float* row = w + static_cast<std::size_t>(r) * static_cast<std::size_t>(k);
         __m256 a = _mm256_setzero_ps();
         __m256 b = a;
         __m256 c = a;
         __m256 d = a;
-        for (int j = 0; j < k; j += 32) {
-            a = _mm256_fmadd_ps(_mm256_loadu_ps(w + j), _mm256_loadu_ps(x + j), a);
-            b = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 8), _mm256_loadu_ps(x + j + 8), b);
-            c = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 16), _mm256_loadu_ps(x + j + 16), c);
-            d = _mm256_fmadd_ps(_mm256_loadu_ps(w + j + 24), _mm256_loadu_ps(x + j + 24), d);
+        int j = 0;
+        for (; j <= k - 32; j += 32) {
+            a = _mm256_fmadd_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(x + j), a);
+            b = _mm256_fmadd_ps(_mm256_loadu_ps(row + j + 8), _mm256_loadu_ps(x + j + 8), b);
+            c = _mm256_fmadd_ps(_mm256_loadu_ps(row + j + 16), _mm256_loadu_ps(x + j + 16), c);
+            d = _mm256_fmadd_ps(_mm256_loadu_ps(row + j + 24), _mm256_loadu_ps(x + j + 24), d);
         }
-        out[r] = rmoe_hsum(_mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d)));
+        for (; j <= k - 8; j += 8) {
+            a = _mm256_fmadd_ps(_mm256_loadu_ps(row + j), _mm256_loadu_ps(x + j), a);
+        }
+        float acc = rmoe_hsum(_mm256_add_ps(_mm256_add_ps(a, b), _mm256_add_ps(c, d)));
+        for (; j < k; ++j) {
+            acc = _mm_cvtss_f32(_mm_fmadd_ss(_mm_set_ss(row[j]), _mm_set_ss(x[j]), _mm_set_ss(acc)));
+        }
+        out[r] = acc;
     }
     rmoe_write_mix(_mm256_loadu_ps(out), y, route, add);
 #else

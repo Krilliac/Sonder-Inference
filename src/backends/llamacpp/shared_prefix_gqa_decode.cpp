@@ -4326,8 +4326,13 @@ bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
     };
 
     try {
-        if (pool != nullptr && threads > 1 && n_tasks > 1) {
-            pool->ParallelFor(static_cast<std::size_t>(n_tasks), run_task);
+        const int worker_lanes = std::min(n_tasks, threads);
+        if (pool != nullptr && worker_lanes > 1) {
+            pool->ParallelFor(static_cast<std::size_t>(worker_lanes), [&](std::size_t lane_idx) noexcept {
+                for (int t = static_cast<int>(lane_idx); t < n_tasks; t += worker_lanes) {
+                    run_task(static_cast<std::size_t>(t));
+                }
+            });
         } else {
             for (int t = 0; t < n_tasks; ++t) {
                 run_task(static_cast<std::size_t>(t));

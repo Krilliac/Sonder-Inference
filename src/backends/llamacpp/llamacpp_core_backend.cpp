@@ -430,6 +430,7 @@ struct ActiveModelEntry {
     std::string target_identity;
     lc::SpeculativeLoadInfo spec_info;
     bool fim = false;  // the model's vocabulary has FIM prefix/suffix/middle tokens
+    std::string cplm_lex_receipt_sha256;  // optional bounded receipt SHA-256 (empty on legacy/non-CPLM)
 };
 
 struct RuntimeState {
@@ -487,13 +488,9 @@ struct RuntimeState {
     bool observed_host_l2_restore = false;
     bool observed_concurrent_batch = false;
     bool observed_layer_telemetry = false;
-    // Value-sampled backend telemetry (Rank 7 & Rank 8), reset cleanly when last active model unloads.
-    bool has_backend_stats = false;
-    lc::QueueStats queue_stats{};
-    lc::PrefixCoalescerStats prefix_coalescer_stats{};
-    lc::SharedPrefixDecodeStats shared_prefix_decode_stats{};
-    lc::PrefixCheckpointCounters prefix_checkpoint_stats{};
-    std::uint64_t kv_observe_dropped = 0;
+    // Value-sampled backend telemetry keyed by model_id (Daybreak Rank 9): unloading model B
+    // while model A stays loaded removes B's snapshot so stale stats from B are never reported.
+    std::vector<lc::ModelBackendStatsSnapshot> backend_stats_by_model;
     std::optional<EffectiveExecutionReport> last_execution_report;
     std::shared_ptr<lc::DeviceHealthTracker> device_health;
 
@@ -541,13 +538,13 @@ struct RuntimeState {
 
     std::uint64_t RegisterModel(std::uint32_t n_ctx, bool gpu_offload, bool uma_target, std::string target_identity,
                                 lc::SpeculativeLoadInfo spec_info, std::shared_ptr<lc::KvTelemetry> kv,
-                                bool fim = false) {
+                                bool fim = false, std::string cplm_lex_receipt_sha256 = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             id = next_model_id++;
-            active_models.push_back(
-                ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity, std::move(spec_info), fim});
+            active_models.push_back(ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity,
+                                                     std::move(spec_info), fim, std::move(cplm_lex_receipt_sha256)});
         }
         if (kv) {
             kv_registry->Register(id, std::move(target_identity), std::move(kv));
@@ -561,35 +558,41 @@ struct RuntimeState {
             active_models.erase(std::remove_if(active_models.begin(), active_models.end(),
                                                [id](const ActiveModelEntry& e) noexcept { return e.id == id; }),
                                 active_models.end());
-            if (active_models.empty()) {
-                has_backend_stats = false;
-                queue_stats = {};
-                prefix_coalescer_stats = {};
-                shared_prefix_decode_stats = {};
-                prefix_checkpoint_stats = {};
-                kv_observe_dropped = 0;
-            }
+            backend_stats_by_model.erase(
+                std::remove_if(backend_stats_by_model.begin(), backend_stats_by_model.end(),
+                               [id](const lc::ModelBackendStatsSnapshot& s) noexcept { return s.model_id == id; }),
+                backend_stats_by_model.end());
         }
         kv_registry->Unregister(id);
     }
 
-    void RecordBackendStats(const lc::LlamaCppBackend& runtime) noexcept {
+    void RecordBackendStats(std::uint64_t model_id, const lc::LlamaCppBackend& runtime) {
         // Sample all stats by value outside any backend lock so RuntimeState never holds pointers.
-        const lc::QueueStats q = runtime.GetQueueStats();
-        const lc::PrefixCoalescerStats pc = runtime.GetPrefixCoalescerStats();
-        const lc::SharedPrefixDecodeStats spd = runtime.GetSharedPrefixDecodeStats();
-        const lc::PrefixCheckpointCounters ckpt = runtime.GetPrefixCheckpointStats();
-        const std::uint64_t kv_drop = runtime.GetKvObserveDropped();
+        lc::ModelBackendStatsSnapshot snap{};
+        snap.model_id = model_id;
+        snap.queue_stats = runtime.GetQueueStats();
+        snap.prefix_coalescer_stats = runtime.GetPrefixCoalescerStats();
+        snap.shared_prefix_decode_stats = runtime.GetSharedPrefixDecodeStats();
+        snap.prefix_checkpoint_stats = runtime.GetPrefixCheckpointStats();
+        snap.kv_observe_dropped = runtime.GetKvObserveDropped();
+        snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
+        snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
+        snap.cplm = runtime.GetCplmDiagnostics();
         std::lock_guard<std::mutex> lock(mutex);
-        if (active_models.empty()) {
+        const bool is_active = std::any_of(active_models.begin(), active_models.end(),
+                                           [model_id](const ActiveModelEntry& e) noexcept {
+                                               return e.id == model_id;
+                                           });
+        if (!is_active) {
             return;
         }
-        has_backend_stats = true;
-        queue_stats = q;
-        prefix_coalescer_stats = pc;
-        shared_prefix_decode_stats = spd;
-        prefix_checkpoint_stats = ckpt;
-        kv_observe_dropped = kv_drop;
+        for (lc::ModelBackendStatsSnapshot& existing : backend_stats_by_model) {
+            if (existing.model_id == model_id) {
+                existing = std::move(snap);
+                return;
+            }
+        }
+        backend_stats_by_model.push_back(std::move(snap));
     }
 
     void RecordExecution(const EffectiveExecutionReport& report) {
@@ -1005,7 +1008,15 @@ struct RuntimeState {
         }
         status.capability_statuses = BuildCapabilityStatusesLocked();
         status.effective_execution = BuildEffectiveExecutionLocked();
-        if (configured_chat_template_override || has_backend_stats) {
+        const bool has_backend_stats = !backend_stats_by_model.empty();
+        bool has_any_lex_receipt = false;
+        for (const ActiveModelEntry& e : active_models) {
+            if (!e.cplm_lex_receipt_sha256.empty()) {
+                has_any_lex_receipt = true;
+                break;
+            }
+        }
+        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt) {
             json::Object diag;
             if (configured_chat_template_override) {
                 json::Object tpl{{"overridden", true}};
@@ -1015,6 +1026,15 @@ struct RuntimeState {
                 diag.set("chat_template", std::move(tpl));
             }
             if (has_backend_stats) {
+                const lc::ModelBackendStatsSnapshot agg = lc::AggregateModelBackendStats(backend_stats_by_model);
+                const auto& queue_stats = agg.queue_stats;
+                const auto& prefix_coalescer_stats = agg.prefix_coalescer_stats;
+                const auto& shared_prefix_decode_stats = agg.shared_prefix_decode_stats;
+                const auto& prefix_checkpoint_stats = agg.prefix_checkpoint_stats;
+                const std::uint64_t kv_observe_dropped = agg.kv_observe_dropped;
+                const auto& fused_q4_moe = agg.fused_q4_moe;
+                const auto& batch_planner = agg.batch_planner;
+                const auto& cplm = agg.cplm;
                 diag.set("queue", json::Object{
                     {"pending_requests", static_cast<std::uint64_t>(queue_stats.pending_requests)},
                     {"pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.pending_prompt_bytes)},
@@ -1057,6 +1077,47 @@ struct RuntimeState {
                     {"host_bytes", prefix_checkpoint_stats.host_bytes},
                     {"host_entries", prefix_checkpoint_stats.host_entries}});
                 diag.set("kv_observe_dropped", kv_observe_dropped);
+                diag.set("fused_q4_cpu_moe_swiglu", json::Object{
+                    {"requested", fused_q4_moe.requested},
+                    {"effective", fused_q4_moe.effective},
+                    {"executed", fused_q4_moe.executed},
+                    {"fallback_reason", fused_q4_moe.fallback_reason}});
+                diag.set("batch_planner", json::Object{
+                    {"planned_steps", batch_planner.planned_steps},
+                    {"observed_steps", batch_planner.observed_steps},
+                    {"floor_bound_steps", batch_planner.floor_bound_steps},
+                    {"starvation_floor_steps", batch_planner.starvation_floor_steps},
+                    {"min_chunk_floor_steps", batch_planner.min_chunk_floor_steps},
+                    {"retry_steps", batch_planner.retry_steps},
+                    {"aborted_plans", batch_planner.aborted_plans},
+                    {"last_predicted_step_ms", batch_planner.last_predicted_step_ms},
+                    {"last_observed_step_ms", batch_planner.last_observed_step_ms},
+                    {"last_target_itl_ms", batch_planner.last_target_itl_ms},
+                    {"last_effective_budget", static_cast<std::int64_t>(batch_planner.last_effective_budget)},
+                    {"last_prefill_budget", static_cast<std::int64_t>(batch_planner.last_prefill_budget)},
+                    {"last_used_cost_estimator", batch_planner.last_used_cost_estimator},
+                    {"last_used_fallback_default", batch_planner.last_used_fallback_default}});
+                json::Object cplm_obj{
+                    {"scored_tokens", cplm.scored_tokens},
+                    {"total_touched_vocab", cplm.total_touched_vocab},
+                    {"max_touched_vocab", cplm.max_touched_vocab},
+                    {"last_touched_vocab", cplm.last_touched_vocab}};
+                if (has_any_lex_receipt) {
+                    for (const ActiveModelEntry& e : active_models) {
+                        if (!e.cplm_lex_receipt_sha256.empty()) {
+                            cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                        }
+                    }
+                }
+                diag.set("cplm", std::move(cplm_obj));
+            } else if (has_any_lex_receipt) {
+                json::Object cplm_obj;
+                for (const ActiveModelEntry& e : active_models) {
+                    if (!e.cplm_lex_receipt_sha256.empty()) {
+                        cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                    }
+                }
+                diag.set("cplm", std::move(cplm_obj));
             }
             status.diagnostics = std::move(diag);
         }
@@ -2339,7 +2400,7 @@ private:
 
         llamacpp_detail::PopulateGenerateStats(r, req.restore_tokens, load_ns_, stats);
         if (runtime_state_) {
-            runtime_state_->RecordBackendStats(runtime_);
+            runtime_state_->RecordBackendStats(runtime_model_id_, runtime_);
         }
         if (stats.effective_execution) {
             stats.effective_execution->target_identity = desc_.name;
@@ -2981,8 +3042,9 @@ public:
         const std::uint32_t loaded_slots = std::max<std::uint32_t>(1u, runtime.SlotCount());
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
         const std::uint64_t model_id = runtime_state_->RegisterModel(
-            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim);
-        runtime_state_->RecordBackendStats(runtime);
+            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim,
+            info.cplm_lex_receipt_sha256);
+        runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {
             // Direct kv.sequence.usage emission from the decode thread: a bounded,
             // non-blocking enqueue (rate limited by KvTelemetry). Without a bus the

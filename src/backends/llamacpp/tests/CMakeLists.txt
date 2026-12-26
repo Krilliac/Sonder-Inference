@@ -69,6 +69,7 @@ sonder_add_module_tests(llamacpp
     test_ocsr14_unpack.cpp
     test_wave14_seams.cpp
     test_wave14b_kernels_and_contracts.cpp
+    test_wave15b_integration.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)

@@ -38,7 +38,9 @@ private:
 
 [[nodiscard]] bool HasRoutedMoeAvx2Support() noexcept;
 
-// Runtime-dispatched primitives (bit-exact between AVX2 and scalar fallback).
+// Runtime-dispatched primitives: bit-exact between AVX2 and scalar fallback for quantized
+// INT4xINT8 accumulation, FWHT32, Remez exp2/SwiGLU, and Q8 packing; bounded FP32 FMA
+// reduction tolerance for `RoutedMoeDenseFp32Mix` (4-accumulator SIMD reduction tree vs serial).
 void RoutedMoeFwht32(float* x, bool allow_avx2 = true) noexcept;
 void RoutedMoeExp2Neg8(const float* x, float* y, bool allow_avx2 = true) noexcept;
 void RoutedMoeQuantizeQ8(const float* x, RoutedMoeQ8* y, bool allow_avx2 = true) noexcept;
@@ -155,6 +157,11 @@ bool PackRoutedMoeLayerB5Had32(int dim, int ffn_dim, int num_experts,
                                std::string* err_out = nullptr,
                                bool allow_avx2 = true);
 
+namespace predispatch {
+struct Router;
+struct Route;
+}  // namespace predispatch
+
 // Evaluates a batch of `M` tokens (`x_fp32` is `[M, D]`, `y_fp32` is `[M, D]`) through the
 // fused single-pass Q8_0 -> Pair SwiGLU Q8_0 -> Down mix pipeline.
 bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
@@ -166,5 +173,23 @@ bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
                                  int num_threads = 1,
                                  std::string* err_out = nullptr,
                                  bool allow_avx2 = true);
+
+// Single-token fused K1 predispatch (`RMSNorm + Router GEMV + Top-k + Q8_0 Pack + L2 Prefetch`)
+// directly into `ws.x_q8` followed by Phase 2/3 MoE evaluation WITHOUT double-quantizing `ws.x_q8`.
+// Handles the shared-expert-0 layout (`router` candidate `i` maps to `layer.experts[i + 1]`).
+bool EvaluateRoutedMoeLayerWithPredispatch(const RoutedMoeLayerPacked& layer,
+                                           const predispatch::Router& router,
+                                           const float* x_fp32,
+                                           const float* rms_gamma,
+                                           float rms_eps,
+                                           int top_k,
+                                           float shared_weight,
+                                           RoutedMoeWorkspace& ws,
+                                           float* y_fp32,
+                                           predispatch::Route* route_out = nullptr,
+                                           RoutedMoeTeam* team = nullptr,
+                                           int num_threads = 1,
+                                           std::string* err_out = nullptr,
+                                           bool allow_avx2 = true);
 
 }  // namespace sonder::backends::llamacpp

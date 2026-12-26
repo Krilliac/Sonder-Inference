@@ -303,9 +303,12 @@ struct CplmWorkspace {
     std::vector<float> k_sym;
     std::vector<float> q_ind;
     std::vector<float> k_ind;
+    std::vector<CplmQ8ProjInputBlock> q8_proj_in;
+    std::vector<float> q8_proj_out;
 
     void EnsureVocab(std::size_t vocab_size);
     void EnsureDim(std::size_t dim);
+    void EnsureQ8Proj(std::size_t hidden_size, std::size_t dim, bool use_induction);
     void EnsureDocLen(std::size_t doc_len);
     void EnsureMorph(std::size_t num_stems);
     std::uint32_t NextAccumGen();
@@ -401,6 +404,8 @@ private:
     std::vector<float> k_ind_;  // [L, d_c] when `use_induction_ && !use_q8_pointer_keys_`
     std::vector<CplmPointerBlockQ8_0> k_sym_q8_;  // [L, d_c / 32] when `use_q8_pointer_keys_`
     std::vector<CplmPointerBlockQ8_0> k_ind_q8_;  // [L, d_c / 32] when `use_induction_ && use_q8_pointer_keys_`
+    std::vector<CplmQ8ProjInputBlock> q8_proj_in_;
+    std::vector<float> q8_proj_out_;
 };
 
 class CplmHead {
@@ -451,6 +456,12 @@ public:
     void ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
                       float* out_q_sym, float* out_k_sym,
                       float* out_q_ind, float* out_k_ind) const noexcept;
+    // Zero-allocation overload using caller-preallocated Q8 projection scratch buffers.
+    void ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
+                      float* out_q_sym, float* out_k_sym,
+                      float* out_q_ind, float* out_k_ind,
+                      CplmQ8ProjInputBlock* q8_in_scratch, std::size_t q8_in_cap,
+                      float* q8_out_scratch, std::size_t q8_out_cap) const noexcept;
 
     // Computes normalized CPLM log-probabilities `[V]` and `copy_gate` scalar for step `t`.
     // When `commit_to_session == true` (default), appends `(h_normed, current_token_id)` into `session`

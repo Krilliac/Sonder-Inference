@@ -2,6 +2,7 @@
 // Hosts `g_routed_moe_constants`, CPUID/OSXSAVE/XGETBV dispatch, bit-exact scalar fallbacks,
 // persistent worker team, RTN packer, B3 coupled scale fitter, and layer evaluator.
 #include "routed_moe_swiglu.hpp"
+#include "routed_predispatch.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -568,14 +569,116 @@ void RoutedMoeDownProjectMix(const RoutedMoePanel* w, const RoutedMoeQ8* x, int 
     }
 }
 
+[[nodiscard]] bool CheckedMulSize(std::size_t a, std::size_t b, std::size_t& out) noexcept {
+    if (a != 0u && b > std::numeric_limits<std::size_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] bool ValidatePackedLayerGeometry(const RoutedMoeLayerPacked& layer,
+                                               std::size_t& expected_gu_out,
+                                               std::size_t& expected_dn_out,
+                                               std::string* err_out,
+                                               const char* caller) {
+    if (layer.dim <= 0 || layer.ffn_dim <= 0 || layer.num_experts <= 0 ||
+        (layer.dim % 32) != 0 || (layer.ffn_dim % 32) != 0 ||
+        layer.experts.size() != static_cast<std::size_t>(layer.num_experts)) {
+        if (err_out) *err_out = std::string(caller) + ": invalid layer geometry (must be positive multiples of 32)";
+        return false;
+    }
+    if (!CheckedMulSize(static_cast<std::size_t>(layer.ffn_dim / 8),
+                        static_cast<std::size_t>(layer.dim / 32), expected_gu_out) ||
+        !CheckedMulSize(static_cast<std::size_t>(layer.dim / 8),
+                        static_cast<std::size_t>(layer.ffn_dim / 32), expected_dn_out)) {
+        if (err_out) *err_out = std::string(caller) + ": packed buffer size overflow";
+        return false;
+    }
+    for (int e = 0; e < layer.num_experts; ++e) {
+        const auto& ex = layer.experts[static_cast<std::size_t>(e)];
+        if (ex.gate_up.size() != expected_gu_out || ex.down.size() != expected_dn_out) {
+            if (err_out) *err_out = std::string(caller) + ": packed expert buffer size mismatch";
+            return false;
+        }
+    }
+    return true;
+}
+
+void ScalarPredispatch(const predispatch::Router& router, const float* x, const float* gamma,
+                       float eps, int k, RoutedMoeQ8* dst, predispatch::Route& route) noexcept {
+    constexpr int w = predispatch::width;
+    double energy = 0.0;
+    for (int i = 0; i < w; ++i) {
+        const double u = std::isfinite(x[i]) ? static_cast<double>(x[i]) : 0.0;
+        energy += u * u;
+    }
+    const double mean = energy / static_cast<double>(w) + static_cast<double>(eps);
+    const double inv_d = (mean == 0.0) ? 0.0 : (1.0 / std::sqrt(mean));
+    route = {};
+    route.inv_rms = static_cast<float>(
+        inv_d < static_cast<double>(std::numeric_limits<float>::max())
+            ? inv_d
+            : static_cast<double>(std::numeric_limits<float>::max()));
+    float y[w];
+    for (int i = 0; i < w; ++i) {
+        const double u = std::isfinite(x[i]) ? static_cast<double>(x[i]) : 0.0;
+        const double g = std::isfinite(gamma[i]) ? static_cast<double>(gamma[i]) : 0.0;
+        const double v = u * inv_d * g;
+        y[i] = std::isfinite(v) && std::abs(v) <= static_cast<double>(std::numeric_limits<float>::max())
+                   ? static_cast<float>(v)
+                   : 0.0F;
+    }
+    for (int b = 0; b < predispatch::blocks; ++b) {
+        ScalarQuantize32(y + static_cast<std::size_t>(b) * 32u, dst + b);
+    }
+    const int stride = (router.experts + 3) & ~3;
+    for (int e = 0; e < router.experts; ++e) {
+        double v = 0.0;
+        for (int i = 0; i < w; ++i) {
+            const int j = (i & ~1) * stride + e * 2 + (i & 1);
+            v += static_cast<double>(router.packed[j]) * static_cast<double>(y[i]);
+        }
+        route.logits[e] = std::isfinite(v) && std::abs(v) <= static_cast<double>(std::numeric_limits<float>::max())
+                              ? static_cast<float>(v)
+                              : 0.0F;
+    }
+    int best0 = 0;
+    for (int e = 1; e < router.experts; ++e) {
+        if (route.logits[e] > route.logits[best0]) best0 = e;
+    }
+    route.ids[0] = best0;
+    if (k == 2) {
+        int best1 = (best0 == 0) ? 1 : 0;
+        for (int e = 0; e < router.experts; ++e) {
+            if (e == best0) continue;
+            if (route.logits[e] > route.logits[best1] ||
+                (route.logits[e] == route.logits[best1] && e < best1)) {
+                best1 = e;
+            }
+        }
+        route.ids[1] = best1;
+        const float p = std::exp(route.logits[best1] - route.logits[best0]);
+        route.weights[0] = 1.0F / (1.0F + p);
+        route.weights[1] = p * route.weights[0];
+    } else {
+        route.ids[1] = -1;
+        route.weights[0] = 1.0F;
+        route.weights[1] = 0.0F;
+    }
+}
+
 void RoutedMoeDenseFp32Mix(const float* w, const float* x, int k, float* y,
                            float route, bool add, bool allow_avx2) noexcept {
+    if (!w || !x || !y || k < 0) {
+        return;
+    }
     if (UseRoutedMoeAvx2(allow_avx2)) {
         sonder_routed_moe_dense_avx2(w, x, k, y, route, add);
         return;
     }
     for (int r = 0; r < 8; ++r) {
-        const float* row = w + r * k;
+        const float* row = w + static_cast<std::size_t>(r) * static_cast<std::size_t>(k);
         float acc = 0.0F;
         for (int j = 0; j < k; ++j) {
             acc = std::fmaf(row[j], x[j], acc);
@@ -742,36 +845,52 @@ bool PackRoutedMoeLayerRtn(int dim, int ffn_dim, int num_experts,
         if (err_out) *err_out = "PackRoutedMoeLayerRtn: invalid dimensions or pointer counts (must be multiples of 32)";
         return false;
     }
-    const int nb_d = dim / 32;
-    const int nb_h = ffn_dim / 32;
+    const std::size_t nb_d = static_cast<std::size_t>(dim / 32);
+    const std::size_t nb_h = static_cast<std::size_t>(ffn_dim / 32);
+    const std::size_t h_panels = static_cast<std::size_t>(ffn_dim / 8);
+    const std::size_t d_panels = static_cast<std::size_t>(dim / 8);
+    std::size_t gu_sz = 0u;
+    std::size_t dn_sz = 0u;
+    if (!CheckedMulSize(h_panels, nb_d, gu_sz) || !CheckedMulSize(d_panels, nb_h, dn_sz) ||
+        gu_sz > std::numeric_limits<std::size_t>::max() / sizeof(RoutedMoePair) ||
+        dn_sz > std::numeric_limits<std::size_t>::max() / sizeof(RoutedMoePanel)) {
+        if (err_out) *err_out = "PackRoutedMoeLayerRtn: packed buffer size overflow";
+        return false;
+    }
     out.dim = dim;
     out.ffn_dim = ffn_dim;
     out.num_experts = num_experts;
     out.down_had32 = false;
-    out.experts.resize(static_cast<std::size_t>(num_experts));
+    try {
+        out.experts.resize(static_cast<std::size_t>(num_experts));
 
-    for (int e = 0; e < num_experts; ++e) {
-        const auto ei = static_cast<std::size_t>(e);
-        if (!gate_ptrs[ei] || !up_ptrs[ei] || !down_ptrs[ei]) {
-            if (err_out) *err_out = "PackRoutedMoeLayerRtn: null weight pointer";
-            return false;
+        for (int e = 0; e < num_experts; ++e) {
+            const auto ei = static_cast<std::size_t>(e);
+            if (!gate_ptrs[ei] || !up_ptrs[ei] || !down_ptrs[ei]) {
+                if (err_out) *err_out = "PackRoutedMoeLayerRtn: null weight pointer";
+                return false;
+            }
+            auto& dst = out.experts[ei];
+            dst.gate_up.resize(gu_sz);
+            dst.down.resize(dn_sz);
+            for (std::size_t p = 0u; p < h_panels; ++p) {
+                RoutedMoePackPairRtn(gate_ptrs[ei] + (p * 8u) * static_cast<std::size_t>(dim),
+                                     up_ptrs[ei] + (p * 8u) * static_cast<std::size_t>(dim),
+                                     dim,
+                                     dst.gate_up.data() + p * nb_d,
+                                     allow_avx2);
+            }
+            for (std::size_t p = 0u; p < d_panels; ++p) {
+                RoutedMoePackPanelRtn(down_ptrs[ei] + (p * 8u) * static_cast<std::size_t>(ffn_dim),
+                                      ffn_dim,
+                                      dst.down.data() + p * nb_h,
+                                      allow_avx2);
+            }
         }
-        auto& dst = out.experts[ei];
-        dst.gate_up.resize(static_cast<std::size_t>((ffn_dim / 8) * nb_d));
-        dst.down.resize(static_cast<std::size_t>((dim / 8) * nb_h));
-        for (int p = 0; p < ffn_dim / 8; ++p) {
-            RoutedMoePackPairRtn(gate_ptrs[ei] + static_cast<std::size_t>(p * 8) * static_cast<std::size_t>(dim),
-                                 up_ptrs[ei] + static_cast<std::size_t>(p * 8) * static_cast<std::size_t>(dim),
-                                 dim,
-                                 dst.gate_up.data() + static_cast<std::size_t>(p * nb_d),
-                                 allow_avx2);
-        }
-        for (int p = 0; p < dim / 8; ++p) {
-            RoutedMoePackPanelRtn(down_ptrs[ei] + static_cast<std::size_t>(p * 8) * static_cast<std::size_t>(ffn_dim),
-                                  ffn_dim,
-                                  dst.down.data() + static_cast<std::size_t>(p * nb_h),
-                                  allow_avx2);
-        }
+    } catch (const std::bad_alloc&) {
+        out.experts.clear();
+        if (err_out) *err_out = "PackRoutedMoeLayerRtn: allocation failed for packed expert buffers";
+        return false;
     }
     return true;
 }
@@ -785,48 +904,65 @@ bool FitRoutedMoeLayerCoupledScales(RoutedMoeLayerPacked& layer,
                                     std::string* err_out,
                                     bool allow_avx2) {
     aggregate_out = {};
-    if (layer.dim <= 0 || layer.ffn_dim <= 0 || layer.num_experts <= 0 ||
-        !calib_inputs || !expert_route_sq ||
+    std::size_t expected_gu = 0u;
+    std::size_t expected_dn = 0u;
+    if (!ValidatePackedLayerGeometry(layer, expected_gu, expected_dn, err_out,
+                                     "FitRoutedMoeLayerCoupledScales")) {
+        return false;
+    }
+    if (!calib_inputs || !expert_route_sq ||
         gate_ptrs.size() != static_cast<std::size_t>(layer.num_experts) ||
-        up_ptrs.size() != static_cast<std::size_t>(layer.num_experts) ||
-        layer.experts.size() != static_cast<std::size_t>(layer.num_experts)) {
+        up_ptrs.size() != static_cast<std::size_t>(layer.num_experts)) {
         if (err_out) *err_out = "FitRoutedMoeLayerCoupledScales: invalid inputs";
         return false;
     }
-    const int d = layer.dim;
-    const int h = layer.ffn_dim;
-    const int nb_d = d / 32;
-
-    // Transpose calibration inputs [Cal, D] -> [D, Cal].
-    std::vector<float> design(static_cast<std::size_t>(d) * static_cast<std::size_t>(kRoutedMoeCal));
-    for (int t = 0; t < kRoutedMoeCal; ++t) {
-        for (int i = 0; i < d; ++i) {
-            design[static_cast<std::size_t>(i * kRoutedMoeCal + t)] =
-                calib_inputs[static_cast<std::size_t>(t * d + i)];
-        }
-    }
-    std::vector<float> scratch(static_cast<std::size_t>(2 * nb_d + 5) * static_cast<std::size_t>(kRoutedMoeCal));
-
     for (int e = 0; e < layer.num_experts; ++e) {
         const auto ei = static_cast<std::size_t>(e);
         if (!gate_ptrs[ei] || !up_ptrs[ei]) {
             if (err_out) *err_out = "FitRoutedMoeLayerCoupledScales: null expert weight pointer";
             return false;
         }
-        const float* route2 = expert_route_sq + static_cast<std::size_t>(e * kRoutedMoeCal);
+    }
+    const int d = layer.dim;
+    const int h = layer.ffn_dim;
+    const std::size_t nb_d = static_cast<std::size_t>(d / 32);
+    const std::size_t cal = static_cast<std::size_t>(kRoutedMoeCal);
+    std::size_t design_sz = 0u;
+    std::size_t scratch_mul = 0u;
+    std::size_t scratch_sz = 0u;
+    if (!CheckedMulSize(static_cast<std::size_t>(d), cal, design_sz) ||
+        nb_d > (std::numeric_limits<std::size_t>::max() - 5u) / 2u ||
+        !CheckedMulSize(2u * nb_d + 5u, cal, scratch_sz)) {
+        if (err_out) *err_out = "FitRoutedMoeLayerCoupledScales: scratch size overflow";
+        return false;
+    }
+    (void)scratch_mul;
+
+    // Transpose calibration inputs [Cal, D] -> [D, Cal].
+    std::vector<float> design(design_sz);
+    for (std::size_t t = 0u; t < cal; ++t) {
+        for (std::size_t i = 0u; i < static_cast<std::size_t>(d); ++i) {
+            design[i * cal + t] = calib_inputs[t * static_cast<std::size_t>(d) + i];
+        }
+    }
+    std::vector<float> scratch(scratch_sz);
+
+    for (int e = 0; e < layer.num_experts; ++e) {
+        const auto ei = static_cast<std::size_t>(e);
+        const float* route2 = expert_route_sq + ei * cal;
         double active_sum = 0.0;
-        for (int t = 0; t < kRoutedMoeCal; ++t) active_sum += static_cast<double>(route2[t]);
+        for (std::size_t t = 0u; t < cal; ++t) active_sum += static_cast<double>(route2[t]);
         if (active_sum <= 0.0) continue;
 
         auto& pairs = layer.experts[ei].gate_up;
         for (int r = 0; r < h; ++r) {
-            const int panel = r / 8;
+            const std::size_t panel = static_cast<std::size_t>(r / 8);
             const int lane = r % 8;
             const RoutedMoeFitResult res = RoutedMoeFitCoupledRow(
                 gate_ptrs[ei] + static_cast<std::size_t>(r) * static_cast<std::size_t>(d),
                 up_ptrs[ei] + static_cast<std::size_t>(r) * static_cast<std::size_t>(d),
                 d,
-                pairs.data() + static_cast<std::size_t>(panel * nb_d),
+                pairs.data() + panel * nb_d,
                 lane,
                 design.data(),
                 route2,
@@ -865,68 +1001,81 @@ bool PackRoutedMoeLayerB5Had32(int dim, int ffn_dim, int num_experts,
     }
     out.down_had32 = true;
 
-    const int nb_d = dim / 32;
-    const int nb_h = ffn_dim / 32;
-    const int d_panels = dim / 8;
+    const std::size_t d_sz = static_cast<std::size_t>(dim);
+    const std::size_t h_sz = static_cast<std::size_t>(ffn_dim);
+    const std::size_t nb_d = d_sz / 32u;
+    const std::size_t nb_h = h_sz / 32u;
+    const std::size_t d_panels = d_sz / 8u;
+    const std::size_t cal = static_cast<std::size_t>(kRoutedMoeCal);
 
     // Quantize calibration inputs once for B5 closed-form down-scale fitting.
     std::vector<RoutedMoeQ8> cal_xq;
     std::vector<float> design_h32;
     if (fit_down_scales && calib_inputs != nullptr) {
-        cal_xq.resize(static_cast<std::size_t>(kRoutedMoeCal) * static_cast<std::size_t>(nb_d));
-        for (int t = 0; t < kRoutedMoeCal; ++t) {
-            for (int b = 0; b < nb_d; ++b) {
-                RoutedMoeQuantizeQ8(calib_inputs + static_cast<std::size_t>(t * dim + b * 32),
-                                    &cal_xq[static_cast<std::size_t>(t * nb_d + b)], allow_avx2);
+        std::size_t cal_xq_sz = 0u;
+        std::size_t design_sz = 0u;
+        if (!CheckedMulSize(cal, nb_d, cal_xq_sz) || !CheckedMulSize(32u, cal, design_sz)) {
+            if (err_out) *err_out = "PackRoutedMoeLayerB5Had32: calibration buffer size overflow";
+            return false;
+        }
+        cal_xq.resize(cal_xq_sz);
+        for (std::size_t t = 0u; t < cal; ++t) {
+            for (std::size_t b = 0u; b < nb_d; ++b) {
+                RoutedMoeQuantizeQ8(calib_inputs + (t * d_sz + b * 32u),
+                                    &cal_xq[t * nb_d + b], allow_avx2);
             }
         }
-        design_h32.resize(32u * static_cast<std::size_t>(kRoutedMoeCal));
+        design_h32.resize(design_sz);
     }
 
-    std::vector<float> rot_tile(static_cast<std::size_t>(8) * static_cast<std::size_t>(ffn_dim));
+    std::size_t rot_tile_sz = 0u;
+    if (!CheckedMulSize(8u, h_sz, rot_tile_sz)) {
+        if (err_out) *err_out = "PackRoutedMoeLayerB5Had32: rotation tile size overflow";
+        return false;
+    }
+    std::vector<float> rot_tile(rot_tile_sz);
     for (int e = 0; e < num_experts; ++e) {
         const auto ei = static_cast<std::size_t>(e);
         const float* dptr = down_ptrs[ei];
         auto& down_panels = out.experts[ei].down;
-        for (int p = 0; p < d_panels; ++p) {
-            const float* src_tile = dptr + static_cast<std::size_t>(p * 8) * static_cast<std::size_t>(ffn_dim);
+        for (std::size_t p = 0u; p < d_panels; ++p) {
+            const float* src_tile = dptr + (p * 8u) * h_sz;
             std::memcpy(rot_tile.data(), src_tile, rot_tile.size() * sizeof(float));
-            for (int r = 0; r < 8; ++r) {
-                float* row = rot_tile.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(ffn_dim);
-                for (int b = 0; b < nb_h; ++b) {
-                    RoutedMoeFwht32(row + static_cast<std::size_t>(b * 32), allow_avx2);
+            for (std::size_t r = 0u; r < 8u; ++r) {
+                float* row = rot_tile.data() + r * h_sz;
+                for (std::size_t b = 0u; b < nb_h; ++b) {
+                    RoutedMoeFwht32(row + b * 32u, allow_avx2);
                 }
             }
             RoutedMoePackPanelRtn(rot_tile.data(), ffn_dim,
-                                  down_panels.data() + static_cast<std::size_t>(p * nb_h), allow_avx2);
+                                  down_panels.data() + p * nb_h, allow_avx2);
         }
 
         if (fit_down_scales && calib_inputs != nullptr) {
             const auto& pairs = out.experts[ei].gate_up;
-            for (int b = 0; b < nb_h; ++b) {
+            for (std::size_t b = 0u; b < nb_h; ++b) {
                 // Compute dequantized Had32-rotated B3 hidden design [32, Cal] for block b.
-                const RoutedMoePair* tile_w = pairs.data() + static_cast<std::size_t>(b * 4 * nb_d);
-                for (int t = 0; t < kRoutedMoeCal; ++t) {
+                const RoutedMoePair* tile_w = pairs.data() + b * 4u * nb_d;
+                for (std::size_t t = 0u; t < cal; ++t) {
                     RoutedMoeQ8 hq{};
                     RoutedMoeFusedPairToQ8Had32(tile_w,
-                                                cal_xq.data() + static_cast<std::size_t>(t * nb_d),
-                                                nb_d, &hq, allow_avx2);
-                    for (int j = 0; j < 32; ++j) {
-                        design_h32[static_cast<std::size_t>(j * kRoutedMoeCal + t)] =
-                            hq.d * static_cast<float>(hq.code[j]);
+                                                cal_xq.data() + t * nb_d,
+                                                static_cast<int>(nb_d), &hq, allow_avx2);
+                    for (std::size_t j = 0u; j < 32u; ++j) {
+                        design_h32[j * cal + t] = hq.d * static_cast<float>(hq.code[j]);
                     }
                 }
-                for (int p = 0; p < d_panels; ++p) {
-                    RoutedMoePanel* panel = &down_panels[static_cast<std::size_t>(p * nb_h + b)];
-                    for (int r = 0; r < 8; ++r) {
+                for (std::size_t p = 0u; p < d_panels; ++p) {
+                    RoutedMoePanel* panel = &down_panels[p * nb_h + b];
+                    for (std::size_t r = 0u; r < 8u; ++r) {
                         float rot_blk[32];
                         std::memcpy(rot_blk,
-                                    dptr + static_cast<std::size_t>(p * 8 + r) * static_cast<std::size_t>(ffn_dim) +
-                                        static_cast<std::size_t>(b * 32),
+                                    dptr + (p * 8u + r) * h_sz + b * 32u,
                                     sizeof(rot_blk));
                         RoutedMoeFwht32(rot_blk, allow_avx2);
                         const RoutedMoeFitResult res =
-                            RoutedMoeFitDownScaleRow(rot_blk, panel, r, design_h32.data(), allow_avx2);
+                            RoutedMoeFitDownScaleRow(rot_blk, panel, static_cast<int>(r),
+                                                     design_h32.data(), allow_avx2);
                         down_fit_out.before += res.before;
                         down_fit_out.after += res.after;
                         down_fit_out.changed += res.changed;
@@ -938,68 +1087,30 @@ bool PackRoutedMoeLayerB5Had32(int dim, int ffn_dim, int num_experts,
     return true;
 }
 
-bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
-                                 const float* x_fp32,
-                                 const std::vector<RoutedMoeTokenRoute>& routes,
-                                 RoutedMoeWorkspace& ws,
-                                 float* y_fp32,
-                                 RoutedMoeTeam* team,
-                                 int num_threads,
-                                 std::string* err_out,
-                                 bool allow_avx2) {
-    if (!x_fp32 || !y_fp32 || layer.dim <= 0 || layer.ffn_dim <= 0 || layer.num_experts <= 0 ||
-        (layer.dim % 32) != 0 || (layer.ffn_dim % 32) != 0 ||
-        layer.experts.size() != static_cast<std::size_t>(layer.num_experts)) {
-        if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: invalid layer geometry or null buffers";
-        return false;
-    }
-    const std::size_t expected_gu = static_cast<std::size_t>(layer.ffn_dim / 8) * static_cast<std::size_t>(layer.dim / 32);
-    const std::size_t expected_dn = static_cast<std::size_t>(layer.dim / 8) * static_cast<std::size_t>(layer.ffn_dim / 32);
-    for (int e = 0; e < layer.num_experts; ++e) {
-        const auto& ex = layer.experts[static_cast<std::size_t>(e)];
-        if (ex.gate_up.size() != expected_gu || ex.down.size() != expected_dn) {
-            if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: packed expert buffer size mismatch";
-            return false;
-        }
-    }
+static bool EvaluateRoutedMoeLayerFromQuantized(const RoutedMoeLayerPacked& layer,
+                                                const std::vector<RoutedMoeTokenRoute>& routes,
+                                                const std::vector<std::size_t>& tok_offsets,
+                                                RoutedMoeWorkspace& ws,
+                                                float* y_fp32,
+                                                RoutedMoeTeam* team,
+                                                int num_threads,
+                                                std::string* err_out,
+                                                bool allow_avx2) {
     const std::size_t m = routes.size();
-    if (m == 0u) return true;
-
-    std::size_t max_active = 1u;
-    std::vector<std::size_t> tok_offsets(m + 1u, 0u);
-    for (std::size_t t = 0u; t < m; ++t) {
-        if (routes[t].routed_ids.size() != routes[t].routed_weights.size()) {
-            if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: routed_ids/weights size mismatch";
-            return false;
-        }
-        for (int eid : routes[t].routed_ids) {
-            if (eid < 0 || eid >= layer.num_experts) {
-                if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: routed expert id out of range";
-                return false;
-            }
-        }
-        const std::size_t active = 1u + routes[t].routed_ids.size();
-        max_active = std::max(max_active, active);
-        tok_offsets[t + 1u] = tok_offsets[t] + active;
-    }
-
     const int d = layer.dim;
     const int h = layer.ffn_dim;
-    const int nb_d = d / 32;
-    const int nb_h = h / 32;
-    const int d_panels = d / 8;
-    const int h_tiles = nb_h;  // 32 hidden rows per tile
+    const std::size_t nb_d = static_cast<std::size_t>(d / 32);
+    const std::size_t nb_h = static_cast<std::size_t>(h / 32);
+    const std::size_t d_panels = static_cast<std::size_t>(d / 8);
+    const std::size_t h_tiles = nb_h;  // 32 hidden rows per tile
     const std::size_t total_assignments = tok_offsets[m];
 
-    ws.Ensure(m, max_active, d, h);
-
-    // Phase 1: Single-pass FP32 -> Q8_0 input quantization shared across all experts per token.
-    for (std::size_t t = 0u; t < m; ++t) {
-        const float* x_tok = x_fp32 + t * static_cast<std::size_t>(d);
-        RoutedMoeQ8* xq = ws.x_q8.data() + t * static_cast<std::size_t>(nb_d);
-        for (int b = 0; b < nb_d; ++b) {
-            RoutedMoeQuantizeQ8(x_tok + static_cast<std::size_t>(b * 32), xq + b, allow_avx2);
-        }
+    std::size_t total_pair_tasks = 0u;
+    std::size_t total_down_tasks = 0u;
+    if (!CheckedMulSize(total_assignments, h_tiles, total_pair_tasks) ||
+        !CheckedMulSize(m, d_panels, total_down_tasks)) {
+        if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: task count overflow";
+        return false;
     }
 
     struct Assignment {
@@ -1021,21 +1132,20 @@ bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
     const int use_threads = (team != nullptr && num_threads > 1) ? std::min(num_threads, team->num_threads()) : 1;
 
     // Phase 2: Fused gate+up -> SwiGLU -> inline Q8_0 hidden pack (disjoint 32-row tiles).
-    const int total_pair_tasks = static_cast<int>(total_assignments) * h_tiles;
     auto run_pairs = [&](int tid, int nt) {
-        for (int task = tid; task < total_pair_tasks; task += nt) {
-            const int ai = task / h_tiles;
-            const int tile = task % h_tiles;
-            const Assignment& a = jobs[static_cast<std::size_t>(ai)];
+        for (std::size_t task = static_cast<std::size_t>(tid); task < total_pair_tasks;
+             task += static_cast<std::size_t>(nt)) {
+            const std::size_t ai = task / h_tiles;
+            const std::size_t tile = task % h_tiles;
+            const Assignment& a = jobs[ai];
             const RoutedMoePair* w = layer.experts[static_cast<std::size_t>(a.expert)].gate_up.data() +
-                                     static_cast<std::size_t>(tile * 4 * nb_d);
-            const RoutedMoeQ8* xq = ws.x_q8.data() + a.tok * static_cast<std::size_t>(nb_d);
-            RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * static_cast<std::size_t>(nb_h) +
-                              static_cast<std::size_t>(tile);
+                                     tile * 4u * nb_d;
+            const RoutedMoeQ8* xq = ws.x_q8.data() + a.tok * nb_d;
+            RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * nb_h + tile;
             if (layer.down_had32) {
-                RoutedMoeFusedPairToQ8Had32(w, xq, nb_d, hq, allow_avx2);
+                RoutedMoeFusedPairToQ8Had32(w, xq, static_cast<int>(nb_d), hq, allow_avx2);
             } else {
-                RoutedMoeFusedPairToQ8(w, xq, nb_d, hq, allow_avx2);
+                RoutedMoeFusedPairToQ8(w, xq, static_cast<int>(nb_d), hq, allow_avx2);
             }
         }
     };
@@ -1046,20 +1156,20 @@ bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
     }
 
     // Phase 3: Down projection + weighted mixing (each output 8-row panel has exactly one writer).
-    const int total_down_tasks = static_cast<int>(m) * d_panels;
     auto run_down = [&](int tid, int nt) {
-        for (int task = tid; task < total_down_tasks; task += nt) {
-            const std::size_t tok = static_cast<std::size_t>(task / d_panels);
-            const int panel = task % d_panels;
-            float* y_out = y_fp32 + tok * static_cast<std::size_t>(d) + static_cast<std::size_t>(panel * 8);
+        for (std::size_t task = static_cast<std::size_t>(tid); task < total_down_tasks;
+             task += static_cast<std::size_t>(nt)) {
+            const std::size_t tok = task / d_panels;
+            const std::size_t panel = task % d_panels;
+            float* y_out = y_fp32 + tok * static_cast<std::size_t>(d) + panel * 8u;
             const std::size_t begin = tok_offsets[tok];
             const std::size_t end = tok_offsets[tok + 1u];
             for (std::size_t idx = begin; idx < end; ++idx) {
                 const Assignment& a = jobs[idx];
                 const RoutedMoePanel* w = layer.experts[static_cast<std::size_t>(a.expert)].down.data() +
-                                          static_cast<std::size_t>(panel * nb_h);
-                const RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * static_cast<std::size_t>(nb_h);
-                RoutedMoeDownProjectMix(w, hq, nb_h, y_out, a.weight, idx != begin, allow_avx2);
+                                          panel * nb_h;
+                const RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * nb_h;
+                RoutedMoeDownProjectMix(w, hq, static_cast<int>(nb_h), y_out, a.weight, idx != begin, allow_avx2);
             }
         }
     };
@@ -1067,6 +1177,212 @@ bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
         team->Run(use_threads, run_down);
     } else {
         run_down(0, 1);
+    }
+    return true;
+}
+
+bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
+                                 const float* x_fp32,
+                                 const std::vector<RoutedMoeTokenRoute>& routes,
+                                 RoutedMoeWorkspace& ws,
+                                 float* y_fp32,
+                                 RoutedMoeTeam* team,
+                                 int num_threads,
+                                 std::string* err_out,
+                                 bool allow_avx2) {
+    if (!x_fp32 || !y_fp32) {
+        if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: invalid layer geometry or null buffers";
+        return false;
+    }
+    std::size_t expected_gu = 0u;
+    std::size_t expected_dn = 0u;
+    if (!ValidatePackedLayerGeometry(layer, expected_gu, expected_dn, err_out,
+                                     "EvaluateRoutedMoeLayerFused")) {
+        return false;
+    }
+    const std::size_t m = routes.size();
+    if (m == 0u) return true;
+
+    std::size_t max_active = 1u;
+    std::vector<std::size_t> tok_offsets(m + 1u, 0u);
+    for (std::size_t t = 0u; t < m; ++t) {
+        if (routes[t].routed_ids.size() != routes[t].routed_weights.size()) {
+            if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: routed_ids/weights size mismatch";
+            return false;
+        }
+        for (int eid : routes[t].routed_ids) {
+            if (eid < 0 || eid >= layer.num_experts) {
+                if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: routed expert id out of range";
+                return false;
+            }
+        }
+        if (routes[t].routed_ids.size() == std::numeric_limits<std::size_t>::max()) {
+            if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: active expert count overflow";
+            return false;
+        }
+        const std::size_t active = 1u + routes[t].routed_ids.size();
+        if (active > std::numeric_limits<std::size_t>::max() - tok_offsets[t]) {
+            if (err_out) *err_out = "EvaluateRoutedMoeLayerFused: total assignments overflow";
+            return false;
+        }
+        max_active = std::max(max_active, active);
+        tok_offsets[t + 1u] = tok_offsets[t] + active;
+    }
+
+    const int d = layer.dim;
+    const int h = layer.ffn_dim;
+    const std::size_t nb_d = static_cast<std::size_t>(d / 32);
+
+    ws.Ensure(m, max_active, d, h);
+
+    // Phase 1: Single-pass FP32 -> Q8_0 input quantization shared across all experts per token.
+    for (std::size_t t = 0u; t < m; ++t) {
+        const float* x_tok = x_fp32 + t * static_cast<std::size_t>(d);
+        RoutedMoeQ8* xq = ws.x_q8.data() + t * nb_d;
+        for (std::size_t b = 0u; b < nb_d; ++b) {
+            RoutedMoeQuantizeQ8(x_tok + b * 32u, xq + b, allow_avx2);
+        }
+    }
+
+    return EvaluateRoutedMoeLayerFromQuantized(layer, routes, tok_offsets, ws, y_fp32,
+                                               team, num_threads, err_out, allow_avx2);
+}
+
+bool EvaluateRoutedMoeLayerWithPredispatch(const RoutedMoeLayerPacked& layer,
+                                           const predispatch::Router& router,
+                                           const float* x_fp32,
+                                           const float* rms_gamma,
+                                           float rms_eps,
+                                           int top_k,
+                                           float shared_weight,
+                                           RoutedMoeWorkspace& ws,
+                                           float* y_fp32,
+                                           predispatch::Route* route_out,
+                                           RoutedMoeTeam* team,
+                                           int num_threads,
+                                           std::string* err_out,
+                                           bool allow_avx2) {
+    if (!x_fp32 || !rms_gamma || !y_fp32 ||
+        !std::isfinite(rms_eps) || rms_eps < 0.0F ||
+        (top_k != 1 && top_k != 2) ||
+        router.experts < 3 || router.experts > 16) {
+        if (err_out) *err_out = "EvaluateRoutedMoeLayerWithPredispatch: invalid arguments";
+        return false;
+    }
+    std::size_t expected_gu = 0u;
+    std::size_t expected_dn = 0u;
+    if (!ValidatePackedLayerGeometry(layer, expected_gu, expected_dn, err_out,
+                                     "EvaluateRoutedMoeLayerWithPredispatch")) {
+        return false;
+    }
+    if (layer.dim != predispatch::width) {
+        if (err_out) *err_out = "EvaluateRoutedMoeLayerWithPredispatch: K1 requires layer.dim == 2048";
+        return false;
+    }
+    if (layer.num_experts < 1 + router.experts) {
+        if (err_out) {
+            *err_out = "EvaluateRoutedMoeLayerWithPredispatch: layer.num_experts must cover shared expert 0 plus routed candidates";
+        }
+        return false;
+    }
+
+    const std::size_t active = 1u + static_cast<std::size_t>(top_k);
+    ws.Ensure(1u, active, layer.dim, layer.ffn_dim);
+
+    // Execute K1 directly into ws.x_q8 (single pass; no double quantization in Phase 2/3).
+    // Wave-16 lane04 measured 1T fastest for single-token predispatch; only pass a team of 2/4
+    // when explicitly requested and compatible with predispatch::Fused.
+    predispatch::Route route{};
+    const bool use_avx2 = UseRoutedMoeAvx2(allow_avx2);
+    if (use_avx2) {
+        RoutedMoeTeam* pd_team = nullptr;
+        if (team != nullptr && num_threads > 1 &&
+            (team->num_threads() == 2 || team->num_threads() == 4)) {
+            pd_team = team;
+        }
+        if (!predispatch::Fused(router, x_fp32, rms_gamma, rms_eps, top_k,
+                                ws.x_q8.data(), route, pd_team)) {
+            if (err_out) *err_out = "EvaluateRoutedMoeLayerWithPredispatch: predispatch::Fused failed";
+            return false;
+        }
+    } else {
+        ScalarPredispatch(router, x_fp32, rms_gamma, rms_eps, top_k, ws.x_q8.data(), route);
+    }
+
+    // Zero-allocation single-token Phase 2/3 dispatch (1 shared + up to 2 routed experts on stack).
+    struct SingleAssignment {
+        int expert = 0;
+        float weight = 0.0F;
+        std::size_t h_slot = 0u;
+    };
+    SingleAssignment jobs[3]{};
+    jobs[0] = {0, shared_weight, 0u};
+    for (int j = 0; j < top_k; ++j) {
+        const int layer_eid = route.ids[j] + 1;  // offset past shared expert 0
+        if (layer_eid < 1 || layer_eid >= layer.num_experts) {
+            if (err_out) *err_out = "EvaluateRoutedMoeLayerWithPredispatch: routed expert id out of range";
+            return false;
+        }
+        jobs[1 + j] = {layer_eid, route.weights[j], static_cast<std::size_t>(1 + j)};
+    }
+
+    const int d = layer.dim;
+    const int h = layer.ffn_dim;
+    const std::size_t nb_d = static_cast<std::size_t>(d / 32);
+    const std::size_t nb_h = static_cast<std::size_t>(h / 32);
+    const std::size_t d_panels = static_cast<std::size_t>(d / 8);
+    const std::size_t h_tiles = nb_h;
+    std::size_t total_pair_tasks = 0u;
+    if (!CheckedMulSize(active, h_tiles, total_pair_tasks)) {
+        if (err_out) *err_out = "EvaluateRoutedMoeLayerWithPredispatch: task count overflow";
+        return false;
+    }
+
+    const int use_threads = (team != nullptr && num_threads > 1) ? std::min(num_threads, team->num_threads()) : 1;
+    const RoutedMoeQ8* xq = ws.x_q8.data();
+
+    auto run_pairs = [&](int tid, int nt) {
+        for (std::size_t task = static_cast<std::size_t>(tid); task < total_pair_tasks;
+             task += static_cast<std::size_t>(nt)) {
+            const std::size_t ai = task / h_tiles;
+            const std::size_t tile = task % h_tiles;
+            const SingleAssignment& a = jobs[ai];
+            const RoutedMoePair* w = layer.experts[static_cast<std::size_t>(a.expert)].gate_up.data() +
+                                     tile * 4u * nb_d;
+            RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * nb_h + tile;
+            if (layer.down_had32) {
+                RoutedMoeFusedPairToQ8Had32(w, xq, static_cast<int>(nb_d), hq, allow_avx2);
+            } else {
+                RoutedMoeFusedPairToQ8(w, xq, static_cast<int>(nb_d), hq, allow_avx2);
+            }
+        }
+    };
+    if (use_threads > 1) {
+        team->Run(use_threads, run_pairs);
+    } else {
+        run_pairs(0, 1);
+    }
+
+    auto run_down = [&](int tid, int nt) {
+        for (std::size_t panel = static_cast<std::size_t>(tid); panel < d_panels;
+             panel += static_cast<std::size_t>(nt)) {
+            float* y_out = y_fp32 + panel * 8u;
+            for (std::size_t idx = 0u; idx < active; ++idx) {
+                const SingleAssignment& a = jobs[idx];
+                const RoutedMoePanel* w = layer.experts[static_cast<std::size_t>(a.expert)].down.data() +
+                                          panel * nb_h;
+                const RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * nb_h;
+                RoutedMoeDownProjectMix(w, hq, static_cast<int>(nb_h), y_out, a.weight, idx != 0u, allow_avx2);
+            }
+        }
+    };
+    if (use_threads > 1) {
+        team->Run(use_threads, run_down);
+    } else {
+        run_down(0, 1);
+    }
+    if (route_out != nullptr) {
+        *route_out = route;
     }
     return true;
 }

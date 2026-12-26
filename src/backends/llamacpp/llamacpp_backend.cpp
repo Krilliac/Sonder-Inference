@@ -51,6 +51,7 @@
 #include "prefix_coalescer.hpp"
 #include "radix_cache.hpp"
 #include "request_guards.hpp"
+#include "routed_moe_swiglu.hpp"
 #include "shared_prefix_gqa_decode.hpp"
 #include "spec_controller.hpp"
 #include "speculation_transition.hpp"
@@ -1346,6 +1347,32 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_planned_saved_kv_bytes{0};
     std::atomic<std::uint64_t> stat_executed_saved_kv_bytes{0};
 
+    // Wave-16 lane07 Rank 2: CPU Q4 MoE SwiGLU fusion eligibility/execution diagnostics.
+    mutable std::mutex fused_q4_moe_mu;
+    FusedQ4CpuMoeDiagnostics fused_q4_moe_diag{};
+    std::atomic<std::uint64_t> stat_fused_q4_moe_executed{0};
+
+    // Wave-16 lane07 Rank 6: AdaptiveBudgetDecision physical batch planner diagnostics.
+    mutable std::mutex batch_planner_diag_mu;
+    BatchPlannerDiagnostics batch_planner_diag{};
+
+    // Wave-16 lane07 Rank 11: committed CPLM touched_vocab aggregate counters (zero token IDs).
+    std::atomic<std::uint64_t> stat_cplm_scored_tokens{0};
+    std::atomic<std::uint64_t> stat_cplm_touched_vocab_total{0};
+    std::atomic<std::uint64_t> stat_cplm_touched_vocab_max{0};
+    std::atomic<std::uint64_t> stat_cplm_touched_vocab_last{0};
+
+    void RecordCommittedCplmTouchedVocab(std::uint64_t touched) noexcept {
+        stat_cplm_scored_tokens.fetch_add(1u, std::memory_order_relaxed);
+        stat_cplm_touched_vocab_total.fetch_add(touched, std::memory_order_relaxed);
+        stat_cplm_touched_vocab_last.store(touched, std::memory_order_relaxed);
+        std::uint64_t prev = stat_cplm_touched_vocab_max.load(std::memory_order_relaxed);
+        while (touched > prev &&
+               !stat_cplm_touched_vocab_max.compare_exchange_weak(
+                   prev, touched, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+
     void SyncSharedPrefixDecodeStats() noexcept {
         const SharedPrefixDecodeStats st = shared_prefix_decode_planner.stats();
         stat_fused_decode_steps.store(st.fused_decode_steps, std::memory_order_relaxed);
@@ -2033,6 +2060,19 @@ struct LlamaCppBackend::Impl {
         shared_kv_lineage.Resize(0);
         shared_prefix_gqa_pool.reset();
         SyncSharedPrefixDecodeStats();
+        {
+            std::lock_guard<std::mutex> lk(fused_q4_moe_mu);
+            fused_q4_moe_diag = {};
+        }
+        stat_fused_q4_moe_executed.store(0u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+            batch_planner_diag = {};
+        }
+        stat_cplm_scored_tokens.store(0u, std::memory_order_relaxed);
+        stat_cplm_touched_vocab_total.store(0u, std::memory_order_relaxed);
+        stat_cplm_touched_vocab_max.store(0u, std::memory_order_relaxed);
+        stat_cplm_touched_vocab_last.store(0u, std::memory_order_relaxed);
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
         spec_ckpt_buf.clear();
@@ -2730,6 +2770,7 @@ struct LlamaCppBackend::Impl {
         full.cplm_novel_lex_alpha = out.cplm_novel_lex_alpha;
         full.cplm_support_tilt = out.cplm_support_tilt;
         full.cplm_dirichlet_lam_bi = out.cplm_dirichlet_lam_bi;
+        full.cplm_touched_vocab = out.cplm_touched_vocab;
         out = std::move(full);
     }
 
@@ -2845,6 +2886,7 @@ struct LlamaCppBackend::Impl {
                 out_logprob->cplm_novel_lex_alpha = cplm_res.novel_lex_alpha;
                 out_logprob->cplm_support_tilt = cplm_res.support_tilt_delta;
                 out_logprob->cplm_dirichlet_lam_bi = cplm_res.dirichlet_lam_bi;
+                out_logprob->cplm_touched_vocab = static_cast<std::uint64_t>(cplm_res.touched_vocab);
             }
             return cplm_lp_scratch.data();
         } catch (const std::exception& ex) {
@@ -3231,6 +3273,7 @@ struct LlamaCppBackend::Impl {
                         lp.cplm_novel_lex_alpha = last_cplm_lp.cplm_novel_lex_alpha;
                         lp.cplm_support_tilt = last_cplm_lp.cplm_support_tilt;
                         lp.cplm_dirichlet_lam_bi = last_cplm_lp.cplm_dirichlet_lam_bi;
+                        lp.cplm_touched_vocab = last_cplm_lp.cplm_touched_vocab;
                     }
                     if (sp.compute_logprobs) {
                         const float* logits =
@@ -4728,11 +4771,16 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->cplm_sessions.resize(n_slots);
         if (impl_->cplm_head != nullptr) {
             if (options.enable_cplm_q8_projections) {
-                if (!impl_->cplm_head->SetUseQ8Projections(true)) {
+                const auto& ccfg = impl_->cplm_head->config();
+                if (ccfg.dim == 0u || ccfg.hidden_size == 0u ||
+                    (ccfg.dim % 8u) != 0u || (ccfg.hidden_size % 32u) != 0u) {
                     impl_->Release();
                     return Status(ErrorCode::kInvalidArgument,
                                   "enable_cplm_q8_projections requires CPLM dim divisible by 8 and hidden_size divisible by 32");
                 }
+                // If geometry is valid yet any block scale overflows binary16 or is nonfinite,
+                // SetUseQ8Projections disables Q2 and retains the safe FP32 fallback (matching Finalize).
+                (void)impl_->cplm_head->SetUseQ8Projections(true);
             }
             if (options.enable_cplm_q8_pointer_keys &&
                 (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
@@ -4743,6 +4791,11 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             const std::size_t n_vocab_sz = static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)));
             impl_->cplm_ws.EnsureVocab(n_vocab_sz);
             impl_->cplm_ws.EnsureDim(impl_->cplm_head->config().dim);
+            if (impl_->cplm_head->use_q8_projections()) {
+                impl_->cplm_ws.EnsureQ8Proj(impl_->cplm_head->config().hidden_size,
+                                            impl_->cplm_head->config().dim,
+                                            impl_->cplm_head->config().use_induction);
+            }
             if (impl_->cplm_head->weights().morph_indptr.size() > 1u) {
                 impl_->cplm_ws.EnsureMorph(impl_->cplm_head->weights().morph_indptr.size() - 1u);
             }
@@ -4761,6 +4814,20 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
         impl_->slot_backend_samplers.resize(n_slots);
 #endif
+        // Wave-16 lane07 Rank 2: consume `options.enable_fused_q4_cpu_moe_swiglu` during Load.
+        // ggml CPU execution uses ggml's internal tensor buffer layout; until a packed
+        // RoutedMoePair/RoutedMoePanel conversion is proven compatible for the loaded model,
+        // keep verified fallback to ggml and record requested/effective/executed/fallback_reason.
+        {
+            const bool cpu_only = (options.n_gpu_layers == 0);
+            const bool has_avx2 = HasRoutedMoeAvx2Support();
+            constexpr bool kLayoutCompatible = false;
+            FusedQ4CpuMoeDiagnostics diag = EvaluateFusedQ4CpuMoeEligibility(
+                options.enable_fused_q4_cpu_moe_swiglu, cpu_only, has_avx2, kLayoutCompatible);
+            impl_->stat_fused_q4_moe_executed.store(0u, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
+            impl_->fused_q4_moe_diag = std::move(diag);
+        }
         impl_->swa_window = model_n_swa;
         impl_->swa_retained_slack = static_cast<std::uint64_t>(llama_n_ubatch(impl_->ctx));
         impl_->swa_compact_active =
@@ -5049,6 +5116,7 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
     if (impl_->cplm_head != nullptr) {
         info.cplm_lexical_resident_bytes = impl_->cplm_head->LexicalResidentBytes();
         info.cplm_lexical_allocated_bytes = impl_->cplm_head->LexicalAllocatedBytes();
+        info.cplm_lex_receipt_sha256 = impl_->cplm_head->lex_receipt_sha256();
     }
     info.architecture = impl_->architecture;
     return info;
@@ -5375,6 +5443,35 @@ SharedPrefixDecodeStats LlamaCppBackend::GetSharedPrefixDecodeStats() const noex
     out.executed_kv_token_reads_saved = impl_->stat_executed_kv_token_reads_saved.load(std::memory_order_relaxed);
     out.planned_saved_kv_bytes = impl_->stat_planned_saved_kv_bytes.load(std::memory_order_relaxed);
     out.executed_saved_kv_bytes = impl_->stat_executed_saved_kv_bytes.load(std::memory_order_relaxed);
+    return out;
+}
+
+FusedQ4CpuMoeDiagnostics LlamaCppBackend::GetFusedQ4CpuMoeDiagnostics() const {
+    FusedQ4CpuMoeDiagnostics out{};
+    if (!impl_) return out;
+    {
+        std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
+        out = impl_->fused_q4_moe_diag;
+    }
+    out.executed = impl_->stat_fused_q4_moe_executed.load(std::memory_order_relaxed);
+    return out;
+}
+
+BatchPlannerDiagnostics LlamaCppBackend::GetBatchPlannerDiagnostics() const {
+    BatchPlannerDiagnostics out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->batch_planner_diag_mu);
+    out = impl_->batch_planner_diag;
+    return out;
+}
+
+CplmDiagnostics LlamaCppBackend::GetCplmDiagnostics() const noexcept {
+    CplmDiagnostics out{};
+    if (!impl_) return out;
+    out.scored_tokens = impl_->stat_cplm_scored_tokens.load(std::memory_order_relaxed);
+    out.total_touched_vocab = impl_->stat_cplm_touched_vocab_total.load(std::memory_order_relaxed);
+    out.max_touched_vocab = impl_->stat_cplm_touched_vocab_max.load(std::memory_order_relaxed);
+    out.last_touched_vocab = impl_->stat_cplm_touched_vocab_last.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -7410,6 +7507,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             ev.cplm_novel_lex_alpha = lp.cplm_novel_lex_alpha;
             ev.cplm_support_tilt = lp.cplm_support_tilt;
             ev.cplm_dirichlet_lam_bi = lp.cplm_dirichlet_lam_bi;
+            ev.cplm_touched_vocab = lp.cplm_touched_vocab;
+            RecordCommittedCplmTouchedVocab(lp.cplm_touched_vocab);
         }
         ++result.generated_tokens;
         keep_going = on_token ? on_token(ev) : true;
@@ -8468,6 +8567,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             ev.cplm_novel_lex_alpha = lp.cplm_novel_lex_alpha;
             ev.cplm_support_tilt = lp.cplm_support_tilt;
             ev.cplm_dirichlet_lam_bi = lp.cplm_dirichlet_lam_bi;
+            ev.cplm_touched_vocab = lp.cplm_touched_vocab;
+            RecordCommittedCplmTouchedVocab(lp.cplm_touched_vocab);
         }
         ++s.result.generated_tokens;
         keep_going = (s.task->on_token != nullptr && *s.task->on_token) ? (*s.task->on_token)(ev) : true;
@@ -10716,9 +10817,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // active foreground ITL targets (protecting decode ITL while aging
         // queued prefills/background work), while letting pure-prefill waves
         // utilize the full `n_batch` window in one GPU pass.
+        AdaptiveBudgetDecision budget_decision{};
         PlannedBatchStep plan =
             PlanLatencyAwareBatchStep(views, step_token_budget, n_batch, step_output_budget, rr_cursor, plan_now_us,
-                                      step_cost_estimator, batch_planner_config);
+                                      step_cost_estimator, batch_planner_config, &budget_decision);
         if (plan.items.empty()) {
             continue;
         }
@@ -10945,6 +11047,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         rc = RecoverBatchStepFromKvFull(
             rc, plan, evict_one_idle_slot,
             [&](PlannedBatchStep& step_plan, bool plan_mutated) -> int32_t {
+                {
+                    std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                    ++batch_planner_diag.retry_steps;
+                }
                 live_fa_hook_state.layer_states.clear();
                 live_fa_hook_state.callback_invocations.store(0u, std::memory_order_relaxed);
                 live_fa_hook_state.failed_layers.store(0u, std::memory_order_relaxed);
@@ -11082,6 +11188,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         batch_abort_fn = nullptr;
 
         if (rc != 0) {
+            {
+                std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                ++batch_planner_diag.aborted_plans;
+            }
             const bool stopping = worker_stop.load(std::memory_order_acquire);
             const bool fatal_device_fault =
                 HasBoundDeviceFault() && (ClassifyDecodeStatus(rc) != DeviceFaultReason::kNone);
@@ -11129,6 +11239,28 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 exec_kv = detail::SaturatingAddI64(exec_kv, std::max<std::int64_t>(0, item.pos_start));
             }
             step_cost_estimator.Observe(StepCostObservation{exec_decode, exec_prefill, exec_kv, decode_call_ms});
+            {
+                std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                ++batch_planner_diag.planned_steps;
+                ++batch_planner_diag.observed_steps;
+                if (budget_decision.starvation_floor_applied || budget_decision.min_chunk_floor_applied) {
+                    ++batch_planner_diag.floor_bound_steps;
+                }
+                if (budget_decision.starvation_floor_applied) {
+                    ++batch_planner_diag.starvation_floor_steps;
+                }
+                if (budget_decision.min_chunk_floor_applied) {
+                    ++batch_planner_diag.min_chunk_floor_steps;
+                }
+                batch_planner_diag.last_predicted_step_ms = budget_decision.predicted_step_ms;
+                batch_planner_diag.last_observed_step_ms = decode_call_ms;
+                batch_planner_diag.last_target_itl_ms =
+                    budget_decision.tightest_itl_ms.has_value() ? *budget_decision.tightest_itl_ms : 0.0;
+                batch_planner_diag.last_effective_budget = budget_decision.total_token_budget;
+                batch_planner_diag.last_prefill_budget = budget_decision.prefill_token_budget;
+                batch_planner_diag.last_used_cost_estimator = budget_decision.used_cost_estimator;
+                batch_planner_diag.last_used_fallback_default = budget_decision.used_fallback_default;
+            }
             const std::uint64_t hook_calls =
                 live_fa_hook_state.callback_invocations.load(std::memory_order_relaxed);
             const std::uint64_t hook_failed =

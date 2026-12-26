@@ -1219,6 +1219,17 @@ void CplmWorkspace::EnsureDim(std::size_t dim) {
     if (k_ind.size() < dim) k_ind.resize(dim);
 }
 
+void CplmWorkspace::EnsureQ8Proj(std::size_t hidden_size, std::size_t dim, bool use_induction) {
+    const std::size_t blocks = hidden_size / 32u;
+    const std::size_t rows = (use_induction ? 4u : 2u) * dim;
+    if (blocks > 128u && q8_proj_in.size() < blocks) {
+        q8_proj_in.resize(blocks);
+    }
+    if (rows > 512u && q8_proj_out.size() < rows) {
+        q8_proj_out.resize(rows);
+    }
+}
+
 void CplmWorkspace::EnsureDocLen(std::size_t doc_len) {
     if (sc_sym.size() < doc_len) sc_sym.resize(doc_len);
     if (la_sym.size() < doc_len) la_sym.resize(doc_len);
@@ -1467,6 +1478,12 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
         q_sym_dst = tmp_q.data();
     }
 
+    if (head.use_q8_projections()) {
+        const std::size_t blocks = head.config().hidden_size / 32u;
+        const std::size_t rows = (use_induction_ ? 4u : 2u) * dim_;
+        if (blocks > 128u && q8_proj_in_.size() < blocks) q8_proj_in_.resize(blocks);
+        if (rows > 512u && q8_proj_out_.size() < rows) q8_proj_out_.resize(rows);
+    }
     if (use_q8_pointer_keys_) {
         alignas(32) float stack_ks[128];
         alignas(32) float stack_ki[128];
@@ -1494,7 +1511,9 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
         if (use_induction_) k_ind_q8_.resize((idx + 1u) * blocks_per_key_);
         head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, ks_dst,
                           use_induction_ ? q_ind_dst : nullptr,
-                          use_induction_ ? ki_dst : nullptr);
+                          use_induction_ ? ki_dst : nullptr,
+                          q8_proj_in_.data(), q8_proj_in_.size(),
+                          q8_proj_out_.data(), q8_proj_out_.size());
         QuantizeCplmKeyFp32ToQ8_0(ks_dst, blocks_per_key_, k_sym_q8_.data() + idx * blocks_per_key_);
         if (use_induction_) {
             QuantizeCplmKeyFp32ToQ8_0(ki_dst, blocks_per_key_, k_ind_q8_.data() + idx * blocks_per_key_);
@@ -1514,7 +1533,9 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
     }
     head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, k_sym_.data() + idx * dim_,
                       use_induction_ ? q_ind_dst : nullptr,
-                      use_induction_ ? (k_ind_.data() + idx * dim_) : nullptr);
+                      use_induction_ ? (k_ind_.data() + idx * dim_) : nullptr,
+                      q8_proj_in_.data(), q8_proj_in_.size(),
+                      q8_proj_out_.data(), q8_proj_out_.size());
     return true;
 }
 
@@ -2027,6 +2048,14 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             lex_format = fmt_it->second;
         }
         resolved_lex_format = lex_format;
+        if (const auto rec_it = meta.find("orrery_cplm_lex_receipt_sha256"); rec_it != meta.end()) {
+            std::array<std::uint8_t, 32> receipt_sha{};
+            if (!Ocsr14ParseHexSha256(rec_it->second, receipt_sha)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_sha256' must be 64 hex chars";
+                return false;
+            }
+            lex_receipt_sha256 = Ocsr14BytesToHex(receipt_sha.data(), receipt_sha.size());
+        }
         if (lex_format == "dense_v1") {
             if (cfg.use_skip_bigram) {
                 err_out = "CPLM sidecar orrery_cplm_use_skip_bigram=1 is supported only with orrery_cplm_lex_format='csr_v1'";
@@ -2556,14 +2585,6 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             }
             std::array<std::uint8_t, 32> expected_blob_sha{};
             const std::array<std::uint8_t, 32>* expected_blob_ptr = nullptr;
-            if (const auto rec_it = meta.find("orrery_cplm_lex_receipt_sha256"); rec_it != meta.end()) {
-                std::array<std::uint8_t, 32> receipt_sha{};
-                if (!Ocsr14ParseHexSha256(rec_it->second, receipt_sha)) {
-                    err_out = "CPLM metadata 'orrery_cplm_lex_receipt_sha256' must be 64 hex chars";
-                    return false;
-                }
-                lex_receipt_sha256 = Ocsr14BytesToHex(receipt_sha.data(), receipt_sha.size());
-            }
             if (const auto bsha_it = meta.find("orrery_cplm_lex_rans_blob_sha256"); bsha_it != meta.end()) {
                 if (!Ocsr14ParseHexSha256(bsha_it->second, expected_blob_sha)) {
                     err_out = "CPLM metadata 'orrery_cplm_lex_rans_blob_sha256' must be 64 hex chars";
@@ -3324,10 +3345,13 @@ bool CplmHead::Finalize(std::string& err_out) {
     }
 
     if (cfg_.use_q8_projections) {
-        if (!SetUseQ8Projections(true)) {
+        if (cfg_.dim == 0u || cfg_.hidden_size == 0u || (cfg_.dim % 8u) != 0u || (cfg_.hidden_size % 32u) != 0u) {
             err_out = "CplmHead failed to enable Q8_0 fused projections (requires dim % 8 == 0 and hidden_size % 32 == 0)";
             return false;
         }
+        // If any block scale overflows binary16 or is nonfinite, SetUseQ8Projections disables Q2
+        // and retains the FP32 projection fallback rather than failing model load.
+        (void)SetUseQ8Projections(true);
     } else {
         use_q8_projections_ = false;
         q8_proj_tiles_.clear();
@@ -3361,6 +3385,28 @@ bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
         if (cfg_.use_induction) {
             std::memcpy(stacked.data() + 2u * mat_elems, w_.q_ind_proj.data(), mat_elems * sizeof(float));
             std::memcpy(stacked.data() + 3u * mat_elems, w_.k_ind_proj.data(), mat_elems * sizeof(float));
+        }
+        // Validate every Q8_0 block scale is finite and <= max finite IEEE binary16 (65504.0F)
+        // so packing can never emit 0x7C00 (Inf -> NaN).
+        constexpr float kMaxF16Finite = 65504.0F;
+        for (std::size_t r = 0u; r < rows; ++r) {
+            for (std::size_t j = 0u; j < d; j += 32u) {
+                const float* x = stacked.data() + d * r + j;
+                std::int32_t max_bits = 0;
+                for (std::size_t k = 0u; k < 32u; ++k) {
+                    const std::int32_t ab =
+                        static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(x[k]) & 0x7FFFFFFFu);
+                    if (ab > max_bits) max_bits = ab;
+                }
+                const float peak = std::bit_cast<float>(static_cast<std::uint32_t>(max_bits));
+                const float scale = peak / 127.0F;
+                if (!std::isfinite(scale) || scale > kMaxF16Finite) {
+                    use_q8_projections_ = false;
+                    cfg_.use_q8_projections = false;
+                    std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
+                    return false;
+                }
+            }
         }
         std::vector<CplmQ8ProjTile8> packed(tiles_count);
         if (UseCplmAvx2() && HasCplmAvx2FmaF16cSupport()) {
@@ -3422,6 +3468,17 @@ bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
                         }
                     }
                     std::memset(tile->reserved, 0, sizeof(tile->reserved));
+                }
+            }
+        }
+        // Post-verify no encoded binary16 scale became Inf/NaN (exponent bits 0x7C00).
+        for (const CplmQ8ProjTile8& t : packed) {
+            for (std::uint16_t hs : t.scales) {
+                if ((hs & 0x7C00u) == 0x7C00u) {
+                    use_q8_projections_ = false;
+                    cfg_.use_q8_projections = false;
+                    std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
+                    return false;
                 }
             }
         }
@@ -3493,6 +3550,15 @@ void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* 
 void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
                             float* out_q_sym, float* out_k_sym,
                             float* out_q_ind, float* out_k_ind) const noexcept {
+    ProjectAllQK(h_normed, doc_pos, out_q_sym, out_k_sym, out_q_ind, out_k_ind,
+                 nullptr, 0u, nullptr, 0u);
+}
+
+void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
+                            float* out_q_sym, float* out_k_sym,
+                            float* out_q_ind, float* out_k_ind,
+                            CplmQ8ProjInputBlock* q8_in_scratch, std::size_t q8_in_cap,
+                            float* q8_out_scratch, std::size_t q8_out_cap) const noexcept {
     if (!use_q8_projections_ || q8_proj_tiles_.empty()) {
         ProjectSymQK(h_normed, doc_pos, out_q_sym, out_k_sym);
         if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
@@ -3508,17 +3574,28 @@ void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
 
     alignas(32) CplmQ8ProjInputBlock stack_in[128];
     alignas(32) float stack_out[512];
-    std::vector<CplmQ8ProjInputBlock> heap_in;
-    std::vector<float> heap_out;
     CplmQ8ProjInputBlock* in_buf = stack_in;
     float* out_buf = stack_out;
     if (blocks > 128u) {
-        heap_in.resize(blocks);
-        in_buf = heap_in.data();
+        if (q8_in_scratch == nullptr || q8_in_cap < blocks) {
+            // Fail closed to zero-allocation FP32 fallback; never allocate inside noexcept.
+            ProjectSymQK(h_normed, doc_pos, out_q_sym, out_k_sym);
+            if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
+                ProjectIndQK(h_normed, doc_pos, out_q_ind, out_k_ind);
+            }
+            return;
+        }
+        in_buf = q8_in_scratch;
     }
     if (rows > 512u) {
-        heap_out.resize(rows);
-        out_buf = heap_out.data();
+        if (q8_out_scratch == nullptr || q8_out_cap < rows) {
+            ProjectSymQK(h_normed, doc_pos, out_q_sym, out_k_sym);
+            if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
+                ProjectIndQK(h_normed, doc_pos, out_q_ind, out_k_ind);
+            }
+            return;
+        }
+        out_buf = q8_out_scratch;
     }
 
     if (UseCplmAvx2() && HasCplmAvx2FmaF16cSupport()) {
@@ -3624,6 +3701,9 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
         return false;
     }
     ws.EnsureDim(cfg_.dim);
+    if (use_q8_projections_) {
+        ws.EnsureQ8Proj(cfg_.hidden_size, cfg_.dim, cfg_.use_induction);
+    }
     if (commit_to_session) {
         const std::size_t prev_len = session.size();
         if (!session.Append(*this, h_normed, current_token_id, ws.q_sym.data(),
@@ -3682,15 +3762,20 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
             std::memcpy(tmp_ks_q8.data(), session.k_sym_q8_.data() + doc_start * bpk,
                         (doc_len - 1u) * bpk * sizeof(CplmPointerBlockQ8_0));
         }
-        ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data());
-        QuantizeCplmKeyFp32ToQ8_0(ws.k_sym.data(), bpk, tmp_ks_q8.data() + (doc_len - 1u) * bpk);
         if (cfg_.use_induction) {
             tmp_ki_q8.resize(doc_len * bpk);
             if (doc_len > 1u) {
                 std::memcpy(tmp_ki_q8.data(), session.k_ind_q8_.data() + doc_start * bpk,
                             (doc_len - 1u) * bpk * sizeof(CplmPointerBlockQ8_0));
             }
-            ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), ws.k_ind.data());
+        }
+        ProjectAllQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data(),
+                     cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                     cfg_.use_induction ? ws.k_ind.data() : nullptr,
+                     ws.q8_proj_in.data(), ws.q8_proj_in.size(),
+                     ws.q8_proj_out.data(), ws.q8_proj_out.size());
+        QuantizeCplmKeyFp32ToQ8_0(ws.k_sym.data(), bpk, tmp_ks_q8.data() + (doc_len - 1u) * bpk);
+        if (cfg_.use_induction) {
             QuantizeCplmKeyFp32ToQ8_0(ws.k_ind.data(), bpk, tmp_ki_q8.data() + (doc_len - 1u) * bpk);
         }
         return ScoreInternal(tmp_toks.data(), nullptr, nullptr,
@@ -3707,15 +3792,18 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
         std::memcpy(tmp_ks.data(), session.k_sym_.data() + doc_start * cfg_.dim,
                     (doc_len - 1u) * cfg_.dim * sizeof(float));
     }
-    ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), tmp_ks.data() + (doc_len - 1u) * cfg_.dim);
     if (cfg_.use_induction) {
         tmp_ki.resize(doc_len * cfg_.dim);
         if (doc_len > 1u) {
             std::memcpy(tmp_ki.data(), session.k_ind_.data() + doc_start * cfg_.dim,
                         (doc_len - 1u) * cfg_.dim * sizeof(float));
         }
-        ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), tmp_ki.data() + (doc_len - 1u) * cfg_.dim);
     }
+    ProjectAllQK(h_normed, dp_q, ws.q_sym.data(), tmp_ks.data() + (doc_len - 1u) * cfg_.dim,
+                 cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                 cfg_.use_induction ? (tmp_ki.data() + (doc_len - 1u) * cfg_.dim) : nullptr,
+                 ws.q8_proj_in.data(), ws.q8_proj_in.size(),
+                 ws.q8_proj_out.data(), ws.q8_proj_out.size());
     return ScoreInternal(tmp_toks.data(), tmp_ks.data(),
                          cfg_.use_induction ? tmp_ki.data() : nullptr,
                          nullptr, nullptr,
@@ -3759,6 +3847,9 @@ bool CplmHead::ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws
         return false;
     }
     ws.EnsureDim(cfg_.dim);
+    if (use_q8_projections_) {
+        ws.EnsureQ8Proj(cfg_.hidden_size, cfg_.dim, cfg_.use_induction);
+    }
     ws.EnsureVocab(cfg_.vocab_size);
     const std::size_t doc_start = session.current_doc_start();
     const std::size_t doc_len = session.size() - doc_start;
@@ -3778,7 +3869,9 @@ bool CplmHead::ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws
 
     ProjectAllQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data(),
                  cfg_.use_induction ? ws.q_ind.data() : nullptr,
-                 cfg_.use_induction ? ws.k_ind.data() : nullptr);
+                 cfg_.use_induction ? ws.k_ind.data() : nullptr,
+                 ws.q8_proj_in.data(), ws.q8_proj_in.size(),
+                 ws.q8_proj_out.data(), ws.q8_proj_out.size());
     const bool use_q8 = session.use_q8_pointer_keys_;
     return ScoreInternal(session.tokens_.data(),
                          use_q8 ? nullptr : session.k_sym_.data(),
