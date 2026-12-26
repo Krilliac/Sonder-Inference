@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "batch_scheduler.hpp"
+#include "cplm_sidecar.hpp"
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/coopmat_canary.hpp"
 #include "device_health.hpp"
@@ -1073,6 +1074,7 @@ struct LlamaCppBackend::Impl {
     struct PartialCheckpoint {
         std::size_t n_tokens = 0;
         std::uint64_t last_used = 0;
+        std::string cache_scope;
         std::vector<Token> tokens;
         std::vector<std::uint8_t> tgt_state;
         std::vector<float> pending_h;
@@ -1141,7 +1143,8 @@ struct LlamaCppBackend::Impl {
 
     void SpillCheckpointToHost(PartialCheckpoint& ckpt) noexcept {
         if (!checkpoint_host_tier.enabled() || ckpt.tokens.empty() || ckpt.tgt_state.empty()) return;
-        (void)checkpoint_host_tier.Put(ckpt.tokens, std::move(ckpt.tgt_state), std::move(ckpt.pending_h));
+        (void)checkpoint_host_tier.Put(ckpt.tokens, std::move(ckpt.tgt_state), std::move(ckpt.pending_h),
+                                       ckpt.cache_scope);
         SyncCheckpointStats();
     }
 
@@ -1187,15 +1190,25 @@ struct LlamaCppBackend::Impl {
     bool last_single_wiped_all_slots = false;
     std::atomic<std::uint64_t> stat_fused_decode_steps{0};
     std::atomic<std::uint64_t> stat_fused_decode_groups{0};
-    std::atomic<std::uint64_t> stat_fused_decode_agents{0};
+    std::atomic<std::uint64_t> stat_active_coalesced_agents{0};
+    std::atomic<std::uint64_t> stat_peak_coalesced_agents{0};
+    std::atomic<std::uint64_t> stat_cumulative_coalesced_agent_steps{0};
     std::atomic<std::uint64_t> stat_decode_kv_token_reads_saved{0};
+    std::atomic<std::uint64_t> stat_executed_kv_token_reads_saved{0};
+    std::atomic<std::uint64_t> stat_planned_saved_kv_bytes{0};
+    std::atomic<std::uint64_t> stat_executed_saved_kv_bytes{0};
 
     void SyncSharedPrefixDecodeStats() noexcept {
         const SharedPrefixDecodeStats st = shared_prefix_decode_planner.stats();
         stat_fused_decode_steps.store(st.fused_decode_steps, std::memory_order_relaxed);
         stat_fused_decode_groups.store(st.fused_decode_groups, std::memory_order_relaxed);
-        stat_fused_decode_agents.store(st.fused_decode_agents, std::memory_order_relaxed);
+        stat_active_coalesced_agents.store(st.active_coalesced_agents, std::memory_order_relaxed);
+        stat_peak_coalesced_agents.store(st.peak_coalesced_agents, std::memory_order_relaxed);
+        stat_cumulative_coalesced_agent_steps.store(st.cumulative_coalesced_agent_steps, std::memory_order_relaxed);
         stat_decode_kv_token_reads_saved.store(st.kv_token_reads_saved, std::memory_order_relaxed);
+        stat_executed_kv_token_reads_saved.store(st.executed_kv_token_reads_saved, std::memory_order_relaxed);
+        stat_planned_saved_kv_bytes.store(st.planned_saved_kv_bytes, std::memory_order_relaxed);
+        stat_executed_saved_kv_bytes.store(st.executed_saved_kv_bytes, std::memory_order_relaxed);
     }
 
     // Isolated lazy embedding context so Embed() never disturbs live KV prefix
@@ -1556,6 +1569,7 @@ struct LlamaCppBackend::Impl {
         for (std::size_t i = 0; i < slots.size(); ++i) {
             slots[i].tokens.clear();
             slots[i].session_key.clear();
+            slots[i].cache_scope.clear();
             if (!slots[i].active) slots[i].owner_tag.clear();
             slots[i].last_used = 0;
             if (i < slot_mtp_synced.size()) slot_mtp_synced[i] = false;
@@ -1567,6 +1581,8 @@ struct LlamaCppBackend::Impl {
         }
         prefix_coalescer.ResetActive();
         shared_kv_lineage.ClearAll();
+        shared_prefix_decode_planner.ClearActiveStep();
+        SyncSharedPrefixDecodeStats();
         last_single_wiped_all_slots = true;
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
@@ -1857,6 +1873,7 @@ struct LlamaCppBackend::Impl {
         prefix_coalescer.Reset();
         SyncCoalescerStats();
         shared_prefix_decode_planner.Reset();
+        shared_kv_lineage.Resize(0);
         SyncSharedPrefixDecodeStats();
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
@@ -1942,9 +1959,12 @@ struct LlamaCppBackend::Impl {
         PartialCheckpoint ckpt;
         ckpt.n_tokens = n_tokens;
         ckpt.last_used = ++checkpoint_clock;
-        if (slot_idx < slots.size() && slots[slot_idx].tokens.size() >= n_tokens) {
-            ckpt.tokens.assign(slots[slot_idx].tokens.begin(),
-                               slots[slot_idx].tokens.begin() + static_cast<std::ptrdiff_t>(n_tokens));
+        if (slot_idx < slots.size()) {
+            ckpt.cache_scope = slots[slot_idx].cache_scope;
+            if (slots[slot_idx].tokens.size() >= n_tokens) {
+                ckpt.tokens.assign(slots[slot_idx].tokens.begin(),
+                                   slots[slot_idx].tokens.begin() + static_cast<std::ptrdiff_t>(n_tokens));
+            }
         }
         ckpt.tgt_state.resize(sz);
         const std::size_t written = TryStateSeqGetDataExt(ctx, ckpt.tgt_state.data(), sz, slot_id, flags);
@@ -1969,7 +1989,8 @@ struct LlamaCppBackend::Impl {
     }
 
     bool RestorePartialCheckpoint(std::size_t slot_idx, llama_seq_id slot_id, std::span<const Token> prompt,
-                                  std::size_t max_lcp, std::size_t& restored_tokens, bool& restored_pending_h) {
+                                  std::size_t max_lcp, std::size_t& restored_tokens, bool& restored_pending_h,
+                                  std::string_view cache_scope = {}) {
         restored_tokens = 0;
         restored_pending_h = false;
         if (ctx == nullptr || slot_idx >= slot_checkpoints.size()) return false;
@@ -1979,6 +2000,7 @@ struct LlamaCppBackend::Impl {
         auto& vec = slot_checkpoints[slot_idx];
         PartialCheckpoint* best = nullptr;
         for (auto& c : vec) {
+            if (c.cache_scope != cache_scope) continue;
             if (c.n_tokens > 0 && c.n_tokens <= max_lcp) {
                 if (best == nullptr || c.n_tokens > best->n_tokens) {
                     best = &c;
@@ -1995,7 +2017,7 @@ struct LlamaCppBackend::Impl {
             chosen_tokens = best->n_tokens;
         }
         if (checkpoint_host_tier.enabled() && !prompt.empty() && (best == nullptr || best->n_tokens < max_lcp)) {
-            if (const auto hit = checkpoint_host_tier.Lookup(prompt, max_lcp);
+            if (const auto hit = checkpoint_host_tier.Lookup(prompt, max_lcp, cache_scope);
                 hit.has_value() && hit->state != nullptr && hit->n_tokens > chosen_tokens) {
                 state_ptr = hit->state;
                 pending_ptr = hit->pending_h;
@@ -2056,6 +2078,37 @@ struct LlamaCppBackend::Impl {
             std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now().time_since_epoch()).count());
     }
 
+    [[nodiscard]] std::optional<std::uint64_t> EstimateModelKvBytesPerToken(const llama_context_params& cp) const {
+        if (model == nullptr || llama_model_is_recurrent(model)) return std::nullopt;
+        const auto read_u64 = [&](const std::string& key) -> std::uint64_t {
+            const std::string text = ReadModelMetadataValue(model, key.c_str());
+            if (text.empty()) return 0;
+            char* end = nullptr;
+            const unsigned long long v = std::strtoull(text.c_str(), &end, 10);
+            return (end != nullptr && *end == '\0') ? static_cast<std::uint64_t>(v) : 0;
+        };
+        const std::string arch = ReadModelMetadataValue(model, "general.architecture");
+        const std::int32_t n_head = llama_model_n_head(model);
+        const std::int32_t n_head_kv = llama_model_n_head_kv(model);
+        const std::int32_t n_embd = llama_model_n_embd(model);
+        std::int32_t n_layer = llama_model_n_layer(model);
+#if defined(SONDER_LLAMACPP_HAS_MTP)
+        n_layer -= std::max<std::int32_t>(0, llama_model_n_layer_nextn(model));
+#endif
+        std::uint64_t key_len = arch.empty() ? 0 : read_u64(arch + ".attention.key_length");
+        std::uint64_t val_len = arch.empty() ? 0 : read_u64(arch + ".attention.value_length");
+        if (n_head > 0 && n_embd > 0) {
+            if (key_len == 0) key_len = static_cast<std::uint64_t>(n_embd) / static_cast<std::uint64_t>(n_head);
+            if (val_len == 0) val_len = key_len;
+        }
+        if (n_layer <= 0 || n_head_kv <= 0 || key_len == 0 || val_len == 0) return std::nullopt;
+        KvShape shape;
+        shape.n_layer_kv = static_cast<std::uint32_t>(n_layer);
+        shape.n_embd_k_gqa = static_cast<std::uint64_t>(n_head_kv) * key_len;
+        shape.n_embd_v_gqa = static_cast<std::uint64_t>(n_head_kv) * val_len;
+        return KvBytesPerToken(shape, ggml_type_name(cp.type_k), ggml_type_name(cp.type_v));
+    }
+
     // Queues kv.pool.configured for the context just created. bytes_per_token is
     // an ESTIMATE from model metadata (uniform n_head_kv and head sizes; it
     // ignores SWA, MLA latents and per-layer variation), and an upper bound for
@@ -2078,36 +2131,9 @@ struct LlamaCppBackend::Impl {
         cfg.prefix_cache = options.prefix_cache;
         cfg.device = options.n_gpu_layers == 0 ? "cpu" : (options.devices.empty() ? "gpu" : options.devices.front());
 
-        const auto read_u64 = [&](const std::string& key) -> std::uint64_t {
-            const std::string text = ReadModelMetadataValue(model, key.c_str());
-            if (text.empty()) return 0;
-            char* end = nullptr;
-            const unsigned long long v = std::strtoull(text.c_str(), &end, 10);
-            return (end != nullptr && *end == '\0') ? static_cast<std::uint64_t>(v) : 0;
-        };
-        const std::string arch = ReadModelMetadataValue(model, "general.architecture");
-        const std::int32_t n_head = llama_model_n_head(model);
-        const std::int32_t n_head_kv = llama_model_n_head_kv(model);
-        const std::int32_t n_embd = llama_model_n_embd(model);
-        std::int32_t n_layer = llama_model_n_layer(model);
-#if defined(SONDER_LLAMACPP_HAS_MTP)
-        n_layer -= std::max<std::int32_t>(0, llama_model_n_layer_nextn(model));
-#endif
-        std::uint64_t key_len = arch.empty() ? 0 : read_u64(arch + ".attention.key_length");
-        std::uint64_t val_len = arch.empty() ? 0 : read_u64(arch + ".attention.value_length");
-        if (n_head > 0 && n_embd > 0) {
-            if (key_len == 0) key_len = static_cast<std::uint64_t>(n_embd) / static_cast<std::uint64_t>(n_head);
-            if (val_len == 0) val_len = key_len;
-        }
-        if (n_layer > 0 && n_head_kv > 0 && key_len > 0 && val_len > 0 && !llama_model_is_recurrent(model)) {
-            KvShape shape;
-            shape.n_layer_kv = static_cast<std::uint32_t>(n_layer);
-            shape.n_embd_k_gqa = static_cast<std::uint64_t>(n_head_kv) * key_len;
-            shape.n_embd_v_gqa = static_cast<std::uint64_t>(n_head_kv) * val_len;
-            if (const auto bpt = KvBytesPerToken(shape, cfg.type_k, cfg.type_v)) {
-                cfg.bytes_per_token = *bpt;
-                cfg.bytes_per_token_source = llama_model_is_hybrid(model) ? "upper_bound_hybrid" : "estimate";
-            }
+        if (const auto bpt = EstimateModelKvBytesPerToken(cp)) {
+            cfg.bytes_per_token = *bpt;
+            cfg.bytes_per_token_source = llama_model_is_hybrid(model) ? "upper_bound_hybrid" : "estimate";
         }
         kv_tel->Configure(cfg, KvNowMs());
     }
@@ -2271,8 +2297,9 @@ struct LlamaCppBackend::Impl {
             return;
         }
         const std::string& session_key = slots[slot_idx].session_key;
+        const std::string& cache_scope = slots[slot_idx].cache_scope;
         const std::size_t total_need = sz + dft_sz + pending_bytes;
-        if (!radix_cache.ReserveBeforeAlloc(total_need, stoks, session_key, !session_key.empty())) {
+        if (!radix_cache.ReserveBeforeAlloc(total_need, stoks, session_key, !session_key.empty(), cache_scope)) {
             return;
         }
 
@@ -2305,7 +2332,7 @@ struct LlamaCppBackend::Impl {
         entry.session_key = session_key;
         entry.request_soft_lease = !session_key.empty();
         entry.estimated_recompute_ms = radix_cache.restore_cost_gate().PredictRecomputeMs(stoks.size());
-        (void)radix_cache.Insert(stoks, std::move(entry));
+        (void)radix_cache.Insert(stoks, std::move(entry), cache_scope);
     }
 
     // Attempts to restore a longer matching prefix from the L2 Radix host-RAM
@@ -2315,7 +2342,7 @@ struct LlamaCppBackend::Impl {
     // failed restore so callers reset `lcp = 0` and slot metadata cleanly.
     bool TryRestoreSlotFromL2(std::size_t slot_idx, llama_seq_id slot_id, std::span<const Token> prompt,
                               std::string_view session_key, std::size_t min_beat_lcp, std::size_t& out_lcp,
-                              bool& out_mtp_synced, bool& out_wiped) {
+                              bool& out_mtp_synced, bool& out_wiped, std::string_view cache_scope = {}) {
         out_lcp = 0;
         out_mtp_synced = false;
         out_wiped = false;
@@ -2336,20 +2363,20 @@ struct LlamaCppBackend::Impl {
         std::size_t host_ckpt_tokens = 0;
 
         if (direct_trim_allowed || can_host_ckpt_trim) {
-            trimmed_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/true, session_key);
+            trimmed_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/true, session_key, cache_scope);
             if (!direct_trim_allowed && trimmed_hit.found() &&
                 trimmed_hit.state_tokens() > trimmed_hit.matched_tokens()) {
-                if (const auto ckpt = checkpoint_host_tier.Lookup(prompt, trimmed_hit.matched_tokens());
+                if (const auto ckpt = checkpoint_host_tier.Lookup(prompt, trimmed_hit.matched_tokens(), cache_scope);
                     ckpt.has_value() && ckpt->state != nullptr && ckpt->n_tokens > 0) {
                     host_ckpt_tokens = ckpt->n_tokens;
                     // Copy before any slot wipe/spill can mutate checkpoint_host_tier.
                     host_ckpt_state = *ckpt->state;
                     if (ckpt->pending_h != nullptr) host_ckpt_pending_h = *ckpt->pending_h;
                 }
-                exact_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/false, session_key);
+                exact_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/false, session_key, cache_scope);
             }
         } else {
-            exact_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/false, session_key);
+            exact_hit = radix_cache.LookupAndPin(prompt, max_reuse, /*allow_trim=*/false, session_key, cache_scope);
         }
 
         const L2CheckpointRestorePlan restore_plan = ChooseL2RestorePlan(
@@ -4160,6 +4187,44 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             }
         }
         llama_context_params cp = MakeContextParams(impl_->options, swa_qualified);
+        // Optional CPLM sidecar discovery & strict fail-closed validation.
+        // Missing sidecar is a clean no-op; corrupt/incompatible present sidecar fails closed with
+        // its exact validation error, and valid present sidecars also fail closed (never silently
+        // serving unmodified base logits while paying `cp.embeddings = true` overhead) until full
+        // continuous-batching per-token hidden-state capture (`llama_set_embeddings_nextn`) is wired
+        // across all prefill, decode, and speculative serving paths.
+        {
+            std::string sidecar_err;
+            const auto sidecar_path = CplmHead::DiscoverSidecarPath(fs_path, &sidecar_err);
+            if (!sidecar_err.empty()) {
+                impl_->Release();
+                return Status::Error(ErrorCode::kLoadFailed, "CPLM sidecar error: " + sidecar_err);
+            }
+            if (sidecar_path.has_value()) {
+                auto loaded = std::make_unique<CplmHead>();
+                const std::int32_t n_embd_i = llama_model_n_embd(model);
+                const std::int32_t n_vocab_i = llama_vocab_n_tokens(impl_->vocab);
+                if (n_embd_i <= 0 || n_vocab_i <= 0) {
+                    impl_->Release();
+                    return Status::Error(ErrorCode::kLoadFailed,
+                                         "CPLM sidecar load failed: invalid model n_embd/n_vocab");
+                }
+                if (!CplmHead::LoadFromSafetensors(*sidecar_path,
+                                                   static_cast<std::size_t>(n_embd_i),
+                                                   static_cast<std::size_t>(n_vocab_i),
+                                                   *loaded, sidecar_err)) {
+                    impl_->Release();
+                    return Status::Error(ErrorCode::kLoadFailed,
+                                         "CPLM sidecar rejected: " + sidecar_err);
+                }
+                impl_->Release();
+                return Status::Error(
+                    ErrorCode::kLoadFailed,
+                    "CPLM sidecar validated ('" + sidecar_path->string() +
+                        "'), but live serving execution is not yet wired across continuous-batching "
+                        "prefill/decode/speculative paths; failing closed instead of serving unmodified logits");
+            }
+        }
         cp.abort_callback = &Impl::AbortCallback;
         cp.abort_callback_data = impl_.get();
         const StreamPriority main_ctx_prio = EffectiveMainStreamPriority(
@@ -4298,6 +4363,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             impl_->slots[i].id = static_cast<std::int32_t>(i);
             impl_->slots[i].tokens.clear();
             impl_->slots[i].session_key.clear();
+            impl_->slots[i].cache_scope.clear();
             if (!impl_->slots[i].active) impl_->slots[i].owner_tag.clear();
             impl_->slots[i].last_used = 0;
             impl_->slots[i].owner_tag.clear();
@@ -4322,6 +4388,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         decode_coalesce_cfg.min_shared_prefix_tokens = options.min_coalesce_prefix_tokens;
         decode_coalesce_cfg.swa_window_tokens =
             (impl_->swa_window > 0) ? static_cast<std::size_t>(impl_->swa_window) : 0u;
+        decode_coalesce_cfg.kv_bytes_per_token = impl_->EstimateModelKvBytesPerToken(cp).value_or(0u);
         impl_->shared_prefix_decode_planner.Configure(decode_coalesce_cfg);
         impl_->shared_kv_lineage.Resize(n_slots);
         impl_->SyncSharedPrefixDecodeStats();
@@ -4845,8 +4912,14 @@ SharedPrefixDecodeStats LlamaCppBackend::GetSharedPrefixDecodeStats() const noex
     if (!impl_) return out;
     out.fused_decode_steps = impl_->stat_fused_decode_steps.load(std::memory_order_relaxed);
     out.fused_decode_groups = impl_->stat_fused_decode_groups.load(std::memory_order_relaxed);
-    out.fused_decode_agents = impl_->stat_fused_decode_agents.load(std::memory_order_relaxed);
+    out.active_coalesced_agents = impl_->stat_active_coalesced_agents.load(std::memory_order_relaxed);
+    out.peak_coalesced_agents = impl_->stat_peak_coalesced_agents.load(std::memory_order_relaxed);
+    out.cumulative_coalesced_agent_steps =
+        impl_->stat_cumulative_coalesced_agent_steps.load(std::memory_order_relaxed);
     out.kv_token_reads_saved = impl_->stat_decode_kv_token_reads_saved.load(std::memory_order_relaxed);
+    out.executed_kv_token_reads_saved = impl_->stat_executed_kv_token_reads_saved.load(std::memory_order_relaxed);
+    out.planned_saved_kv_bytes = impl_->stat_planned_saved_kv_bytes.load(std::memory_order_relaxed);
+    out.executed_saved_kv_bytes = impl_->stat_executed_saved_kv_bytes.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -6059,13 +6132,16 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     } else if (options.prefix_cache && request.reset_context && !has_capture && !slots.empty()) {
         const Clock::time_point lookup_start = stage_prof ? Clock::now() : Clock::time_point{};
-        const SlotSelection sel = request.no_cache_retain
-                                      ? SelectPrefixSlot(slots, {}, {})
-                                      : SelectPrefixSlot(slots, request.prompt, request.session_key);
+        const SlotSelection sel =
+            request.no_cache_retain
+                ? SelectPrefixSlot(slots, {}, {})
+                : SelectPrefixSlot(slots, request.prompt, request.session_key, request.cache_scope);
         slot_idx = sel.slot_index;
         last_single_touched_slot = slot_idx;
         slot_id = static_cast<llama_seq_id>(slots[slot_idx].id);
-        std::size_t lcp = request.no_cache_retain ? 0u : sel.matched_prefix;
+        std::size_t lcp = (request.no_cache_retain || slots[slot_idx].cache_scope != request.cache_scope)
+                              ? 0u
+                              : sel.matched_prefix;
 
         const int64_t kv_len_raw = llama_memory_seq_pos_max(mem, slot_id) + 1;
         const std::size_t kv_len = kv_len_raw > 0 ? static_cast<std::size_t>(kv_len_raw) : 0;
@@ -6092,10 +6168,11 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             request.prompt.size() - 1 > lcp && (request.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
             if (TryRestoreSlotFromL2(slot_idx, slot_id, request.prompt, request.session_key, lcp, l2_lcp,
-                                     l2_mtp_synced, l2_wiped)) {
+                                     l2_mtp_synced, l2_wiped, request.cache_scope)) {
                 const double l2_ms = MsSince(l2_start);
                 lcp = l2_lcp;
                 restored_from_l2 = true;
+                shared_kv_lineage.ClearSlot(slot_idx);
                 result.host_l2_restored_tokens =
                     static_cast<std::int32_t>(std::min<std::size_t>(l2_lcp, static_cast<std::size_t>(INT32_MAX)));
                 result.host_l2_restore_ms = l2_ms;
@@ -6106,6 +6183,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                                               request.prompt.begin() + static_cast<std::ptrdiff_t>(lcp));
             } else if (l2_wiped) {
                 lcp = 0;
+                shared_kv_lineage.ClearSlot(slot_idx);
                 slots[slot_idx].tokens.clear();
                 if (slot_idx < slot_mtp_synced.size()) slot_mtp_synced[slot_idx] = false;
             }
@@ -6139,7 +6217,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                         std::size_t ckpt_pos = 0;
                         if (!swa_compact_active &&
                             RestorePartialCheckpoint(slot_idx, slot_id, request.prompt, lcp, ckpt_pos,
-                                                     restored_pending_h)) {
+                                                     restored_pending_h, request.cache_scope)) {
                             lcp = ckpt_pos;
                             restored_from_ckpt = true;
                         }
@@ -6224,12 +6302,14 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
         slots[slot_idx].tokens.resize(lcp);
         slots[slot_idx].session_key = request.session_key;
+        slots[slot_idx].cache_scope = request.cache_scope;
         slots[slot_idx].last_used = ++slot_clock;
     } else if (request.reset_context) {
         llama_memory_clear(mem, true);
         ResetAllSlots();
         if (!slots.empty()) {
             slots[0].session_key = request.session_key;
+            slots[0].cache_scope = request.cache_scope;
             slots[0].last_used = ++slot_clock;
             if (!slot_mtp_synced.empty()) slot_mtp_synced[0] = true;
         }
@@ -6456,6 +6536,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (slot_idx < slots.size()) {
             slots[slot_idx].tokens.clear();
             slots[slot_idx].session_key.clear();
+            slots[slot_idx].cache_scope.clear();
             if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
             slots[slot_idx].last_used = 0;
         }
@@ -6836,6 +6917,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 ++telemetry_token_ordinal;
                 if (!ev.sampled_candidates.empty()) ++telemetry_candidates_emitted;
             }
+        }
+        if (lp.has_cplm_copy_gate) {
+            ev.has_cplm_copy_gate = true;
+            ev.cplm_copy_gate = lp.cplm_copy_gate;
         }
         ++result.generated_tokens;
         keep_going = on_token ? on_token(ev) : true;
@@ -7570,7 +7655,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
             const bool can_clone =
                 architecture == sonder::inference::ModelArchitecture::attention_only &&
-                producer != nullptr && producer->slot_valid &&
+                producer != nullptr && producer->slot_valid && producer->task != nullptr &&
+                producer->task->req->cache_scope == follower->task->req->cache_scope &&
                 act.clone_prefix_len < follower->task->req->prompt.size() &&
                 CanCloneSwaSource(producer->slot_idx, mem, producer->slot_id,
                                   static_cast<std::uint64_t>(act.clone_prefix_len));
@@ -7623,6 +7709,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
                     } else {
                         llama_memory_seq_rm(mem, follower->slot_id, -1, -1);
+                        clear_slot_shared_kv(follower->slot_idx);
                         slots[follower->slot_idx].tokens.clear();
                         follower->committed_tokens.clear();
                         follower->prefill_offset = 0;
@@ -7788,6 +7875,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slots.size()) {
             slots[s.slot_idx].tokens.clear();
             slots[s.slot_idx].session_key.clear();
+            slots[s.slot_idx].cache_scope.clear();
             if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
             slots[s.slot_idx].last_used = 0;
         }
@@ -7837,6 +7925,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 ++s.telemetry_token_ordinal;
                 if (!ev.sampled_candidates.empty()) ++s.telemetry_candidates_emitted;
             }
+        }
+        if (lp.has_cplm_copy_gate) {
+            ev.has_cplm_copy_gate = true;
+            ev.cplm_copy_gate = lp.cplm_copy_gate;
         }
         ++s.result.generated_tokens;
         keep_going = (s.task->on_token != nullptr && *s.task->on_token) ? (*s.task->on_token)(ev) : true;
@@ -8021,7 +8113,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         s->result.backend_sampling_active = s->target_gpu_sampled;
 
-        std::size_t lcp = (options.prefix_cache && !req.no_cache_retain) ? sel.matched_prefix : 0u;
+        std::size_t lcp =
+            (options.prefix_cache && !req.no_cache_retain && slots[s->slot_idx].cache_scope == req.cache_scope)
+                ? sel.matched_prefix
+                : 0u;
         const int64_t kv_len_raw = llama_memory_seq_pos_max(mem, s->slot_id) + 1;
         const std::size_t kv_len = kv_len_raw > 0 ? static_cast<std::size_t>(kv_len_raw) : 0;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -8050,7 +8145,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             std::size_t best_src_idx = slots.size();
             std::size_t best_src_lcp = lcp;
             for (std::size_t j = 0; j < slots.size(); ++j) {
-                if (j == s->slot_idx || slots[j].tokens.empty() ||
+                if (j == s->slot_idx || slots[j].tokens.empty() || slots[j].cache_scope != req.cache_scope ||
                     (j < slot_no_cache_retain.size() && slot_no_cache_retain[j] != 0u)) {
                     continue;
                 }
@@ -8109,6 +8204,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 #endif
                 } else {
                     llama_memory_seq_rm(mem, s->slot_id, -1, -1);
+                    clear_slot_shared_kv(s->slot_idx);
                     lcp = 0;
                     slots[s->slot_idx].tokens.clear();
                     if (s->slot_idx < slot_mtp_synced.size()) slot_mtp_synced[s->slot_idx] = false;
@@ -8130,7 +8226,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             (req.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
             if (TryRestoreSlotFromL2(s->slot_idx, s->slot_id, req.prompt, req.session_key, lcp, l2_lcp, l2_mtp_synced,
-                                     l2_wiped)) {
+                                     l2_wiped, req.cache_scope)) {
                 const double l2_ms = MsSince(l2_start);
                 lcp = l2_lcp;
                 restored_from_l2 = true;
@@ -8183,7 +8279,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         std::size_t ckpt_pos = 0;
                         if (!swa_compact_active &&
                             RestorePartialCheckpoint(s->slot_idx, s->slot_id, req.prompt, lcp, ckpt_pos,
-                                                     restored_pending_h)) {
+                                                     restored_pending_h, req.cache_scope)) {
                             lcp = ckpt_pos;
                             restored_from_ckpt = true;
                             clear_slot_shared_kv(s->slot_idx);
@@ -8283,6 +8379,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
         slots[s->slot_idx].tokens.resize(lcp);
         slots[s->slot_idx].session_key = req.session_key;
+        slots[s->slot_idx].cache_scope = req.cache_scope;
         slots[s->slot_idx].last_used = ++slot_clock;
         ObserveAfterOwnerChange();
         s->committed_tokens.assign(slots[s->slot_idx].tokens.begin(), slots[s->slot_idx].tokens.end());
@@ -8445,6 +8542,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         clear_slot_shared_kv(victim);
         slots[victim].tokens.clear();
         slots[victim].session_key.clear();
+        slots[victim].cache_scope.clear();
         if (!slots[victim].active) slots[victim].owner_tag.clear();
         slots[victim].last_used = 0;
         if (victim < slot_mtp_synced.size()) slot_mtp_synced[victim] = false;
@@ -8499,6 +8597,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             active.clear();
             prefix_coalescer.ResetActive();
             SyncCoalescerStats();
+            shared_prefix_decode_planner.ClearActiveStep();
+            SyncSharedPrefixDecodeStats();
             break;
         }
 
@@ -8510,6 +8610,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // 1. Sleep cleanly when no active requests are in flight.
         if (active.empty()) {
             worker_decode_session.Release();
+            shared_prefix_decode_planner.ClearActiveStep();
+            SyncSharedPrefixDecodeStats();
             std::unique_lock<std::mutex> qlock(queue_mu);
             worker_cv.wait(qlock, [&] { return worker_stop.load(std::memory_order_acquire) || !pending_queue.empty(); });
             if (worker_stop.load(std::memory_order_acquire)) {
@@ -8544,10 +8646,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     if (picked->exclusive) {
                         exclusive_task = PopPendingAtLocked(*pick);
                     } else {
-                        const auto chosen = picked->req->no_cache_retain
-                                                ? SelectAvailablePrefixSlot(slots, slot_busy, {}, {})
-                                                : SelectAvailablePrefixSlot(slots, slot_busy, picked->req->prompt,
-                                                                            picked->req->session_key);
+                        const auto chosen =
+                            picked->req->no_cache_retain
+                                ? SelectAvailablePrefixSlot(slots, slot_busy, {}, {})
+                                : SelectAvailablePrefixSlot(slots, slot_busy, picked->req->prompt,
+                                                            picked->req->session_key, picked->req->cache_scope);
                         if (!chosen.has_value()) break;  // all n_slots busy
                         admitted_task = PopPendingAtLocked(*pick);
                         sel = *chosen;
@@ -8581,7 +8684,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             slot_obj->phase == BatchSlotPhase::kPrefill &&
                             slot_obj->prefill_offset < admitted_task->req->prompt.size()) {
                             (void)prefix_coalescer.OnAdmit(slot_obj->slot_idx, admitted_task->req->prompt,
-                                                           slot_obj->prefill_offset, coalesce_now_ms());
+                                                           slot_obj->prefill_offset, coalesce_now_ms(),
+                                                           admitted_task->req->cache_scope);
                             SyncCoalescerStats();
                         }
                         active.push_back(std::move(slot_obj));
@@ -10124,108 +10228,78 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                          ? DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err)
                          : 2;
 
-        // Under unified KV (`kv_unified=true`), idle prefix-cached slots share
-        // the same n_ctx pool; evict LRU idle slots before retrying on rc==1.
-        while (rc == 1 && evict_one_idle_slot()) {
-            abort_requested.store(false, std::memory_order_relaxed);
-            decode_start = Clock::now();
-            rc = DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
-        }
-
-        // If KV is still full after idle eviction and multiple active slots
-        // share the pool, selectively preempt the lowest-priority victim slot
-        // (cost-aware Recompute vs SpillToCheckpoint, respecting anti-starvation)
-        // so higher-priority peers continue uninterrupted instead of all failing.
-        while (rc == 1 && active.size() > 1u) {
-            std::vector<PreemptionVictimView> victim_views;
-            victim_views.reserve(active.size());
-            for (const auto& sp : active) {
-                if (!sp || sp->task == nullptr) continue;
-                if (prefix_coalescer.IsFollowerHeld(sp->slot_idx)) continue;
-                PreemptionVictimView vv;
-                vv.slot_index = sp->slot_idx;
-                vv.seq_id = static_cast<std::int32_t>(sp->slot_id);
-                vv.priority_rank = sp->task->req->priority_rank;
-                vv.kv_tokens = sp->pos > 0 ? static_cast<std::size_t>(sp->pos) : 0u;
-                vv.admit_order = sp->admit_order;
-                vv.requeue_count = sp->task->req->requeue_count;
-                vv.cancelled = sp->IsCancelled();
-                vv.suspended = false;
-                vv.allow_spill = sp->task->req->allow_preempt_spill;
-                victim_views.push_back(vv);
-            }
-            PhysicalPreemptionCostParams cost_params;
-            cost_params.max_requeue_count = options.preempt_max_requeue_count;
-            cost_params.anti_starvation_cap = options.preempt_anti_starvation_cap;
-            if (radix_cache.enabled()) {
-                const std::size_t radix_avail = radix_cache.max_bytes() > radix_cache.used_bytes()
-                                                    ? (radix_cache.max_bytes() - radix_cache.used_bytes())
-                                                    : 0u;
-                const std::size_t total_cap = radix_cache.max_bytes() + checkpoint_host_tier.max_bytes();
-                const std::size_t total_used = radix_cache.used_bytes() + checkpoint_host_tier.bytes();
-                const std::size_t total_avail = total_cap > total_used ? (total_cap - total_used) : 0u;
-                cost_params.available_spill_bytes = std::min(radix_avail, total_avail);
-            }
-            const auto choice = SelectSelectivePreemptionVictim(victim_views, cost_params, /*allow_last_slot=*/false);
-            if (!choice.has_value()) {
-                break;
-            }
-            ActiveBatchSlot* victim_slot = find_active_by_slot(choice->victim_slot_index);
-            if (victim_slot == nullptr || victim_slot->task == nullptr) {
-                break;
-            }
-            const SuspendAction act = choice->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint
-                                          ? SuspendAction::kYieldSpill
-                                          : SuspendAction::kYieldRecompute;
-            suspend_slot(*victim_slot, act, kMaxSequenceStateBytes);
-            active.erase(std::remove_if(active.begin(), active.end(),
-                                        [](const auto& sp) { return sp->task == nullptr; }),
-                         active.end());
-            // Remove the victim from the planned batch and retry for surviving peers.
-            PlannedBatchStep trimmed;
-            for (const PlannedBatchItem& item : plan.items) {
-                if (item.slot_index == choice->victim_slot_index) continue;
-                trimmed.items.push_back(item);
-                trimmed.total_tokens += item.token_count;
-                if (item.request_logits) trimmed.total_outputs += 1;
-                if (item.is_prefill) {
-                    trimmed.prefill_slots += 1;
-                } else {
-                    trimmed.decode_slots += 1;
+        // Under unified KV (`kv_unified=true`), recover from KV-capacity pressure (`rc == 1`) in
+        // strict S2 order:
+        //   1. Evict LRU idle cached slots and retry the full planned batch.
+        //   2. On a mixed prefill+decode batch, defer prefill and retry decode-only BEFORE
+        //      preempting any active slot so active decoders complete and free KV naturally.
+        //   3. Only if `rc == 1` still persists, selectively preempt lowest-priority active victims.
+        rc = RecoverBatchStepFromKvFull(
+            rc, plan, evict_one_idle_slot,
+            [&](PlannedBatchStep& step_plan, bool plan_mutated) -> int32_t {
+                if (plan_mutated) {
+                    recompute_decode_group_plan(step_plan);
+                    pack_plan(step_plan);
                 }
-            }
-            if (trimmed.items.empty()) {
-                decode_group_plan = {};
-                rc = 0;
-                break;
-            }
-            plan = std::move(trimmed);
-            recompute_decode_group_plan(plan);
-            pack_plan(plan);
-            abort_requested.store(false, std::memory_order_relaxed);
-            decode_start = Clock::now();
-            rc = DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
-        }
-
-        // If a mixed prefill+decode batch still returned rc==1 (no KV slot for
-        // full batch), retry decode-only tokens so active decoders complete and free KV.
-        if (rc == 1 && plan.prefill_slots > 0 && plan.decode_slots > 0) {
-            PlannedBatchStep decode_only;
-            for (const PlannedBatchItem& item : plan.items) {
-                if (!item.is_prefill) {
-                    decode_only.items.push_back(item);
-                    decode_only.total_tokens += item.token_count;
-                    decode_only.total_outputs += 1;
-                    decode_only.decode_slots += 1;
+                abort_requested.store(false, std::memory_order_relaxed);
+                decode_start = Clock::now();
+                return DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
+            },
+            [&](std::size_t& out_victim_slot_idx) -> bool {
+                if (active.size() <= 1u) {
+                    return false;
                 }
-            }
-            plan = std::move(decode_only);
-            recompute_decode_group_plan(plan);
-            pack_plan(plan);
-            abort_requested.store(false, std::memory_order_relaxed);
-            decode_start = Clock::now();
-            rc = DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
-        }
+                std::vector<PreemptionVictimView> victim_views;
+                victim_views.reserve(active.size());
+                for (const auto& sp : active) {
+                    if (!sp || sp->task == nullptr) continue;
+                    if (prefix_coalescer.IsFollowerHeld(sp->slot_idx)) continue;
+                    PreemptionVictimView vv;
+                    vv.slot_index = sp->slot_idx;
+                    vv.seq_id = static_cast<std::int32_t>(sp->slot_id);
+                    vv.priority_rank = sp->task->req->priority_rank;
+                    vv.kv_tokens = sp->pos > 0 ? static_cast<std::size_t>(sp->pos) : 0u;
+                    vv.admit_order = sp->admit_order;
+                    vv.requeue_count = sp->task->req->requeue_count;
+                    vv.cancelled = sp->IsCancelled();
+                    vv.suspended = false;
+                    vv.allow_spill = sp->task->req->allow_preempt_spill;
+                    victim_views.push_back(vv);
+                }
+                PhysicalPreemptionCostParams cost_params;
+                cost_params.max_requeue_count = options.preempt_max_requeue_count;
+                cost_params.anti_starvation_cap = options.preempt_anti_starvation_cap;
+                if (radix_cache.enabled()) {
+                    const std::size_t radix_avail = radix_cache.max_bytes() > radix_cache.used_bytes()
+                                                        ? (radix_cache.max_bytes() - radix_cache.used_bytes())
+                                                        : 0u;
+                    const std::size_t total_cap = radix_cache.max_bytes() + checkpoint_host_tier.max_bytes();
+                    const std::size_t total_used = radix_cache.used_bytes() + checkpoint_host_tier.bytes();
+                    const std::size_t total_avail = total_cap > total_used ? (total_cap - total_used) : 0u;
+                    cost_params.available_spill_bytes = std::min(radix_avail, total_avail);
+                }
+                const auto choice =
+                    SelectSelectivePreemptionVictim(victim_views, cost_params, /*allow_last_slot=*/false);
+                if (!choice.has_value()) {
+                    return false;
+                }
+                ActiveBatchSlot* victim_slot = find_active_by_slot(choice->victim_slot_index);
+                if (victim_slot == nullptr || victim_slot->task == nullptr) {
+                    return false;
+                }
+                const SuspendAction act = choice->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint
+                                              ? SuspendAction::kYieldSpill
+                                              : SuspendAction::kYieldRecompute;
+                suspend_slot(*victim_slot, act, kMaxSequenceStateBytes);
+                active.erase(std::remove_if(active.begin(), active.end(),
+                                            [](const auto& sp) { return sp->task == nullptr; }),
+                             active.end());
+                out_victim_slot_idx = choice->victim_slot_index;
+                if (plan.items.size() <= 1u) {
+                    decode_group_plan = {};
+                }
+                return true;
+            });
         outcomes.clear();
         bool batch_sampled_any = false;
         if (rc == 0) {
@@ -10310,7 +10384,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
             step_cost_estimator.Observe(StepCostObservation{exec_decode, exec_prefill, exec_kv, decode_call_ms});
             if (decode_group_plan.fused_groups > 0u) {
-                shared_prefix_decode_planner.CommitStep(decode_group_plan);
+                shared_prefix_decode_planner.CommitStep(decode_group_plan, /*kernel_executed=*/false);
+                SyncSharedPrefixDecodeStats();
+            } else if (exec_decode > 0) {
+                shared_prefix_decode_planner.ClearActiveStep();
                 SyncSharedPrefixDecodeStats();
             }
         }

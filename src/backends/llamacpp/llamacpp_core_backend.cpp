@@ -1469,7 +1469,7 @@ public:
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                           /*budget_start_in_thinking=*/false, request.requeue_count, /*chat_gen=*/nullptr,
-                          request.request_id, request.no_cache_retain);
+                          request.request_id, request.no_cache_retain, request.cache_scope);
     }
 
     // Chat (design wf/si-design-chat-templates-2026-11-29.md 5.3). The route is chosen per request
@@ -1735,7 +1735,7 @@ private:
                                  request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                  request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
                                  prompt_in_thinking, request.requeue_count, &gen, request.request_id,
-                                 request.no_cache_retain);
+                                 request.no_cache_retain, request.cache_scope);
         if (!result.ok() || !adapter) return result;
         GenerateStats stats = std::move(result.value());
         if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
@@ -1819,7 +1819,8 @@ private:
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                       request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                       /*budget_start_in_thinking=*/false, request.requeue_count,
-                                      /*chat_gen=*/nullptr, request.request_id, request.no_cache_retain);
+                                      /*chat_gen=*/nullptr, request.request_id, request.no_cache_retain,
+                                      request.cache_scope);
                 }
                 if (shared_guard.owns_lock()) shared_guard.unlock();
                 if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
@@ -1861,7 +1862,7 @@ private:
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
                           prompt_in_thinking, request.requeue_count, /*chat_gen=*/nullptr, request.request_id,
-                          request.no_cache_retain);
+                          request.no_cache_retain, request.cache_scope);
     }
 
 public:
@@ -1954,7 +1955,8 @@ private:
                                      std::uint32_t requeue_count = 0,
                                      const ChatGenerationPlan* chat_gen = nullptr,
                                      std::string_view owner_tag = {},
-                                     bool no_cache_retain = false) {
+                                     bool no_cache_retain = false,
+                                     std::string_view cache_scope = {}) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -2015,6 +2017,7 @@ private:
         req.allow_preempt_spill = allow_preempt_spill;
         req.requeue_count = requeue_count;
         req.no_cache_retain = no_cache_retain;
+        req.cache_scope = std::string(cache_scope);
         if (execution_resume != nullptr && !execution_resume->generated_token_ids.empty()) {
             req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
                               execution_resume->generated_token_ids.end());
@@ -2099,9 +2102,14 @@ private:
         auto deliver_split = [&](std::string_view text_part, std::string_view reasoning_part,
                                  std::optional<float> logprob = std::nullopt,
                                  std::vector<TopLogprob> top_logprobs = {},
-                                 const SampledTokenProbability* sampled_probability = nullptr) {
+                                 const SampledTokenProbability* sampled_probability = nullptr,
+                                 std::optional<float> cplm_copy_gate = std::nullopt) {
             if (!reasoning_part.empty() && !callback_stopped) {
-                if (on_chunk && !on_chunk(TokenChunk{std::string_view{}, stats.chunks, reasoning_part})) {
+                TokenChunk rchunk{std::string_view{}, stats.chunks, reasoning_part};
+                if (text_part.empty()) {
+                    rchunk.cplm_copy_gate = cplm_copy_gate;
+                }
+                if (on_chunk && !on_chunk(rchunk)) {
                     callback_stopped = true;
                 }
                 ++stats.chunks;
@@ -2111,6 +2119,7 @@ private:
                 chunk.logprob = logprob;
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
+                chunk.cplm_copy_gate = cplm_copy_gate;
                 if (on_chunk && !on_chunk(chunk)) {
                     callback_stopped = true;
                 }
@@ -2120,19 +2129,22 @@ private:
 
         auto deliver = [&](std::string_view text, std::optional<float> logprob = std::nullopt,
                            std::vector<TopLogprob> top_logprobs = {},
-                           const SampledTokenProbability* sampled_probability = nullptr) {
+                           const SampledTokenProbability* sampled_probability = nullptr,
+                           std::optional<float> cplm_copy_gate = std::nullopt) {
             if (text.empty() || callback_stopped) return;
             if (!separate_reasoning) {
                 TokenChunk chunk{text, stats.chunks};
                 chunk.logprob = logprob;
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
+                chunk.cplm_copy_gate = cplm_copy_gate;
                 if (on_chunk && !on_chunk(chunk)) callback_stopped = true;
                 ++stats.chunks;
                 return;
             }
             const ThinkingSplitResult split = thinking_splitter.Push(text);
-            deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability);
+            deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability,
+                          cplm_copy_gate);
         };
 
         const bool has_stop_filter =
@@ -2189,7 +2201,9 @@ private:
                     }
                     sampled_prob_ptr = &sampled_prob;
                 }
-                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr);
+                const std::optional<float> cplm_gate =
+                    (ev.has_cplm_copy_gate && ev.token >= 0) ? std::optional<float>(ev.cplm_copy_gate) : std::nullopt;
+                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr, cplm_gate);
                 if (budget_verdict == BudgetVerdict::kDeliverThenStop) return false;  // resumed below
                 return !callback_stopped && (!has_stop_filter || !stop.matched());
             },
@@ -2329,7 +2343,7 @@ private:
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
                                   telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                   /*budget_start_in_thinking=*/false, requeue_count,
-                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag, no_cache_retain);
+                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag, no_cache_retain, cache_scope);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }

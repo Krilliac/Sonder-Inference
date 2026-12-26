@@ -44,7 +44,13 @@ class FakeLlamaServer {
         });
         svr_.Get("/v1/models", [this](const httplib::Request &, httplib::Response &r) {
             ++models_requests_;
-            r.set_content(R"({"object":"list","data":[{"id":"fake-model","object":"model"}]})",
+            std::string body;
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                body = models_body_;
+            }
+            r.set_content(body.empty() ? std::string(R"({"object":"list","data":[{"id":"fake-model","object":"model"}]})")
+                                       : body,
                           "application/json");
         });
         svr_.Get("/metrics", [this](const httplib::Request &, httplib::Response &r) {
@@ -221,6 +227,11 @@ class FakeLlamaServer {
         std::lock_guard<std::mutex> lock(mu_);
         props_ = std::move(props);
     }
+    // Non-empty overrides the /v1/models response body.
+    void set_models_body(std::string body) {
+        std::lock_guard<std::mutex> lock(mu_);
+        models_body_ = std::move(body);
+    }
     // Nonzero forces /props to answer with this status (e.g. 503 while loading).
     void set_props_status(int status) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -335,6 +346,7 @@ class FakeLlamaServer {
     bool hold_prefill_ = false;
     unsigned prefill_entries_ = 0;
     std::string props_;
+    std::string models_body_;
     unsigned props_requests_ = 0;
     int props_status_ = 0;
     std::string metrics_body_;

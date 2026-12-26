@@ -174,11 +174,12 @@ SONDER_AVX2_TARGET inline void Transpose8x8Regs(__m256& r0, __m256& r1, __m256& 
     r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
 }
 
-// 1-ULP (~1.2e-7 rel err) vectorized Cody-Waite + degree-6 Horner `expf` on `[-inf, +88]`,
-// preserving IEEE quiet NaNs on unordered lanes.
+// 1-ULP (~1.2e-7 rel err) vectorized Cody-Waite + degree-6 Horner `expf` on `[-inf, +88.72]`,
+// supporting full IEEE-754 gradual-underflow subnormals down to `-103.972F` and preserving
+// quiet NaNs on unordered lanes.
 SONDER_AVX2_TARGET inline __m256 Avx2ExpPs(__m256 x_in) noexcept {
     const __m256 nan_mask = _mm256_cmp_ps(x_in, x_in, _CMP_UNORD_Q);
-    const __m256 v_min = _mm256_set1_ps(-87.33654475F);
+    const __m256 v_min = _mm256_set1_ps(-103.972084F);
     const __m256 v_max = _mm256_set1_ps(88.37626266F);
     const __m256 valid_mask = _mm256_cmp_ps(x_in, v_min, _CMP_GT_OQ);
     __m256 x = _mm256_min_ps(_mm256_max_ps(x_in, v_min), v_max);
@@ -200,8 +201,15 @@ SONDER_AVX2_TARGET inline __m256 Avx2ExpPs(__m256 x_in) noexcept {
     p = _mm256_fmadd_ps(p, r, _mm256_set1_ps(1.0F));
 
     const __m256i ni = _mm256_cvtps_epi32(vn);
-    const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(ni, _mm256_set1_epi32(127)), 23));
-    const __m256 finite_or_zero = _mm256_and_ps(_mm256_mul_ps(p, pow2n), valid_mask);
+    const __m256i bias = _mm256_set1_epi32(127);
+    // Split `ni in [-150, 128]` into two normal IEEE-754 exponents `n1, n2 in [-75, 64]`
+    // so hardware `vmulps` produces exact RNE gradual-underflow subnormals on `[-103.97F, -87.33F]`.
+    const __m256i n1 = _mm256_srai_epi32(ni, 1);
+    const __m256i n2 = _mm256_sub_epi32(ni, n1);
+    const __m256 pow2n1 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n1, bias), 23));
+    const __m256 pow2n2 = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(n2, bias), 23));
+    const __m256 scaled = _mm256_mul_ps(_mm256_mul_ps(p, pow2n1), pow2n2);
+    const __m256 finite_or_zero = _mm256_and_ps(scaled, valid_mask);
     return _mm256_or_ps(finite_or_zero, nan_mask);
 }
 
@@ -264,7 +272,7 @@ SONDER_AVX2_TARGET inline void RescaleTransposedOutput8(const float* m_prev8, co
             const float a = ExpScalarLocal(m_prev - mn);
             a_old8[r] = a;
             if (a == 0.0F) {
-                // FP32 underflow (`m_prev - mn < -87.34F`): bit-clear `o_t8` lane before multiplying!
+                // FP32 underflow (`m_prev - mn < -103.972F` with gradual-underflow subnormals): bit-clear `o_t8` lane before multiplying!
                 zero_mask[r] = 0xFFFFFFFFu;
                 nan_fill_mask[r] = 0u;
                 scale_lane[r] = 0.0F;
@@ -553,10 +561,15 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery16Prepacked(const float* q_t_lo, c
         a3_lo = _mm256_mul_ps(a3_lo, vscale);
         a3_hi = _mm256_mul_ps(a3_hi, vscale);
 
-        const __m256 s_all_lo = _mm256_add_ps(_mm256_add_ps(a0_lo, a1_lo), _mm256_add_ps(a2_lo, a3_lo));
-        const __m256 s_all_hi = _mm256_add_ps(_mm256_add_ps(a0_hi, a1_hi), _mm256_add_ps(a2_hi, a3_hi));
-        vnan_lo = _mm256_or_ps(vnan_lo, _mm256_cmp_ps(s_all_lo, s_all_lo, _CMP_UNORD_Q));
-        vnan_hi = _mm256_or_ps(vnan_hi, _mm256_cmp_ps(s_all_hi, s_all_hi, _CMP_UNORD_Q));
+        // Test each score lane independently via pairwise `_CMP_UNORD_Q` (true iff either operand is NaN)
+        // without summing across tokens (`+2^127 + 2^127 -> +Inf` plus `-2^127 + -2^127 -> -Inf` would
+        // otherwise fabricate `+Inf + (-Inf) = NaN` on valid extreme finite or infinite scores!).
+        const __m256 nan01_lo = _mm256_cmp_ps(a0_lo, a1_lo, _CMP_UNORD_Q);
+        const __m256 nan23_lo = _mm256_cmp_ps(a2_lo, a3_lo, _CMP_UNORD_Q);
+        const __m256 nan01_hi = _mm256_cmp_ps(a0_hi, a1_hi, _CMP_UNORD_Q);
+        const __m256 nan23_hi = _mm256_cmp_ps(a2_hi, a3_hi, _CMP_UNORD_Q);
+        vnan_lo = _mm256_or_ps(vnan_lo, _mm256_or_ps(nan01_lo, nan23_lo));
+        vnan_hi = _mm256_or_ps(vnan_hi, _mm256_or_ps(nan01_hi, nan23_hi));
         vmax_lo = _mm256_max_ps(vmax_lo, _mm256_max_ps(_mm256_max_ps(a0_lo, a1_lo), _mm256_max_ps(a2_lo, a3_lo)));
         vmax_hi = _mm256_max_ps(vmax_hi, _mm256_max_ps(_mm256_max_ps(a0_hi, a1_hi), _mm256_max_ps(a2_hi, a3_hi)));
 
@@ -724,10 +737,9 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8Prepacked(const float* q_t, const
         a6 = _mm256_mul_ps(a6, vscale);
         a7 = _mm256_mul_ps(a7, vscale);
 
-        const __m256 s03 = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
-        const __m256 s47 = _mm256_add_ps(_mm256_add_ps(a4, a5), _mm256_add_ps(a6, a7));
-        const __m256 s_all = _mm256_add_ps(s03, s47);
-        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(s_all, s_all, _CMP_UNORD_Q));
+        const __m256 nan03 = _mm256_or_ps(_mm256_cmp_ps(a0, a1, _CMP_UNORD_Q), _mm256_cmp_ps(a2, a3, _CMP_UNORD_Q));
+        const __m256 nan47 = _mm256_or_ps(_mm256_cmp_ps(a4, a5, _CMP_UNORD_Q), _mm256_cmp_ps(a6, a7, _CMP_UNORD_Q));
+        vnan = _mm256_or_ps(vnan, _mm256_or_ps(nan03, nan47));
 
         const __m256 m03 = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
         const __m256 m47 = _mm256_max_ps(_mm256_max_ps(a4, a5), _mm256_max_ps(a6, a7));
@@ -762,8 +774,8 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8Prepacked(const float* q_t, const
         a2 = _mm256_mul_ps(a2, vscale);
         a3 = _mm256_mul_ps(a3, vscale);
 
-        const __m256 s_all = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
-        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(s_all, s_all, _CMP_UNORD_Q));
+        const __m256 nan03 = _mm256_or_ps(_mm256_cmp_ps(a0, a1, _CMP_UNORD_Q), _mm256_cmp_ps(a2, a3, _CMP_UNORD_Q));
+        vnan = _mm256_or_ps(vnan, nan03);
         vmax = _mm256_max_ps(vmax, _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3)));
 
         _mm256_storeu_ps(scratch_sc_w8 + (t + 0u) * 8u, a0);

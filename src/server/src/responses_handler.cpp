@@ -952,6 +952,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
     ro.request_id = pre_req_id;
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.local_only = corr.local_only;
     // Unguessable and independent of request_id (which appears in telemetry and logs).
     const std::optional<std::string> generated_id = generate_response_id();

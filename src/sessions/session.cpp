@@ -2608,6 +2608,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     request.telemetry_candidates_max_events = candidates_cap;
     request.telemetry_capture_text = capture_text;
     request.no_cache_retain = request_options.no_text_capture;
+    request.cache_scope = request_options.cache_scope;
     const bool has_media = (messages != nullptr) && has_chat_media(*messages);
     // Chat with a backend-native template bypasses the generic prompt (and
     // therefore Sonder's token-level sampler, which works on that prompt).
@@ -2945,6 +2946,9 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             }
             if (capture_text) {
                 attrs.set("text", std::string(chunk.text));
+            }
+            if (chunk.cplm_copy_gate.has_value() && std::isfinite(*chunk.cplm_copy_gate)) {
+                attrs.set("cplm_copy_gate", static_cast<double>(*chunk.cplm_copy_gate));
             }
             bus.emit("inference.token.generated", ctx, std::move(attrs), TelemetryLevel::standard);
             if (token_id) {
@@ -3305,6 +3309,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 chat_request.telemetry_candidates_max_events = candidates_cap;
                 chat_request.telemetry_capture_text = capture_text;
                 chat_request.no_cache_retain = request_options.no_text_capture;
+                chat_request.cache_scope = request_options.cache_scope;
                 chat_request.priority_rank = request.priority_rank;
                 // Spill is deliberately not requested for chat: the chat path has
                 // no resume (suspended_state is null), so a spilled blob would be

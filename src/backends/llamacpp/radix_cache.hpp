@@ -421,6 +421,7 @@ private:
         SessionByteMap session_total_bytes;
         SessionByteMap session_soft_leased_bytes;
         std::unique_ptr<Node> root = std::make_unique<Node>();
+        std::unordered_map<std::string, std::unique_ptr<Node>> scoped_roots;
         std::list<Node*> lru_list;
         std::vector<Node*> search_scratch;
     };
@@ -1008,24 +1009,25 @@ public:
     // Returns false with ZERO evictions if `incoming_bytes` cannot fit within
     // `max_bytes_` (including when pinned in-flight entries occupy too much budget).
     bool ReserveBeforeAlloc(std::size_t incoming_bytes, std::span<const Token> overwrite_prefix = {},
-                            std::string_view session_id = {}, bool request_soft_lease = true) {
+                            std::string_view session_id = {}, bool request_soft_lease = true,
+                            std::string_view cache_scope = {}) {
         std::vector<std::shared_ptr<EntryRecord>> to_free;
         bool ok = false;
         {
             std::lock_guard<std::mutex> lock(state_->mu);
             const std::uint64_t now_ms = NowMsFromState(*state_);
             ok = ReserveBeforeAllocLocked(incoming_bytes, overwrite_prefix, session_id, request_soft_lease, now_ms,
-                                          to_free);
+                                          to_free, cache_scope);
         }
         return ok;
     }
 
-    // Inserts or overwrites the state blob for `prefix`. Enforces strict
+    // Inserts or overwrites the state blob for `prefix` within `cache_scope`. Enforces strict
     // value-aware global eviction before mutating the tree, enforces the
     // per-session soft-lease fairness cap, and never evicts or invalidates
     // hard-pinned in-flight entries (retiring an overwritten pinned entry in
     // RAM until its last pin is released, strictly within `max_bytes_`).
-    bool Insert(std::span<const Token> prefix, RadixCacheEntry entry) {
+    bool Insert(std::span<const Token> prefix, RadixCacheEntry entry, std::string_view cache_scope = {}) {
         const std::size_t new_bytes = entry.ByteSize();
         if (prefix.empty() || entry.state_blob.empty() || new_bytes == 0) {
             return false;
@@ -1043,11 +1045,12 @@ public:
 
             // Evict unpinned entries BEFORE EnsureNode so EnsureNode can never be
             // invalidated by PruneIfEmpty during eviction.
-            if (!ReserveBeforeAllocLocked(new_bytes, prefix, entry.session_key, wants_soft_lease, now_ms, to_free)) {
+            if (!ReserveBeforeAllocLocked(new_bytes, prefix, entry.session_key, wants_soft_lease, now_ms, to_free,
+                                          cache_scope)) {
                 return false;
             }
 
-            Node* node = EnsureNodeLocked(prefix);
+            Node* node = EnsureNodeLocked(prefix, cache_scope);
             if (node == nullptr) {
                 return false;
             }
@@ -1106,13 +1109,13 @@ public:
     // cache mutations or subsequent `ReserveBeforeAlloc`/`Insert` calls.
     [[nodiscard]] RadixLookupResult LookupLongestPrefix(
         std::span<const Token> prompt, std::size_t max_match_tokens = std::numeric_limits<std::size_t>::max(),
-        bool allow_prefix_trim = true, std::string_view session_id = {}) {
+        bool allow_prefix_trim = true, std::string_view session_id = {}, std::string_view cache_scope = {}) {
         RadixLookupResult result;
         std::lock_guard<std::mutex> lock(state_->mu);
         const std::uint64_t now_ms = NowMsFromState(*state_);
         PurgeExpiredSoftLeasesFromState(*state_, now_ms);
         std::size_t matched_len = 0;
-        Node* chosen = LookupNodeLocked(prompt, max_match_tokens, allow_prefix_trim, matched_len);
+        Node* chosen = LookupNodeLocked(prompt, max_match_tokens, allow_prefix_trim, matched_len, cache_scope);
         if (chosen == nullptr || !chosen->has_entry() || matched_len == 0) {
             ++state_->misses;
             return result;
@@ -1129,12 +1132,12 @@ public:
     // prevents the matched entry from being evicted or freed while in flight.
     [[nodiscard]] PinnedLookup LookupAndPin(
         std::span<const Token> prompt, std::size_t max_match_tokens = std::numeric_limits<std::size_t>::max(),
-        bool allow_prefix_trim = true, std::string_view session_id = {}) {
+        bool allow_prefix_trim = true, std::string_view session_id = {}, std::string_view cache_scope = {}) {
         std::lock_guard<std::mutex> lock(state_->mu);
         const std::uint64_t now_ms = NowMsFromState(*state_);
         PurgeExpiredSoftLeasesFromState(*state_, now_ms);
         std::size_t matched_len = 0;
-        Node* chosen = LookupNodeLocked(prompt, max_match_tokens, allow_prefix_trim, matched_len);
+        Node* chosen = LookupNodeLocked(prompt, max_match_tokens, allow_prefix_trim, matched_len, cache_scope);
         if (chosen == nullptr || !chosen->has_entry() || matched_len == 0) {
             ++state_->misses;
             return {};
@@ -1152,12 +1155,12 @@ public:
 
     // Explicitly refreshes an exact entry's soft lease for its owning session.
     bool RefreshSoftLease(std::span<const Token> prefix, std::string_view session_id,
-                          std::uint64_t ttl_ms = 0) {
+                          std::uint64_t ttl_ms = 0, std::string_view cache_scope = {}) {
         if (prefix.empty() || session_id.empty()) return false;
         std::lock_guard<std::mutex> lock(state_->mu);
         const std::uint64_t now_ms = NowMsFromState(*state_);
         PurgeExpiredSoftLeasesFromState(*state_, now_ms);
-        Node* node = FindExactNodeLocked(prefix);
+        Node* node = FindExactNodeLocked(prefix, cache_scope);
         if (node == nullptr || !node->has_entry() || node->record->session_id != session_id) {
             return false;
         }
@@ -1165,10 +1168,11 @@ public:
     }
 
     // Inspects retention metadata and live value score for an exact cached prefix.
-    [[nodiscard]] std::optional<RadixEntryMetrics> InspectEntry(std::span<const Token> prefix) const {
+    [[nodiscard]] std::optional<RadixEntryMetrics> InspectEntry(std::span<const Token> prefix,
+                                                                std::string_view cache_scope = {}) const {
         if (prefix.empty()) return std::nullopt;
         std::lock_guard<std::mutex> lock(state_->mu);
-        const Node* node = FindExactNodeLocked(prefix);
+        const Node* node = FindExactNodeLocked(prefix, cache_scope);
         if (node == nullptr || !node->has_entry()) return std::nullopt;
         const EntryRecord& rec = *node->record;
         const std::uint64_t now_ms = NowMsFromState(*state_);
@@ -1196,12 +1200,12 @@ public:
     // Removes an exact cached prefix if present. If currently pinned in flight,
     // retires it immediately from lookup visibility while keeping its payload
     // alive and counted in `used_bytes()` until the last pin releases.
-    bool Erase(std::span<const Token> prefix) {
+    bool Erase(std::span<const Token> prefix, std::string_view cache_scope = {}) {
         std::vector<std::shared_ptr<EntryRecord>> to_free;
         bool erased = false;
         {
             std::lock_guard<std::mutex> lock(state_->mu);
-            Node* node = FindExactNodeLocked(prefix);
+            Node* node = FindExactNodeLocked(prefix, cache_scope);
             if (node == nullptr || !node->has_entry()) {
                 return false;
             }
@@ -1220,13 +1224,14 @@ public:
     // token sequence begins with `prefix` (including when `prefix` falls inside
     // a compressed radix edge). Returns the number of cached entries invalidated.
     // Empty `prefix` is a safe no-op returning 0 (use `Clear()` to wipe all).
-    std::size_t ErasePrefix(std::span<const Token> prefix) {
+    std::size_t ErasePrefix(std::span<const Token> prefix, std::string_view cache_scope = {}) {
         if (prefix.empty()) return 0;
         std::vector<std::shared_ptr<EntryRecord>> to_free;
         std::size_t removed = 0;
         {
             std::lock_guard<std::mutex> lock(state_->mu);
-            Node* cur = state_->root.get();
+            Node* cur = FindRootLocked(cache_scope);
+            if (cur == nullptr) return 0;
             std::size_t pos = 0;
             Node* target = nullptr;
             while (pos < prefix.size()) {
@@ -1294,6 +1299,16 @@ public:
             state_->root->depth != 0 || state_->root->has_entry()) {
             return false;
         }
+        std::vector<const Node*> roots;
+        roots.reserve(1u + state_->scoped_roots.size());
+        roots.push_back(state_->root.get());
+        for (const auto& [scope_key, sroot] : state_->scoped_roots) {
+            if (scope_key.empty() || !sroot || sroot->parent != nullptr || !sroot->edge.empty() ||
+                sroot->depth != 0 || sroot->has_entry()) {
+                return false;
+            }
+            roots.push_back(sroot.get());
+        }
         std::size_t counted_entries = 0;
         std::size_t counted_bytes = 0;
         std::size_t counted_metadata_bytes = 0;
@@ -1304,10 +1319,12 @@ public:
         SessionByteMap counted_session_leased;
 
         std::vector<const Node*> order;
-        order.push_back(state_->root.get());
+        for (const Node* r : roots) {
+            order.push_back(r);
+        }
         for (std::size_t idx = 0; idx < order.size(); ++idx) {
             const Node* n = order[idx];
-            if (n != state_->root.get()) {
+            if (n->parent != nullptr) {
                 if (n->parent == nullptr || n->edge.empty()) return false;
                 if (n->depth != n->parent->depth + n->edge.size()) return false;
                 if (!n->has_entry() && n->children.size() <= 1) return false;
@@ -1407,6 +1424,7 @@ private:
         }
         state_->lru_list.clear();
         state_->root = std::make_unique<Node>();
+        state_->scoped_roots.clear();
         state_->entry_count = 0;
         state_->active_pinned_count = 0;
         state_->active_pinned_bytes = 0;
@@ -1451,7 +1469,8 @@ private:
     }
 
     static void PruneIfEmptyFromState(CacheState& st, Node* node) {
-        while (node != nullptr && node != st.root.get()) {
+        (void)st;
+        while (node != nullptr && node->parent != nullptr) {
             if (node->has_entry()) {
                 return;
             }
@@ -1566,7 +1585,8 @@ private:
     bool ReserveBeforeAllocLocked(std::size_t incoming_bytes, std::span<const Token> overwrite_prefix,
                                   std::string_view incoming_session_id, bool incoming_wants_soft_lease,
                                   std::uint64_t now_ms,
-                                  std::vector<std::shared_ptr<EntryRecord>>& to_free) {
+                                  std::vector<std::shared_ptr<EntryRecord>>& to_free,
+                                  std::string_view cache_scope = {}) {
         PurgeExpiredSoftLeasesFromState(*state_, now_ms);
         if (state_->max_bytes == 0 || incoming_bytes == 0 || incoming_bytes > state_->max_bytes) {
             return false;
@@ -1604,7 +1624,7 @@ private:
         // Release any unpinned existing payload at `overwrite_prefix` FIRST so peak
         // RAM stays strictly <= max_bytes and self-overwrites free their own lease/bytes.
         if (!overwrite_prefix.empty()) {
-            if (Node* existing = FindExactNodeLocked(overwrite_prefix);
+            if (Node* existing = FindExactNodeLocked(overwrite_prefix, cache_scope);
                 existing != nullptr && existing->has_entry() && existing->record->pin_count == 0) {
                 DetachEntryLocked(existing, to_free);
                 PruneIfEmptyLocked(existing);
@@ -1650,9 +1670,35 @@ private:
 
     void PruneIfEmptyLocked(Node* node) { PruneIfEmptyFromState(*state_, node); }
 
-    [[nodiscard]] Node* FindExactNodeLocked(std::span<const Token> prefix) const noexcept {
+    [[nodiscard]] Node* FindRootLocked(std::string_view cache_scope) const noexcept {
+        if (cache_scope.empty()) return state_->root.get();
+        const auto it = state_->scoped_roots.find(std::string(cache_scope));
+        return (it != state_->scoped_roots.end()) ? it->second.get() : nullptr;
+    }
+
+    [[nodiscard]] Node* EnsureRootLocked(std::string_view cache_scope) {
+        if (cache_scope.empty()) return state_->root.get();
+        // Bound tenant-root bookkeeping: sweep fully-emptied scoped roots before minting a new one.
+        if (state_->scoped_roots.size() >= 64u &&
+            state_->scoped_roots.find(std::string(cache_scope)) == state_->scoped_roots.end()) {
+            for (auto it = state_->scoped_roots.begin(); it != state_->scoped_roots.end();) {
+                if (it->second && it->second->children.empty()) {
+                    it = state_->scoped_roots.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        auto& slot = state_->scoped_roots[std::string(cache_scope)];
+        if (!slot) slot = std::make_unique<Node>();
+        return slot.get();
+    }
+
+    [[nodiscard]] Node* FindExactNodeLocked(std::span<const Token> prefix,
+                                            std::string_view cache_scope = {}) const noexcept {
         if (prefix.empty()) return nullptr;
-        Node* cur = state_->root.get();
+        Node* cur = FindRootLocked(cache_scope);
+        if (cur == nullptr) return nullptr;
         std::size_t pos = 0;
         while (pos < prefix.size()) {
             const auto it = cur->children.find(prefix[pos]);
@@ -1669,8 +1715,8 @@ private:
         return cur;
     }
 
-    Node* EnsureNodeLocked(std::span<const Token> prefix) {
-        Node* cur = state_->root.get();
+    Node* EnsureNodeLocked(std::span<const Token> prefix, std::string_view cache_scope = {}) {
+        Node* cur = EnsureRootLocked(cache_scope);
         std::size_t pos = 0;
         while (pos < prefix.size()) {
             const Token key = prefix[pos];
@@ -1725,13 +1771,17 @@ private:
     }
 
     [[nodiscard]] Node* LookupNodeLocked(std::span<const Token> prompt, std::size_t max_match_tokens,
-                                         bool allow_prefix_trim, std::size_t& out_matched_len) {
+                                         bool allow_prefix_trim, std::size_t& out_matched_len,
+                                         std::string_view cache_scope = {}) {
         out_matched_len = 0;
         if (state_->max_bytes == 0 || state_->entry_count == 0 || prompt.empty() || max_match_tokens == 0) {
             return nullptr;
         }
+        Node* cur = FindRootLocked(cache_scope);
+        if (cur == nullptr) {
+            return nullptr;
+        }
         const std::size_t limit = std::min(prompt.size(), max_match_tokens);
-        Node* cur = state_->root.get();
         Node* best_exact = nullptr;
         std::size_t pos = 0;
 

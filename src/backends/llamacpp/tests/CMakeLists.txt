@@ -63,6 +63,7 @@ sonder_add_module_tests(llamacpp
     test_fim_prompt.cpp
     test_ggml_rdna4_ops.cpp
     test_shared_prefix_gqa_decode.cpp
+    test_cplm_sidecar.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -76,6 +77,7 @@ if(TARGET sonder_llamacpp_tests)
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"
         SONDER_LLAMACPP_TEMPLATES_DIR="${llamacpp_SOURCE_DIR}/models/templates"
         SONDER_CHAT_FORMAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/chat_format"
+        SONDER_CPLM_GOLDEN_DIR="${CMAKE_BINARY_DIR}/cplm_goldens"
         SONDER_EXPECTED_LLAMACPP_TAG="${SONDER_LLAMACPP_RESOLVED_TAG}")
     # The tests of SI's upstream patches call common/ code compiled into sonder_llama_chat directly
     # (it reaches the test through sonder_backend_llamacpp's static link closure) and include its

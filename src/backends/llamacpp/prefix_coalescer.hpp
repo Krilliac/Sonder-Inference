@@ -25,6 +25,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -111,11 +113,13 @@ public:
     }
 
     // Registers a newly admitted prefilling slot. Either attaches it as a
-    // bounded held follower of an existing active prefiller sharing
-    // >= `min_coalesce_prefix_tokens` uncomputed tokens, or registers it as
-    // an active independent prefiller that subsequent siblings may follow.
+    // bounded held follower of an existing active prefiller in the same trusted
+    // `cache_scope` sharing >= `min_coalesce_prefix_tokens` uncomputed tokens,
+    // or registers it as an active independent prefiller that subsequent
+    // same-scope siblings may follow.
     [[nodiscard]] CoalesceAdmitResult OnAdmit(std::size_t slot_index, std::span<const Token> prompt,
-                                              std::size_t prefill_offset, std::uint64_t now_ms) {
+                                              std::size_t prefill_offset, std::uint64_t now_ms,
+                                              std::string_view cache_scope = {}) {
         if (!IsEnabled()) {
             return {};
         }
@@ -134,6 +138,7 @@ public:
 
         for (const auto& [cand_idx, cand] : slots_) {
             if (cand_idx == slot_index) continue;
+            if (cand.cache_scope != cache_scope) continue;
             if (cand.role == CoalesceRole::kHeldFollower) continue;
             if (cand.prefill_offset >= cand.prompt.size()) continue;
             if (cand.followers.size() >= config_.max_followers_per_producer) continue;
@@ -162,6 +167,7 @@ public:
         SlotEntry entry;
         entry.slot_index = slot_index;
         entry.prompt.assign(prompt.begin(), prompt.end());
+        entry.cache_scope.assign(cache_scope);
         entry.prefill_offset = prefill_offset;
 
         if (best_producer.has_value()) {
@@ -567,6 +573,7 @@ public:
                 if (pit == slots_.end()) return false;
                 const SlotEntry& prod = pit->second;
                 if (prod.role != CoalesceRole::kProducer) return false;
+                if (prod.cache_scope != entry.cache_scope) return false;
                 if (std::find(prod.followers.begin(), prod.followers.end(), slot_idx) == prod.followers.end()) {
                     return false;
                 }
@@ -603,6 +610,7 @@ private:
     struct SlotEntry {
         std::size_t slot_index = 0;
         std::vector<Token> prompt;
+        std::string cache_scope;
         std::size_t prefill_offset = 0;
         CoalesceRole role = CoalesceRole::kIndependent;
         std::optional<std::size_t> producer_slot;

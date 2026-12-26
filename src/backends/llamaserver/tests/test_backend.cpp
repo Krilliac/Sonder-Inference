@@ -129,6 +129,35 @@ TEST_SUITE("llamaserver_backend") {
         CHECK(server.props_requests() == props_reads);
     }
 
+    TEST_CASE("attach mode consumes per-model sonder context_length and resident from v1 models") {
+        sonder_test::FakeLlamaServer server;
+        // Generic upstream without /props (served n_ctx unknown) advertising Sonder per-model extensions.
+        server.set_models_body(
+            R"({"object":"list","data":[{"id":"fake-model","object":"model",)"
+            R"("sonder":{"backend":"llamacpp","resident":true,"context_length":2048}}]})");
+        server.set_body("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        "data: [DONE]\n\n");
+        LlamaServerBackendOptions options;
+        options.base_url = server.url();
+        auto backend = make_llamaserver_backend(options);
+        auto listed = backend->list_models();
+        REQUIRE(listed.ok());
+        REQUIRE(listed.value().size() == 1u);
+        CHECK(listed.value()[0].context_length == 2048u);
+        CHECK(listed.value()[0].resident);
+        auto model = backend->load_model({"fake-model", "cpu:0"});
+        REQUIRE(model.ok());
+        CHECK(model.value()->descriptor().context_length == 2048u);
+        ChatRequest request;
+        request.messages = {{"user", "hi"}};
+        request.sampling.num_ctx = 4096;
+        const auto too_big = model.value()->chat(request, {}, {});
+        REQUIRE_FALSE(too_big.ok());
+        CHECK(too_big.status().code() == ErrorCode::invalid_argument);
+        request.sampling.num_ctx = 1024;
+        CHECK(model.value()->chat(request, {}, {}).ok());
+    }
+
     TEST_CASE("transient /props failure is not cached and is refetched later") {
         sonder_test::FakeLlamaServer server;
         server.set_props(R"({"default_generation_settings":{"n_ctx":1024},"total_slots":2})");

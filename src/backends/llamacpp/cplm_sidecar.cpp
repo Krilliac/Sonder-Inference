@@ -1,0 +1,1760 @@
+#include "cplm_sidecar.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <limits>
+#include <map>
+#include <set>
+#include <utility>
+
+#include "cplm_sidecar_avx2_internal.hpp"
+
+namespace sonder::backends::llamacpp {
+
+namespace {
+
+// ---- Numeric helpers ----
+
+[[nodiscard]] inline float Softplus(float x) noexcept {
+    if (x > 20.0F) return x;
+    if (x < -20.0F) return std::exp(x);
+    return std::log1p(std::exp(x));
+}
+
+[[nodiscard]] inline float Silu(float x) noexcept {
+    if (x >= 0.0F) {
+        const float e = std::exp(-x);
+        return x / (1.0F + e);
+    }
+    const float e = std::exp(x);
+    return x * e / (1.0F + e);
+}
+
+[[nodiscard]] inline float LogAddExp(float a, float b) noexcept {
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    if (a == neg_inf) return b;
+    if (b == neg_inf) return a;
+    if (a >= b) {
+        return a + std::log1p(std::exp(b - a));
+    }
+    return b + std::log1p(std::exp(a - b));
+}
+
+[[nodiscard]] inline float Bf16ToFp32Cplm(std::uint16_t b) noexcept {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16u);
+}
+
+[[nodiscard]] inline float Fp16ToFp32Cplm(std::uint16_t h) noexcept {
+    const std::uint32_t sign = static_cast<std::uint32_t>(h >> 15u) << 31u;
+    const std::uint32_t exp = (static_cast<std::uint32_t>(h) >> 10u) & 0x1Fu;
+    const std::uint32_t mant = static_cast<std::uint32_t>(h) & 0x03FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return std::bit_cast<float>(sign);
+        }
+        // Subnormal IEEE FP16 -> normalized FP32.
+        float v = std::ldexp(static_cast<float>(mant), -24);
+        return sign != 0u ? -v : v;
+    }
+    if (exp == 31u) {
+        const std::uint32_t u = sign | 0x7F800000u | (mant << 13u);
+        return std::bit_cast<float>(u);
+    }
+    const std::uint32_t u = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    return std::bit_cast<float>(u);
+}
+
+[[nodiscard]] inline void RmsNormInPlace(float* x, const float* weight_opt, std::size_t dim, float eps) noexcept {
+    double sum_sq = 0.0;
+    for (std::size_t i = 0; i < dim; ++i) {
+        const double v = static_cast<double>(x[i]);
+        sum_sq += v * v;
+    }
+    const float inv_rms = static_cast<float>(1.0 / std::sqrt(sum_sq / static_cast<double>(dim) + static_cast<double>(eps)));
+    if (weight_opt != nullptr) {
+        for (std::size_t i = 0; i < dim; ++i) {
+            x[i] = (x[i] * inv_rms) * weight_opt[i];
+        }
+    } else {
+        for (std::size_t i = 0; i < dim; ++i) {
+            x[i] *= inv_rms;
+        }
+    }
+}
+
+// Split-half RoPE matching `modeling_orrery.py:apply_rope`:
+//   x1 = x[0..half), x2 = x[half..dim)
+//   out[i]        = x1 * cos - x2 * sin
+//   out[i + half] = x2 * cos + x1 * sin
+inline void ApplySplitHalfRopeInPlace(float* x, std::size_t rope_dim, std::int32_t doc_pos,
+                                      std::span<const float> inv_freq) noexcept {
+    const std::size_t half = rope_dim / 2u;
+    const float pos = static_cast<float>(doc_pos);
+    for (std::size_t i = 0; i < half; ++i) {
+        const float angle = pos * inv_freq[i];
+        const float c = std::cos(angle);
+        const float s = std::sin(angle);
+        const float x1 = x[i];
+        const float x2 = x[i + half];
+        x[i] = x1 * c - x2 * s;
+        x[i + half] = x2 * c + x1 * s;
+    }
+}
+
+[[nodiscard]] inline std::uint64_t ReadLeU64(const std::uint8_t* p) noexcept {
+    std::uint64_t v = 0;
+    for (int i = 0; i < 8; ++i) {
+        v |= static_cast<std::uint64_t>(p[i]) << (8 * i);
+    }
+    return v;
+}
+
+[[nodiscard]] inline std::uint16_t ReadLeU16(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[0]) |
+                                      (static_cast<std::uint16_t>(p[1]) << 8u));
+}
+
+[[nodiscard]] inline std::uint32_t ReadLeU32(const std::uint8_t* p) noexcept {
+    return static_cast<std::uint32_t>(p[0]) |
+           (static_cast<std::uint32_t>(p[1]) << 8u) |
+           (static_cast<std::uint32_t>(p[2]) << 16u) |
+           (static_cast<std::uint32_t>(p[3]) << 24u);
+}
+
+// ---- Strict minimal JSON parser for safetensors header ----
+
+struct JsonValue {
+    enum class Kind { Null, Bool, Int, String, Array, Object };
+    Kind kind = Kind::Null;
+    bool bool_val = false;
+    std::uint64_t uint_val = 0;
+    std::string str_val;
+    std::vector<JsonValue> arr_val;
+    std::map<std::string, JsonValue> obj_val;
+};
+
+class StrictJsonParser {
+public:
+    StrictJsonParser(const char* data, std::size_t size) : data_(data), size_(size) {}
+
+    bool Parse(JsonValue& out, std::string& err) {
+        SkipWs();
+        if (!ParseValue(out, 0, err)) {
+            return false;
+        }
+        SkipWs();
+        if (pos_ != size_) {
+            err = "trailing bytes after safetensors JSON header";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    static constexpr int kMaxDepth = 16;
+
+    void SkipWs() noexcept {
+        while (pos_ < size_) {
+            const char c = data_[pos_];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    static bool ParseHex4(const char* p, std::uint32_t& out) noexcept {
+        std::uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const char c = p[i];
+            std::uint32_t d = 0;
+            if (c >= '0' && c <= '9') d = static_cast<std::uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<std::uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<std::uint32_t>(c - 'A' + 10);
+            else return false;
+            v = (v << 4u) | d;
+        }
+        out = v;
+        return true;
+    }
+
+    static void AppendUtf8(std::string& s, std::uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            s.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            s.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            s.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            s.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool ParseString(std::string& out, std::string& err) {
+        if (pos_ >= size_ || data_[pos_] != '"') {
+            err = "expected JSON string";
+            return false;
+        }
+        ++pos_;
+        out.clear();
+        while (pos_ < size_) {
+            const unsigned char uc = static_cast<unsigned char>(data_[pos_++]);
+            if (uc == '"') {
+                return true;
+            }
+            if (uc < 0x20u) {
+                err = "unescaped control character in JSON string";
+                return false;
+            }
+            if (uc == '\\') {
+                if (pos_ >= size_) {
+                    err = "truncated JSON escape";
+                    return false;
+                }
+                const char esc = data_[pos_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (pos_ + 4 > size_) {
+                            err = "truncated \\u escape";
+                            return false;
+                        }
+                        std::uint32_t cp = 0;
+                        if (!ParseHex4(data_ + pos_, cp)) {
+                            err = "invalid \\u hex escape";
+                            return false;
+                        }
+                        pos_ += 4;
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (pos_ + 6 > size_ || data_[pos_] != '\\' || data_[pos_ + 1] != 'u') {
+                                err = "unpaired UTF-16 high surrogate in JSON string";
+                                return false;
+                            }
+                            std::uint32_t low = 0;
+                            if (!ParseHex4(data_ + pos_ + 2, low) || low < 0xDC00u || low > 0xDFFFu) {
+                                err = "invalid UTF-16 low surrogate in JSON string";
+                                return false;
+                            }
+                            pos_ += 6;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+                        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            err = "unexpected UTF-16 low surrogate in JSON string";
+                            return false;
+                        }
+                        AppendUtf8(out, cp);
+                        break;
+                    }
+                    default:
+                        err = "invalid JSON escape sequence";
+                        return false;
+                }
+            } else {
+                out.push_back(static_cast<char>(uc));
+            }
+        }
+        err = "unterminated JSON string";
+        return false;
+    }
+
+    bool ParseUInt(std::uint64_t& out, std::string& err) {
+        if (pos_ >= size_) {
+            err = "expected JSON integer";
+            return false;
+        }
+        const char first = data_[pos_];
+        if (first < '0' || first > '9') {
+            err = "expected non-negative JSON integer";
+            return false;
+        }
+        if (first == '0' && pos_ + 1 < size_ && data_[pos_ + 1] >= '0' && data_[pos_ + 1] <= '9') {
+            err = "leading zero in JSON integer";
+            return false;
+        }
+        std::uint64_t v = 0;
+        while (pos_ < size_) {
+            const char c = data_[pos_];
+            if (c < '0' || c > '9') break;
+            const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+            if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10u) {
+                err = "JSON integer overflow";
+                return false;
+            }
+            v = v * 10u + d;
+            ++pos_;
+        }
+        if (pos_ < size_ && (data_[pos_] == '.' || data_[pos_] == 'e' || data_[pos_] == 'E')) {
+            err = "floating-point numbers are not allowed in safetensors header";
+            return false;
+        }
+        out = v;
+        return true;
+    }
+
+    bool ParseValue(JsonValue& out, int depth, std::string& err) {
+        if (depth > kMaxDepth) {
+            err = "JSON nesting depth exceeded";
+            return false;
+        }
+        SkipWs();
+        if (pos_ >= size_) {
+            err = "unexpected end of JSON header";
+            return false;
+        }
+        const char c = data_[pos_];
+        if (c == '{') {
+            ++pos_;
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Object;
+            SkipWs();
+            if (pos_ < size_ && data_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            while (true) {
+                SkipWs();
+                std::string key;
+                if (!ParseString(key, err)) return false;
+                if (out.obj_val.find(key) != out.obj_val.end()) {
+                    err = "duplicate key '" + key + "' in safetensors JSON header";
+                    return false;
+                }
+                SkipWs();
+                if (pos_ >= size_ || data_[pos_] != ':') {
+                    err = "expected ':' after JSON object key";
+                    return false;
+                }
+                ++pos_;
+                JsonValue val;
+                if (!ParseValue(val, depth + 1, err)) return false;
+                out.obj_val.emplace(std::move(key), std::move(val));
+                SkipWs();
+                if (pos_ >= size_) {
+                    err = "unterminated JSON object";
+                    return false;
+                }
+                if (data_[pos_] == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (data_[pos_] == '}') {
+                    ++pos_;
+                    return true;
+                }
+                err = "expected ',' or '}' in JSON object";
+                return false;
+            }
+        }
+        if (c == '[') {
+            ++pos_;
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Array;
+            SkipWs();
+            if (pos_ < size_ && data_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            while (true) {
+                JsonValue elem;
+                if (!ParseValue(elem, depth + 1, err)) return false;
+                out.arr_val.push_back(std::move(elem));
+                SkipWs();
+                if (pos_ >= size_) {
+                    err = "unterminated JSON array";
+                    return false;
+                }
+                if (data_[pos_] == ',') {
+                    ++pos_;
+                    continue;
+                }
+                if (data_[pos_] == ']') {
+                    ++pos_;
+                    return true;
+                }
+                err = "expected ',' or ']' in JSON array";
+                return false;
+            }
+        }
+        if (c == '"') {
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::String;
+            return ParseString(out.str_val, err);
+        }
+        if (c >= '0' && c <= '9') {
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Int;
+            return ParseUInt(out.uint_val, err);
+        }
+        if (pos_ + 4 <= size_ && std::memcmp(data_ + pos_, "null", 4) == 0) {
+            pos_ += 4;
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Null;
+            return true;
+        }
+        if (pos_ + 4 <= size_ && std::memcmp(data_ + pos_, "true", 4) == 0) {
+            pos_ += 4;
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Bool;
+            out.bool_val = true;
+            return true;
+        }
+        if (pos_ + 5 <= size_ && std::memcmp(data_ + pos_, "false", 5) == 0) {
+            pos_ += 5;
+            out = JsonValue{};
+            out.kind = JsonValue::Kind::Bool;
+            out.bool_val = false;
+            return true;
+        }
+        err = "unexpected token in safetensors JSON header";
+        return false;
+    }
+
+    const char* data_;
+    std::size_t size_;
+    std::size_t pos_ = 0;
+};
+
+struct TensorEntry {
+    std::string dtype;
+    std::size_t elem_bytes = 0;
+    std::vector<std::uint64_t> shape;
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+};
+
+[[nodiscard]] bool ParseBoolMeta(const std::map<std::string, std::string>& meta, const char* key,
+                                 bool default_val, bool& out, std::string& err) {
+    const auto it = meta.find(key);
+    if (it == meta.end()) {
+        out = default_val;
+        return true;
+    }
+    if (it->second == "1") {
+        out = true;
+        return true;
+    }
+    if (it->second == "0") {
+        out = false;
+        return true;
+    }
+    err = std::string("CPLM metadata '") + key + "' must be '0' or '1', got '" + it->second + "'";
+    return false;
+}
+
+[[nodiscard]] bool ParseU64Strict(const std::string& s, std::uint64_t& out) noexcept {
+    if (s.empty()) return false;
+    std::uint64_t v = 0;
+    for (char c : s) {
+        if (c < '0' || c > '9') return false;
+        const std::uint64_t d = static_cast<std::uint64_t>(c - '0');
+        if (v > (std::numeric_limits<std::uint64_t>::max() - d) / 10u) return false;
+        v = v * 10u + d;
+    }
+    out = v;
+    return true;
+}
+
+[[nodiscard]] bool ParseI32Strict(const std::string& s, std::int32_t& out) noexcept {
+    if (s.empty()) return false;
+    bool neg = false;
+    std::size_t idx = 0;
+    if (s[0] == '-') {
+        neg = true;
+        idx = 1;
+    }
+    if (idx >= s.size()) return false;
+    std::uint64_t mag = 0;
+    for (; idx < s.size(); ++idx) {
+        const char c = s[idx];
+        if (c < '0' || c > '9') return false;
+        mag = mag * 10u + static_cast<std::uint64_t>(c - '0');
+        if (mag > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + (neg ? 1u : 0u)) {
+            return false;
+        }
+    }
+    if (neg) {
+        out = (mag == static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) + 1u)
+                  ? std::numeric_limits<std::int32_t>::min()
+                  : -static_cast<std::int32_t>(mag);
+    } else {
+        out = static_cast<std::int32_t>(mag);
+    }
+    return true;
+}
+
+[[nodiscard]] bool ParseDoubleStrict(const std::string& s, double& out) noexcept {
+    if (s.empty()) return false;
+    char* end_ptr = nullptr;
+    const double v = std::strtod(s.c_str(), &end_ptr);
+    if (end_ptr != s.c_str() + s.size() || !std::isfinite(v)) {
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+[[nodiscard]] bool CheckedMulSize(std::uint64_t a, std::uint64_t b, std::uint64_t& out) noexcept {
+    if (a == 0u || b == 0u) {
+        out = 0u;
+        return true;
+    }
+    if (a > std::numeric_limits<std::uint64_t>::max() / b) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+[[nodiscard]] bool DecodeTensorToFp32(const std::string& name, const TensorEntry& entry,
+                                      const std::uint8_t* payload,
+                                      const std::vector<std::uint64_t>& expected_shape,
+                                      std::vector<float>& out, std::string& err) {
+    if (entry.shape != expected_shape) {
+        err = "CPLM tensor '" + name + "' has unexpected shape (rank " +
+              std::to_string(entry.shape.size()) + " vs expected " +
+              std::to_string(expected_shape.size()) + ")";
+        return false;
+    }
+    std::uint64_t n_elems = 1u;
+    for (std::uint64_t dim : entry.shape) {
+        if (!CheckedMulSize(n_elems, dim, n_elems)) {
+            err = "CPLM tensor '" + name + "' element count overflow";
+            return false;
+        }
+    }
+    const std::size_t n = static_cast<std::size_t>(n_elems);
+    out.resize(n);
+    const std::uint8_t* src = payload + entry.begin;
+    if (entry.dtype == "F32") {
+        for (std::size_t i = 0; i < n; ++i) {
+            const float f = std::bit_cast<float>(ReadLeU32(src + i * 4u));
+            if (!std::isfinite(f)) {
+                err = "CPLM tensor '" + name + "' contains non-finite value";
+                return false;
+            }
+            out[i] = f;
+        }
+    } else if (entry.dtype == "BF16") {
+        for (std::size_t i = 0; i < n; ++i) {
+            const float f = Bf16ToFp32Cplm(ReadLeU16(src + i * 2u));
+            if (!std::isfinite(f)) {
+                err = "CPLM tensor '" + name + "' contains non-finite value";
+                return false;
+            }
+            out[i] = f;
+        }
+    } else if (entry.dtype == "F16") {
+        for (std::size_t i = 0; i < n; ++i) {
+            const float f = Fp16ToFp32Cplm(ReadLeU16(src + i * 2u));
+            if (!std::isfinite(f)) {
+                err = "CPLM tensor '" + name + "' contains non-finite value";
+                return false;
+            }
+            out[i] = f;
+        }
+    } else {
+        err = "CPLM tensor '" + name + "' has unsupported dtype '" + entry.dtype + "'";
+        return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool DecodeScalarToFp32(const std::string& name, const TensorEntry& entry,
+                                      const std::uint8_t* payload, bool allow_len1_1d,
+                                      float& out, std::string& err) {
+    const bool is_0d = entry.shape.empty();
+    const bool is_1d_one = allow_len1_1d && entry.shape.size() == 1u && entry.shape[0] == 1u;
+    if (!is_0d && !is_1d_one) {
+        err = "CPLM scalar tensor '" + name + "' has unexpected shape";
+        return false;
+    }
+    std::vector<float> tmp;
+    if (!DecodeTensorToFp32(name, entry, payload, entry.shape, tmp, err)) {
+        return false;
+    }
+    if (tmp.size() != 1u || !std::isfinite(tmp[0])) {
+        err = "CPLM scalar tensor '" + name + "' is non-finite";
+        return false;
+    }
+    out = tmp[0];
+    return true;
+}
+
+}  // namespace
+
+// ---- CplmWorkspace ----
+
+void CplmWorkspace::EnsureVocab(std::size_t vocab_size) {
+    if (accum_gen.size() != vocab_size) {
+        accum_gen.assign(vocab_size, 0u);
+        accum_val.assign(vocab_size, 0.0F);
+        cur_accum_gen = 0u;
+    }
+    if (seen_gen.size() != vocab_size) {
+        seen_gen.assign(vocab_size, 0u);
+        cur_seen_gen = 0u;
+    }
+    if (logits_buf.size() < vocab_size) {
+        logits_buf.resize(vocab_size);
+    }
+}
+
+void CplmWorkspace::EnsureDim(std::size_t dim) {
+    if (q_sym.size() < dim) q_sym.resize(dim);
+    if (k_sym.size() < dim) k_sym.resize(dim);
+    if (q_ind.size() < dim) q_ind.resize(dim);
+    if (k_ind.size() < dim) k_ind.resize(dim);
+}
+
+void CplmWorkspace::EnsureDocLen(std::size_t doc_len) {
+    if (sc_sym.size() < doc_len) sc_sym.resize(doc_len);
+    if (la_sym.size() < doc_len) la_sym.resize(doc_len);
+    if (sc_ind.size() < doc_len) sc_ind.resize(doc_len);
+    if (la_ind.size() < doc_len) la_ind.resize(doc_len);
+}
+
+std::uint32_t CplmWorkspace::NextAccumGen() {
+    ++cur_accum_gen;
+    if (cur_accum_gen == 0u) {
+        std::fill(accum_gen.begin(), accum_gen.end(), 0u);
+        cur_accum_gen = 1u;
+    }
+    touched_ids.clear();
+    return cur_accum_gen;
+}
+
+std::uint32_t CplmWorkspace::NextSeenGen() {
+    ++cur_seen_gen;
+    if (cur_seen_gen == 0u) {
+        std::fill(seen_gen.begin(), seen_gen.end(), 0u);
+        cur_seen_gen = 1u;
+    }
+    return cur_seen_gen;
+}
+
+// ---- CplmSession ----
+
+void CplmSession::Init(const CplmHead* head) {
+    Reset();
+    if (head == nullptr) {
+        dim_ = 0;
+        use_induction_ = false;
+        bos_token_id_ = -1;
+        return;
+    }
+    dim_ = head->config().dim;
+    use_induction_ = head->config().use_induction;
+    bos_token_id_ = head->config().bos_token_id;
+}
+
+void CplmSession::Reset() noexcept {
+    tokens_.clear();
+    doc_ids_.clear();
+    doc_pos_.clear();
+    doc_starts_.clear();
+    k_sym_.clear();
+    k_ind_.clear();
+}
+
+void CplmSession::Truncate(std::size_t new_len) noexcept {
+    if (new_len >= tokens_.size()) {
+        return;
+    }
+    tokens_.resize(new_len);
+    doc_ids_.resize(new_len);
+    doc_pos_.resize(new_len);
+    while (!doc_starts_.empty() && doc_starts_.back() >= new_len) {
+        doc_starts_.pop_back();
+    }
+    k_sym_.resize(new_len * dim_);
+    if (use_induction_) {
+        k_ind_.resize(new_len * dim_);
+    }
+}
+
+bool CplmSession::CloneFrom(const CplmSession& src, std::size_t prefix_len) {
+    if (prefix_len > src.tokens_.size()) {
+        return false;
+    }
+    if (&src == this) {
+        Truncate(prefix_len);
+        return true;
+    }
+    dim_ = src.dim_;
+    use_induction_ = src.use_induction_;
+    bos_token_id_ = src.bos_token_id_;
+    tokens_.assign(src.tokens_.begin(), src.tokens_.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+    doc_ids_.assign(src.doc_ids_.begin(), src.doc_ids_.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+    doc_pos_.assign(src.doc_pos_.begin(), src.doc_pos_.begin() + static_cast<std::ptrdiff_t>(prefix_len));
+    doc_starts_.clear();
+    for (std::size_t ds : src.doc_starts_) {
+        if (ds < prefix_len) {
+            doc_starts_.push_back(ds);
+        } else {
+            break;
+        }
+    }
+    k_sym_.assign(src.k_sym_.begin(), src.k_sym_.begin() + static_cast<std::ptrdiff_t>(prefix_len * dim_));
+    if (use_induction_) {
+        k_ind_.assign(src.k_ind_.begin(), src.k_ind_.begin() + static_cast<std::ptrdiff_t>(prefix_len * dim_));
+    } else {
+        k_ind_.clear();
+    }
+    return true;
+}
+
+void CplmSession::Reserve(std::size_t capacity) {
+    tokens_.reserve(capacity);
+    doc_ids_.reserve(capacity);
+    doc_pos_.reserve(capacity);
+    k_sym_.reserve(capacity * dim_);
+    if (use_induction_) {
+        k_ind_.reserve(capacity * dim_);
+    }
+}
+
+bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32_t token_id,
+                         float* out_q_sym, float* out_q_ind, std::string* err_out) {
+    const auto& cfg = head.config();
+    if (h_normed == nullptr) {
+        if (err_out != nullptr) *err_out = "CplmSession::Append received null hidden state";
+        return false;
+    }
+    if (token_id < 0 || static_cast<std::size_t>(token_id) >= cfg.vocab_size) {
+        if (err_out != nullptr) *err_out = "CplmSession::Append token_id out of vocab range";
+        return false;
+    }
+    if (dim_ == 0) {
+        Init(&head);
+    } else if (dim_ != cfg.dim || use_induction_ != cfg.use_induction) {
+        if (err_out != nullptr) *err_out = "CplmSession::Append head geometry mismatch";
+        return false;
+    }
+
+    const std::size_t idx = tokens_.size();
+    const bool is_new_doc =
+        (idx == 0u) || (bos_token_id_ >= 0 && token_id == bos_token_id_);
+    const std::int32_t doc_id = is_new_doc ? (doc_ids_.empty() ? 1 : doc_ids_.back() + 1) : doc_ids_.back();
+    const std::int32_t doc_pos = is_new_doc ? 0 : (doc_pos_.back() + 1);
+    if (is_new_doc) {
+        doc_starts_.push_back(idx);
+    }
+
+    tokens_.push_back(token_id);
+    doc_ids_.push_back(doc_id);
+    doc_pos_.push_back(doc_pos);
+
+    k_sym_.resize((idx + 1u) * dim_);
+    std::vector<float> tmp_q;
+    float* q_sym_dst = out_q_sym;
+    if (q_sym_dst == nullptr) {
+        tmp_q.resize(dim_);
+        q_sym_dst = tmp_q.data();
+    }
+    head.ProjectSymQK(h_normed, doc_pos, q_sym_dst, k_sym_.data() + idx * dim_);
+
+    if (use_induction_) {
+        k_ind_.resize((idx + 1u) * dim_);
+        float* q_ind_dst = out_q_ind;
+        if (q_ind_dst == nullptr) {
+            tmp_q.resize(dim_);
+            q_ind_dst = tmp_q.data();
+        }
+        head.ProjectIndQK(h_normed, doc_pos, q_ind_dst, k_ind_.data() + idx * dim_);
+    }
+    return true;
+}
+
+// ---- CplmHead ----
+
+std::optional<std::filesystem::path> CplmHead::DiscoverSidecarPath(
+    const std::filesystem::path& model_path, std::string* err_out) {
+    if (err_out != nullptr) err_out->clear();
+    if (model_path.empty()) return std::nullopt;
+    std::filesystem::path candidate = model_path;
+    candidate += ".cplm.safetensors";
+
+    std::error_code ec;
+    const std::filesystem::file_status st = std::filesystem::status(candidate, ec);
+    if (ec) {
+        if (ec == std::errc::no_such_file_or_directory || ec == std::errc::not_a_directory) {
+            return std::nullopt;
+        }
+        if (err_out != nullptr) {
+            *err_out = "failed to stat CPLM sidecar '" + candidate.string() + "': " + ec.message();
+        }
+        return std::nullopt;
+    }
+    if (!std::filesystem::exists(st)) {
+        return std::nullopt;
+    }
+    if (!std::filesystem::is_regular_file(st)) {
+        if (err_out != nullptr) {
+            *err_out = "CPLM sidecar path exists but is not a regular file: " + candidate.string();
+        }
+        return std::nullopt;
+    }
+    return candidate;
+}
+
+bool CplmHead::LoadFromSafetensors(const std::filesystem::path& path,
+                                   std::size_t expected_hidden_size,
+                                   std::size_t expected_vocab_size,
+                                   CplmHead& out_head,
+                                   std::string& err_out) {
+    err_out.clear();
+    std::error_code ec;
+    const std::uint64_t fsize = std::filesystem::file_size(path, ec);
+    if (ec) {
+        err_out = "cannot read CPLM sidecar size '" + path.string() + "': " + ec.message();
+        return false;
+    }
+    if (fsize < 8u) {
+        err_out = "CPLM sidecar truncated (< 8 bytes): " + path.string();
+        return false;
+    }
+    // Safety cap: 512 MiB prevents accidental huge read on bad file.
+    if (fsize > 512ull * 1024ull * 1024ull) {
+        err_out = "CPLM sidecar exceeds 512 MiB safety limit: " + path.string();
+        return false;
+    }
+    std::ifstream ifs(path, std::ios::binary);
+    if (!ifs.is_open()) {
+        err_out = "failed to open CPLM sidecar: " + path.string();
+        return false;
+    }
+    std::vector<std::uint8_t> buf(static_cast<std::size_t>(fsize));
+    if (!ifs.read(reinterpret_cast<char*>(buf.data()), static_cast<std::streamsize>(buf.size()))) {
+        err_out = "failed to read CPLM sidecar bytes: " + path.string();
+        return false;
+    }
+    return LoadFromMemory(buf.data(), buf.size(), expected_hidden_size, expected_vocab_size, out_head, err_out);
+}
+
+bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
+                              std::size_t expected_hidden_size,
+                              std::size_t expected_vocab_size,
+                              CplmHead& out_head,
+                              std::string& err_out) {
+    err_out.clear();
+    if (data == nullptr || size < 8u) {
+        err_out = "CPLM safetensors buffer truncated (< 8 bytes)";
+        return false;
+    }
+    const auto* bytes = static_cast<const std::uint8_t*>(data);
+    const std::uint64_t header_len = ReadLeU64(bytes);
+    if (header_len == 0u || header_len > kMaxCplmHeaderBytes) {
+        err_out = "CPLM safetensors header length out of bounds (max 16 MiB)";
+        return false;
+    }
+    if (header_len > size - 8u) {
+        err_out = "CPLM safetensors header length exceeds file size";
+        return false;
+    }
+
+    JsonValue root;
+    StrictJsonParser parser(reinterpret_cast<const char*>(bytes + 8u), static_cast<std::size_t>(header_len));
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != JsonValue::Kind::Object) {
+        err_out = "CPLM safetensors header root must be a JSON object";
+        return false;
+    }
+
+    const std::uint8_t* payload = bytes + 8u + static_cast<std::size_t>(header_len);
+    const std::uint64_t payload_size = static_cast<std::uint64_t>(size) - 8u - header_len;
+
+    // Extract metadata and tensor directory.
+    std::map<std::string, std::string> meta;
+    std::map<std::string, TensorEntry> tensors;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+
+    for (const auto& [k, v] : root.obj_val) {
+        if (k == "__metadata__") {
+            if (v.kind != JsonValue::Kind::Object) {
+                err_out = "CPLM safetensors __metadata__ must be a JSON object";
+                return false;
+            }
+            for (const auto& [mk, mv] : v.obj_val) {
+                if (mv.kind != JsonValue::Kind::String) {
+                    err_out = "CPLM safetensors __metadata__ value for '" + mk + "' must be a string";
+                    return false;
+                }
+                meta.emplace(mk, mv.str_val);
+            }
+            continue;
+        }
+        if (v.kind != JsonValue::Kind::Object) {
+            err_out = "CPLM safetensors tensor entry '" + k + "' must be an object";
+            return false;
+        }
+        TensorEntry entry;
+        const auto dt_it = v.obj_val.find("dtype");
+        const auto sh_it = v.obj_val.find("shape");
+        const auto of_it = v.obj_val.find("data_offsets");
+        if (dt_it == v.obj_val.end() || sh_it == v.obj_val.end() || of_it == v.obj_val.end()) {
+            err_out = "CPLM safetensors tensor '" + k + "' missing dtype/shape/data_offsets";
+            return false;
+        }
+        if (dt_it->second.kind != JsonValue::Kind::String) {
+            err_out = "CPLM safetensors tensor '" + k + "' dtype must be a string";
+            return false;
+        }
+        entry.dtype = dt_it->second.str_val;
+        if (entry.dtype == "F32") entry.elem_bytes = 4u;
+        else if (entry.dtype == "BF16" || entry.dtype == "F16") entry.elem_bytes = 2u;
+        else {
+            err_out = "CPLM safetensors tensor '" + k + "' has unsupported dtype '" + entry.dtype + "'";
+            return false;
+        }
+        if (sh_it->second.kind != JsonValue::Kind::Array) {
+            err_out = "CPLM safetensors tensor '" + k + "' shape must be an array";
+            return false;
+        }
+        std::uint64_t n_elems = 1u;
+        for (const auto& dim_v : sh_it->second.arr_val) {
+            if (dim_v.kind != JsonValue::Kind::Int) {
+                err_out = "CPLM safetensors tensor '" + k + "' shape dimensions must be integers";
+                return false;
+            }
+            entry.shape.push_back(dim_v.uint_val);
+            if (!CheckedMulSize(n_elems, dim_v.uint_val, n_elems)) {
+                err_out = "CPLM safetensors tensor '" + k + "' shape overflow";
+                return false;
+            }
+        }
+        if (of_it->second.kind != JsonValue::Kind::Array || of_it->second.arr_val.size() != 2u ||
+            of_it->second.arr_val[0].kind != JsonValue::Kind::Int ||
+            of_it->second.arr_val[1].kind != JsonValue::Kind::Int) {
+            err_out = "CPLM safetensors tensor '" + k + "' data_offsets must be [begin, end]";
+            return false;
+        }
+        entry.begin = of_it->second.arr_val[0].uint_val;
+        entry.end = of_it->second.arr_val[1].uint_val;
+        std::uint64_t expected_bytes = 0u;
+        if (!CheckedMulSize(n_elems, static_cast<std::uint64_t>(entry.elem_bytes), expected_bytes)) {
+            err_out = "CPLM safetensors tensor '" + k + "' byte-size overflow";
+            return false;
+        }
+        if (entry.end < entry.begin || entry.end > payload_size || (entry.end - entry.begin) != expected_bytes) {
+            err_out = "CPLM safetensors tensor '" + k + "' has invalid data_offsets";
+            return false;
+        }
+        if (expected_bytes > 0u) {
+            ranges.emplace_back(entry.begin, entry.end);
+        }
+        tensors.emplace(k, std::move(entry));
+    }
+
+    // Reject overlapping tensor byte slices.
+    std::sort(ranges.begin(), ranges.end());
+    for (std::size_t i = 1; i < ranges.size(); ++i) {
+        if (ranges[i].first < ranges[i - 1].second) {
+            err_out = "CPLM safetensors contains overlapping tensor byte ranges";
+            return false;
+        }
+    }
+
+    // Parse and validate metadata flags.
+    CplmConfig cfg{};
+    cfg.hidden_size = expected_hidden_size;
+    cfg.vocab_size = expected_vocab_size;
+    std::uint64_t dim_u64 = 64u;
+    if (const auto it = meta.find("orrery_cplm_dim"); it != meta.end()) {
+        if (!ParseU64Strict(it->second, dim_u64)) {
+            err_out = "CPLM metadata 'orrery_cplm_dim' is not a valid unsigned integer";
+            return false;
+        }
+    }
+    if (dim_u64 < 2u || dim_u64 > 512u || (dim_u64 % 2u) != 0u) {
+        err_out = "CPLM metadata 'orrery_cplm_dim' must be an even integer in [2, 512]";
+        return false;
+    }
+    cfg.dim = static_cast<std::size_t>(dim_u64);
+
+    if (!ParseBoolMeta(meta, "orrery_cplm_use_induction", false, cfg.use_induction, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_pmi_prior", false, cfg.use_pmi_prior, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_uncertainty_gate", false, cfg.use_uncertainty_gate, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_support_tilt", false, cfg.use_support_tilt, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_novel_lexical_mem", false, cfg.use_novel_lexical_mem, err_out)) {
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem) {
+        err_out = "CPLM sidecar requires unsupported 'orrery_cplm_use_novel_lexical_mem=1'";
+        return false;
+    }
+    if (cfg.use_uncertainty_gate && !cfg.use_induction) {
+        err_out = "CPLM metadata 'orrery_cplm_use_uncertainty_gate=1' requires 'orrery_cplm_use_induction=1'";
+        return false;
+    }
+    if (cfg.use_support_tilt && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
+        err_out = "CPLM metadata 'orrery_cplm_use_support_tilt=1' requires induction and uncertainty gate";
+        return false;
+    }
+    if (cfg.use_induction) {
+        cfg.ind_rope_dim = std::max<std::size_t>(2u, (cfg.dim / 2u) & ~static_cast<std::size_t>(1u));
+    }
+
+    if (const auto it = meta.find("orrery_rope_theta"); it != meta.end()) {
+        if (!ParseDoubleStrict(it->second, cfg.rope_theta) || cfg.rope_theta <= 0.0) {
+            err_out = "CPLM metadata 'orrery_rope_theta' must be a finite positive float";
+            return false;
+        }
+    }
+    if (const auto it = meta.find("orrery_rms_norm_eps"); it != meta.end()) {
+        double eps_d = 0.0;
+        if (!ParseDoubleStrict(it->second, eps_d) || eps_d <= 0.0) {
+            err_out = "CPLM metadata 'orrery_rms_norm_eps' must be a finite positive float";
+            return false;
+        }
+        cfg.rms_norm_eps = static_cast<float>(eps_d);
+    }
+    if (const auto it = meta.find("orrery_bos_token_id"); it != meta.end()) {
+        if (!ParseI32Strict(it->second, cfg.bos_token_id)) {
+            err_out = "CPLM metadata 'orrery_bos_token_id' is not a valid int32";
+            return false;
+        }
+    }
+
+    // Track expected tensor names to fail closed on both missing and unexpected keys.
+    std::set<std::string> consumed;
+    auto require_tensor = [&](const std::string& name, const std::vector<std::uint64_t>& shape,
+                              std::vector<float>& dst) -> bool {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            err_out = "CPLM sidecar missing required tensor '" + name + "'";
+            return false;
+        }
+        consumed.insert(name);
+        return DecodeTensorToFp32(name, it->second, payload, shape, dst, err_out);
+    };
+    auto require_scalar = [&](const std::string& name, bool allow_len1_1d, float& dst) -> bool {
+        const auto it = tensors.find(name);
+        if (it == tensors.end()) {
+            err_out = "CPLM sidecar missing required scalar tensor '" + name + "'";
+            return false;
+        }
+        consumed.insert(name);
+        return DecodeScalarToFp32(name, it->second, payload, allow_len1_1d, dst, err_out);
+    };
+
+    // Infer D/V when caller passed 0 (standalone unit tests), otherwise enforce exact match.
+    if (cfg.hidden_size == 0u) {
+        const auto it = tensors.find("cplm_head.q_sym_proj.weight");
+        if (it == tensors.end() || it->second.shape.size() != 2u || it->second.shape[1] == 0u) {
+            err_out = "CPLM sidecar missing valid 'cplm_head.q_sym_proj.weight' to infer hidden_size";
+            return false;
+        }
+        cfg.hidden_size = static_cast<std::size_t>(it->second.shape[1]);
+    }
+    if (cfg.vocab_size == 0u && cfg.use_pmi_prior) {
+        const auto it = tensors.find("cplm_head.unigram_log_prior");
+        if (it == tensors.end() || it->second.shape.size() != 1u || it->second.shape[0] == 0u) {
+            err_out = "CPLM sidecar missing valid 'cplm_head.unigram_log_prior' to infer vocab_size";
+            return false;
+        }
+        cfg.vocab_size = static_cast<std::size_t>(it->second.shape[0]);
+    }
+
+    const std::uint64_t dc = static_cast<std::uint64_t>(cfg.dim);
+    const std::uint64_t d = static_cast<std::uint64_t>(cfg.hidden_size);
+    const std::uint64_t v = static_cast<std::uint64_t>(cfg.vocab_size);
+
+    CplmWeights w{};
+    if (!require_tensor("cplm_head.q_sym_proj.weight", {dc, d}, w.q_sym_proj) ||
+        !require_tensor("cplm_head.k_sym_proj.weight", {dc, d}, w.k_sym_proj) ||
+        !require_tensor("cplm_head.q_sym_norm.weight", {dc}, w.q_sym_norm) ||
+        !require_tensor("cplm_head.k_sym_norm.weight", {dc}, w.k_sym_norm) ||
+        !require_tensor("cplm_head.w_copy_sym", {d}, w.w_copy_sym) ||
+        !require_scalar("cplm_head.copy_sym_bias", true, w.copy_sym_bias) ||
+        !require_tensor("cplm_head.k_sym_sink", {dc}, w.k_sym_sink) ||
+        !require_scalar("cplm_head.sink_sym_bias", true, w.sink_sym_bias)) {
+        return false;
+    }
+
+    if (cfg.use_induction) {
+        std::vector<float> sfx_vec;
+        if (!require_tensor("cplm_head.q_ind_proj.weight", {dc, d}, w.q_ind_proj) ||
+            !require_tensor("cplm_head.k_ind_proj.weight", {dc, d}, w.k_ind_proj) ||
+            !require_tensor("cplm_head.q_ind_norm.weight", {dc}, w.q_ind_norm) ||
+            !require_tensor("cplm_head.k_ind_norm.weight", {dc}, w.k_ind_norm) ||
+            !require_tensor("cplm_head.w_copy_ind", {d}, w.w_copy_ind) ||
+            !require_scalar("cplm_head.copy_ind_bias", true, w.copy_ind_bias) ||
+            !require_tensor("cplm_head.k_ind_sink", {dc}, w.k_ind_sink) ||
+            !require_scalar("cplm_head.sink_ind_bias", true, w.sink_ind_bias) ||
+            !require_scalar("cplm_head.sink_ind_len_scale", true, w.sink_ind_len_scale) ||
+            !require_scalar("cplm_head.ssmax_ind", true, w.ssmax_ind) ||
+            !require_tensor("cplm_head.sfx_weights", {3u}, sfx_vec) ||
+            !require_scalar("cplm_head.raw_recency", true, w.raw_recency)) {
+            return false;
+        }
+        w.sfx_weights[0] = sfx_vec[0];
+        w.sfx_weights[1] = sfx_vec[1];
+        w.sfx_weights[2] = sfx_vec[2];
+    }
+
+    if (cfg.use_uncertainty_gate) {
+        if (!require_tensor("cplm_head.router_gate_prior", {kCplmNumGateFeatures, 2u}, w.router_gate_prior) ||
+            !require_tensor("cplm_head.router_gate_fc1.weight", {kCplmGateHiddenDim, kCplmNumGateFeatures}, w.router_gate_fc1_w) ||
+            !require_tensor("cplm_head.router_gate_fc1.bias", {kCplmGateHiddenDim}, w.router_gate_fc1_b) ||
+            !require_tensor("cplm_head.router_gate_fc2.weight", {2u, kCplmGateHiddenDim}, w.router_gate_fc2_w)) {
+            return false;
+        }
+    }
+
+    if (cfg.use_pmi_prior) {
+        if (!require_tensor("cplm_head.unigram_log_prior", {v}, w.unigram_log_prior) ||
+            !require_scalar("cplm_head.prior_scale", true, w.prior_scale) ||
+            !require_tensor("cplm_head.lm_delta_bias", {v}, w.lm_delta_bias)) {
+            return false;
+        }
+    }
+
+    if (cfg.use_support_tilt) {
+        if (!require_tensor("cplm_head.support_tilt_proj.weight", {1u, kCplmSupportTiltFeatures}, w.support_tilt_w) ||
+            !require_scalar("cplm_head.support_tilt_proj.bias", true, w.support_tilt_b)) {
+            return false;
+        }
+    }
+
+    // Check no unexpected extra tensors exist (fail closed on unimplemented features like bigram_log_pmi).
+    for (const auto& [name, _] : tensors) {
+        if (consumed.find(name) == consumed.end()) {
+            err_out = "CPLM sidecar contains unexpected tensor '" + name + "'";
+            return false;
+        }
+    }
+
+    return BuildFromWeights(cfg, std::move(w), out_head, err_out);
+}
+
+bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
+                                CplmHead& out_head, std::string& err_out) {
+    err_out.clear();
+    if (cfg.dim < 2u || (cfg.dim % 2u) != 0u || cfg.hidden_size == 0u || cfg.vocab_size == 0u) {
+        err_out = "CplmHead invalid config dimensions";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem) {
+        err_out = "CplmHead unsupported option: use_novel_lexical_mem";
+        return false;
+    }
+    if (cfg.use_uncertainty_gate && !cfg.use_induction) {
+        err_out = "CplmHead use_uncertainty_gate requires use_induction";
+        return false;
+    }
+    if (cfg.use_support_tilt && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
+        err_out = "CplmHead use_support_tilt requires use_uncertainty_gate and use_induction";
+        return false;
+    }
+    if (!std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 0.0 ||
+        !std::isfinite(cfg.rms_norm_eps) || cfg.rms_norm_eps <= 0.0F) {
+        err_out = "CplmHead invalid rope_theta or rms_norm_eps";
+        return false;
+    }
+    const std::size_t dc = cfg.dim;
+    const std::size_t d = cfg.hidden_size;
+    const std::size_t v = cfg.vocab_size;
+    if (weights.q_sym_proj.size() != dc * d || weights.k_sym_proj.size() != dc * d ||
+        weights.q_sym_norm.size() != dc || weights.k_sym_norm.size() != dc ||
+        weights.w_copy_sym.size() != d || weights.k_sym_sink.size() != dc) {
+        err_out = "CplmHead symbol stream weight shape mismatch";
+        return false;
+    }
+    auto check_all_finite = [&](const std::vector<float>& vec, const char* label) -> bool {
+        for (float f : vec) {
+            if (!std::isfinite(f)) {
+                err_out = std::string("CplmHead non-finite weight in ") + label;
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!check_all_finite(weights.q_sym_proj, "q_sym_proj") ||
+        !check_all_finite(weights.k_sym_proj, "k_sym_proj") ||
+        !check_all_finite(weights.q_sym_norm, "q_sym_norm") ||
+        !check_all_finite(weights.k_sym_norm, "k_sym_norm") ||
+        !check_all_finite(weights.w_copy_sym, "w_copy_sym") ||
+        !std::isfinite(weights.copy_sym_bias) ||
+        !check_all_finite(weights.k_sym_sink, "k_sym_sink") ||
+        !std::isfinite(weights.sink_sym_bias)) {
+        if (err_out.empty()) err_out = "CplmHead non-finite symbol stream scalar";
+        return false;
+    }
+    if (cfg.use_induction) {
+        if (weights.q_ind_proj.size() != dc * d || weights.k_ind_proj.size() != dc * d ||
+            weights.q_ind_norm.size() != dc || weights.k_ind_norm.size() != dc ||
+            weights.w_copy_ind.size() != d || weights.k_ind_sink.size() != dc) {
+            err_out = "CplmHead induction stream weight shape mismatch";
+            return false;
+        }
+        if (!check_all_finite(weights.q_ind_proj, "q_ind_proj") ||
+            !check_all_finite(weights.k_ind_proj, "k_ind_proj") ||
+            !check_all_finite(weights.q_ind_norm, "q_ind_norm") ||
+            !check_all_finite(weights.k_ind_norm, "k_ind_norm") ||
+            !check_all_finite(weights.w_copy_ind, "w_copy_ind") ||
+            !std::isfinite(weights.copy_ind_bias) ||
+            !check_all_finite(weights.k_ind_sink, "k_ind_sink") ||
+            !std::isfinite(weights.sink_ind_bias) ||
+            !std::isfinite(weights.sink_ind_len_scale) ||
+            !std::isfinite(weights.ssmax_ind) ||
+            !std::isfinite(weights.sfx_weights[0]) ||
+            !std::isfinite(weights.sfx_weights[1]) ||
+            !std::isfinite(weights.sfx_weights[2]) ||
+            !std::isfinite(weights.raw_recency)) {
+            if (err_out.empty()) err_out = "CplmHead non-finite induction stream scalar";
+            return false;
+        }
+    }
+    if (cfg.use_uncertainty_gate) {
+        if (weights.router_gate_prior.size() != kCplmNumGateFeatures * 2u ||
+            weights.router_gate_fc1_w.size() != kCplmGateHiddenDim * kCplmNumGateFeatures ||
+            weights.router_gate_fc1_b.size() != kCplmGateHiddenDim ||
+            weights.router_gate_fc2_w.size() != 2u * kCplmGateHiddenDim) {
+            err_out = "CplmHead uncertainty gate weight shape mismatch";
+            return false;
+        }
+        if (!check_all_finite(weights.router_gate_prior, "router_gate_prior") ||
+            !check_all_finite(weights.router_gate_fc1_w, "router_gate_fc1_w") ||
+            !check_all_finite(weights.router_gate_fc1_b, "router_gate_fc1_b") ||
+            !check_all_finite(weights.router_gate_fc2_w, "router_gate_fc2_w")) {
+            return false;
+        }
+    }
+    if (cfg.use_pmi_prior) {
+        if (weights.unigram_log_prior.size() != v || weights.lm_delta_bias.size() != v) {
+            err_out = "CplmHead PMI prior weight shape mismatch";
+            return false;
+        }
+        if (!check_all_finite(weights.unigram_log_prior, "unigram_log_prior") ||
+            !std::isfinite(weights.prior_scale) ||
+            !check_all_finite(weights.lm_delta_bias, "lm_delta_bias")) {
+            if (err_out.empty()) err_out = "CplmHead non-finite PMI prior_scale";
+            return false;
+        }
+    }
+    if (cfg.use_support_tilt) {
+        if (weights.support_tilt_w.size() != kCplmSupportTiltFeatures) {
+            err_out = "CplmHead support_tilt weight shape mismatch";
+            return false;
+        }
+        if (!check_all_finite(weights.support_tilt_w, "support_tilt_w") ||
+            !std::isfinite(weights.support_tilt_b)) {
+            if (err_out.empty()) err_out = "CplmHead non-finite support_tilt bias";
+            return false;
+        }
+    }
+
+    CplmHead candidate;
+    candidate.cfg_ = cfg;
+    if (candidate.cfg_.use_induction) {
+        candidate.cfg_.ind_rope_dim =
+            std::max<std::size_t>(2u, (candidate.cfg_.dim / 2u) & ~static_cast<std::size_t>(1u));
+    } else {
+        candidate.cfg_.ind_rope_dim = 0u;
+    }
+    candidate.w_ = std::move(weights);
+    if (!candidate.Finalize(err_out)) {
+        return false;
+    }
+    out_head = std::move(candidate);
+    return true;
+}
+
+bool CplmHead::Finalize(std::string& err_out) {
+    const std::size_t dc = cfg_.dim;
+    inv_sqrt_dim_ = 1.0F / std::sqrt(static_cast<float>(dc));
+    ln_vocab_ = std::log(static_cast<float>(std::max<std::size_t>(2u, cfg_.vocab_size)));
+
+    // Precompute RoPE inverse frequencies in FP64 (matches Orrery `RotaryEmbedding`).
+    const std::size_t sym_half = dc / 2u;
+    inv_freq_sym_.resize(sym_half);
+    for (std::size_t i = 0; i < sym_half; ++i) {
+        const double exponent = static_cast<double>(2u * i) / static_cast<double>(dc);
+        inv_freq_sym_[i] = static_cast<float>(1.0 / std::pow(cfg_.rope_theta, exponent));
+    }
+
+    k_sym_sink_normed_ = w_.k_sym_sink;
+    RmsNormInPlace(k_sym_sink_normed_.data(), nullptr, dc, cfg_.rms_norm_eps);
+
+    if (cfg_.use_induction) {
+        const std::size_t ind_half = cfg_.ind_rope_dim / 2u;
+        inv_freq_ind_.resize(ind_half);
+        for (std::size_t i = 0; i < ind_half; ++i) {
+            const double exponent = static_cast<double>(2u * i) / static_cast<double>(cfg_.ind_rope_dim);
+            inv_freq_ind_[i] = static_cast<float>(1.0 / std::pow(cfg_.rope_theta, exponent));
+        }
+        k_ind_sink_normed_ = w_.k_ind_sink;
+        RmsNormInPlace(k_ind_sink_normed_.data(), nullptr, dc, cfg_.rms_norm_eps);
+
+        const float sw0 = Softplus(w_.sfx_weights[0]);
+        const float sw1 = Softplus(w_.sfx_weights[1]);
+        const float sw2 = Softplus(w_.sfx_weights[2]);
+        sfx_c1_ = sw0;
+        sfx_c2_ = sw0 + sw1;
+        sfx_c3_ = sfx_c2_ + sw2;
+        recency_coef_ = Softplus(w_.raw_recency);
+        ssmax_coef_ = Softplus(w_.ssmax_ind);
+        sink_len_coef_ = Softplus(w_.sink_ind_len_scale);
+    }
+
+    (void)err_out;
+    return true;
+}
+
+void CplmHead::ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept {
+    const std::size_t dc = cfg_.dim;
+    const std::size_t d = cfg_.hidden_size;
+    detail::Avx2CplmMatVec(w_.q_sym_proj.data(), h_normed, dc, d, out_q);
+    detail::Avx2CplmMatVec(w_.k_sym_proj.data(), h_normed, dc, d, out_k);
+    RmsNormInPlace(out_q, w_.q_sym_norm.data(), dc, cfg_.rms_norm_eps);
+    RmsNormInPlace(out_k, w_.k_sym_norm.data(), dc, cfg_.rms_norm_eps);
+    ApplySplitHalfRopeInPlace(out_q, dc, doc_pos, inv_freq_sym_);
+    ApplySplitHalfRopeInPlace(out_k, dc, doc_pos, inv_freq_sym_);
+}
+
+void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept {
+    const std::size_t dc = cfg_.dim;
+    const std::size_t d = cfg_.hidden_size;
+    const std::size_t rdim = cfg_.ind_rope_dim;
+    const std::size_t off = dc - rdim;
+    detail::Avx2CplmMatVec(w_.q_ind_proj.data(), h_normed, dc, d, out_q);
+    detail::Avx2CplmMatVec(w_.k_ind_proj.data(), h_normed, dc, d, out_k);
+    RmsNormInPlace(out_q, w_.q_ind_norm.data(), dc, cfg_.rms_norm_eps);
+    RmsNormInPlace(out_k, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
+    ApplySplitHalfRopeInPlace(out_q + off, rdim, doc_pos, inv_freq_ind_);
+    ApplySplitHalfRopeInPlace(out_k + off, rdim, doc_pos, inv_freq_ind_);
+}
+
+bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                     std::int32_t current_token_id, const float* base_logits,
+                     const float* lm_w_mean_opt, float softcap,
+                     float* out_log_probs, CplmScoreResult& out_result,
+                     bool commit_to_session, std::string* err_out) const {
+    if (h_normed == nullptr || base_logits == nullptr || out_log_probs == nullptr) {
+        if (err_out != nullptr) *err_out = "CplmHead::Score received null pointer argument";
+        return false;
+    }
+    if (current_token_id < 0 || static_cast<std::size_t>(current_token_id) >= cfg_.vocab_size) {
+        if (err_out != nullptr) *err_out = "CplmHead::Score token_id out of vocab range";
+        return false;
+    }
+    if (cfg_.use_pmi_prior && lm_w_mean_opt == nullptr) {
+        if (err_out != nullptr) *err_out = "CplmHead PMI prior requires non-null lm_w_mean_opt vector";
+        return false;
+    }
+    ws.EnsureDim(cfg_.dim);
+    if (commit_to_session) {
+        const std::size_t prev_len = session.size();
+        if (!session.Append(*this, h_normed, current_token_id, ws.q_sym.data(),
+                            cfg_.use_induction ? ws.q_ind.data() : nullptr, err_out)) {
+            return false;
+        }
+        const std::size_t doc_start = session.current_doc_start();
+        const std::size_t doc_len = session.size() - doc_start;
+        const std::int32_t dp_q = session.current_doc_pos();
+        const bool ok = ScoreInternal(session.tokens_.data(), session.k_sym_.data(),
+                                      cfg_.use_induction ? session.k_ind_.data() : nullptr,
+                                      doc_start, doc_len, dp_q,
+                                      ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                                      ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                                      out_log_probs, out_result, err_out);
+        if (!ok) {
+            session.Truncate(prev_len);
+        }
+        return ok;
+    }
+
+    // Non-mutating score: construct temporary view of the active doc + pending token.
+    const std::size_t prev_len = session.size();
+    const bool is_new_doc = (prev_len == 0u) || (cfg_.bos_token_id >= 0 && current_token_id == cfg_.bos_token_id);
+    const std::size_t doc_start = is_new_doc ? prev_len : session.current_doc_start();
+    const std::int32_t dp_q = is_new_doc ? 0 : (session.current_doc_pos() + 1);
+    const std::size_t doc_len = static_cast<std::size_t>(dp_q) + 1u;
+
+    std::vector<std::int32_t> tmp_toks(doc_len);
+    std::vector<float> tmp_ks(doc_len * cfg_.dim);
+    std::vector<float> tmp_ki;
+    if (doc_len > 1u) {
+        std::memcpy(tmp_toks.data(), session.tokens_.data() + doc_start, (doc_len - 1u) * sizeof(std::int32_t));
+        std::memcpy(tmp_ks.data(), session.k_sym_.data() + doc_start * cfg_.dim,
+                    (doc_len - 1u) * cfg_.dim * sizeof(float));
+    }
+    tmp_toks[doc_len - 1u] = current_token_id;
+    ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), tmp_ks.data() + (doc_len - 1u) * cfg_.dim);
+    if (cfg_.use_induction) {
+        tmp_ki.resize(doc_len * cfg_.dim);
+        if (doc_len > 1u) {
+            std::memcpy(tmp_ki.data(), session.k_ind_.data() + doc_start * cfg_.dim,
+                        (doc_len - 1u) * cfg_.dim * sizeof(float));
+        }
+        ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), tmp_ki.data() + (doc_len - 1u) * cfg_.dim);
+    }
+    return ScoreInternal(tmp_toks.data(), tmp_ks.data(),
+                         cfg_.use_induction ? tmp_ki.data() : nullptr,
+                         0u, doc_len, dp_q,
+                         ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                         ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                         out_log_probs, out_result, err_out);
+}
+
+bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                         const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                         float* out_log_probs, CplmScoreResult& out_result,
+                         std::string* err_out) const {
+    if (session.empty() || h_normed == nullptr) {
+        if (err_out != nullptr) *err_out = "CplmHead::ScoreLast called with empty session or null hidden state";
+        return false;
+    }
+    ws.EnsureDim(cfg_.dim);
+    const std::size_t doc_start = session.current_doc_start();
+    const std::size_t doc_len = session.size() - doc_start;
+    const std::int32_t dp_q = session.current_doc_pos();
+    ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data());
+    if (cfg_.use_induction) {
+        ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), ws.k_ind.data());
+    }
+    return ScoreInternal(session.tokens_.data(), session.k_sym_.data(),
+                         cfg_.use_induction ? session.k_ind_.data() : nullptr,
+                         doc_start, doc_len, dp_q,
+                         ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                         ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                         out_log_probs, out_result, err_out);
+}
+
+bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr, const float* k_ind_ptr,
+                             std::size_t doc_start, std::size_t doc_len, std::int32_t dp_q,
+                             const float* q_sym, const float* q_ind,
+                             CplmWorkspace& ws, const float* h_normed,
+                             const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                             float* out_log_probs, CplmScoreResult& out_result,
+                             std::string* err_out) const {
+    out_result = {};
+    if (base_logits == nullptr || out_log_probs == nullptr || doc_len == 0u) {
+        if (err_out != nullptr) *err_out = "CplmHead::ScoreInternal invalid pointers or empty doc";
+        return false;
+    }
+    const std::size_t v = cfg_.vocab_size;
+    const std::size_t dc = cfg_.dim;
+    const std::size_t d = cfg_.hidden_size;
+
+    ws.EnsureVocab(v);
+    ws.EnsureDocLen(doc_len);
+
+    // 1. Optional output centering + softcap + PMI prior (`modeling_orrery.py:base_lm_logits`).
+    const float* eff_logits = base_logits;
+    if (cfg_.use_pmi_prior || softcap > 0.0F) {
+        float centering_bias = 0.0F;
+        if (cfg_.use_pmi_prior) {
+            if (lm_w_mean_opt == nullptr) {
+                if (err_out != nullptr) {
+                    *err_out = "CplmHead PMI prior requires non-null lm_w_mean_opt vector";
+                }
+                return false;
+            }
+            centering_bias = -detail::Avx2CplmDot(h_normed, lm_w_mean_opt, d);
+        }
+        if (softcap > 0.0F) {
+            const float inv_sc = 1.0F / softcap;
+            for (std::size_t i = 0; i < v; ++i) {
+                float z = base_logits[i] + centering_bias;
+                z = softcap * std::tanh(z * inv_sc);
+                if (cfg_.use_pmi_prior) {
+                    z += w_.prior_scale * w_.unigram_log_prior[i] + w_.lm_delta_bias[i];
+                }
+                ws.logits_buf[i] = z;
+            }
+        } else {
+            detail::Avx2CplmAddCenteredPrior(base_logits, v, centering_bias, w_.prior_scale,
+                                             w_.unigram_log_prior.data(), w_.lm_delta_bias.data(),
+                                             ws.logits_buf.data());
+        }
+        eff_logits = ws.logits_buf.data();
+    }
+
+    // 2. Mark active-doc seen tokens for `support_tilt` (O(doc_len), generation-stamped).
+    const std::uint32_t* seen_ptr = nullptr;
+    std::uint32_t cur_seen = 0u;
+    if (cfg_.use_support_tilt) {
+        cur_seen = ws.NextSeenGen();
+        for (std::size_t j = 0; j < doc_len; ++j) {
+            const std::int32_t tid = tok_ptr[doc_start + j];
+            if (tid >= 0 && static_cast<std::size_t>(tid) < v) {
+                ws.seen_gen[static_cast<std::size_t>(tid)] = cur_seen;
+            }
+        }
+        seen_ptr = ws.seen_gen.data();
+    }
+
+    // 3. Base LM vocab stats: exact LSE + optional uncertainty features + unseen-support LSE.
+    const detail::CplmVocabStatsRaw stats = detail::Avx2CplmVocabStats(eff_logits, v, seen_ptr, cur_seen);
+    if (!stats.has_finite || !(stats.sum_exp > 0.0F)) {
+        if (err_out != nullptr) *err_out = "CplmHead received non-finite base logits";
+        return false;
+    }
+    const float ln_s = std::log(stats.sum_exp);
+    const float lse_base = stats.top1 + ln_s;
+    out_result.lse_base = lse_base;
+
+    // 4. Symbol stream pointer attention over active doc `[doc_start, doc_start + doc_len)`.
+    const float* doc_ks = k_sym_ptr + doc_start * dc;
+    detail::Avx2CplmPointerDots(q_sym, doc_ks, doc_len, dc, inv_sqrt_dim_, ws.sc_sym.data());
+    const float sk_sym = detail::Avx2CplmDot(q_sym, k_sym_sink_normed_.data(), dc) * inv_sqrt_dim_ + w_.sink_sym_bias;
+
+    float max_sc_sym = ws.sc_sym[0];
+    for (std::size_t j = 1; j < doc_len; ++j) {
+        if (ws.sc_sym[j] > max_sc_sym) max_sc_sym = ws.sc_sym[j];
+    }
+    const float max_sym_all = std::max(max_sc_sym, sk_sym);
+    double sum_exp_sc_sym = 0.0;
+    for (std::size_t j = 0; j < doc_len; ++j) {
+        sum_exp_sc_sym += std::exp(static_cast<double>(ws.sc_sym[j] - max_sc_sym));
+    }
+    const float lse_sc_sym = max_sc_sym + static_cast<float>(std::log(sum_exp_sc_sym));
+    double sum_exp_sym_all = 0.0;
+    for (std::size_t j = 0; j < doc_len; ++j) {
+        sum_exp_sym_all += std::exp(static_cast<double>(ws.sc_sym[j] - max_sym_all));
+    }
+    sum_exp_sym_all += std::exp(static_cast<double>(sk_sym - max_sym_all));
+    const float lse_sym_all = max_sym_all + static_cast<float>(std::log(sum_exp_sym_all));
+    for (std::size_t j = 0; j < doc_len; ++j) {
+        ws.la_sym[j] = ws.sc_sym[j] - lse_sym_all;
+    }
+    const float ls_sym = sk_sym - lse_sym_all;
+
+    // 5. Induction stream pointer attention over `j in [0, doc_len - 1)` -> token `j + 1`.
+    const std::size_t n_ind = (cfg_.use_induction && doc_len > 1u) ? (doc_len - 1u) : 0u;
+    float ls_ind = -std::numeric_limits<float>::infinity();
+    float max_sc_ind = 0.0F;
+    float sk_ind = 0.0F;
+    bool has_m1 = false;
+    bool has_m2 = false;
+    bool has_m3 = false;
+
+    if (cfg_.use_induction) {
+        const float dp_q_f = static_cast<float>(dp_q);
+        const float ss_mult_ind = 1.0F + ssmax_coef_ * std::log(dp_q_f + 2.718281828459045F) * 0.25F;
+        const float sink_len_ind = sink_len_coef_ * std::log(dp_q_f + 1.0F);
+        sk_ind = detail::Avx2CplmDot(q_ind, k_ind_sink_normed_.data(), dc) * inv_sqrt_dim_ +
+                 w_.sink_ind_bias + sink_len_ind;
+
+        if (n_ind > 0u) {
+            const float* doc_ki = k_ind_ptr + doc_start * dc;
+            const float ind_scale = inv_sqrt_dim_ * ss_mult_ind;
+            detail::Avx2CplmPointerDots(q_ind, doc_ki, n_ind, dc, ind_scale, ws.sc_ind.data());
+
+            const std::size_t q_abs_in_doc = doc_len - 1u;
+            const std::int32_t q_tok0 = tok_ptr[doc_start + q_abs_in_doc];
+            const std::int32_t q_tok1 = (dp_q >= 1) ? tok_ptr[doc_start + q_abs_in_doc - 1u] : -2;
+            const std::int32_t q_tok2 = (dp_q >= 2) ? tok_ptr[doc_start + q_abs_in_doc - 2u] : -3;
+
+            for (std::size_t j = 0; j < n_ind; ++j) {
+                const std::int32_t k_tok0 = tok_ptr[doc_start + j];
+                const bool m1 = (q_tok0 == k_tok0);
+                bool m2 = false;
+                bool m3 = false;
+                if (m1) {
+                    has_m1 = true;
+                    if (dp_q >= 1 && j >= 1u && q_tok1 == tok_ptr[doc_start + j - 1u]) {
+                        m2 = true;
+                        has_m2 = true;
+                        if (dp_q >= 2 && j >= 2u && q_tok2 == tok_ptr[doc_start + j - 2u]) {
+                            m3 = true;
+                            has_m3 = true;
+                        }
+                    }
+                }
+                const float sfx_bonus = m3 ? sfx_c3_ : (m2 ? sfx_c2_ : (m1 ? sfx_c1_ : 0.0F));
+                const float dist = static_cast<float>(q_abs_in_doc - j);
+                ws.sc_ind[j] += sfx_bonus - recency_coef_ * std::log(dist);
+            }
+
+            max_sc_ind = ws.sc_ind[0];
+            for (std::size_t j = 1; j < n_ind; ++j) {
+                if (ws.sc_ind[j] > max_sc_ind) max_sc_ind = ws.sc_ind[j];
+            }
+            const float max_ind_all = std::max(max_sc_ind, sk_ind);
+            double sum_exp_ind_all = 0.0;
+            for (std::size_t j = 0; j < n_ind; ++j) {
+                sum_exp_ind_all += std::exp(static_cast<double>(ws.sc_ind[j] - max_ind_all));
+            }
+            sum_exp_ind_all += std::exp(static_cast<double>(sk_ind - max_ind_all));
+            const float lse_ind_all = max_ind_all + static_cast<float>(std::log(sum_exp_ind_all));
+            for (std::size_t j = 0; j < n_ind; ++j) {
+                ws.la_ind[j] = ws.sc_ind[j] - lse_ind_all;
+            }
+            ls_ind = sk_ind - lse_ind_all;
+        } else {
+            // No valid induction keys (`doc_pos == 0`): sink absorbs 100% of induction mass.
+            ls_ind = 0.0F;
+        }
+    }
+
+    // 6. Mixture gate (`log_w_lm0`, `log_w_sym`, `log_w_ind`).
+    float phi[kCplmNumGateFeatures]{};
+    const float base_z_sym = detail::Avx2CplmDot(h_normed, w_.w_copy_sym.data(), d) + w_.copy_sym_bias;
+    float base_z_ind = -std::numeric_limits<float>::infinity();
+    float log_w_lm0 = 0.0F;
+    float log_w_sym = 0.0F;
+    float log_w_ind = -std::numeric_limits<float>::infinity();
+
+    if (cfg_.use_induction) {
+        base_z_ind = detail::Avx2CplmDot(h_normed, w_.w_copy_ind.data(), d) + w_.copy_ind_bias;
+    }
+
+    if (cfg_.use_uncertainty_gate) {
+        const float ent = ln_s + stats.sum_neg_d_exp / stats.sum_exp;
+        const float doc_len_q = static_cast<float>(dp_q) + 1.0F;
+        const float raw_ind_adv = (n_ind > 0u) ? ((max_sc_ind - sk_ind) / 3.5F) : -4.0F;
+
+        phi[0] = ent / ln_vocab_ - 0.50F;
+        phi[1] = -(stats.top1 - lse_base) / ln_vocab_ - 0.40F;
+        phi[2] = 0.50F - std::tanh(std::max(0.0F, stats.top1 - stats.top2) * 0.35F);
+        phi[3] = std::tanh((max_sc_sym - sk_sym) / 3.0F);
+        phi[4] = std::tanh((max_sc_sym - (lse_sc_sym - std::log(doc_len_q))) / 2.5F);
+        phi[5] = std::tanh(raw_ind_adv);
+        phi[6] = std::log(doc_len_q) / std::log(257.0F) - 0.50F;
+        phi[7] = (dp_q == 0) ? 1.0F : 0.0F;
+        phi[8] = (has_m1 ? 1.0F : 0.0F) - 0.65F;
+        phi[9] = (has_m2 ? 1.0F : 0.0F) + (has_m3 ? 0.50F : 0.0F);
+
+        float hidden[kCplmGateHiddenDim]{};
+        for (std::size_t h_i = 0; h_i < kCplmGateHiddenDim; ++h_i) {
+            float acc = w_.router_gate_fc1_b[h_i];
+            const float* row = w_.router_gate_fc1_w.data() + h_i * kCplmNumGateFeatures;
+            for (std::size_t f_i = 0; f_i < kCplmNumGateFeatures; ++f_i) {
+                acc += row[f_i] * phi[f_i];
+            }
+            hidden[h_i] = Silu(acc);
+        }
+        float gate_mod[2]{};
+        for (std::size_t o = 0; o < 2u; ++o) {
+            float prior_acc = 0.0F;
+            for (std::size_t f_i = 0; f_i < kCplmNumGateFeatures; ++f_i) {
+                prior_acc += phi[f_i] * w_.router_gate_prior[f_i * 2u + o];
+            }
+            float mlp_acc = 0.0F;
+            const float* row = w_.router_gate_fc2_w.data() + o * kCplmGateHiddenDim;
+            for (std::size_t h_i = 0; h_i < kCplmGateHiddenDim; ++h_i) {
+                mlp_acc += hidden[h_i] * row[h_i];
+            }
+            gate_mod[o] = prior_acc + 4.0F * mlp_acc;
+        }
+        const float z_lm = 0.0F;
+        const float z_sym = base_z_sym + gate_mod[0];
+        const float z_ind = base_z_ind + gate_mod[1];
+        const float z_max = std::max({z_lm, z_sym, z_ind});
+        const float lse_g = z_max + std::log(std::exp(z_lm - z_max) + std::exp(z_sym - z_max) +
+                                             std::exp(z_ind - z_max));
+        log_w_lm0 = z_lm - lse_g;
+        log_w_sym = z_sym - lse_g;
+        log_w_ind = z_ind - lse_g;
+    } else if (cfg_.use_induction) {
+        const float z_lm = lse_base;
+        const float z_max = std::max({z_lm, base_z_sym, base_z_ind});
+        const float lse_g = z_max + std::log(std::exp(z_lm - z_max) + std::exp(base_z_sym - z_max) +
+                                             std::exp(base_z_ind - z_max));
+        log_w_lm0 = z_lm - lse_g;
+        log_w_sym = base_z_sym - lse_g;
+        log_w_ind = base_z_ind - lse_g;
+    } else {
+        const float z_lm = lse_base;
+        const float z_max = std::max(z_lm, base_z_sym);
+        const float lse_g = z_max + std::log(std::exp(z_lm - z_max) + std::exp(base_z_sym - z_max));
+        log_w_lm0 = z_lm - lse_g;
+        log_w_sym = base_z_sym - lse_g;
+    }
+
+    const float log_w_gen = cfg_.use_induction
+                                ? LogAddExp(LogAddExp(log_w_lm0, log_w_sym + ls_sym), log_w_ind + ls_ind)
+                                : LogAddExp(log_w_lm0, log_w_sym + ls_sym);
+
+    // 7. Fill dense generative log-probs, then fuse ONLY O(|S_t|) copy entries via generation-stamped LogAddExp.
+    detail::Avx2CplmFillBaseLogProbs(eff_logits, v, log_w_gen - lse_base, out_log_probs);
+
+    const std::uint32_t cur_gen = ws.NextAccumGen();
+    auto scatter_copy = [&](std::int32_t tok_id, float log_val) noexcept {
+        if (tok_id < 0 || static_cast<std::size_t>(tok_id) >= v || !std::isfinite(log_val)) {
+            return;
+        }
+        const std::size_t uid = static_cast<std::size_t>(tok_id);
+        if (ws.accum_gen[uid] != cur_gen) {
+            ws.accum_gen[uid] = cur_gen;
+            ws.accum_val[uid] = log_val;
+            ws.touched_ids.push_back(tok_id);
+        } else {
+            ws.accum_val[uid] = LogAddExp(ws.accum_val[uid], log_val);
+        }
+    };
+
+    for (std::size_t j = 0; j < doc_len; ++j) {
+        scatter_copy(tok_ptr[doc_start + j], log_w_sym + ws.la_sym[j]);
+    }
+    if (cfg_.use_induction) {
+        for (std::size_t j = 0; j < n_ind; ++j) {
+            scatter_copy(tok_ptr[doc_start + j + 1u], log_w_ind + ws.la_ind[j]);
+        }
+    }
+
+    for (std::int32_t tok_id : ws.touched_ids) {
+        const std::size_t uid = static_cast<std::size_t>(tok_id);
+        out_log_probs[uid] = LogAddExp(out_log_probs[uid], ws.accum_val[uid]);
+    }
+
+    // 8. Optional support-partitioned log-odds tilt (`modeling_orrery.py:6974-7045`).
+    float log_z = 0.0F;
+    if (cfg_.use_support_tilt) {
+        const bool has_outside = (stats.has_unseen != 0) && (stats.unseen_sum_exp > 0.0F);
+        float u_prob = 0.0F;
+        if (has_outside) {
+            const float lse_unseen = stats.unseen_max + std::log(stats.unseen_sum_exp);
+            const float lb_outside = lse_unseen - lse_base;
+            const float lu = std::min(0.0F, log_w_gen + lb_outside);
+            u_prob = std::exp(lu);
+        }
+        const float top1_seen =
+            (ws.seen_gen[static_cast<std::size_t>(stats.top1_idx)] == cur_seen) ? 1.0F : 0.0F;
+        float tilt_dot = w_.support_tilt_b;
+        for (std::size_t i = 0; i < kCplmNumGateFeatures; ++i) {
+            tilt_dot += w_.support_tilt_w[i] * phi[i];
+        }
+        tilt_dot += w_.support_tilt_w[10] * top1_seen;
+        tilt_dot += w_.support_tilt_w[11] * u_prob;
+        const float delta = 2.0F * std::tanh(tilt_dot * 0.5F);
+        const float arg = std::max(-1.0F + 1.0e-7F, u_prob * std::expm1(delta));
+        log_z = std::log1p(arg);
+        detail::Avx2CplmApplySupportTilt(out_log_probs, v, ws.seen_gen.data(), cur_seen, delta, log_z);
+    }
+
+    const float raw_gate = cfg_.use_support_tilt
+                               ? ((1.0F - std::exp(log_w_gen)) * std::exp(-log_z))
+                               : (1.0F - std::exp(log_w_gen));
+    out_result.copy_gate = std::clamp(raw_gate, 0.0F, 1.0F);
+    out_result.log_w_lm0 = log_w_lm0;
+    out_result.log_w_sym = log_w_sym;
+    out_result.log_w_ind = log_w_ind;
+    out_result.log_w_gen = log_w_gen;
+    out_result.log_z = log_z;
+    out_result.touched_vocab = ws.touched_ids.size();
+    return true;
+}
+
+}  // namespace sonder::backends::llamacpp

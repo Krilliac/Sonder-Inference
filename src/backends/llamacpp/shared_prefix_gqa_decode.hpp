@@ -84,6 +84,10 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
 class GqaDecodeThreadPool {
 public:
     explicit GqaDecodeThreadPool(std::size_t num_threads = 1);
+    // Test-injectable constructor: invokes `before_spawn(worker_idx)` before creating each worker
+    // thread (`0 <= worker_idx < num_threads - 1`) to deterministically test partial startup failure
+    // cleanup without `std::terminate`.
+    GqaDecodeThreadPool(std::size_t num_threads, const std::function<void(std::size_t)>& before_spawn);
     ~GqaDecodeThreadPool();
 
     GqaDecodeThreadPool(const GqaDecodeThreadPool&) = delete;
@@ -135,7 +139,7 @@ struct SharedPrefixGqaGeometry {
                                                   std::span<const std::size_t> suffix_lens) noexcept;
 
 // Baseline uncoalesced tiled Flash-Decode: each agent sweeps `[0, shared_len)` + `[0, suffix_len_i)`
-// independently (`N` redundant reads of `k_shared_bf16` / `v_shared_bf16`).
+// independently (`N` redundant reads of `k_shared_bf16` / `v_shared_bf16`) in ONE thread-pool dispatch.
 bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
                                      const std::uint16_t* q_agents_bf16,
                                      const std::uint16_t* k_shared_bf16,
@@ -147,6 +151,22 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
                                      float* out_fp32 = nullptr,
                                      GqaDecodeThreadPool* pool = nullptr,
                                      bool allow_avx2 = true) noexcept;
+
+// Equal-dispatch uncoalesced distinct-slot DRAM baseline: each agent `i` sweeps its own physical
+// `[0, shared_len)` KV buffer `k_shared_per_agent[i]` / `v_shared_per_agent[i]` + private suffix
+// inside ONE thread-pool dispatch across KV heads (eliminating `N`x condvar dispatch overhead so
+// benchmarks measure pure KV memory-traffic savings).
+bool ExecuteUncoalescedGqaDecodePerAgentBf16(const SharedPrefixGqaGeometry& geom,
+                                             const std::uint16_t* q_agents_bf16,
+                                             std::span<const std::uint16_t* const> k_shared_per_agent,
+                                             std::span<const std::uint16_t* const> v_shared_per_agent,
+                                             std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                             std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                             std::span<const std::size_t> suffix_lens,
+                                             std::uint16_t* out_bf16,
+                                             float* out_fp32 = nullptr,
+                                             GqaDecodeThreadPool* pool = nullptr,
+                                             bool allow_avx2 = true) noexcept;
 
 // Standalone CPU L2-tiled single-read shared-prefix multi-agent BF16 GQA decode (`blood.cpp` / `Hydragen`).
 // Reads each `[t0, t1)` tile of `k_shared_bf16` / `v_shared_bf16` ONCE across all `N * (H_q / H_kv)`
@@ -186,6 +206,7 @@ struct SharedPrefixDecodePlannerConfig {
     bool has_valid_checkpoint = false;
     std::size_t min_shared_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::size_t swa_window_tokens = 0;  // 0 = full global causal attention; >0 = bypass if kv_pos > swa_window
+    std::uint64_t kv_bytes_per_token = 0;  // physical KV bytes per token for planned vs executed byte accounting
 };
 
 struct DecodeSlotPrefixView {
@@ -246,15 +267,41 @@ public:
                                                       std::vector<PlannedBatchItem>& planned_items) const;
 
     // Commits telemetry after a successful decode step (`rc == 0`).
-    void CommitStep(const SharedPrefixDecodeStepPlan& step_plan) noexcept {
+    // `kernel_executed` is false when `llama_decode` ran upstream per-sequence attention (accounting
+    // planned/coalescable savings only) and true when a single-read fused GQA kernel physically elided
+    // the shared-prefix KV reads.
+    void CommitStep(const SharedPrefixDecodeStepPlan& step_plan, bool kernel_executed = false) noexcept {
         if (step_plan.fused_groups == 0u || step_plan.kv_token_reads_saved == 0u) {
+            stats_.active_coalesced_agents = 0u;
             return;
         }
         ++stats_.fused_decode_steps;
         stats_.fused_decode_groups += step_plan.fused_groups;
-        stats_.fused_decode_agents += step_plan.fused_agents;
+        stats_.active_coalesced_agents = step_plan.fused_agents;
+        stats_.peak_coalesced_agents = std::max(stats_.peak_coalesced_agents, step_plan.fused_agents);
+        stats_.cumulative_coalesced_agent_steps += step_plan.fused_agents;
         stats_.kv_token_reads_saved += step_plan.kv_token_reads_saved;
+        const std::uint64_t step_saved_bytes =
+            (config_.kv_bytes_per_token > 0u &&
+             step_plan.kv_token_reads_saved > (std::numeric_limits<std::uint64_t>::max() / config_.kv_bytes_per_token))
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (step_plan.kv_token_reads_saved * config_.kv_bytes_per_token);
+        stats_.planned_saved_kv_bytes =
+            (stats_.planned_saved_kv_bytes > std::numeric_limits<std::uint64_t>::max() - step_saved_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (stats_.planned_saved_kv_bytes + step_saved_bytes);
+        if (kernel_executed) {
+            stats_.executed_kv_token_reads_saved += step_plan.kv_token_reads_saved;
+            stats_.executed_saved_kv_bytes =
+                (stats_.executed_saved_kv_bytes > std::numeric_limits<std::uint64_t>::max() - step_saved_bytes)
+                    ? std::numeric_limits<std::uint64_t>::max()
+                    : (stats_.executed_saved_kv_bytes + step_saved_bytes);
+        }
     }
+
+    // Clears instantaneous `active_coalesced_agents` gauge when a non-coalesced decode step runs or
+    // when active decoding drains to idle, while preserving cumulative step/byte counters.
+    void ClearActiveStep() noexcept { stats_.active_coalesced_agents = 0u; }
 
 private:
     SharedPrefixDecodePlannerConfig config_{};
@@ -303,14 +350,34 @@ public:
         if (src_idx >= lineage_.size() || dst_idx >= lineage_.size() || src_idx == dst_idx || shared_len == 0u) {
             return;
         }
-        if (lineage_[src_idx] == 0u) {
-            lineage_[src_idx] = next_lineage_++;
-            shared_len_[src_idx] = shared_len;
-        } else {
-            shared_len_[src_idx] = std::max(shared_len_[src_idx], shared_len);
+        // Clear any prior lineage on `dst_idx` first (its KV was wiped prior to `seq_cp`).
+        ClearSlot(dst_idx);
+        const std::uint64_t src_lid = lineage_[src_idx];
+        bool src_has_live_peers = false;
+        if (src_lid != 0u) {
+            for (std::size_t i = 0; i < lineage_.size(); ++i) {
+                if (i != src_idx && i != dst_idx && lineage_[i] == src_lid) {
+                    src_has_live_peers = true;
+                    break;
+                }
+            }
         }
-        lineage_[dst_idx] = lineage_[src_idx];
-        shared_len_[dst_idx] = shared_len;
+        if (!src_has_live_peers) {
+            // Either `src_idx` had no lineage yet or was the sole surviving member of an older
+            // lineage: mint a fresh lineage anchored at the exact newly cloned `[0, shared_len)`.
+            const std::uint64_t lid = next_lineage_++;
+            lineage_[src_idx] = lid;
+            shared_len_[src_idx] = shared_len;
+            lineage_[dst_idx] = lid;
+            shared_len_[dst_idx] = shared_len;
+            return;
+        }
+        // `src_idx` already shares `src_lid` with one or more peer slots `[0, shared_len_[src_idx])`.
+        // Any tokens in `[shared_len_[src_idx], shared_len)` were decoded independently by `src_idx`
+        // into private KV cells NOT shared with those older peers, so bound the group's common
+        // physical prefix conservatively by `min(shared_len_[src_idx], shared_len)` (never `max`!).
+        lineage_[dst_idx] = src_lid;
+        shared_len_[dst_idx] = std::min(shared_len_[src_idx], shared_len);
     }
 
     void OnExclusiveTaskCompleted(std::size_t touched_slot,

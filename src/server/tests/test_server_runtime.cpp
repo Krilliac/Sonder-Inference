@@ -88,7 +88,7 @@ TEST_CASE("runtime: health and models are unchanged for backends without runtime
     CHECK(backend.find("runtime") == nullptr);
     const json::Value m = get(f.port, "/v1/models").json();
     const auto& ext = *m.find("data")->as_array().at(0).find("sonder");
-    CHECK(ext.dump() == R"({"backend":"mock","default":true,"synthetic":true})");
+    CHECK(ext.dump() == R"({"backend":"mock","default":true,"synthetic":true,"resident":true,"context_length":4096})");
     CHECK(f.of_type("backend.gpu_memory.sample").empty());
     CHECK(f.of_type("backend.warning").empty());
 }

@@ -1,0 +1,58 @@
+// Minimal zero-STL/zero-UCRT internal header shared between `cplm_sidecar.cpp`
+// and the `/arch:AVX2`-compiled `cplm_sidecar_avx2.cpp` translation unit.
+//
+// CRITICAL: Keep this header strictly limited to `<cstddef>` and `<cstdint>` so compiling
+// `cplm_sidecar_avx2.cpp` with `/arch:AVX2` never pulls in `<cwchar>` / `<string>`
+// (`_Avx2WmemEnabledWeakValue = 1`) or VEX-encoded stdlib COMDATs.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sonder::backends::llamacpp::detail {
+
+// Single-precision dot product: sum_{i=0}^{dim-1} a[i] * b[i].
+float Avx2CplmDot(const float* a, const float* b, std::size_t dim) noexcept;
+
+// Row-major matrix-vector multiply: out[r] = dot(w[r * cols ..], x), r in [0, rows).
+void Avx2CplmMatVec(const float* w, const float* x, std::size_t rows, std::size_t cols, float* out) noexcept;
+
+// Pointer attention dot products: out_scores[j] = dot(q, keys[j * dim ..]) * scale, j in [0, n_keys).
+void Avx2CplmPointerDots(const float* q, const float* keys, std::size_t n_keys, std::size_t dim, float scale,
+                         float* out_scores) noexcept;
+
+// Two-pass L2-resident AVX2 vocabulary stats for exact CPLM uncertainty features + optional unseen support LSE.
+// Matches `CPLMPointerHead._vocab_chunked_logits_stats`:
+//   d = max(z - top1, -120.0), e = exp(d), s = sum(e), t = -sum(d * e).
+// Caller computes final `log(s)` outside this TU to keep `<cmath>` out of the `/arch:AVX2` TU.
+struct CplmVocabStatsRaw {
+    float top1 = 0.0F;
+    float top2 = 0.0F;
+    std::int32_t top1_idx = 0;
+    float sum_exp = 0.0F;
+    float sum_neg_d_exp = 0.0F;
+    float unseen_max = 0.0F;
+    float unseen_sum_exp = 0.0F;
+    int has_finite = 0;
+    int has_unseen = 0;
+};
+
+CplmVocabStatsRaw Avx2CplmVocabStats(const float* logits, std::size_t vocab_size, const std::uint32_t* seen_gen,
+                                     std::uint32_t cur_gen) noexcept;
+
+// Vectorized base-LM log-prob fill: out_lp[v] = base_offset + logits[v].
+void Avx2CplmFillBaseLogProbs(const float* logits, std::size_t vocab_size, float base_offset,
+                              float* out_lp) noexcept;
+
+// Vectorized softcap + optional centering + PMI prior add into `out_logits` (used when `use_pmi_prior` or `softcap > 0`).
+// Here `centering_bias = -h_dot_w_mean`; prior is `prior_scale * unigram_prior[v] + lm_delta_bias[v]`.
+void Avx2CplmAddCenteredPrior(const float* src_logits, std::size_t vocab_size, float centering_bias,
+                              float prior_scale, const float* unigram_prior, const float* lm_delta_bias,
+                              float* dst_logits) noexcept;
+
+// Applies exact support-partitioned tilt in place:
+//   out[v] = (seen ? lp[v] : lp[v] + delta) - log_z.
+void Avx2CplmApplySupportTilt(float* lp, std::size_t vocab_size, const std::uint32_t* seen_gen,
+                              std::uint32_t cur_gen, float delta, float log_z) noexcept;
+
+}  // namespace sonder::backends::llamacpp::detail

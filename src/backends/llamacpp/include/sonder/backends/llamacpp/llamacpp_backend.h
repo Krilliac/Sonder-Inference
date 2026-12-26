@@ -612,6 +612,10 @@ struct GenerateRequest {
     // this request's prompt/output tokens in shared KV prefix slots, L2 radix cache, host
     // checkpoints, prefix coalescer, or global speculative decoding tables.
     bool no_cache_retain = false;
+    // Trusted tenant/credential cache-partition key (empty = local single-tenant default).
+    // Cross-slot prefix matching, active-slot `seq_cp` cloning, cold prefix coalescing, L2 radix
+    // cache, and host checkpoints are strictly isolated across distinct `cache_scope` values.
+    std::string cache_scope{};
 };
 
 // One event per generated token. After the last token a final event with
@@ -632,6 +636,9 @@ struct TokenEvent {
     // Bytes of an incomplete UTF-8 sequence still held back after this token
     // (0 = the text released so far ends on a character boundary).
     std::uint32_t utf8_pending_bytes = 0;
+    // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) when active.
+    bool has_cplm_copy_gate = false;
+    float cplm_copy_gate = 0.0F;
 };
 
 // Return false to stop generation (treated as cancellation).
@@ -871,8 +878,19 @@ struct PrefixCoalescerStats {
 struct SharedPrefixDecodeStats {
     std::uint64_t fused_decode_steps = 0;
     std::uint64_t fused_decode_groups = 0;
-    std::uint64_t fused_decode_agents = 0;
-    std::uint64_t kv_token_reads_saved = 0;  // planned/coalescable shared-prefix KV-token reads across seq_cp groups
+    // Instantaneous count of coalesced agents in the most recent decode step (0 when idle / uncoalesced).
+    std::uint64_t active_coalesced_agents = 0;
+    // High-water instantaneous count of concurrent coalesced agents observed in a single decode step.
+    std::uint64_t peak_coalesced_agents = 0;
+    // Cumulative sum of coalesced agent-steps across all `fused_decode_steps`.
+    std::uint64_t cumulative_coalesced_agent_steps = 0;
+    // Planned/coalescable shared-prefix KV-token reads across physical `seq_cp` groups.
+    std::uint64_t kv_token_reads_saved = 0;
+    // Shared-prefix KV-token reads physically elided by single-read fused GQA kernel execution.
+    std::uint64_t executed_kv_token_reads_saved = 0;
+    // Planned/coalescable vs physically executed KV-byte reads saved (`reads_saved * kv_bytes_per_token`).
+    std::uint64_t planned_saved_kv_bytes = 0;
+    std::uint64_t executed_saved_kv_bytes = 0;
 };
 
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
@@ -1234,6 +1252,8 @@ struct TokenLogprobInfo {
     float logprob = 0.0F;
     std::vector<std::pair<Token, float>> top_logprobs;
     SampledProbInfo sampled_prob{};
+    bool has_cplm_copy_gate = false;
+    float cplm_copy_gate = 0.0F;
 };
 
 // Computes exact log-softmax logprob for `chosen_token` and up to `top_k`
@@ -1274,6 +1294,7 @@ struct PrefixSlotMeta {
     std::int32_t id = 0;
     std::vector<Token> tokens;
     std::string session_key;
+    std::string cache_scope;
     std::uint64_t last_used = 0;
     // KV ownership (kv.sequence.usage). `owner_tag` is the request that last held
     // the slot (it stays after release); `last_active_ms` is the steady clock in ms
@@ -1288,14 +1309,15 @@ struct SlotSelection {
     std::size_t matched_prefix = 0;  // clamped to min(lcp, prompt.size() - 1)
 };
 
-// Selects a KV slot for `prompt` and optional `session_key`:
-//   1. Exact non-empty `session_key` match
-//   2. Longest common token prefix (> 0), tie-broken by most recently used
-//   3. Least recently used slot (lowest `last_used`)
+// Selects a KV slot for `prompt`, optional `session_key`, and tenant `cache_scope`:
+//   1. Exact non-empty `session_key` match within the same `cache_scope`
+//   2. Longest common token prefix (> 0) within the same `cache_scope`, tie-broken by MRU
+//   3. Least recently used slot (lowest `last_used`, with `matched_prefix = 0`)
 // `matched_prefix` is clamped to `prompt.size() - 1` (0 when prompt has <= 1
 // token) so at least one prompt token is always decoded for fresh logits.
 [[nodiscard]] SlotSelection SelectPrefixSlot(std::span<const PrefixSlotMeta> slots, std::span<const Token> prompt,
-                                             std::string_view session_key) noexcept;
+                                             std::string_view session_key,
+                                             std::string_view cache_scope = {}) noexcept;
 
 // Fast, allocation-light rolling 4-gram / 3-gram self-speculation matcher.
 // Stores indices into the caller's token history in flat fixed-size hash tables

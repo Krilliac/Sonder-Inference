@@ -145,4 +145,11 @@ TEST_CASE("priority and deadline headers are validated independently") {
     CHECK(std::get<det::ApiError>(det::parse_correlation(head)).status == 400);
     head.headers = {{"x-sonder-deadline-ms", "10"}, {"x-sonder-deadline-ms", "20"}};
     CHECK(std::get<det::ApiError>(det::parse_correlation(head)).status == 400);
+    // Daybreak #6: reject duplicate auth / tenant headers so cache_scope cannot diverge from auth middleware.
+    head.headers = {{"authorization", "Bearer tok-a"}, {"authorization", "Bearer tok-b"}};
+    CHECK(std::get<det::ApiError>(det::parse_correlation(head)).status == 400);
+    head.headers = {{"x-api-key", "key-a"}, {"x-api-key", "key-b"}};
+    CHECK(std::get<det::ApiError>(det::parse_correlation(head)).status == 400);
+    head.headers = {{"x-sonder-tenant-id", "tenant-a"}, {"x-sonder-tenant-id", "tenant-b"}};
+    CHECK(std::get<det::ApiError>(det::parse_correlation(head)).status == 400);
 }

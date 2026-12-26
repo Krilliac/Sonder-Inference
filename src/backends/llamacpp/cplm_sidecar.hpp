@@ -1,0 +1,249 @@
+// Native C++ `<model>.gguf.cplm.safetensors` Copy-Pointer Language Model head (`S1` / Track C).
+//
+// Exact inference parity with Orrery `CPLMPointerHead` (`modeling_orrery.py`):
+//   - Strict `safetensors` parser & validator (header size cap, overflow-safe byte-range & overlap
+//     checks, dtype BF16/F16/F32, exact ranks/shapes, finiteness, metadata compatibility).
+//   - Missing optional sidecar is a clean no-op; corrupt/incompatible present sidecar fails closed.
+//   - `<|file_sep|>` (`bos_token_id`) intra-document boundary isolation.
+//   - Exact split-half RoPE (full on symbol stream, trailing `ind_rope_dim` partial on induction stream).
+//   - QK-RMSNorm + unit-weight RMSNorm sinks + Scalable-Softmax + length-calibrated induction sink +
+//     1/2/3-gram exact suffix match bonuses + log-recency decay.
+//   - Wave-7 10-feature uncertainty + pointer-margin gate (shift-invariant `z_lm = 0`).
+//   - Optional PMI unigram log-prior + Output Embedding Centering + delta bias.
+//   - Optional `support_tilt` (`12->1` support-partitioned log-odds tilt).
+//   - Generation-stamped sparse `LogAddExp` vocabulary fusion (`O(|S_t|)` nonlinear log-adds).
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace sonder::backends::llamacpp {
+
+inline constexpr std::size_t kMaxCplmHeaderBytes = 16u * 1024u * 1024u;  // 16 MiB JSON header cap
+inline constexpr std::size_t kCplmNumGateFeatures = 10u;
+inline constexpr std::size_t kCplmGateHiddenDim = 16u;
+inline constexpr std::size_t kCplmSupportTiltFeatures = 12u;
+
+struct CplmConfig {
+    std::size_t dim = 64;             // `d_c` (`orrery_cplm_dim`)
+    std::size_t hidden_size = 0;      // `D`
+    std::size_t vocab_size = 0;       // `V`
+    std::size_t ind_rope_dim = 0;     // `max(2, (dim / 2) & ~1)` when `use_induction`
+    bool use_induction = false;
+    bool use_pmi_prior = false;
+    bool use_uncertainty_gate = false;
+    bool use_support_tilt = false;
+    bool use_novel_lexical_mem = false;
+    double rope_theta = 10000.0;
+    float rms_norm_eps = 1.0e-6F;
+    std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
+};
+
+struct CplmWeights {
+    // Symbol stream (always required)
+    std::vector<float> q_sym_proj;      // [d_c, D]
+    std::vector<float> k_sym_proj;      // [d_c, D]
+    std::vector<float> q_sym_norm;      // [d_c]
+    std::vector<float> k_sym_norm;      // [d_c]
+    std::vector<float> w_copy_sym;      // [D]
+    float copy_sym_bias = 0.0F;
+    std::vector<float> k_sym_sink;      // [d_c]
+    float sink_sym_bias = 0.0F;
+
+    // Induction stream (required iff `use_induction`)
+    std::vector<float> q_ind_proj;      // [d_c, D]
+    std::vector<float> k_ind_proj;      // [d_c, D]
+    std::vector<float> q_ind_norm;      // [d_c]
+    std::vector<float> k_ind_norm;      // [d_c]
+    std::vector<float> w_copy_ind;      // [D]
+    float copy_ind_bias = 0.0F;
+    std::vector<float> k_ind_sink;      // [d_c]
+    float sink_ind_bias = 0.0F;
+    float sink_ind_len_scale = 0.0F;
+    float ssmax_ind = 0.0F;
+    float sfx_weights[3]{};
+    float raw_recency = 0.0F;
+
+    // Uncertainty gate (required iff `use_uncertainty_gate`)
+    std::vector<float> router_gate_prior;     // [10, 2] row-major
+    std::vector<float> router_gate_fc1_w;     // [16, 10] row-major
+    std::vector<float> router_gate_fc1_b;     // [16]
+    std::vector<float> router_gate_fc2_w;     // [2, 16] row-major
+
+    // PMI prior + output centering (required iff `use_pmi_prior`)
+    std::vector<float> unigram_log_prior;     // [V]
+    float prior_scale = 0.0F;
+    std::vector<float> lm_delta_bias;         // [V]
+
+    // Optional support tilt (required iff `use_support_tilt`)
+    std::vector<float> support_tilt_w;        // [12] (from [1, 12])
+    float support_tilt_b = 0.0F;              // scalar (from [1])
+};
+
+struct CplmScoreResult {
+    float copy_gate = 0.0F;
+    float log_w_lm0 = 0.0F;
+    float log_w_sym = 0.0F;
+    float log_w_ind = 0.0F;
+    float log_w_gen = 0.0F;
+    float log_z = 0.0F;
+    float lse_base = 0.0F;
+    std::size_t touched_vocab = 0;
+};
+
+// Reusable scratch buffers for zero-allocation steady-state `CplmHead::Score`.
+struct CplmWorkspace {
+    std::vector<std::uint32_t> accum_gen;
+    std::vector<float> accum_val;
+    std::vector<std::int32_t> touched_ids;
+    std::uint32_t cur_accum_gen = 0;
+
+    std::vector<std::uint32_t> seen_gen;
+    std::uint32_t cur_seen_gen = 0;
+
+    std::vector<float> sc_sym;
+    std::vector<float> sc_ind;
+    std::vector<float> la_sym;
+    std::vector<float> la_ind;
+    std::vector<float> logits_buf;
+    std::vector<float> q_sym;
+    std::vector<float> k_sym;
+    std::vector<float> q_ind;
+    std::vector<float> k_ind;
+
+    void EnsureVocab(std::size_t vocab_size);
+    void EnsureDim(std::size_t dim);
+    void EnsureDocLen(std::size_t doc_len);
+    std::uint32_t NextAccumGen();
+    std::uint32_t NextSeenGen();
+};
+
+class CplmHead;
+
+class CplmSession {
+public:
+    void Init(const CplmHead* head);
+    void Reset() noexcept;
+    void Truncate(std::size_t new_len) noexcept;
+    bool CloneFrom(const CplmSession& src, std::size_t prefix_len);
+    void Reserve(std::size_t capacity);
+
+    [[nodiscard]] std::size_t size() const noexcept { return tokens_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return tokens_.empty(); }
+    [[nodiscard]] std::size_t current_doc_start() const noexcept {
+        return doc_starts_.empty() ? 0u : doc_starts_.back();
+    }
+    [[nodiscard]] std::int32_t current_doc_id() const noexcept {
+        return doc_ids_.empty() ? 0 : doc_ids_.back();
+    }
+    [[nodiscard]] std::int32_t current_doc_pos() const noexcept {
+        return doc_pos_.empty() ? 0 : doc_pos_.back();
+    }
+    [[nodiscard]] std::span<const std::int32_t> tokens() const noexcept { return tokens_; }
+    [[nodiscard]] std::span<const std::int32_t> doc_ids() const noexcept { return doc_ids_; }
+    [[nodiscard]] std::span<const std::int32_t> doc_pos() const noexcept { return doc_pos_; }
+    [[nodiscard]] std::span<const float> k_sym() const noexcept { return k_sym_; }
+    [[nodiscard]] std::span<const float> k_ind() const noexcept { return k_ind_; }
+
+    // Appends one position using `head`. Optionally writes projected+RoPE'd `q_sym`/`q_ind`.
+    bool Append(const CplmHead& head, const float* h_normed, std::int32_t token_id,
+                float* out_q_sym = nullptr, float* out_q_ind = nullptr,
+                std::string* err_out = nullptr);
+
+private:
+    friend class CplmHead;
+
+    std::size_t dim_ = 0;
+    bool use_induction_ = false;
+    std::int32_t bos_token_id_ = -1;
+    std::vector<std::int32_t> tokens_;
+    std::vector<std::int32_t> doc_ids_;
+    std::vector<std::int32_t> doc_pos_;
+    std::vector<std::size_t> doc_starts_;
+    std::vector<float> k_sym_;  // [L, d_c]
+    std::vector<float> k_ind_;  // [L, d_c] when `use_induction_`
+};
+
+class CplmHead {
+public:
+    // Returns `<model_path>.cplm.safetensors` if it exists as a regular file, `nullopt` if absent.
+    // On unexpected stat/type error (e.g. directory at sidecar path), returns `nullopt` and populates `err_out`.
+    static std::optional<std::filesystem::path> DiscoverSidecarPath(
+        const std::filesystem::path& model_path, std::string* err_out = nullptr);
+
+    static bool LoadFromSafetensors(const std::filesystem::path& path,
+                                    std::size_t expected_hidden_size,
+                                    std::size_t expected_vocab_size,
+                                    CplmHead& out_head,
+                                    std::string& err_out);
+
+    static bool LoadFromMemory(const void* data, std::size_t size,
+                               std::size_t expected_hidden_size,
+                               std::size_t expected_vocab_size,
+                               CplmHead& out_head,
+                               std::string& err_out);
+
+    static bool BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
+                                 CplmHead& out_head, std::string& err_out);
+
+    [[nodiscard]] const CplmConfig& config() const noexcept { return cfg_; }
+    [[nodiscard]] const CplmWeights& weights() const noexcept { return w_; }
+    [[nodiscard]] std::span<const float> inv_freq_sym() const noexcept { return inv_freq_sym_; }
+    [[nodiscard]] std::span<const float> inv_freq_ind() const noexcept { return inv_freq_ind_; }
+    [[nodiscard]] std::span<const float> k_sym_sink_normed() const noexcept { return k_sym_sink_normed_; }
+    [[nodiscard]] std::span<const float> k_ind_sink_normed() const noexcept { return k_ind_sink_normed_; }
+
+    // Projects `h_normed` into RoPE'd Q and K vectors for `doc_pos` (used by `CplmSession::Append`).
+    void ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept;
+    void ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept;
+
+    // Computes normalized CPLM log-probabilities `[V]` and `copy_gate` scalar for step `t`.
+    // When `commit_to_session == true` (default), appends `(h_normed, current_token_id)` into `session`
+    // before scoring (causal: symbol stream sees `j <= t`, induction stream sees `j < t`).
+    // When `commit_to_session == false`, does NOT mutate `session` (uses temporary single-step Q/K).
+    // `lm_w_mean_opt` (length `D`) is required when `cfg.use_pmi_prior == true` unless `h_dot_w_mean_override` is used.
+    bool Score(CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+               std::int32_t current_token_id, const float* base_logits,
+               const float* lm_w_mean_opt, float softcap,
+               float* out_log_probs, CplmScoreResult& out_result,
+               bool commit_to_session = true, std::string* err_out = nullptr) const;
+
+    // Computes normalized CPLM log-probabilities `[V]` for the LAST already-appended token in `session`.
+    // Does not mutate `session`. Useful for batched/speculative verification.
+    bool ScoreLast(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                   const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                   float* out_log_probs, CplmScoreResult& out_result,
+                   std::string* err_out = nullptr) const;
+
+private:
+    bool Finalize(std::string& err_out);
+    bool ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr, const float* k_ind_ptr,
+                       std::size_t doc_start, std::size_t doc_len, std::int32_t dp_q,
+                       const float* q_sym, const float* q_ind,
+                       CplmWorkspace& ws, const float* h_normed,
+                       const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                       float* out_log_probs, CplmScoreResult& out_result,
+                       std::string* err_out) const;
+
+    CplmConfig cfg_{};
+    CplmWeights w_{};
+    std::vector<float> inv_freq_sym_;       // [d_c / 2]
+    std::vector<float> inv_freq_ind_;       // [ind_rope_dim / 2]
+    std::vector<float> k_sym_sink_normed_;  // [d_c]
+    std::vector<float> k_ind_sink_normed_;  // [d_c]
+    float inv_sqrt_dim_ = 0.0F;
+    float sfx_c1_ = 0.0F;
+    float sfx_c2_ = 0.0F;
+    float sfx_c3_ = 0.0F;
+    float recency_coef_ = 0.0F;
+    float ssmax_coef_ = 0.0F;
+    float sink_len_coef_ = 0.0F;
+    float ln_vocab_ = 1.0F;
+};
+
+}  // namespace sonder::backends::llamacpp

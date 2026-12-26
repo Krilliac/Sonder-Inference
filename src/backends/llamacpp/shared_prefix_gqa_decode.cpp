@@ -1018,11 +1018,33 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
     }
 }
 
-GqaDecodeThreadPool::GqaDecodeThreadPool(std::size_t num_threads) {
+GqaDecodeThreadPool::GqaDecodeThreadPool(std::size_t num_threads)
+    : GqaDecodeThreadPool(num_threads, {}) {}
+
+GqaDecodeThreadPool::GqaDecodeThreadPool(std::size_t num_threads,
+                                         const std::function<void(std::size_t)>& before_spawn) {
     const std::size_t extra = num_threads > 1u ? (num_threads - 1u) : 0u;
-    workers_.reserve(extra);
-    for (std::size_t i = 0; i < extra; ++i) {
-        workers_.emplace_back([this, i]() { WorkerLoop(i); });
+    try {
+        workers_.reserve(extra);
+        for (std::size_t i = 0; i < extra; ++i) {
+            if (before_spawn) {
+                before_spawn(i);
+            }
+            workers_.emplace_back([this, i]() { WorkerLoop(i); });
+        }
+    } catch (...) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++generation_;
+        }
+        cv_start_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) {
+                t.join();
+            }
+        }
+        throw;
     }
 }
 
@@ -1206,23 +1228,30 @@ std::size_t ComputeFusedKvBytesQ8_0(const SharedPrefixGqaGeometry& geom,
     return out;
 }
 
-bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
-                                     const std::uint16_t* q_agents_bf16,
-                                     const std::uint16_t* k_shared_bf16,
-                                     const std::uint16_t* v_shared_bf16,
-                                     std::span<const std::uint16_t* const> k_suffix_per_agent,
-                                     std::span<const std::uint16_t* const> v_suffix_per_agent,
-                                     std::span<const std::size_t> suffix_lens,
-                                     std::uint16_t* out_bf16,
-                                     float* out_fp32,
-                                     GqaDecodeThreadPool* pool,
-                                     bool allow_avx2) noexcept {
+bool ExecuteUncoalescedGqaDecodePerAgentBf16(const SharedPrefixGqaGeometry& geom,
+                                             const std::uint16_t* q_agents_bf16,
+                                             std::span<const std::uint16_t* const> k_shared_per_agent,
+                                             std::span<const std::uint16_t* const> v_shared_per_agent,
+                                             std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                             std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                             std::span<const std::size_t> suffix_lens,
+                                             std::uint16_t* out_bf16,
+                                             float* out_fp32,
+                                             GqaDecodeThreadPool* pool,
+                                             bool allow_avx2) noexcept {
     if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
                                 out_fp32)) {
         return false;
     }
-    if (geom.shared_len > 0u && (k_shared_bf16 == nullptr || v_shared_bf16 == nullptr)) {
-        return false;
+    if (geom.shared_len > 0u) {
+        if (k_shared_per_agent.size() != geom.num_agents || v_shared_per_agent.size() != geom.num_agents) {
+            return false;
+        }
+        for (std::size_t ag = 0; ag < geom.num_agents; ++ag) {
+            if (k_shared_per_agent[ag] == nullptr || v_shared_per_agent[ag] == nullptr) {
+                return false;
+            }
+        }
     }
 
     try {
@@ -1242,11 +1271,6 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
             float* l_acc = EnsureScratchFloats(scratch.l_acc, groups);
             float* o_acc = EnsureScratchFloats(scratch.o_acc, groups * dim);
 
-            const std::uint16_t* k_sh_h =
-                (geom.shared_len > 0u) ? (k_shared_bf16 + kv_idx * geom.shared_len * dim) : nullptr;
-            const std::uint16_t* v_sh_h =
-                (geom.shared_len > 0u) ? (v_shared_bf16 + kv_idx * geom.shared_len * dim) : nullptr;
-
             for (std::size_t ag = 0; ag < n_agents; ++ag) {
                 const std::size_t q_base_head = kv_idx * groups;
                 const std::uint16_t* q_ag_src = q_agents_bf16 + (ag * h_q + q_base_head) * dim;
@@ -1264,6 +1288,8 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
                 std::memset(o_acc, 0, groups * dim * sizeof(float));
 
                 if (geom.shared_len > 0u) {
+                    const std::uint16_t* k_sh_h = k_shared_per_agent[ag] + kv_idx * geom.shared_len * dim;
+                    const std::uint16_t* v_sh_h = v_shared_per_agent[ag] + kv_idx * geom.shared_len * dim;
                     SweepBf16SpanOnlineSoftmax(q_buf, groups, k_sh_h, v_sh_h, geom.shared_len, dim,
                                                geom.tile_tokens, scale, use_avx2, m_acc, l_acc,
                                                o_acc, scratch);
@@ -1303,6 +1329,31 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
             }
         });
         return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
+                                     const std::uint16_t* q_agents_bf16,
+                                     const std::uint16_t* k_shared_bf16,
+                                     const std::uint16_t* v_shared_bf16,
+                                     std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                     std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                     std::span<const std::size_t> suffix_lens,
+                                     std::uint16_t* out_bf16,
+                                     float* out_fp32,
+                                     GqaDecodeThreadPool* pool,
+                                     bool allow_avx2) noexcept {
+    if (geom.shared_len > 0u && (k_shared_bf16 == nullptr || v_shared_bf16 == nullptr)) {
+        return false;
+    }
+    try {
+        std::vector<const std::uint16_t*> k_ptrs(geom.num_agents, k_shared_bf16);
+        std::vector<const std::uint16_t*> v_ptrs(geom.num_agents, v_shared_bf16);
+        return ExecuteUncoalescedGqaDecodePerAgentBf16(geom, q_agents_bf16, k_ptrs, v_ptrs, k_suffix_per_agent,
+                                                       v_suffix_per_agent, suffix_lens, out_bf16, out_fp32, pool,
+                                                       allow_avx2);
     } catch (...) {
         return false;
     }

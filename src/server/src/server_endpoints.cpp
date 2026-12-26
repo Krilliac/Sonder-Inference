@@ -998,9 +998,30 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         // The effective_execution report describes one model; keep it only on that model's entry.
         std::optional<BackendRuntimeStatus> runtime = backend_runtime;
         attribute_effective_execution(runtime, residency, m.id);
-        json::Object ext{{"backend", m.backend}, {"default", m.is_default}, {"synthetic", synthetic}};
+        const std::optional<ModelDescriptor> desc = residency.last_descriptor(m.id);
+        const ModelProfileBinding* binding = find_profile_binding(opts, m.id);
+        const bool own_runtime = backend && backend->name() == m.backend;
+        const bool is_resident = (m.state == ResidencyState::resident);
+        std::uint64_t ctx_len = (desc && desc->context_length > 0) ? desc->context_length : 0u;
+        if (ctx_len == 0u && own_runtime && runtime && runtime->context.fitted_ctx &&
+            *runtime->context.fitted_ctx > 0u) {
+            ctx_len = *runtime->context.fitted_ctx;
+        }
+        if (ctx_len == 0u && binding != nullptr) {
+            if (const json::Value* pctx = binding->metadata.find("context_length");
+                pctx != nullptr && pctx->is_integer() && pctx->as_int(0) > 0) {
+                ctx_len = pctx->as_uint();
+            }
+        }
+        json::Object ext{{"backend", m.backend},
+                         {"default", m.is_default},
+                         {"synthetic", synthetic},
+                         {"resident", is_resident}};
+        if (ctx_len > 0u) {
+            ext.set("context_length", ctx_len);
+        }
         // Additive: per-model capabilities ("fim" when the model's vocabulary has FIM tokens).
-        if (auto caps = model_capabilities_json(residency.last_descriptor(m.id)); !caps.empty()) {
+        if (auto caps = model_capabilities_json(desc); !caps.empty()) {
             ext.set("capabilities", std::move(caps));
         }
         // Additive: context fit, GPU memory and warnings of the backend
@@ -1008,13 +1029,12 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         // describes the backend process, not the model handle, so it is
         // reported whatever the model's residency state (a lazy or
         // evicted model is still served by that process).
-        if (runtime && backend->name() == m.backend) {
+        if (runtime && own_runtime) {
             ext.set("runtime", to_json(*runtime));
         }
         // Additive: the launch profile behind this model (whatever its
         // residency state, like `runtime` above).
-        if (const ModelProfileBinding* binding = find_profile_binding(opts, m.id)) {
-            const bool own_runtime = backend && backend->name() == m.backend;
+        if (binding != nullptr) {
             ext.set("profile",
                     profile_with_runtime_context(binding->metadata,
                                                  own_runtime ? runtime : std::optional<BackendRuntimeStatus>{}));

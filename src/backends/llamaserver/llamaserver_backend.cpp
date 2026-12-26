@@ -1053,7 +1053,8 @@ class LlamaServerModel final : public BackendModel {
         if (auto status = validate(request.sampling); !status.ok())
             return status;
         const auto props = backend_->served_props(cancel);
-        if (auto status = llamaserver::validate_sampling(request.sampling, props.n_ctx); !status.ok())
+        const std::uint64_t effective_n_ctx = props.n_ctx > 0 ? props.n_ctx : descriptor_.context_length;
+        if (auto status = llamaserver::validate_sampling(request.sampling, effective_n_ctx); !status.ok())
             return status;
         ActiveGenerationGuard active_guard(backend_->active_generations());
         const bool native = backend_->effective_native_completion();
@@ -1119,7 +1120,8 @@ class LlamaServerModel final : public BackendModel {
         if (auto status = validate(request.sampling); !status.ok())
             return status;
         const auto props = backend_->served_props(cancel);
-        if (auto status = llamaserver::validate_sampling(request.sampling, props.n_ctx); !status.ok())
+        const std::uint64_t effective_n_ctx = props.n_ctx > 0 ? props.n_ctx : descriptor_.context_length;
+        if (auto status = llamaserver::validate_sampling(request.sampling, effective_n_ctx); !status.ok())
             return status;
         ActiveGenerationGuard active_guard(backend_->active_generations());
         const bool native = backend_->effective_native_completion();

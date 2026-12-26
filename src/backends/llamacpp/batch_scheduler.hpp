@@ -813,19 +813,18 @@ struct CandidateOrder {
 
 }  // namespace detail
 
-// Selects the best FREE (`busy[i] == 0`) KV slot for `prompt` and `session_key`:
-//   1. Exact non-empty `session_key` match among free slots (longest LCP, then MRU)
-//   2. Longest common token prefix (> 0) among free slots, tie-broken by MRU
-//   3. Least recently used free slot (lowest `last_used`)
+// Selects the best FREE (`busy[i] == 0`) KV slot for `prompt`, `session_key`, and tenant `cache_scope`:
+//   1. Exact non-empty `session_key` match among free slots in the same `cache_scope` (longest LCP, then MRU)
+//   2. Longest common token prefix (> 0) among free slots in the same `cache_scope`, tie-broken by MRU
+//   3. Least recently used free slot (lowest `last_used`, with `matched_prefix = 0`)
 // Returns std::nullopt when every slot is currently busy.
-[[nodiscard]] inline std::optional<SlotSelection> SelectAvailablePrefixSlot(std::span<const PrefixSlotMeta> slots,
-                                                                            std::span<const std::uint8_t> busy,
-                                                                            std::span<const Token> prompt,
-                                                                            std::string_view session_key) noexcept {
+[[nodiscard]] inline std::optional<SlotSelection> SelectAvailablePrefixSlot(
+    std::span<const PrefixSlotMeta> slots, std::span<const std::uint8_t> busy, std::span<const Token> prompt,
+    std::string_view session_key, std::string_view cache_scope = {}) noexcept {
     if (slots.empty() || slots.size() != busy.size()) return std::nullopt;
     const std::size_t max_reuse = prompt.size() > 1 ? prompt.size() - 1 : 0;
 
-    // 1. Exact non-empty session_key match among free slots (best LCP, then MRU).
+    // 1. Exact non-empty session_key match among free slots in the same cache_scope (best LCP, then MRU).
     if (!session_key.empty()) {
         bool found_sess = false;
         std::size_t best_sess_idx = 0;
@@ -833,6 +832,7 @@ struct CandidateOrder {
         std::uint64_t best_sess_used = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
             if (busy[i] != 0u) continue;
+            if (slots[i].cache_scope != cache_scope) continue;
             if (slots[i].session_key == session_key) {
                 const std::size_t lcp = std::min(LongestCommonPrefix(slots[i].tokens, prompt), max_reuse);
                 if (!found_sess || lcp > best_sess_lcp ||
@@ -847,13 +847,14 @@ struct CandidateOrder {
         if (found_sess) return SlotSelection{best_sess_idx, best_sess_lcp};
     }
 
-    // 2. Longest common prefix (> 0) among free slots, tie-broken by MRU.
+    // 2. Longest common prefix (> 0) among free slots in the same cache_scope, tie-broken by MRU.
     bool found_lcp = false;
     std::size_t best_idx = 0;
     std::size_t best_lcp = 0;
     std::uint64_t best_used = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
         if (busy[i] != 0u) continue;
+        if (slots[i].cache_scope != cache_scope) continue;
         const std::size_t lcp = std::min(LongestCommonPrefix(slots[i].tokens, prompt), max_reuse);
         if (lcp > best_lcp || (lcp > 0 && lcp == best_lcp && slots[i].last_used > best_used)) {
             found_lcp = true;
@@ -878,6 +879,75 @@ struct CandidateOrder {
     }
     if (!found_free) return std::nullopt;
     return SlotSelection{lru_idx, 0};
+}
+
+// Extracts the decode-only subset of a mixed prefill+decode `PlannedBatchStep` so KV-capacity
+// pressure (`rc == 1`) defers prefill chunks and lets active decoders finish and free KV BEFORE
+// preempting any active slot.
+[[nodiscard]] inline PlannedBatchStep ExtractDecodeOnlyBatchStep(const PlannedBatchStep& plan) {
+    PlannedBatchStep decode_only;
+    decode_only.items.reserve(plan.decode_slots);
+    for (const PlannedBatchItem& item : plan.items) {
+        if (!item.is_prefill) {
+            decode_only.items.push_back(item);
+            decode_only.total_tokens += item.token_count;
+            if (item.request_logits) decode_only.total_outputs += 1;
+            decode_only.decode_slots += 1;
+        }
+    }
+    return decode_only;
+}
+
+// Removes one selectively preempted `victim_slot_index` from `plan`.
+[[nodiscard]] inline PlannedBatchStep RemoveSlotFromPlannedBatchStep(const PlannedBatchStep& plan,
+                                                                     std::size_t victim_slot_index) {
+    PlannedBatchStep trimmed;
+    trimmed.items.reserve(plan.items.size());
+    for (const PlannedBatchItem& item : plan.items) {
+        if (item.slot_index == victim_slot_index) continue;
+        trimmed.items.push_back(item);
+        trimmed.total_tokens += item.token_count;
+        if (item.request_logits) trimmed.total_outputs += 1;
+        if (item.is_prefill) {
+            trimmed.prefill_slots += 1;
+        } else {
+            trimmed.decode_slots += 1;
+        }
+    }
+    return trimmed;
+}
+
+// Unified KV-pressure (`rc == 1`) recovery state machine shared by `BatchWorkerLoop` and unit tests.
+// Ordering invariant (S2):
+//   1. Evict idle LRU cached slots and retry the full planned batch.
+//   2. If `plan` is a mixed prefill+decode batch (`prefill_slots > 0 && decode_slots > 0`), strip
+//      prefill items and retry decode-only BEFORE preempting any active slot!
+//   3. Only if `rc == 1` still persists, selectively preempt lowest-priority active victim slots.
+template <typename EvictIdleFn, typename ReplanAndDecodeFn, typename PreemptOneActiveFn>
+inline std::int32_t RecoverBatchStepFromKvFull(std::int32_t rc, PlannedBatchStep& plan,
+                                               EvictIdleFn&& evict_one_idle_slot,
+                                               ReplanAndDecodeFn&& replan_and_decode,
+                                               PreemptOneActiveFn&& preempt_one_active_slot) {
+    while (rc == 1 && evict_one_idle_slot()) {
+        rc = replan_and_decode(plan, /*plan_mutated=*/false);
+    }
+    if (rc == 1 && plan.prefill_slots > 0 && plan.decode_slots > 0) {
+        plan = ExtractDecodeOnlyBatchStep(plan);
+        rc = replan_and_decode(plan, /*plan_mutated=*/true);
+    }
+    while (rc == 1) {
+        std::size_t victim_slot_index = 0;
+        if (!preempt_one_active_slot(victim_slot_index)) {
+            break;
+        }
+        plan = RemoveSlotFromPlannedBatchStep(plan, victim_slot_index);
+        if (plan.items.empty()) {
+            rc = 0;
+            break;
+        }
+        rc = replan_and_decode(plan, /*plan_mutated=*/true);
+    }
+    return rc;
 }
 
 // Picks the next pending queue index to admit when free KV slots exist.

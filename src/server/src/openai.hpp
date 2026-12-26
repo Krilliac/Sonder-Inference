@@ -221,7 +221,16 @@ struct Correlation {
     // the request before residency (no model load, no network I/O) and the
     // backend refuses it again; other backends ignore it.
     bool local_only = false;
+    // Trusted tenant/credential cache-partition key derived from Authorization,
+    // X-Api-Key, and optional X-Sonder-Tenant-Id (empty when none present =
+    // local single-tenant default).
+    std::string cache_scope{};
 };
+
+// Derives a SHA-256 tenant cache-partition key from Authorization, X-Api-Key,
+// and optional X-Sonder-Tenant-Id headers (empty string when no credential or
+// tenant header is present, preserving local single-tenant sharing).
+std::string derive_tenant_cache_scope(const RequestHead& head);
 
 // X-Sonder-Run-Id, -Parent-Request-Id, -Agent-Id, -Task-Id, -Workload,
 // -Priority. X-Sonder-Priority accepts the legacy integer -16..16 (retained

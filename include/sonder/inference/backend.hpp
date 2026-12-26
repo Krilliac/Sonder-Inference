@@ -291,6 +291,8 @@ struct GenerateRequest {
     // Backends with shared KV prefix caches or global speculative token tables
     // must not retain this request's prompt/output tokens after completion.
     bool no_cache_retain = false;
+    // Trusted tenant/credential cache-partition key (empty = local single-tenant default).
+    std::string cache_scope{};
     // Optional fill-in-the-middle prompt (see FimPrompt). Requires Capability::fim and a model
     // whose vocabulary has FIM tokens; `prompt` then carries the prefix for accounting only.
     std::optional<FimPrompt> fim = std::nullopt;
@@ -466,6 +468,9 @@ struct TokenChunk {
     // logprobs) and the backend reported token ids. Valid only during the
     // callback; copies of the chunk must not keep it past that.
     const SampledTokenProbability* sampled_probability = nullptr;
+    // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) emitted on
+    // `inference.token.generated` as `cplm_copy_gate` when a `.cplm.safetensors` sidecar is active.
+    std::optional<float> cplm_copy_gate = std::nullopt;
 };
 
 // Per-request timing observations reported by llama-server. Each member is
@@ -643,6 +648,8 @@ struct ChatRequest {
     bool telemetry_capture_text = false;
     // Same meaning as GenerateRequest::no_cache_retain.
     bool no_cache_retain = false;
+    // Same meaning as GenerateRequest::cache_scope.
+    std::string cache_scope{};
     // Same meaning as GenerateRequest::priority_rank / allow_preempt_spill:
     // higher rank = less urgent = preferred physical-preemption victim.
     int priority_rank = 0;
