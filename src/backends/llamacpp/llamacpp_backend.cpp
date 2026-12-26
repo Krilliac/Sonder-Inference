@@ -57,6 +57,7 @@
 #include "routed_moe_swiglu.hpp"
 #include "live_cpu_moe.hpp"
 #include "shared_prefix_gqa_decode.hpp"
+#include "slot_store.hpp"
 #include "spec_controller.hpp"
 #include "speculation_transition.hpp"
 #include "suffix_matcher.hpp"
@@ -1281,6 +1282,8 @@ struct LlamaCppBackend::Impl {
     bool swa_compact_active = false;
     mutable std::mutex swa_rollback_diag_mu;
     SwaRollbackDiagnostics swa_rollback_diag{};
+    SlotModelIdentity slot_model_identity{};
+    bool has_slot_model_identity = false;
     // Target KV position corresponding to the currently captured `mtp_pending_h[slot_idx]`
     // (-1 when not captured or invalidated after drift/reset).
     std::vector<int64_t> slot_mtp_pending_h_pos;
@@ -1497,6 +1500,7 @@ struct LlamaCppBackend::Impl {
         const GenerateRequest* req = nullptr;
         const TokenCallback* on_token = nullptr;
         const CancelPredicate* should_cancel = nullptr;
+        std::function<Status()> admin_fn;
         bool exclusive = false;
         std::size_t queued_bytes = 0;
         std::int64_t enqueue_time_us = 0;
@@ -2104,6 +2108,8 @@ struct LlamaCppBackend::Impl {
             std::lock_guard<std::mutex> lk(swa_rollback_diag_mu);
             swa_rollback_diag = {};
         }
+        slot_model_identity = {};
+        has_slot_model_identity = false;
         slot_mtp_pending_h_pos.clear();
         slot_checkpoints.clear();
         checkpoint_host_tier.Clear();
@@ -2514,6 +2520,7 @@ struct LlamaCppBackend::Impl {
     // allocating the state buffer).
     void SnapshotSlotToL2(std::size_t slot_idx, llama_seq_id slot_id) {
         if (!radix_cache.enabled() || ctx == nullptr || slot_idx >= slots.size()) return;
+        (void)radix_cache.PurgeExpiredSoftLeases();
         const auto& stoks = slots[slot_idx].tokens;
         if (stoks.size() < kMinL2SnapshotTokens) return;
 
@@ -2606,6 +2613,7 @@ struct LlamaCppBackend::Impl {
         out_mtp_synced = false;
         out_wiped = false;
         if (!radix_cache.enabled() || ctx == nullptr || prompt.size() <= 1) return false;
+        (void)radix_cache.PurgeExpiredSoftLeases();
         const std::size_t max_reuse = prompt.size() - 1;
         const bool direct_trim_allowed =
             (architecture == sonder::inference::ModelArchitecture::attention_only) && !swa_compact_active;
@@ -5288,6 +5296,18 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             impl_->checkpoint_stats = PrefixCheckpointStats{};
             impl_->SyncCheckpointStats();
         }
+        {
+            SlotModelIdentity id{};
+            const std::filesystem::path model_fs_path(
+                std::u8string(options.model_path.begin(), options.model_path.end()));
+            if (ComputeGgufModelIdentity(model_fs_path, id).ok()) {
+                impl_->slot_model_identity = id;
+                impl_->has_slot_model_identity = true;
+            } else {
+                impl_->slot_model_identity = {};
+                impl_->has_slot_model_identity = false;
+            }
+        }
         for (std::uint32_t i = 0; i < n_slots; ++i) {
             impl_->slots[i].id = static_cast<std::int32_t>(i);
             impl_->slots[i].tokens.clear();
@@ -6014,6 +6034,257 @@ Status LlamaCppBackend::RestoreSequenceState(std::span<const std::uint8_t> bytes
         }
         return Status::Ok();
     });
+}
+
+Status LlamaCppBackend::SaveSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+    if (!impl_) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
+    std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+    if (impl_->model == nullptr || impl_->ctx == nullptr) {
+        return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+    }
+    auto utf8_ok = [](std::string_view s) noexcept -> bool {
+        if (s.empty() || s.find('\0') != std::string_view::npos) return false;
+        std::size_t i = 0;
+        while (i < s.size()) {
+            const auto b0 = static_cast<unsigned char>(s[i]);
+            if (b0 < 0x80u) { ++i; continue; }
+            std::size_t len = 0;
+            std::uint32_t cp = 0;
+            if ((b0 & 0xE0u) == 0xC0u) { len = 2; cp = b0 & 0x1Fu; }
+            else if ((b0 & 0xF0u) == 0xE0u) { len = 3; cp = b0 & 0x0Fu; }
+            else if ((b0 & 0xF8u) == 0xF0u) { len = 4; cp = b0 & 0x07u; }
+            else return false;
+            if (i + len > s.size()) return false;
+            for (std::size_t k = 1; k < len; ++k) {
+                const auto bk = static_cast<unsigned char>(s[i + k]);
+                if ((bk & 0xC0u) != 0x80u) return false;
+                cp = (cp << 6u) | (bk & 0x3Fu);
+            }
+            if ((len == 2 && cp < 0x80u) || (len == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+                (len == 4 && (cp < 0x10000u || cp > 0x10FFFFu))) return false;
+            i += len;
+        }
+        return true;
+    };
+    if (!utf8_ok(root_dir)) {
+        return Status::Error(ErrorCode::kInvalidArgument, "slot root_dir is empty, contains NUL, or is invalid UTF-8");
+    }
+    const std::filesystem::path root_path(std::u8string(root_dir.begin(), root_dir.end()));
+    std::filesystem::path resolved;
+    if (const SlotStoreStatus ps = ResolveSlotFilePath(root_path, slot_filename, resolved); !ps.ok()) {
+        return ps.ToBackendStatus();
+    }
+
+    auto run_save = [&]() -> Status {
+        if (impl_->model == nullptr || impl_->ctx == nullptr) {
+            return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+        }
+        if (!impl_->has_slot_model_identity) {
+            return Status::Error(ErrorCode::kUnsupported, "model identity unavailable for slot persistence");
+        }
+        if (slot_id < 0 || static_cast<std::size_t>(slot_id) >= impl_->slots.size()) {
+            return Status::Error(ErrorCode::kInvalidArgument, "slot_id out of range");
+        }
+        const auto idx = static_cast<std::size_t>(slot_id);
+        if (idx < impl_->slot_busy.size() && impl_->slot_busy[idx] != 0u) {
+            return Status::Error(ErrorCode::kInvalidArgument, "cannot save active busy slot");
+        }
+        SlotSaveMetadata meta{};
+        meta.model_identity = impl_->slot_model_identity;
+        meta.type_k = impl_->options.type_k;
+        meta.type_v = impl_->options.type_v;
+        meta.n_ctx = static_cast<std::uint32_t>(llama_n_ctx(impl_->ctx));
+        meta.tokens = impl_->slots[idx].tokens;
+        meta.token_count = static_cast<std::uint64_t>(meta.tokens.size());
+        return RunGuarded(ErrorCode::kDecodeFailed, "SaveLlamaSequenceSlot", [&]() -> Status {
+            const SlotStoreStatus st = SaveLlamaSequenceSlot(resolved, impl_->ctx, slot_id, meta);
+            return st.ok() ? Status::Ok() : st.ToBackendStatus();
+        });
+    };
+
+    GenerateRequest dummy_req{};
+    Impl::PendingRequest task;
+    task.req = &dummy_req;
+    task.exclusive = false;
+    task.queued_bytes = 0;
+    task.enqueue_time_us = impl_->NowUs();
+    if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+        task.exclusive = true;
+        task.admin_fn = run_save;
+        {
+            std::lock_guard<std::mutex> lock(impl_->queue_mu);
+            if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+            }
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+            impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+        }
+        impl_->worker_cv.notify_one();
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done; });
+        return std::move(task.result.status);
+    }
+
+    bool run_immediately = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->queue_mu);
+        if (impl_->worker_stop.load(std::memory_order_acquire)) {
+            return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+        }
+        if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+            impl_->single_slot_active = true;
+            run_immediately = true;
+        } else {
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (!run_immediately) {
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+        if (task.done) return std::move(task.result.status);
+    }
+    struct SingleSlotReleaseGuard {
+        Impl* impl;
+        ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+    } slot_guard{impl_.get()};
+    return run_save();
+}
+
+Status LlamaCppBackend::RestoreSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+    if (!impl_) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
+    std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+    if (impl_->model == nullptr || impl_->ctx == nullptr) {
+        return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+    }
+    auto utf8_ok = [](std::string_view s) noexcept -> bool {
+        if (s.empty() || s.find('\0') != std::string_view::npos) return false;
+        std::size_t i = 0;
+        while (i < s.size()) {
+            const auto b0 = static_cast<unsigned char>(s[i]);
+            if (b0 < 0x80u) { ++i; continue; }
+            std::size_t len = 0;
+            std::uint32_t cp = 0;
+            if ((b0 & 0xE0u) == 0xC0u) { len = 2; cp = b0 & 0x1Fu; }
+            else if ((b0 & 0xF0u) == 0xE0u) { len = 3; cp = b0 & 0x0Fu; }
+            else if ((b0 & 0xF8u) == 0xF0u) { len = 4; cp = b0 & 0x07u; }
+            else return false;
+            if (i + len > s.size()) return false;
+            for (std::size_t k = 1; k < len; ++k) {
+                const auto bk = static_cast<unsigned char>(s[i + k]);
+                if ((bk & 0xC0u) != 0x80u) return false;
+                cp = (cp << 6u) | (bk & 0x3Fu);
+            }
+            if ((len == 2 && cp < 0x80u) || (len == 3 && (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu))) ||
+                (len == 4 && (cp < 0x10000u || cp > 0x10FFFFu))) return false;
+            i += len;
+        }
+        return true;
+    };
+    if (!utf8_ok(root_dir)) {
+        return Status::Error(ErrorCode::kInvalidArgument, "slot root_dir is empty, contains NUL, or is invalid UTF-8");
+    }
+    const std::filesystem::path root_path(std::u8string(root_dir.begin(), root_dir.end()));
+    std::filesystem::path resolved;
+    if (const SlotStoreStatus ps = ResolveSlotFilePath(root_path, slot_filename, resolved); !ps.ok()) {
+        return ps.ToBackendStatus();
+    }
+
+    auto run_restore = [&]() -> Status {
+        if (impl_->model == nullptr || impl_->ctx == nullptr) {
+            return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+        }
+        if (!impl_->has_slot_model_identity) {
+            return Status::Error(ErrorCode::kUnsupported, "model identity unavailable for slot persistence");
+        }
+        if (slot_id < 0 || static_cast<std::size_t>(slot_id) >= impl_->slots.size()) {
+            return Status::Error(ErrorCode::kInvalidArgument, "slot_id out of range");
+        }
+        const auto idx = static_cast<std::size_t>(slot_id);
+        if (idx < impl_->slot_busy.size() && impl_->slot_busy[idx] != 0u) {
+            return Status::Error(ErrorCode::kInvalidArgument, "cannot restore into active busy slot");
+        }
+        SlotRestoreExpectation expected{};
+        expected.model_identity = impl_->slot_model_identity;
+        expected.type_k = impl_->options.type_k;
+        expected.type_v = impl_->options.type_v;
+        expected.n_ctx = static_cast<std::uint32_t>(llama_n_ctx(impl_->ctx));
+        return RunGuarded(ErrorCode::kDecodeFailed, "RestoreLlamaSequenceSlot", [&]() -> Status {
+            SlotRestoreResult restored{};
+            const SlotStoreStatus st = RestoreLlamaSequenceSlot(resolved, impl_->ctx, slot_id, expected, &restored);
+            if (!st.ok()) {
+                return st.ToBackendStatus();
+            }
+            auto& slot = impl_->slots[idx];
+            slot.tokens = std::move(restored.tokens);
+            slot.session_key.clear();
+            slot.cache_scope.clear();
+            if (!slot.active) slot.owner_tag.clear();
+            slot.last_used = ++impl_->slot_clock;
+            if (idx < impl_->slot_mtp_synced.size()) impl_->slot_mtp_synced[idx] = false;
+            if (idx < impl_->slot_mtp_pending_h_pos.size()) impl_->slot_mtp_pending_h_pos[idx] = -1;
+            impl_->ClearSlotCheckpoints(idx, /*spill_to_host=*/false);
+            impl_->shared_kv_lineage.ClearSlot(idx);
+            if (idx < impl_->cplm_sessions.size()) impl_->cplm_sessions[idx].Reset();
+            impl_->ResetSwaSlot(idx);
+            if (llama_memory_t mem = llama_get_memory(impl_->ctx); mem != nullptr) {
+                const int64_t pos_max = llama_memory_seq_pos_max(mem, slot_id);
+                const std::uint64_t kv_len = (pos_max >= 0) ? (static_cast<std::uint64_t>(pos_max) + 1u) : 0u;
+                impl_->AdvanceSwaSlot(idx, mem, slot_id, std::max<std::uint64_t>(slot.tokens.size(), kv_len));
+            }
+            return Status::Ok();
+        });
+    };
+
+    GenerateRequest dummy_req{};
+    Impl::PendingRequest task;
+    task.req = &dummy_req;
+    task.exclusive = false;
+    task.queued_bytes = 0;
+    task.enqueue_time_us = impl_->NowUs();
+    if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+        task.exclusive = true;
+        task.admin_fn = run_restore;
+        {
+            std::lock_guard<std::mutex> lock(impl_->queue_mu);
+            if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+            }
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+            impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+        }
+        impl_->worker_cv.notify_one();
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done; });
+        return std::move(task.result.status);
+    }
+
+    bool run_immediately = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->queue_mu);
+        if (impl_->worker_stop.load(std::memory_order_acquire)) {
+            return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+        }
+        if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+            impl_->single_slot_active = true;
+            run_immediately = true;
+        } else {
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (!run_immediately) {
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+        if (task.done) return std::move(task.result.status);
+    }
+    struct SingleSlotReleaseGuard {
+        Impl* impl;
+        ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+    } slot_guard{impl_.get()};
+    return run_restore();
 }
 
 namespace {
@@ -9814,6 +10085,20 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     }
                 }
                 if (exclusive_task != nullptr) {
+                    if (exclusive_task->admin_fn) {
+                        GenerateResult res;
+                        try {
+                            res.status = exclusive_task->admin_fn();
+                        } catch (const std::exception& ex) {
+                            res.status = Status::Error(ErrorCode::kDecodeFailed, ex.what());
+                            res.stop_reason = StopReason::kError;
+                        } catch (...) {
+                            res.status = Status::Error(ErrorCode::kDecodeFailed, "admin task failed");
+                            res.stop_reason = StopReason::kError;
+                        }
+                        complete_task(exclusive_task, std::move(res));
+                        continue;
+                    }
                     inflight_exclusive = exclusive_task;
                     GenerateResult res = GenerateSingleLocked(*exclusive_task->req, *exclusive_task->on_token,
                                                               *exclusive_task->should_cancel);

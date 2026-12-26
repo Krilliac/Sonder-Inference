@@ -1370,6 +1370,12 @@ public:
     // Restores sequence 0 state via llama_state_seq_set_data.
     Status RestoreSequenceState(std::span<const std::uint8_t> bytes,
                                 std::size_t max_bytes = kMaxSequenceStateBytes);
+    // Persists a single sequence slot (`SNDRSLOT`) strictly confined inside `root_dir`.
+    Status SaveSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename);
+    // Restores a single sequence slot (`SNDRSLOT`) strictly confined inside `root_dir`,
+    // verifying model header identity, KV cache types, context length, and payload SHA-256
+    // before mutating the slot or KV cache.
+    Status RestoreSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename);
 
     void SetTelemetrySink(TelemetrySink sink);
     // Physical KV telemetry (kv_telemetry.hpp). Set before Load(): the backend

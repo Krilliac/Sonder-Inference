@@ -73,6 +73,7 @@ sonder_add_module_tests(llamacpp
     test_wave15c_tree2_and_routed_cpu_moe.cpp
     test_wave15d_integration.cpp
     test_wave15e_integration.cpp
+    test_wave15f_integration.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)

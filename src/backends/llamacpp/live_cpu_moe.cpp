@@ -139,7 +139,8 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
             return {};
         }
         state->scratch.q.Ensure(8, 3, width, max_hidden);
-        state->team = std::make_unique<RoutedMoeTeam>(threads >= 4 ? 4 : threads >= 2 ? 2 : 1);
+        state->team = std::make_unique<RoutedMoeTeam>(
+            threads >= 8 ? 8 : threads >= 4 ? 4 : threads >= 2 ? 2 : 1);
         llama_sonder_set_moe_hook(ctx, Build, Failed, state.get());
         return state;
     } catch (const std::exception&) {

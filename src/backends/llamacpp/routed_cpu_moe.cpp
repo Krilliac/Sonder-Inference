@@ -39,7 +39,7 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
     const int nt = team.num_threads();
     if (!x || !y || !l.bank || !l.rows || !l.gamma || !std::isfinite(l.shared_weight) ||
         m < 1 || m > 8 ||
-        (nt != 1 && nt != 2 && nt != 4) || !HasRoutedMoeAvx2Support() ||
+        (nt != 1 && nt != 2 && nt != 4 && nt != 8) || !HasRoutedMoeAvx2Support() ||
         l.bank->dim != width || l.router.experts < 3 || l.router.experts > 16 ||
         l.bank->num_experts != l.router.experts + 1 || !moe_detail::Packed(*l.bank)) return false;
     const auto& bank = *l.bank;
