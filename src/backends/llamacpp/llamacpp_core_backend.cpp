@@ -1107,6 +1107,7 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.prefix_coalesce = o.prefix_coalesce;
     lo.enable_shared_prefix_gqa_cpu_hook = o.enable_shared_prefix_gqa_cpu_hook;
     lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
+    lo.enable_cplm_q8_projections = o.enable_cplm_q8_projections;
     lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
     lo.max_pending_requests = o.max_pending_requests;
     lo.max_pending_prompt_bytes = o.max_pending_prompt_bytes;
@@ -2192,11 +2193,13 @@ private:
                                  std::optional<float> logprob = std::nullopt,
                                  std::vector<TopLogprob> top_logprobs = {},
                                  const SampledTokenProbability* sampled_probability = nullptr,
-                                 std::optional<float> cplm_copy_gate = std::nullopt) {
+                                 std::optional<float> cplm_copy_gate = std::nullopt,
+                                 const TokenChunk::CplmAggregateTelemetry* cplm_telemetry = nullptr) {
             if (!reasoning_part.empty() && !callback_stopped) {
                 TokenChunk rchunk{std::string_view{}, stats.chunks, reasoning_part};
                 if (text_part.empty()) {
                     rchunk.cplm_copy_gate = cplm_copy_gate;
+                    rchunk.cplm_telemetry = cplm_telemetry;
                 }
                 if (on_chunk && !on_chunk(rchunk)) {
                     callback_stopped = true;
@@ -2209,6 +2212,7 @@ private:
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
                 chunk.cplm_copy_gate = cplm_copy_gate;
+                chunk.cplm_telemetry = cplm_telemetry;
                 if (on_chunk && !on_chunk(chunk)) {
                     callback_stopped = true;
                 }
@@ -2219,7 +2223,8 @@ private:
         auto deliver = [&](std::string_view text, std::optional<float> logprob = std::nullopt,
                            std::vector<TopLogprob> top_logprobs = {},
                            const SampledTokenProbability* sampled_probability = nullptr,
-                           std::optional<float> cplm_copy_gate = std::nullopt) {
+                           std::optional<float> cplm_copy_gate = std::nullopt,
+                           const TokenChunk::CplmAggregateTelemetry* cplm_telemetry = nullptr) {
             if (text.empty() || callback_stopped) return;
             if (!separate_reasoning) {
                 TokenChunk chunk{text, stats.chunks};
@@ -2227,13 +2232,14 @@ private:
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
                 chunk.cplm_copy_gate = cplm_copy_gate;
+                chunk.cplm_telemetry = cplm_telemetry;
                 if (on_chunk && !on_chunk(chunk)) callback_stopped = true;
                 ++stats.chunks;
                 return;
             }
             const ThinkingSplitResult split = thinking_splitter.Push(text);
             deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability,
-                          cplm_copy_gate);
+                          cplm_copy_gate, cplm_telemetry);
         };
 
         const bool has_stop_filter =
@@ -2292,7 +2298,23 @@ private:
                 }
                 const std::optional<float> cplm_gate =
                     (ev.has_cplm_copy_gate && ev.token >= 0) ? std::optional<float>(ev.cplm_copy_gate) : std::nullopt;
-                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr, cplm_gate);
+                TokenChunk::CplmAggregateTelemetry cplm_telem{};
+                const TokenChunk::CplmAggregateTelemetry* cplm_telem_ptr = nullptr;
+                if (ev.has_cplm_telemetry && ev.token >= 0) {
+                    cplm_telem.lex_format = ev.cplm_lex_format;
+                    cplm_telem.lex_resident_bytes = ev.cplm_lex_resident_bytes;
+                    if (std::isfinite(ev.cplm_novel_lex_alpha)) {
+                        cplm_telem.novel_lex_alpha = ev.cplm_novel_lex_alpha;
+                    }
+                    if (std::isfinite(ev.cplm_support_tilt)) {
+                        cplm_telem.support_tilt = ev.cplm_support_tilt;
+                    }
+                    if (std::isfinite(ev.cplm_dirichlet_lam_bi)) {
+                        cplm_telem.dirichlet_lam_bi = ev.cplm_dirichlet_lam_bi;
+                    }
+                    cplm_telem_ptr = &cplm_telem;
+                }
+                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr, cplm_gate, cplm_telem_ptr);
                 if (budget_verdict == BudgetVerdict::kDeliverThenStop) return false;  // resumed below
                 return !callback_stopped && (!has_stop_filter || !stop.matched());
             },

@@ -21,7 +21,41 @@ struct alignas(4) CplmPointerBlockQ8_0 {
 };
 static_assert(sizeof(CplmPointerBlockQ8_0) == 36, "CplmPointerBlockQ8_0 must be tightly packed at 36 bytes");
 
+// Wave-15B lane10 Q2 fused Q8_0 4-projection ([q_sym; k_sym; q_ind; k_ind]) layout.
+// Each tile packs 8 output rows x 32 input channels (288 bytes = 256B codes + 16B FP16 scales + 16B pad).
+struct alignas(32) CplmQ8ProjInputBlock {
+    std::int8_t codes[32]{};
+    float d = 0.0F;
+    std::uint8_t pad[28]{};
+};
+struct alignas(32) CplmQ8ProjTile8 {
+    std::int8_t codes[8][32]{};
+    std::uint16_t scales[8]{};
+    std::uint8_t reserved[16]{};
+};
+static_assert(sizeof(CplmQ8ProjInputBlock) == 64, "CplmQ8ProjInputBlock must be 64 bytes");
+static_assert(sizeof(CplmQ8ProjTile8) == 288, "CplmQ8ProjTile8 must be 288 bytes");
+
+// External read-only constants defined in baseline TU (`cplm_sidecar.cpp`) so the
+// isolated `/arch:AVX2` TU emits 0 new COMDATs.
+struct alignas(32) CplmQ8ProjConstants {
+    float q_min;
+    float q_one;
+    float q_max;
+    float q_neg_max;
+    int abs_mask;
+    int exp_mask;
+    int q_perm[8];
+    std::int16_t q_ones[16];
+    std::uint8_t pad[8];
+};
+static_assert(sizeof(CplmQ8ProjConstants) == 96, "CplmQ8ProjConstants must be 96 bytes");
+
 }  // namespace sonder::backends::llamacpp
+
+extern "C" {
+extern const sonder::backends::llamacpp::CplmQ8ProjConstants g_cplm_q8_proj_constants;
+}
 
 namespace sonder::backends::llamacpp::detail {
 
@@ -107,5 +141,12 @@ void Avx2CplmExpSubMaxSum(const float* scores, std::size_t n, float max_val,
 // Propagates quiet NaN deterministically regardless of lane position.
 double Avx2CplmPointerLseAndSub(const float* scores, std::size_t n, float* exp_out,
                                 float* max_out) noexcept;
+
+// Wave-15B lane10 Q2 fused Q8_0 4-projection packing & forward pass (rows % 8 == 0, cols % 32 == 0).
+void Avx2CplmPackQ8ProjTiles(const float* w, std::size_t rows, std::size_t cols,
+                             CplmQ8ProjTile8* dst_tiles) noexcept;
+void Avx2CplmFusedQ8Proj(const CplmQ8ProjTile8* tiles, std::size_t rows, std::size_t cols,
+                         const float* h, CplmQ8ProjInputBlock* input_scratch,
+                         float* out) noexcept;
 
 }  // namespace sonder::backends::llamacpp::detail

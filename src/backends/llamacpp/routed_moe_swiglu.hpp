@@ -39,6 +39,7 @@ private:
 [[nodiscard]] bool HasRoutedMoeAvx2Support() noexcept;
 
 // Runtime-dispatched primitives (bit-exact between AVX2 and scalar fallback).
+void RoutedMoeFwht32(float* x, bool allow_avx2 = true) noexcept;
 void RoutedMoeExp2Neg8(const float* x, float* y, bool allow_avx2 = true) noexcept;
 void RoutedMoeQuantizeQ8(const float* x, RoutedMoeQ8* y, bool allow_avx2 = true) noexcept;
 void RoutedMoeSwiGluProduct8(const float* g, const float* u, float* h, bool allow_avx2 = true) noexcept;
@@ -46,6 +47,8 @@ void RoutedMoeProjectPanel(const RoutedMoePanel* w, const RoutedMoeQ8* x, int bl
                            bool allow_avx2 = true) noexcept;
 void RoutedMoeFusedPairToQ8(const RoutedMoePair* w, const RoutedMoeQ8* x, int blocks, RoutedMoeQ8* h,
                             bool allow_avx2 = true) noexcept;
+void RoutedMoeFusedPairToQ8Had32(const RoutedMoePair* w, const RoutedMoeQ8* x, int blocks, RoutedMoeQ8* h,
+                                 bool allow_avx2 = true) noexcept;
 void RoutedMoeFusedPairProbe(const RoutedMoePair* w, const RoutedMoeQ8* x, int blocks, float* h,
                              bool allow_avx2 = true) noexcept;
 void RoutedMoeDownProjectMix(const RoutedMoePanel* w, const RoutedMoeQ8* x, int blocks, float* y,
@@ -59,6 +62,8 @@ RoutedMoeFitResult RoutedMoeFitCoupledRow(const float* gate, const float* up, in
                                           RoutedMoePair* w, int row,
                                           const float* design, const float* route2,
                                           float* scratch, bool allow_avx2 = true) noexcept;
+RoutedMoeFitResult RoutedMoeFitDownScaleRow(const float* rot_down_row, RoutedMoePanel* panel, int row,
+                                            const float* design_h32, bool allow_avx2 = true) noexcept;
 
 // Persistent worker team (caller + `num_threads - 1` workers) with phase barriers.
 class RoutedMoeTeam {
@@ -90,9 +95,10 @@ struct RoutedMoeExpertPacked {
 };
 
 struct RoutedMoeLayerPacked {
-    int dim = 0;         // D, multiple of 32
-    int ffn_dim = 0;     // H, multiple of 32
-    int num_experts = 0; // E, expert 0 is shared_expert
+    int dim = 0;          // D, multiple of 32
+    int ffn_dim = 0;      // H, multiple of 32
+    int num_experts = 0;  // E, expert 0 is shared_expert
+    bool down_had32 = false;  // Wave-15B lane07 B4/B5: down_proj pre-rotated by Had32
     std::vector<RoutedMoeExpertPacked> experts;
 };
 
@@ -132,6 +138,22 @@ bool FitRoutedMoeLayerCoupledScales(RoutedMoeLayerPacked& layer,
                                     RoutedMoeFitResult& aggregate_out,
                                     std::string* err_out = nullptr,
                                     bool allow_avx2 = true);
+
+// Wave-15B lane07 B5 packer: packs gate/up with B3 coupled-scale optimization, rotates down_proj
+// rows by normalized Had32, packs Q4_0 panels, and optionally fits per-block closed-form least-squares
+// binary16 down scales against the 64 rotated dequantized B3 hidden vectors (`fit_down_scales = true`).
+bool PackRoutedMoeLayerB5Had32(int dim, int ffn_dim, int num_experts,
+                               const std::vector<const float*>& gate_ptrs,
+                               const std::vector<const float*>& up_ptrs,
+                               const std::vector<const float*>& down_ptrs,
+                               const float* calib_inputs,
+                               const float* expert_route_sq,
+                               RoutedMoeLayerPacked& out,
+                               RoutedMoeFitResult& gate_up_fit_out,
+                               RoutedMoeFitResult& down_fit_out,
+                               bool fit_down_scales = true,
+                               std::string* err_out = nullptr,
+                               bool allow_avx2 = true);
 
 // Evaluates a batch of `M` tokens (`x_fp32` is `[M, D]`, `y_fp32` is `[M, D]`) through the
 // fused single-pass Q8_0 -> Pair SwiGLU Q8_0 -> Down mix pipeline.

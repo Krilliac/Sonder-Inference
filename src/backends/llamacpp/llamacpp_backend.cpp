@@ -2724,6 +2724,12 @@ struct LlamaCppBackend::Impl {
         }
         full.has_cplm_copy_gate = out.has_cplm_copy_gate;
         full.cplm_copy_gate = out.cplm_copy_gate;
+        full.has_cplm_telemetry = out.has_cplm_telemetry;
+        full.cplm_lex_format = out.cplm_lex_format;
+        full.cplm_lex_resident_bytes = out.cplm_lex_resident_bytes;
+        full.cplm_novel_lex_alpha = out.cplm_novel_lex_alpha;
+        full.cplm_support_tilt = out.cplm_support_tilt;
+        full.cplm_dirichlet_lam_bi = out.cplm_dirichlet_lam_bi;
         out = std::move(full);
     }
 
@@ -2833,6 +2839,12 @@ struct LlamaCppBackend::Impl {
             if (out_logprob != nullptr) {
                 out_logprob->has_cplm_copy_gate = true;
                 out_logprob->cplm_copy_gate = cplm_res.copy_gate;
+                out_logprob->has_cplm_telemetry = true;
+                out_logprob->cplm_lex_format = cplm_head->lex_format();
+                out_logprob->cplm_lex_resident_bytes = static_cast<std::uint64_t>(cplm_head->LexicalResidentBytes());
+                out_logprob->cplm_novel_lex_alpha = cplm_res.novel_lex_alpha;
+                out_logprob->cplm_support_tilt = cplm_res.support_tilt_delta;
+                out_logprob->cplm_dirichlet_lam_bi = cplm_res.dirichlet_lam_bi;
             }
             return cplm_lp_scratch.data();
         } catch (const std::exception& ex) {
@@ -3211,6 +3223,14 @@ struct LlamaCppBackend::Impl {
                     if (last_cplm_lp.has_cplm_copy_gate) {
                         lp.has_cplm_copy_gate = true;
                         lp.cplm_copy_gate = last_cplm_lp.cplm_copy_gate;
+                    }
+                    if (last_cplm_lp.has_cplm_telemetry) {
+                        lp.has_cplm_telemetry = true;
+                        lp.cplm_lex_format = last_cplm_lp.cplm_lex_format;
+                        lp.cplm_lex_resident_bytes = last_cplm_lp.cplm_lex_resident_bytes;
+                        lp.cplm_novel_lex_alpha = last_cplm_lp.cplm_novel_lex_alpha;
+                        lp.cplm_support_tilt = last_cplm_lp.cplm_support_tilt;
+                        lp.cplm_dirichlet_lam_bi = last_cplm_lp.cplm_dirichlet_lam_bi;
                     }
                     if (sp.compute_logprobs) {
                         const float* logits =
@@ -4707,6 +4727,13 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->slot_mtp_synced.assign(n_slots, false);
         impl_->cplm_sessions.resize(n_slots);
         if (impl_->cplm_head != nullptr) {
+            if (options.enable_cplm_q8_projections) {
+                if (!impl_->cplm_head->SetUseQ8Projections(true)) {
+                    impl_->Release();
+                    return Status(ErrorCode::kInvalidArgument,
+                                  "enable_cplm_q8_projections requires CPLM dim divisible by 8 and hidden_size divisible by 32");
+                }
+            }
             if (options.enable_cplm_q8_pointer_keys &&
                 (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
                 impl_->Release();
@@ -7376,6 +7403,14 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             ev.has_cplm_copy_gate = true;
             ev.cplm_copy_gate = lp.cplm_copy_gate;
         }
+        if (lp.has_cplm_telemetry) {
+            ev.has_cplm_telemetry = true;
+            ev.cplm_lex_format = lp.cplm_lex_format;
+            ev.cplm_lex_resident_bytes = lp.cplm_lex_resident_bytes;
+            ev.cplm_novel_lex_alpha = lp.cplm_novel_lex_alpha;
+            ev.cplm_support_tilt = lp.cplm_support_tilt;
+            ev.cplm_dirichlet_lam_bi = lp.cplm_dirichlet_lam_bi;
+        }
         ++result.generated_tokens;
         keep_going = on_token ? on_token(ev) : true;
         return Status::Ok();
@@ -8425,6 +8460,14 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (lp.has_cplm_copy_gate) {
             ev.has_cplm_copy_gate = true;
             ev.cplm_copy_gate = lp.cplm_copy_gate;
+        }
+        if (lp.has_cplm_telemetry) {
+            ev.has_cplm_telemetry = true;
+            ev.cplm_lex_format = lp.cplm_lex_format;
+            ev.cplm_lex_resident_bytes = lp.cplm_lex_resident_bytes;
+            ev.cplm_novel_lex_alpha = lp.cplm_novel_lex_alpha;
+            ev.cplm_support_tilt = lp.cplm_support_tilt;
+            ev.cplm_dirichlet_lam_bi = lp.cplm_dirichlet_lam_bi;
         }
         ++s.result.generated_tokens;
         keep_going = (s.task->on_token != nullptr && *s.task->on_token) ? (*s.task->on_token)(ev) : true;

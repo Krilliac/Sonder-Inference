@@ -33,6 +33,7 @@ const sonder::backends::llamacpp::RoutedMoeConstants g_routed_moe_constants = {
     0x0f0f0f0f,
     0x08080808,
     static_cast<int>(0x81818181u),
+    0x7F800000,
     -0.0F,
     -126.0F,
     126.0F,
@@ -45,7 +46,9 @@ const sonder::backends::llamacpp::RoutedMoeConstants g_routed_moe_constants = {
     127.0F,
     -0.125F,
     8.5F,
+    0x1.6a09e6p-3F,
     {1.0F, 0.94F, 1.06F},
+    {},
 };
 }  // extern "C"
 
@@ -185,13 +188,33 @@ thread_local bool t_force_routed_moe_scalar = false;
     return (g * s) * u;
 }
 
+void ScalarFwht32(float* x) noexcept {
+    constexpr int kStrides[5] = {8, 16, 1, 2, 4};
+    for (int s : kStrides) {
+        for (int i = 0; i < 32; i += 2 * s) {
+            for (int j = i; j < i + s; ++j) {
+                const float a = x[j];
+                const float b = x[j + s];
+                x[j] = a + b;
+                x[j + s] = a - b;
+            }
+        }
+    }
+    const float invroot = g_routed_moe_constants.invroot;
+    for (int i = 0; i < 32; ++i) {
+        x[i] *= invroot;
+    }
+}
+
 void ScalarQuantize32(const float* x, RoutedMoeQ8* y) noexcept {
     const RoutedMoeConstants& lut = g_routed_moe_constants;
-    float amax = 0.0F;
+    // Use sign-stripped int32 max matching rmoe_absmax_bits for bit-exact NaN/Inf parity.
+    std::int32_t max_bits = 0;
     for (int i = 0; i < 32; ++i) {
-        const float a = std::bit_cast<float>(std::bit_cast<std::uint32_t>(x[i]) & 0x7FFFFFFFu);
-        if (a > amax) amax = a;
+        const std::int32_t ab = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(x[i]) & 0x7FFFFFFFu);
+        if (ab > max_bits) max_bits = ab;
     }
+    const float amax = std::bit_cast<float>(static_cast<std::uint32_t>(max_bits));
     const float scale = amax / lut.qmax;
     y->d = scale;
     const bool tiny = (scale > 0.0F && scale < lut.tiny);
@@ -393,6 +416,46 @@ RoutedMoeFitResult ScalarFitCoupledRow(const float* gate, const float* up, int k
     return result;
 }
 
+RoutedMoeFitResult ScalarFitDownScaleRow(const float* rot, RoutedMoePanel* panel, int row,
+                                          const float* design) noexcept {
+    float target[kRoutedMoeCal];
+    float basis[kRoutedMoeCal];
+    float xx = 0.0F;
+    float xy = 0.0F;
+    for (int t = 0; t < kRoutedMoeCal; ++t) {
+        float y = 0.0F;
+        float x = 0.0F;
+        for (int j = 0; j < 32; ++j) {
+            const float h = design[static_cast<std::size_t>(j) * static_cast<std::size_t>(kRoutedMoeCal) +
+                                   static_cast<std::size_t>(t)];
+            const int code = ((panel->row[row].byte[j % 16] >> (j < 16 ? 0 : 4)) & 15) - 8;
+            x = std::fmaf(static_cast<float>(code), h, x);
+            y = std::fmaf(rot[j], h, y);
+        }
+        target[t] = y;
+        basis[t] = x;
+        xx = std::fmaf(x, x, xx);
+        xy = std::fmaf(x, y, xy);
+    }
+    const std::uint16_t old_s = panel->d[row];
+    const std::uint16_t opt_s = (xx > 0.0F) ? ScalarF16Encode(xy / xx) : old_s;
+    const float d0 = ScalarF16Decode(old_s);
+    const float d1 = ScalarF16Decode(opt_s);
+    float before = 0.0F;
+    float after = 0.0F;
+    for (int t = 0; t < kRoutedMoeCal; ++t) {
+        const float u = std::fmaf(basis[t], d0, -target[t]);
+        const float v = std::fmaf(basis[t], d1, -target[t]);
+        before = std::fmaf(u, u, before);
+        after = std::fmaf(v, v, after);
+    }
+    if ((opt_s & 0x7C00u) != 0x7C00u && after < before) {
+        panel->d[row] = opt_s;
+        return {static_cast<double>(before), static_cast<double>(after), 1};
+    }
+    return {static_cast<double>(before), static_cast<double>(before), 0};
+}
+
 }  // namespace
 
 ScopedForceRoutedMoeScalarForTest::ScopedForceRoutedMoeScalarForTest(bool force) noexcept
@@ -406,6 +469,14 @@ ScopedForceRoutedMoeScalarForTest::~ScopedForceRoutedMoeScalarForTest() noexcept
 
 bool HasRoutedMoeAvx2Support() noexcept {
     return UseRoutedMoeAvx2(true);
+}
+
+void RoutedMoeFwht32(float* x, bool allow_avx2) noexcept {
+    if (UseRoutedMoeAvx2(allow_avx2)) {
+        sonder_routed_moe_fwht32_avx2(x);
+        return;
+    }
+    ScalarFwht32(x);
 }
 
 void RoutedMoeExp2Neg8(const float* x, float* y, bool allow_avx2) noexcept {
@@ -455,6 +526,20 @@ void RoutedMoeFusedPairToQ8(const RoutedMoePair* w, const RoutedMoeQ8* x, int bl
     for (int r = 0; r < 4; ++r) {
         ScalarCoupled8(w + r * blocks, x, blocks, tmp + r * 8);
     }
+    ScalarQuantize32(tmp, h);
+}
+
+void RoutedMoeFusedPairToQ8Had32(const RoutedMoePair* w, const RoutedMoeQ8* x, int blocks, RoutedMoeQ8* h,
+                                 bool allow_avx2) noexcept {
+    if (UseRoutedMoeAvx2(allow_avx2)) {
+        sonder_routed_moe_pair_had32_avx2(w, x, blocks, h);
+        return;
+    }
+    float tmp[32];
+    for (int r = 0; r < 4; ++r) {
+        ScalarCoupled8(w + r * blocks, x, blocks, tmp + r * 8);
+    }
+    ScalarFwht32(tmp);
     ScalarQuantize32(tmp, h);
 }
 
@@ -538,6 +623,14 @@ RoutedMoeFitResult RoutedMoeFitCoupledRow(const float* gate, const float* up, in
         return sonder_routed_moe_fit_avx2(gate, up, k, w, row, design, route2, scratch);
     }
     return ScalarFitCoupledRow(gate, up, k, w, row, design, route2, scratch);
+}
+
+RoutedMoeFitResult RoutedMoeFitDownScaleRow(const float* rot_down_row, RoutedMoePanel* panel, int row,
+                                            const float* design_h32, bool allow_avx2) noexcept {
+    if (UseRoutedMoeAvx2(allow_avx2)) {
+        return sonder_routed_moe_down_fit_avx2(rot_down_row, panel, row, design_h32);
+    }
+    return ScalarFitDownScaleRow(rot_down_row, panel, row, design_h32);
 }
 
 RoutedMoeTeam::RoutedMoeTeam(int num_threads)
@@ -654,6 +747,7 @@ bool PackRoutedMoeLayerRtn(int dim, int ffn_dim, int num_experts,
     out.dim = dim;
     out.ffn_dim = ffn_dim;
     out.num_experts = num_experts;
+    out.down_had32 = false;
     out.experts.resize(static_cast<std::size_t>(num_experts));
 
     for (int e = 0; e < num_experts; ++e) {
@@ -741,6 +835,104 @@ bool FitRoutedMoeLayerCoupledScales(RoutedMoeLayerPacked& layer,
             aggregate_out.before += res.before;
             aggregate_out.after += res.after;
             aggregate_out.changed += res.changed;
+        }
+    }
+    return true;
+}
+
+bool PackRoutedMoeLayerB5Had32(int dim, int ffn_dim, int num_experts,
+                               const std::vector<const float*>& gate_ptrs,
+                               const std::vector<const float*>& up_ptrs,
+                               const std::vector<const float*>& down_ptrs,
+                               const float* calib_inputs,
+                               const float* expert_route_sq,
+                               RoutedMoeLayerPacked& out,
+                               RoutedMoeFitResult& gate_up_fit_out,
+                               RoutedMoeFitResult& down_fit_out,
+                               bool fit_down_scales,
+                               std::string* err_out,
+                               bool allow_avx2) {
+    gate_up_fit_out = {};
+    down_fit_out = {};
+    if (!PackRoutedMoeLayerRtn(dim, ffn_dim, num_experts, gate_ptrs, up_ptrs, down_ptrs, out, err_out, allow_avx2)) {
+        return false;
+    }
+    if (calib_inputs != nullptr && expert_route_sq != nullptr) {
+        if (!FitRoutedMoeLayerCoupledScales(out, gate_ptrs, up_ptrs, calib_inputs, expert_route_sq,
+                                            gate_up_fit_out, err_out, allow_avx2)) {
+            return false;
+        }
+    }
+    out.down_had32 = true;
+
+    const int nb_d = dim / 32;
+    const int nb_h = ffn_dim / 32;
+    const int d_panels = dim / 8;
+
+    // Quantize calibration inputs once for B5 closed-form down-scale fitting.
+    std::vector<RoutedMoeQ8> cal_xq;
+    std::vector<float> design_h32;
+    if (fit_down_scales && calib_inputs != nullptr) {
+        cal_xq.resize(static_cast<std::size_t>(kRoutedMoeCal) * static_cast<std::size_t>(nb_d));
+        for (int t = 0; t < kRoutedMoeCal; ++t) {
+            for (int b = 0; b < nb_d; ++b) {
+                RoutedMoeQuantizeQ8(calib_inputs + static_cast<std::size_t>(t * dim + b * 32),
+                                    &cal_xq[static_cast<std::size_t>(t * nb_d + b)], allow_avx2);
+            }
+        }
+        design_h32.resize(32u * static_cast<std::size_t>(kRoutedMoeCal));
+    }
+
+    std::vector<float> rot_tile(static_cast<std::size_t>(8) * static_cast<std::size_t>(ffn_dim));
+    for (int e = 0; e < num_experts; ++e) {
+        const auto ei = static_cast<std::size_t>(e);
+        const float* dptr = down_ptrs[ei];
+        auto& down_panels = out.experts[ei].down;
+        for (int p = 0; p < d_panels; ++p) {
+            const float* src_tile = dptr + static_cast<std::size_t>(p * 8) * static_cast<std::size_t>(ffn_dim);
+            std::memcpy(rot_tile.data(), src_tile, rot_tile.size() * sizeof(float));
+            for (int r = 0; r < 8; ++r) {
+                float* row = rot_tile.data() + static_cast<std::size_t>(r) * static_cast<std::size_t>(ffn_dim);
+                for (int b = 0; b < nb_h; ++b) {
+                    RoutedMoeFwht32(row + static_cast<std::size_t>(b * 32), allow_avx2);
+                }
+            }
+            RoutedMoePackPanelRtn(rot_tile.data(), ffn_dim,
+                                  down_panels.data() + static_cast<std::size_t>(p * nb_h), allow_avx2);
+        }
+
+        if (fit_down_scales && calib_inputs != nullptr) {
+            const auto& pairs = out.experts[ei].gate_up;
+            for (int b = 0; b < nb_h; ++b) {
+                // Compute dequantized Had32-rotated B3 hidden design [32, Cal] for block b.
+                const RoutedMoePair* tile_w = pairs.data() + static_cast<std::size_t>(b * 4 * nb_d);
+                for (int t = 0; t < kRoutedMoeCal; ++t) {
+                    RoutedMoeQ8 hq{};
+                    RoutedMoeFusedPairToQ8Had32(tile_w,
+                                                cal_xq.data() + static_cast<std::size_t>(t * nb_d),
+                                                nb_d, &hq, allow_avx2);
+                    for (int j = 0; j < 32; ++j) {
+                        design_h32[static_cast<std::size_t>(j * kRoutedMoeCal + t)] =
+                            hq.d * static_cast<float>(hq.code[j]);
+                    }
+                }
+                for (int p = 0; p < d_panels; ++p) {
+                    RoutedMoePanel* panel = &down_panels[static_cast<std::size_t>(p * nb_h + b)];
+                    for (int r = 0; r < 8; ++r) {
+                        float rot_blk[32];
+                        std::memcpy(rot_blk,
+                                    dptr + static_cast<std::size_t>(p * 8 + r) * static_cast<std::size_t>(ffn_dim) +
+                                        static_cast<std::size_t>(b * 32),
+                                    sizeof(rot_blk));
+                        RoutedMoeFwht32(rot_blk, allow_avx2);
+                        const RoutedMoeFitResult res =
+                            RoutedMoeFitDownScaleRow(rot_blk, panel, r, design_h32.data(), allow_avx2);
+                        down_fit_out.before += res.before;
+                        down_fit_out.after += res.after;
+                        down_fit_out.changed += res.changed;
+                    }
+                }
+            }
         }
     }
     return true;
@@ -840,7 +1032,11 @@ bool EvaluateRoutedMoeLayerFused(const RoutedMoeLayerPacked& layer,
             const RoutedMoeQ8* xq = ws.x_q8.data() + a.tok * static_cast<std::size_t>(nb_d);
             RoutedMoeQ8* hq = ws.h_q8.data() + a.h_slot * static_cast<std::size_t>(nb_h) +
                               static_cast<std::size_t>(tile);
-            RoutedMoeFusedPairToQ8(w, xq, nb_d, hq, allow_avx2);
+            if (layer.down_had32) {
+                RoutedMoeFusedPairToQ8Had32(w, xq, nb_d, hq, allow_avx2);
+            } else {
+                RoutedMoeFusedPairToQ8(w, xq, nb_d, hq, allow_avx2);
+            }
         }
     };
     if (use_threads > 1) {

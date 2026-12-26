@@ -2950,6 +2950,22 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             if (chunk.cplm_copy_gate.has_value() && std::isfinite(*chunk.cplm_copy_gate)) {
                 attrs.set("cplm_copy_gate", static_cast<double>(*chunk.cplm_copy_gate));
             }
+            if (chunk.cplm_telemetry != nullptr) {
+                attrs.set("cplm_lex_format", chunk.cplm_telemetry->lex_format);
+                attrs.set("cplm_lex_resident_bytes", static_cast<std::int64_t>(chunk.cplm_telemetry->lex_resident_bytes));
+                if (chunk.cplm_telemetry->novel_lex_alpha.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->novel_lex_alpha)) {
+                    attrs.set("cplm_novel_lex_alpha", static_cast<double>(*chunk.cplm_telemetry->novel_lex_alpha));
+                }
+                if (chunk.cplm_telemetry->support_tilt.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->support_tilt)) {
+                    attrs.set("cplm_support_tilt", static_cast<double>(*chunk.cplm_telemetry->support_tilt));
+                }
+                if (chunk.cplm_telemetry->dirichlet_lam_bi.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->dirichlet_lam_bi)) {
+                    attrs.set("cplm_dirichlet_lam_bi", static_cast<double>(*chunk.cplm_telemetry->dirichlet_lam_bi));
+                }
+            }
             bus.emit("inference.token.generated", ctx, std::move(attrs), TelemetryLevel::standard);
             if (token_id) {
                 if (telemetry_top_k > 0) {

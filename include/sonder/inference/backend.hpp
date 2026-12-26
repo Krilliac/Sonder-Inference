@@ -471,6 +471,16 @@ struct TokenChunk {
     // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) emitted on
     // `inference.token.generated` as `cplm_copy_gate` when a `.cplm.safetensors` sidecar is active.
     std::optional<float> cplm_copy_gate = std::nullopt;
+    // Aggregate Wave-14 lane08 Rank 19 CPLM sidecar telemetry (no token IDs or prompt text).
+    struct CplmAggregateTelemetry {
+        std::string lex_format;
+        std::uint64_t lex_resident_bytes = 0;
+        std::optional<float> novel_lex_alpha = std::nullopt;
+        std::optional<float> support_tilt = std::nullopt;
+        std::optional<float> dirichlet_lam_bi = std::nullopt;
+    };
+    // Borrowed pointer valid only during the synchronous `on_chunk` callback; do not retain past return.
+    const CplmAggregateTelemetry* cplm_telemetry = nullptr;
 };
 
 // Per-request timing observations reported by llama-server. Each member is

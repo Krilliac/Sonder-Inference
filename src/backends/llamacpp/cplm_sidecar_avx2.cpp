@@ -5,18 +5,21 @@
 
 #include <cstring>
 
-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
-#include <immintrin.h>
-#define SONDER_CPLM_HAS_AVX2 1
-#define SONDER_CPLM_AVX2_TARGET __attribute__((target("avx2,fma")))
-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #include <immintrin.h>
 #include <intrin.h>
 #define SONDER_CPLM_HAS_AVX2 1
 #define SONDER_CPLM_AVX2_TARGET
+#define SONDER_CPLM_AVX2_F16C_TARGET
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define SONDER_CPLM_HAS_AVX2 1
+#define SONDER_CPLM_AVX2_TARGET __attribute__((target("avx2,fma")))
+#define SONDER_CPLM_AVX2_F16C_TARGET __attribute__((target("avx2,fma,f16c")))
 #else
 #define SONDER_CPLM_HAS_AVX2 0
 #define SONDER_CPLM_AVX2_TARGET
+#define SONDER_CPLM_AVX2_F16C_TARGET
 #endif
 
 namespace sonder::backends::llamacpp::detail {
@@ -949,6 +952,141 @@ SONDER_CPLM_AVX2_TARGET double Avx2CplmPointerLseAndSub(const float* scores, std
     (void)exp_out;
     *max_out = NegInfCplm();
     return 0.0;
+#endif
+}
+
+#if SONDER_CPLM_HAS_AVX2
+
+namespace {
+
+#if defined(_MSC_VER)
+#define SONDER_CPLM_FORCEINLINE static __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define SONDER_CPLM_FORCEINLINE static inline __attribute__((always_inline))
+#else
+#define SONDER_CPLM_FORCEINLINE static inline
+#endif
+
+SONDER_CPLM_FORCEINLINE SONDER_CPLM_AVX2_F16C_TARGET __m256i CplmQ8ProjQuantFinite8(__m256 v, __m256 inv,
+                                                                                    __m256i exp_mask,
+                                                                                    __m256 v_neg_max,
+                                                                                    __m256 v_pos_max) noexcept {
+    const __m256 scaled = _mm256_mul_ps(v, inv);
+    const __m256i fin = _mm256_cmpgt_epi32(exp_mask, _mm256_and_si256(_mm256_castps_si256(scaled), exp_mask));
+    const __m256 clamped = _mm256_min_ps(_mm256_max_ps(scaled, v_neg_max), v_pos_max);
+    const __m256 safe = _mm256_and_ps(clamped, _mm256_castsi256_ps(fin));
+    return _mm256_cvtps_epi32(safe);
+}
+
+SONDER_CPLM_FORCEINLINE SONDER_CPLM_AVX2_F16C_TARGET float CplmQ8ProjQuantize32(const float* x, std::int8_t* dst) noexcept {
+    const CplmQ8ProjConstants& c = g_cplm_q8_proj_constants;
+    const __m256 a = _mm256_loadu_ps(x);
+    const __m256 b = _mm256_loadu_ps(x + 8);
+    const __m256 cc = _mm256_loadu_ps(x + 16);
+    const __m256 d = _mm256_loadu_ps(x + 24);
+    const __m256i abs_mask = _mm256_set1_epi32(c.abs_mask);
+    const __m256i ab_m = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(a), abs_mask),
+                                          _mm256_and_si256(_mm256_castps_si256(b), abs_mask));
+    const __m256i cd_m = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(cc), abs_mask),
+                                          _mm256_and_si256(_mm256_castps_si256(d), abs_mask));
+    const __m256i m_all = _mm256_max_epi32(ab_m, cd_m);
+    __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(m_all), _mm256_extracti128_si256(m_all, 1));
+    m128 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+    m128 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0xB1));
+    const float peak = _mm_cvtss_f32(_mm_castsi128_ps(m128));
+    const float scale = peak / c.q_max;
+    const __m256 inv = _mm256_set1_ps(scale >= c.q_min ? c.q_one / scale : 0.0F);
+    const __m256i exp_mask = _mm256_set1_epi32(c.exp_mask);
+    const __m256 v_neg_max = _mm256_set1_ps(c.q_neg_max);
+    const __m256 v_pos_max = _mm256_set1_ps(c.q_max);
+    const __m256i ab = _mm256_packs_epi32(CplmQ8ProjQuantFinite8(a, inv, exp_mask, v_neg_max, v_pos_max),
+                                          CplmQ8ProjQuantFinite8(b, inv, exp_mask, v_neg_max, v_pos_max));
+    const __m256i cd = _mm256_packs_epi32(CplmQ8ProjQuantFinite8(cc, inv, exp_mask, v_neg_max, v_pos_max),
+                                          CplmQ8ProjQuantFinite8(d, inv, exp_mask, v_neg_max, v_pos_max));
+    const __m256i q = _mm256_permutevar8x32_epi32(
+        _mm256_packs_epi16(ab, cd),
+        _mm256_loadu_si256(reinterpret_cast<const __m256i*>(c.q_perm)));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), q);
+    return scale;
+}
+
+SONDER_CPLM_FORCEINLINE SONDER_CPLM_AVX2_F16C_TARGET __m256i CplmQ8ProjPartial(const std::int8_t* w, const std::int8_t* x,
+                                                                                __m256i ones) noexcept {
+    const __m256i xi = _mm256_broadcastd_epi32(_mm_loadu_si32(x));
+    const __m256i wi = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w));
+    const __m256i s = _mm256_maddubs_epi16(_mm256_abs_epi8(xi), _mm256_sign_epi8(wi, xi));
+    return _mm256_madd_epi16(s, ones);
+}
+
+}  // namespace
+
+#endif  // SONDER_CPLM_HAS_AVX2
+
+SONDER_CPLM_AVX2_F16C_TARGET void Avx2CplmPackQ8ProjTiles(const float* w, std::size_t rows, std::size_t cols,
+                                                          CplmQ8ProjTile8* dst_tiles) noexcept {
+#if SONDER_CPLM_HAS_AVX2
+    CplmQ8ProjTile8* tile = dst_tiles;
+    for (std::size_t r = 0u; r < rows; r += 8u) {
+        for (std::size_t j = 0u; j < cols; j += 32u, ++tile) {
+            float s[8];
+            for (std::size_t i = 0u; i < 8u; ++i) {
+                std::int8_t codes[32];
+                s[i] = CplmQ8ProjQuantize32(w + cols * (r + i) + j, codes);
+                for (std::size_t group = 0u; group < 8u; ++group) {
+                    std::memcpy(tile->codes[group] + 4u * i, codes + 4u * group, 4u);
+                }
+            }
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(tile->scales),
+                             _mm256_cvtps_ph(_mm256_loadu_ps(s), 0));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(tile->reserved), _mm_setzero_si128());
+        }
+    }
+#else
+    (void)w;
+    (void)rows;
+    (void)cols;
+    (void)dst_tiles;
+#endif
+}
+
+SONDER_CPLM_AVX2_F16C_TARGET void Avx2CplmFusedQ8Proj(const CplmQ8ProjTile8* tiles, std::size_t rows,
+                                                      std::size_t cols, const float* h,
+                                                      CplmQ8ProjInputBlock* input_scratch,
+                                                      float* out) noexcept {
+#if SONDER_CPLM_HAS_AVX2
+    const std::size_t blocks = cols / 32u;
+    const __m256i ones = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_cplm_q8_proj_constants.q_ones));
+    for (std::size_t j = 0u; j < blocks; ++j) {
+        input_scratch[j].d = CplmQ8ProjQuantize32(h + j * 32u, input_scratch[j].codes);
+    }
+    const CplmQ8ProjTile8* tile = tiles;
+    for (std::size_t r = 0u; r < rows; r += 8u) {
+        __m256 acc = _mm256_setzero_ps();
+        for (std::size_t j = 0u; j < blocks; ++j, ++tile) {
+            const std::int8_t* x = input_scratch[j].codes;
+            const __m256i a = _mm256_add_epi32(CplmQ8ProjPartial(tile->codes[0], x, ones),
+                                               CplmQ8ProjPartial(tile->codes[1], x + 4, ones));
+            const __m256i b = _mm256_add_epi32(CplmQ8ProjPartial(tile->codes[2], x + 8, ones),
+                                               CplmQ8ProjPartial(tile->codes[3], x + 12, ones));
+            const __m256i cc = _mm256_add_epi32(CplmQ8ProjPartial(tile->codes[4], x + 16, ones),
+                                                CplmQ8ProjPartial(tile->codes[5], x + 20, ones));
+            const __m256i d = _mm256_add_epi32(CplmQ8ProjPartial(tile->codes[6], x + 24, ones),
+                                               CplmQ8ProjPartial(tile->codes[7], x + 28, ones));
+            const __m256i sum = _mm256_add_epi32(_mm256_add_epi32(a, b), _mm256_add_epi32(cc, d));
+            const __m256 scales = _mm256_mul_ps(
+                _mm256_set1_ps(input_scratch[j].d),
+                _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(tile->scales))));
+            acc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), scales, acc);
+        }
+        _mm256_storeu_ps(out + r, acc);
+    }
+#else
+    (void)tiles;
+    (void)rows;
+    (void)cols;
+    (void)h;
+    (void)input_scratch;
+    (void)out;
 #endif
 }
 

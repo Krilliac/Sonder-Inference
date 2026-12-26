@@ -589,6 +589,54 @@ struct SharedPrefixCustom4dExecutionResult {
     bool allow_avx2 = true,
     GqaDecodeThreadPool* pool = nullptr) noexcept;
 
+// ---- Wave-15 lane03 A3: Zero-Repack Native-ggml 34-Byte `block_q8_0` 2D (Hkv x Split-K) Shared-Prefix GQA ----
+
+struct GgmlQ8KvView {
+    const std::uint8_t* data = nullptr;
+    std::uint64_t bytes = 0;
+    std::uint64_t nb1 = 0;
+    std::uint64_t nb2 = 0;
+    std::uint64_t nb3 = 0;
+    int cells = 0;
+    int slices = 1;
+};
+
+struct GgmlQ8CellList {
+    const std::int32_t* ids = nullptr;
+    int count = 0;
+};
+
+struct GgmlQ8SharedPrefixBatch {
+    int n_agents = 0;                         // 1..16
+    float scale = 1.0F;
+    const float* query = nullptr;             // [n_agents][16][128]
+    GgmlQ8KvView k;
+    GgmlQ8KvView v;
+    GgmlQ8CellList prefix;
+    GgmlQ8CellList suffix[kGgmlQ8MaxAgents]{};
+    float* output = nullptr;                  // [n_agents][16][128]
+    float* trace = nullptr;                   // optional [n_agents][16][trace_stride]
+    int trace_stride = 0;
+    int slice = 0;
+};
+
+struct GgmlQ8SharedPrefixWorkspace {
+    GgmlQ8ScanRow partial[kGgmlQ8MaxSplit][kGgmlQ8NumHkv][kGgmlQ8MaxRows]{};
+};
+
+// Runtime CPUID+OSXSAVE+XGETBV check for AVX2+FMA+F16C (with default RNE rounding, FTZ/DAZ off).
+[[nodiscard]] bool HasGgmlQ8Avx2FmaF16cSupport() noexcept;
+
+// Executes zero-repack native-ggml 34-byte `block_q8_0` shared-prefix GQA (`head_dim=128, Hq=16, Hkv=4`).
+// Consumes arbitrary non-overlapping `nb1`/`nb2` strides directly with physical `seq_cp` cell gather,
+// exact accumulator-domain `Q8_1` query packing, non-saturating `VPMADDUBSW` dot, and 2D (Hkv x Split-K)
+// online-softmax reduction. Fails closed (`false`) on invalid views, overlaps, or out-of-range cell IDs.
+bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& batch,
+                                          GgmlQ8SharedPrefixWorkspace& workspace,
+                                          GqaDecodeThreadPool* pool = nullptr,
+                                          int max_threads = 8,
+                                          bool allow_avx2 = true) noexcept;
+
 // ---- Live `llama_decode` CPU Shared-Prefix FlashAttention Hook (Patch 0009) ----
 
 struct LiveSharedPrefixFaGroupHint {
@@ -611,11 +659,16 @@ struct LiveSharedPrefixFaHookState {
     std::size_t batch_n_tokens = 0;
     std::vector<LiveSharedPrefixFaGroupHint> groups;
     bool allow_avx2 = true;
+    bool enable_q8_native = false;  // Opt-in native ggml Q8_0 (34-B block_q8_0) callback handling.
     GqaDecodeThreadPool* pool = nullptr;
     // Deque guarantees stable element addresses across per-layer `emplace_back` until `llama_decode` returns.
     std::deque<LiveSharedPrefixFaLayerState> layer_states;
     // Reusable per-`llama_decode` Split-K partial-state arena (zero per-layer heap churn, bound by pointer before ParallelFor).
     std::vector<float> splitk_arena;
+    // Reusable native-ggml Q8_0 scratch owned per callback host (never shared across concurrent calls).
+    GgmlQ8SharedPrefixWorkspace native_q8_ws{};
+    std::vector<float> native_q8_packed_q;
+    std::vector<float> native_q8_packed_out;
     std::atomic<std::uint64_t> callback_invocations{0};
     std::atomic<std::uint64_t> failed_layers{0};
     std::atomic<std::uint64_t> executed_saved_kv_reads{0};

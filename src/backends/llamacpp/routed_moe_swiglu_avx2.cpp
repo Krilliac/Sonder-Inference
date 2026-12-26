@@ -72,18 +72,60 @@ SONDER_RMOE_INLINE SONDER_RMOE_TARGET __m256 rmoe_product(__m256 g, __m256 u) no
     return _mm256_mul_ps(_mm256_mul_ps(g, s), u);
 }
 
-SONDER_RMOE_INLINE SONDER_RMOE_TARGET float rmoe_absmax(__m256 v) noexcept {
-    __m128 t = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
-    t = _mm_max_ps(t, _mm_movehl_ps(t, t));
-    return _mm_cvtss_f32(_mm_max_ss(t, _mm_shuffle_ps(t, t, 1)));
+SONDER_RMOE_INLINE SONDER_RMOE_TARGET __m256 rmoe_fwht8(__m256 v) noexcept {
+    __m256 s = _mm256_permute_ps(v, 0xB1);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xAA);
+    s = _mm256_permute_ps(v, 0x4E);
+    v = _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xCC);
+    s = _mm256_permute2f128_ps(v, v, 0x01);
+    return _mm256_blend_ps(_mm256_add_ps(v, s), _mm256_sub_ps(s, v), 0xF0);
+}
+
+// In-register 4-YMM normalized Walsh-Hadamard transform (Wave-15B lane07 B5).
+// Exact natural Sylvester order matching scalar FWHT-32 (`strides 8, 16, 1, 2, 4`).
+SONDER_RMOE_INLINE SONDER_RMOE_TARGET void rmoe_fwht32_regs(__m256& a, __m256& b,
+                                                            __m256& c, __m256& d) noexcept {
+    const __m256 p = _mm256_add_ps(a, b);
+    const __m256 q = _mm256_sub_ps(a, b);
+    const __m256 r = _mm256_add_ps(c, d);
+    const __m256 s = _mm256_sub_ps(c, d);
+    const __m256 norm = rmoe_splat(g_routed_moe_constants.invroot);
+    a = _mm256_mul_ps(rmoe_fwht8(_mm256_add_ps(p, r)), norm);
+    b = _mm256_mul_ps(rmoe_fwht8(_mm256_add_ps(q, s)), norm);
+    c = _mm256_mul_ps(rmoe_fwht8(_mm256_sub_ps(p, r)), norm);
+    d = _mm256_mul_ps(rmoe_fwht8(_mm256_sub_ps(q, s)), norm);
+}
+
+SONDER_RMOE_INLINE SONDER_RMOE_TARGET float rmoe_absmax_bits(__m256 a, __m256 b,
+                                                             __m256 c, __m256 d) noexcept {
+    // Derive 0x7FFFFFFF from lut.sign (0x80000000) via andnot to avoid pooled __ymm@ COMDATs.
+    const __m256i sign_i = _mm256_castps_si256(rmoe_splat(g_routed_moe_constants.sign));
+    const __m256i ab = _mm256_max_epi32(_mm256_andnot_si256(sign_i, _mm256_castps_si256(a)),
+                                        _mm256_andnot_si256(sign_i, _mm256_castps_si256(b)));
+    const __m256i cd = _mm256_max_epi32(_mm256_andnot_si256(sign_i, _mm256_castps_si256(c)),
+                                        _mm256_andnot_si256(sign_i, _mm256_castps_si256(d)));
+    const __m256i abcd = _mm256_max_epi32(ab, cd);
+    __m128i m = _mm_max_epi32(_mm256_castsi256_si128(abcd), _mm256_extracti128_si256(abcd, 1));
+    m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0x4E));
+    m = _mm_max_epi32(m, _mm_shuffle_epi32(m, 0xB1));
+    return _mm_cvtss_f32(_mm_castsi128_ps(m));
+}
+
+SONDER_RMOE_INLINE SONDER_RMOE_TARGET __m256i rmoe_quant_finite8(__m256 v, __m256 inv,
+                                                                 __m256i exp_mask,
+                                                                 __m256 v_neg127,
+                                                                 __m256 v_pos127) noexcept {
+    const __m256 scaled = _mm256_mul_ps(v, inv);
+    const __m256i fin = _mm256_cmpgt_epi32(exp_mask, _mm256_and_si256(_mm256_castps_si256(scaled), exp_mask));
+    const __m256 clamped = _mm256_min_ps(_mm256_max_ps(scaled, v_neg127), v_pos127);
+    const __m256 safe = _mm256_and_ps(clamped, _mm256_castsi256_ps(fin));
+    return _mm256_cvtps_epi32(safe);
 }
 
 SONDER_RMOE_INLINE SONDER_RMOE_TARGET void rmoe_quant(__m256 a, __m256 b, __m256 c, __m256 d,
                                                       RoutedMoeQ8* y) noexcept {
     const RoutedMoeConstants& lut = g_routed_moe_constants;
-    const __m256 m = _mm256_max_ps(_mm256_max_ps(rmoe_mag(a), rmoe_mag(b)),
-                                   _mm256_max_ps(rmoe_mag(c), rmoe_mag(d)));
-    const float scale = rmoe_absmax(m) / lut.qmax;
+    const float scale = rmoe_absmax_bits(a, b, c, d) / lut.qmax;
     y->d = scale;
     // Preserve DAZ/FTZ-off inputs even when 1/scale would overflow.
     if (scale > 0.0F && scale < lut.tiny) {
@@ -94,10 +136,13 @@ SONDER_RMOE_INLINE SONDER_RMOE_TARGET void rmoe_quant(__m256 a, __m256 b, __m256
         d = _mm256_div_ps(d, den);
     }
     const __m256 inv = rmoe_splat(scale == 0.0F ? 0.0F : (scale < lut.tiny ? lut.one : (lut.one / scale)));
-    const __m256i ab = _mm256_packs_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(a, inv)),
-                                          _mm256_cvtps_epi32(_mm256_mul_ps(b, inv)));
-    const __m256i cd = _mm256_packs_epi32(_mm256_cvtps_epi32(_mm256_mul_ps(c, inv)),
-                                          _mm256_cvtps_epi32(_mm256_mul_ps(d, inv)));
+    const __m256i exp_mask = _mm256_set1_epi32(lut.exp_mask);
+    const __m256 v_pos127 = rmoe_splat(lut.qmax);
+    const __m256 v_neg127 = _mm256_xor_ps(v_pos127, rmoe_splat(lut.sign));
+    const __m256i ab = _mm256_packs_epi32(rmoe_quant_finite8(a, inv, exp_mask, v_neg127, v_pos127),
+                                          rmoe_quant_finite8(b, inv, exp_mask, v_neg127, v_pos127));
+    const __m256i cd = _mm256_packs_epi32(rmoe_quant_finite8(c, inv, exp_mask, v_neg127, v_pos127),
+                                          rmoe_quant_finite8(d, inv, exp_mask, v_neg127, v_pos127));
     const __m256i q = _mm256_max_epi8(_mm256_packs_epi16(ab, cd), _mm256_set1_epi32(lut.lower));
     const __m256i order = _mm256_load_si256(reinterpret_cast<const __m256i*>(lut.order));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(y->code), _mm256_permutevar8x32_epi32(q, order));
@@ -224,6 +269,22 @@ SONDER_RMOE_INLINE SONDER_RMOE_TARGET std::uint16_t rmoe_f16_encode(float x) noe
 
 extern "C" {
 
+SONDER_RMOE_TARGET void sonder_routed_moe_fwht32_avx2(float* x) noexcept {
+#if SONDER_RMOE_HAS_AVX2
+    __m256 a = _mm256_loadu_ps(x);
+    __m256 b = _mm256_loadu_ps(x + 8);
+    __m256 c = _mm256_loadu_ps(x + 16);
+    __m256 d = _mm256_loadu_ps(x + 24);
+    rmoe_fwht32_regs(a, b, c, d);
+    _mm256_storeu_ps(x, a);
+    _mm256_storeu_ps(x + 8, b);
+    _mm256_storeu_ps(x + 16, c);
+    _mm256_storeu_ps(x + 24, d);
+#else
+    (void)x;
+#endif
+}
+
 SONDER_RMOE_TARGET void sonder_routed_moe_exp2_avx2(const float* x, float* y) noexcept {
 #if SONDER_RMOE_HAS_AVX2
     _mm256_storeu_ps(y, rmoe_exp2neg(_mm256_loadu_ps(x)));
@@ -278,6 +339,25 @@ SONDER_RMOE_TARGET void sonder_routed_moe_pair_avx2(
     const __m256 b = rmoe_coupled(w + blocks, x, blocks);
     const __m256 c = rmoe_coupled(w + 2 * blocks, x, blocks);
     const __m256 d = rmoe_coupled(w + 3 * blocks, x, blocks);
+    rmoe_quant(a, b, c, d, h);
+#else
+    (void)w;
+    (void)x;
+    (void)blocks;
+    (void)h;
+#endif
+}
+
+SONDER_RMOE_TARGET void sonder_routed_moe_pair_had32_avx2(
+    const sonder::backends::llamacpp::RoutedMoePair* w,
+    const sonder::backends::llamacpp::RoutedMoeQ8* x,
+    int blocks, sonder::backends::llamacpp::RoutedMoeQ8* h) noexcept {
+#if SONDER_RMOE_HAS_AVX2
+    __m256 a = rmoe_coupled(w, x, blocks);
+    __m256 b = rmoe_coupled(w + blocks, x, blocks);
+    __m256 c = rmoe_coupled(w + 2 * blocks, x, blocks);
+    __m256 d = rmoe_coupled(w + 3 * blocks, x, blocks);
+    rmoe_fwht32_regs(a, b, c, d);
     rmoe_quant(a, b, c, d, h);
 #else
     (void)w;
@@ -497,6 +577,63 @@ SONDER_RMOE_TARGET sonder::backends::llamacpp::RoutedMoeFitResult sonder_routed_
     (void)design;
     (void)route2;
     (void)scratch;
+#endif
+    return result;
+}
+
+SONDER_RMOE_TARGET sonder::backends::llamacpp::RoutedMoeFitResult sonder_routed_moe_down_fit_avx2(
+    const float* rot, sonder::backends::llamacpp::RoutedMoePanel* panel, int row,
+    const float* design) noexcept {
+    sonder::backends::llamacpp::RoutedMoeFitResult result{};
+#if SONDER_RMOE_HAS_AVX2
+    __m256 target[kRoutedMoeCal / 8];
+    __m256 basis[kRoutedMoeCal / 8];
+    __m256 xx = _mm256_setzero_ps();
+    __m256 xy = xx;
+    for (int t = 0; t < kRoutedMoeCal; t += 8) {
+        __m256 y = _mm256_setzero_ps();
+        __m256 x = y;
+        for (int j = 0; j < 32; ++j) {
+            const __m256 h = _mm256_loadu_ps(design + j * kRoutedMoeCal + t);
+            const int code = ((panel->row[row].byte[j % 16] >> (j < 16 ? 0 : 4)) & 15) - 8;
+            x = _mm256_fmadd_ps(rmoe_splat(static_cast<float>(code)), h, x);
+            y = _mm256_fmadd_ps(rmoe_splat(rot[j]), h, y);
+        }
+        target[t / 8] = y;
+        basis[t / 8] = x;
+        xx = _mm256_fmadd_ps(x, x, xx);
+        xy = _mm256_fmadd_ps(x, y, xy);
+    }
+    const float den = rmoe_hsum(xx);
+    const std::uint16_t old_s = panel->d[row];
+    const std::uint16_t opt_s = (den > 0.0F) ? rmoe_f16_encode(rmoe_hsum(xy) / den) : old_s;
+    const __m256 d0 = rmoe_splat(rmoe_f16_decode(old_s));
+    const __m256 d1 = rmoe_splat(rmoe_f16_decode(opt_s));
+    __m256 a = _mm256_setzero_ps();
+    __m256 b = a;
+    for (int t = 0; t < kRoutedMoeCal / 8; ++t) {
+        const __m256 u = _mm256_fmsub_ps(basis[t], d0, target[t]);
+        const __m256 v = _mm256_fmsub_ps(basis[t], d1, target[t]);
+        a = _mm256_fmadd_ps(u, u, a);
+        b = _mm256_fmadd_ps(v, v, b);
+    }
+    const float before = rmoe_hsum(a);
+    const float after = rmoe_hsum(b);
+    if ((opt_s & 0x7C00u) != 0x7C00u && after < before) {
+        panel->d[row] = opt_s;
+        result.before = static_cast<double>(before);
+        result.after = static_cast<double>(after);
+        result.changed = 1;
+        return result;
+    }
+    result.before = static_cast<double>(before);
+    result.after = static_cast<double>(before);
+    result.changed = 0;
+#else
+    (void)rot;
+    (void)panel;
+    (void)row;
+    (void)design;
 #endif
     return result;
 }

@@ -233,6 +233,8 @@ struct LoadOptions {
     // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
     // Fails closed at load time when an active CPLM sidecar has `dim % 32 != 0`.
     bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
+    bool enable_cplm_q8_projections = false;
     // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
     bool enable_fused_q4_cpu_moe_swiglu = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
@@ -662,6 +664,13 @@ struct TokenEvent {
     // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) when active.
     bool has_cplm_copy_gate = false;
     float cplm_copy_gate = 0.0F;
+    // Aggregate Wave-14 lane08 Rank 19 CPLM sidecar telemetry (no token IDs or prompt text).
+    bool has_cplm_telemetry = false;
+    std::string cplm_lex_format{};
+    std::uint64_t cplm_lex_resident_bytes = 0;
+    float cplm_novel_lex_alpha = 0.0F;
+    float cplm_support_tilt = 0.0F;
+    float cplm_dirichlet_lam_bi = 0.0F;
 };
 
 // Return false to stop generation (treated as cancellation).
@@ -1279,6 +1288,12 @@ struct TokenLogprobInfo {
     SampledProbInfo sampled_prob{};
     bool has_cplm_copy_gate = false;
     float cplm_copy_gate = 0.0F;
+    bool has_cplm_telemetry = false;
+    std::string cplm_lex_format{};
+    std::uint64_t cplm_lex_resident_bytes = 0;
+    float cplm_novel_lex_alpha = 0.0F;
+    float cplm_support_tilt = 0.0F;
+    float cplm_dirichlet_lam_bi = 0.0F;
 };
 
 // Computes exact log-softmax logprob for `chosen_token` and up to `top_k`

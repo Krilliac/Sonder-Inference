@@ -21,6 +21,20 @@
 #include <intrin.h>
 #endif
 
+extern "C" {
+const sonder::backends::llamacpp::CplmQ8ProjConstants g_cplm_q8_proj_constants = {
+    1.17549435e-38F,
+    1.0F,
+    127.0F,
+    -127.0F,
+    0x7FFFFFFF,
+    0x7F800000,
+    {0, 4, 1, 5, 2, 6, 3, 7},
+    {1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1},
+    {},
+};
+}  // extern "C"
+
 namespace sonder::backends::llamacpp {
 
 namespace {
@@ -28,6 +42,9 @@ namespace {
 [[nodiscard]] bool DetectCplmAvx2FmaOnce() noexcept {
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7u) {
+        return false;
+    }
     if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
         return false;
     }
@@ -70,8 +87,32 @@ namespace {
 #endif
 }
 
+[[nodiscard]] bool DetectCplmAvx2FmaF16cOnce() noexcept {
+    if (!DetectCplmAvx2FmaOnce()) {
+        return false;
+    }
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    return (ecx & (1u << 29u)) != 0u;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 1);
+    return (info[2] & (1 << 29)) != 0;
+#else
+    return false;
+#endif
+}
+
 [[nodiscard]] bool HasCplmAvx2FmaSupport() noexcept {
     static const bool supported = DetectCplmAvx2FmaOnce();
+    return supported;
+}
+
+[[nodiscard]] bool HasCplmAvx2FmaF16cSupport() noexcept {
+    static const bool supported = DetectCplmAvx2FmaF16cOnce();
     return supported;
 }
 
@@ -1427,42 +1468,53 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
     }
 
     if (use_q8_pointer_keys_) {
-        alignas(32) float stack_k[128];
-        std::vector<float> heap_k;
-        float* k_dst = stack_k;
+        alignas(32) float stack_ks[128];
+        alignas(32) float stack_ki[128];
+        std::vector<float> heap_ks;
+        std::vector<float> heap_ki;
+        float* ks_dst = stack_ks;
+        float* ki_dst = stack_ki;
         if (dim_ > 128u) {
-            heap_k.resize(dim_);
-            k_dst = heap_k.data();
+            heap_ks.resize(dim_);
+            ks_dst = heap_ks.data();
+            if (use_induction_) {
+                heap_ki.resize(dim_);
+                ki_dst = heap_ki.data();
+            }
         }
-        k_sym_q8_.resize((idx + 1u) * blocks_per_key_);
-        head.ProjectSymQK(h_normed, doc_pos, q_sym_dst, k_dst);
-        QuantizeCplmKeyFp32ToQ8_0(k_dst, blocks_per_key_, k_sym_q8_.data() + idx * blocks_per_key_);
-
+        float* q_ind_dst = nullptr;
         if (use_induction_) {
-            k_ind_q8_.resize((idx + 1u) * blocks_per_key_);
-            float* q_ind_dst = out_q_ind;
+            q_ind_dst = out_q_ind;
             if (q_ind_dst == nullptr) {
                 tmp_q.resize(dim_);
                 q_ind_dst = tmp_q.data();
             }
-            head.ProjectIndQK(h_normed, doc_pos, q_ind_dst, k_dst);
-            QuantizeCplmKeyFp32ToQ8_0(k_dst, blocks_per_key_, k_ind_q8_.data() + idx * blocks_per_key_);
+        }
+        k_sym_q8_.resize((idx + 1u) * blocks_per_key_);
+        if (use_induction_) k_ind_q8_.resize((idx + 1u) * blocks_per_key_);
+        head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, ks_dst,
+                          use_induction_ ? q_ind_dst : nullptr,
+                          use_induction_ ? ki_dst : nullptr);
+        QuantizeCplmKeyFp32ToQ8_0(ks_dst, blocks_per_key_, k_sym_q8_.data() + idx * blocks_per_key_);
+        if (use_induction_) {
+            QuantizeCplmKeyFp32ToQ8_0(ki_dst, blocks_per_key_, k_ind_q8_.data() + idx * blocks_per_key_);
         }
         return true;
     }
 
     k_sym_.resize((idx + 1u) * dim_);
-    head.ProjectSymQK(h_normed, doc_pos, q_sym_dst, k_sym_.data() + idx * dim_);
-
+    float* q_ind_dst = nullptr;
     if (use_induction_) {
         k_ind_.resize((idx + 1u) * dim_);
-        float* q_ind_dst = out_q_ind;
+        q_ind_dst = out_q_ind;
         if (q_ind_dst == nullptr) {
             tmp_q.resize(dim_);
             q_ind_dst = tmp_q.data();
         }
-        head.ProjectIndQK(h_normed, doc_pos, q_ind_dst, k_ind_.data() + idx * dim_);
     }
+    head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, k_sym_.data() + idx * dim_,
+                      use_induction_ ? q_ind_dst : nullptr,
+                      use_induction_ ? (k_ind_.data() + idx * dim_) : nullptr);
     return true;
 }
 
@@ -1634,7 +1686,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         entry.dtype = dt_it->second.str_val;
         if (entry.dtype == "F32" || entry.dtype == "I32" || entry.dtype == "U32") entry.elem_bytes = 4u;
         else if (entry.dtype == "I64" || entry.dtype == "U64") entry.elem_bytes = 8u;
-        else if (entry.dtype == "BF16" || entry.dtype == "F16" || entry.dtype == "U16") entry.elem_bytes = 2u;
+        else if (entry.dtype == "BF16" || entry.dtype == "F16" || entry.dtype == "U16" || entry.dtype == "I16") entry.elem_bytes = 2u;
         else if (entry.dtype == "U8") entry.elem_bytes = 1u;
         else {
             err_out = "CPLM safetensors tensor '" + k + "' has unsupported dtype '" + entry.dtype + "'";
@@ -1679,13 +1731,31 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         tensors.emplace(k, std::move(entry));
     }
 
-    // Reject overlapping tensor byte slices.
+    // Reject overlapping tensor byte slices, interior gaps, and unreferenced trailing bytes (Wave-14 lane08 Rank 17).
     std::sort(ranges.begin(), ranges.end());
-    for (std::size_t i = 1; i < ranges.size(); ++i) {
-        if (ranges[i].first < ranges[i - 1].second) {
-            err_out = "CPLM safetensors contains overlapping tensor byte ranges";
-            return false;
+    std::uint64_t max_end = 0u;
+    if (!ranges.empty() && ranges[0].first != 0u) {
+        err_out = "CPLM safetensors contains unreferenced leading payload gap";
+        return false;
+    }
+    for (std::size_t i = 0; i < ranges.size(); ++i) {
+        if (i > 0u) {
+            if (ranges[i].first < ranges[i - 1].second) {
+                err_out = "CPLM safetensors contains overlapping tensor byte ranges";
+                return false;
+            }
+            if (ranges[i].first != ranges[i - 1].second) {
+                err_out = "CPLM safetensors contains unreferenced interior payload gap";
+                return false;
+            }
         }
+        if (ranges[i].second > max_end) {
+            max_end = ranges[i].second;
+        }
+    }
+    if (max_end != payload_size) {
+        err_out = "CPLM safetensors contains unreferenced trailing payload bytes";
+        return false;
     }
 
     // Parse and validate metadata flags.
@@ -1919,6 +1989,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     }
 
     std::string lex_receipt_sha256;
+    std::string resolved_lex_format = "none";
     bool morph_loaded_from_rans = false;
     if (cfg.use_novel_lexical_mem) {
         const std::uint64_t expected_lex_feats = static_cast<std::uint64_t>(ExpectedNovelLexGateWidth(cfg));
@@ -1955,6 +2026,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         if (const auto fmt_it = meta.find("orrery_cplm_lex_format"); fmt_it != meta.end()) {
             lex_format = fmt_it->second;
         }
+        resolved_lex_format = lex_format;
         if (lex_format == "dense_v1") {
             if (cfg.use_skip_bigram) {
                 err_out = "CPLM sidecar orrery_cplm_use_skip_bigram=1 is supported only with orrery_cplm_lex_format='csr_v1'";
@@ -2678,6 +2750,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         return false;
     }
     out_head.lex_receipt_sha256_ = std::move(lex_receipt_sha256);
+    out_head.lex_format_ = cfg.use_novel_lexical_mem ? resolved_lex_format : "none";
     return true;
 }
 
@@ -3060,6 +3133,10 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
             for (std::size_t idx = 0; idx < ids.size(); ++idx) {
                 const std::size_t tid = static_cast<std::size_t>(ids[idx]);
                 const float c = cnts[idx];
+                if (tid == v && c > 0.0F) {
+                    err_out = std::string("CplmHead lexical ") + label + " active candidate ID == vocab_size";
+                    return false;
+                }
                 if (tid < v && c > 0.0F) {
                     ++nnz_u64;
                     if (!(c >= 1.0F && c <= 65535.0F && std::floor(c) == c)) {
@@ -3246,8 +3323,115 @@ bool CplmHead::Finalize(std::string& err_out) {
         sink_len_coef_ = Softplus(w_.sink_ind_len_scale);
     }
 
-    (void)err_out;
+    if (cfg_.use_q8_projections) {
+        if (!SetUseQ8Projections(true)) {
+            err_out = "CplmHead failed to enable Q8_0 fused projections (requires dim % 8 == 0 and hidden_size % 32 == 0)";
+            return false;
+        }
+    } else {
+        use_q8_projections_ = false;
+        q8_proj_tiles_.clear();
+    }
+    if (lex_format_.empty()) {
+        lex_format_ = cfg_.use_novel_lexical_mem ? "csr_v1" : "none";
+    }
     return true;
+}
+
+bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
+    if (!enabled) {
+        use_q8_projections_ = false;
+        cfg_.use_q8_projections = false;
+        std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
+        return true;
+    }
+    const std::size_t dc = cfg_.dim;
+    const std::size_t d = cfg_.hidden_size;
+    if (dc == 0u || d == 0u || (dc % 8u) != 0u || (d % 32u) != 0u) {
+        return false;
+    }
+    const std::size_t n_mats = cfg_.use_induction ? 4u : 2u;
+    const std::size_t rows = n_mats * dc;
+    const std::size_t tiles_count = (rows / 8u) * (d / 32u);
+    try {
+        std::vector<float> stacked(rows * d);
+        const std::size_t mat_elems = dc * d;
+        std::memcpy(stacked.data() + 0u * mat_elems, w_.q_sym_proj.data(), mat_elems * sizeof(float));
+        std::memcpy(stacked.data() + 1u * mat_elems, w_.k_sym_proj.data(), mat_elems * sizeof(float));
+        if (cfg_.use_induction) {
+            std::memcpy(stacked.data() + 2u * mat_elems, w_.q_ind_proj.data(), mat_elems * sizeof(float));
+            std::memcpy(stacked.data() + 3u * mat_elems, w_.k_ind_proj.data(), mat_elems * sizeof(float));
+        }
+        std::vector<CplmQ8ProjTile8> packed(tiles_count);
+        if (UseCplmAvx2() && HasCplmAvx2FmaF16cSupport()) {
+            detail::Avx2CplmPackQ8ProjTiles(stacked.data(), rows, d, packed.data());
+        } else {
+            auto f32_to_f16 = [](float f) noexcept -> std::uint16_t {
+                const std::uint32_t u = std::bit_cast<std::uint32_t>(f);
+                const std::uint16_t sign = static_cast<std::uint16_t>((u >> 16) & 0x8000u);
+                const std::uint32_t exp = (u >> 23) & 0xFFu;
+                std::uint32_t mant = u & 0x7FFFFFu;
+                if (exp == 255u) {
+                    return static_cast<std::uint16_t>(sign | (mant ? 0x7E00u : 0x7C00u));
+                }
+                const int e = static_cast<int>(exp) - 127 + 15;
+                if (e >= 31) return static_cast<std::uint16_t>(sign | 0x7C00u);
+                if (e <= 0) {
+                    if (e < -10) return sign;
+                    mant |= 0x800000u;
+                    const int sh = 14 - e;
+                    const std::uint32_t rb = 1u << (sh - 1);
+                    std::uint32_t sub = mant >> sh;
+                    if ((mant & rb) && ((mant & (rb - 1u)) || (sub & 1u))) ++sub;
+                    return static_cast<std::uint16_t>(sign | sub);
+                }
+                std::uint32_t om = mant >> 13;
+                std::uint32_t oe = static_cast<std::uint32_t>(e);
+                if ((mant & 0x1000u) && ((mant & 0x0FFFu) || (om & 1u))) {
+                    ++om;
+                    if (om == 0x400u) {
+                        om = 0u;
+                        ++oe;
+                        if (oe >= 31u) return static_cast<std::uint16_t>(sign | 0x7C00u);
+                    }
+                }
+                return static_cast<std::uint16_t>(sign | (oe << 10) | om);
+            };
+            CplmQ8ProjTile8* tile = packed.data();
+            for (std::size_t r = 0u; r < rows; r += 8u) {
+                for (std::size_t j = 0u; j < d; j += 32u, ++tile) {
+                    for (std::size_t i = 0u; i < 8u; ++i) {
+                        const float* x = stacked.data() + d * (r + i) + j;
+                        std::int32_t max_bits = 0;
+                        for (std::size_t k = 0u; k < 32u; ++k) {
+                            const std::int32_t ab = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(x[k]) & 0x7FFFFFFFu);
+                            if (ab > max_bits) max_bits = ab;
+                        }
+                        const float peak = std::bit_cast<float>(static_cast<std::uint32_t>(max_bits));
+                        const float scale = peak / 127.0F;
+                        const float inv = (scale >= 1.17549435e-38F) ? (1.0F / scale) : 0.0F;
+                        tile->scales[i] = f32_to_f16(scale);
+                        for (std::size_t k = 0u; k < 32u; ++k) {
+                            const float scaled = x[k] * inv;
+                            int qc = 0;
+                            if (std::isfinite(scaled)) {
+                                const float clamped = std::clamp(scaled, -127.0F, 127.0F);
+                                qc = static_cast<int>(std::nearbyint(clamped));
+                            }
+                            tile->codes[k / 4u][4u * i + (k % 4u)] = static_cast<std::int8_t>(qc);
+                        }
+                    }
+                    std::memset(tile->reserved, 0, sizeof(tile->reserved));
+                }
+            }
+        }
+        q8_proj_tiles_ = std::move(packed);
+        use_q8_projections_ = true;
+        cfg_.use_q8_projections = true;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 std::size_t CplmHead::LexicalResidentBytes() const noexcept {
@@ -3304,6 +3488,112 @@ void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* 
     RmsNormInPlace(out_k, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
     ApplySplitHalfRopeInPlace(out_q + off, rdim, doc_pos, inv_freq_ind_);
     ApplySplitHalfRopeInPlace(out_k + off, rdim, doc_pos, inv_freq_ind_);
+}
+
+void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
+                            float* out_q_sym, float* out_k_sym,
+                            float* out_q_ind, float* out_k_ind) const noexcept {
+    if (!use_q8_projections_ || q8_proj_tiles_.empty()) {
+        ProjectSymQK(h_normed, doc_pos, out_q_sym, out_k_sym);
+        if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
+            ProjectIndQK(h_normed, doc_pos, out_q_ind, out_k_ind);
+        }
+        return;
+    }
+    const std::size_t dc = cfg_.dim;
+    const std::size_t d = cfg_.hidden_size;
+    const std::size_t n_mats = cfg_.use_induction ? 4u : 2u;
+    const std::size_t rows = n_mats * dc;
+    const std::size_t blocks = d / 32u;
+
+    alignas(32) CplmQ8ProjInputBlock stack_in[128];
+    alignas(32) float stack_out[512];
+    std::vector<CplmQ8ProjInputBlock> heap_in;
+    std::vector<float> heap_out;
+    CplmQ8ProjInputBlock* in_buf = stack_in;
+    float* out_buf = stack_out;
+    if (blocks > 128u) {
+        heap_in.resize(blocks);
+        in_buf = heap_in.data();
+    }
+    if (rows > 512u) {
+        heap_out.resize(rows);
+        out_buf = heap_out.data();
+    }
+
+    if (UseCplmAvx2() && HasCplmAvx2FmaF16cSupport()) {
+        detail::Avx2CplmFusedQ8Proj(q8_proj_tiles_.data(), rows, d, h_normed, in_buf, out_buf);
+    } else {
+        auto f16_to_f32 = [](std::uint16_t h) noexcept -> float {
+            const std::uint32_t sign = static_cast<std::uint32_t>(h & 0x8000u) << 16u;
+            std::uint32_t m = h & 1023u;
+            int e = static_cast<int>((h >> 10u) & 31u);
+            if (e == 31) return std::bit_cast<float>(sign | 0x7F800000u | (m << 13u));
+            if (e == 0) {
+                if (m == 0u) return std::bit_cast<float>(sign);
+                e = 1;
+                while (m < 1024u) { m <<= 1u; --e; }
+                m &= 1023u;
+            }
+            return std::bit_cast<float>(sign | (static_cast<std::uint32_t>(e + 112) << 23u) | (m << 13u));
+        };
+        for (std::size_t j = 0u; j < blocks; ++j) {
+            const float* x = h_normed + j * 32u;
+            std::int32_t max_bits = 0;
+            for (std::size_t k = 0u; k < 32u; ++k) {
+                const std::int32_t ab = static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(x[k]) & 0x7FFFFFFFu);
+                if (ab > max_bits) max_bits = ab;
+            }
+            const float peak = std::bit_cast<float>(static_cast<std::uint32_t>(max_bits));
+            const float scale = peak / 127.0F;
+            const float inv = (scale >= 1.17549435e-38F) ? (1.0F / scale) : 0.0F;
+            in_buf[j].d = scale;
+            for (std::size_t k = 0u; k < 32u; ++k) {
+                const float scaled = x[k] * inv;
+                int qc = 0;
+                if (std::isfinite(scaled)) {
+                    const float clamped = std::clamp(scaled, -127.0F, 127.0F);
+                    qc = static_cast<int>(std::nearbyint(clamped));
+                }
+                in_buf[j].codes[k] = static_cast<std::int8_t>(qc);
+            }
+        }
+        const CplmQ8ProjTile8* tile = q8_proj_tiles_.data();
+        for (std::size_t r = 0u; r < rows; r += 8u) {
+            float acc[8]{};
+            for (std::size_t j = 0u; j < blocks; ++j, ++tile) {
+                for (std::size_t i = 0u; i < 8u; ++i) {
+                    int idot = 0;
+                    for (std::size_t g = 0u; g < 8u; ++g) {
+                        for (std::size_t c = 0u; c < 4u; ++c) {
+                            idot += static_cast<int>(tile->codes[g][4u * i + c]) *
+                                    static_cast<int>(in_buf[j].codes[4u * g + c]);
+                        }
+                    }
+                    acc[i] = std::fmaf(static_cast<float>(idot), in_buf[j].d * f16_to_f32(tile->scales[i]), acc[i]);
+                }
+            }
+            std::memcpy(out_buf + r, acc, sizeof(acc));
+        }
+    }
+
+    std::memcpy(out_q_sym, out_buf + 0u * dc, dc * sizeof(float));
+    std::memcpy(out_k_sym, out_buf + 1u * dc, dc * sizeof(float));
+    RmsNormInPlace(out_q_sym, w_.q_sym_norm.data(), dc, cfg_.rms_norm_eps);
+    RmsNormInPlace(out_k_sym, w_.k_sym_norm.data(), dc, cfg_.rms_norm_eps);
+    ApplySplitHalfRopeInPlace(out_q_sym, dc, doc_pos, inv_freq_sym_);
+    ApplySplitHalfRopeInPlace(out_k_sym, dc, doc_pos, inv_freq_sym_);
+
+    if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
+        const std::size_t rdim = cfg_.ind_rope_dim;
+        const std::size_t off = dc - rdim;
+        std::memcpy(out_q_ind, out_buf + 2u * dc, dc * sizeof(float));
+        std::memcpy(out_k_ind, out_buf + 3u * dc, dc * sizeof(float));
+        RmsNormInPlace(out_q_ind, w_.q_ind_norm.data(), dc, cfg_.rms_norm_eps);
+        RmsNormInPlace(out_k_ind, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
+        ApplySplitHalfRopeInPlace(out_q_ind + off, rdim, doc_pos, inv_freq_ind_);
+        ApplySplitHalfRopeInPlace(out_k_ind + off, rdim, doc_pos, inv_freq_ind_);
+    }
 }
 
 bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_normed,
@@ -3486,10 +3776,9 @@ bool CplmHead::ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws
         helper_started = true;
     }
 
-    ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data());
-    if (cfg_.use_induction) {
-        ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), ws.k_ind.data());
-    }
+    ProjectAllQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data(),
+                 cfg_.use_induction ? ws.q_ind.data() : nullptr,
+                 cfg_.use_induction ? ws.k_ind.data() : nullptr);
     const bool use_q8 = session.use_q8_pointer_keys_;
     return ScoreInternal(session.tokens_.data(),
                          use_q8 ? nullptr : session.k_sym_.data(),

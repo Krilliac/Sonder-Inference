@@ -61,6 +61,7 @@ struct alignas(32) RoutedMoeConstants {
     int mask;
     int offset;
     int lower;
+    int exp_mask;
     float sign;
     float low;
     float shift;
@@ -72,20 +73,28 @@ struct alignas(32) RoutedMoeConstants {
     float qmax;
     float q4scale;
     float round_bias;
+    float invroot;
     float alpha[3];
+    std::uint8_t pad[24];
 };
+static_assert(sizeof(RoutedMoeConstants) == 160, "RoutedMoeConstants must be 160 bytes");
 
 }  // namespace sonder::backends::llamacpp
 
 extern "C" {
 extern const sonder::backends::llamacpp::RoutedMoeConstants g_routed_moe_constants;
 
+void sonder_routed_moe_fwht32_avx2(float* x) noexcept;
 void sonder_routed_moe_exp2_avx2(const float* x, float* y) noexcept;
 void sonder_routed_moe_quantize_avx2(const float* x, sonder::backends::llamacpp::RoutedMoeQ8* y) noexcept;
 void sonder_routed_moe_pair_avx2(const sonder::backends::llamacpp::RoutedMoePair* w,
                                  const sonder::backends::llamacpp::RoutedMoeQ8* x,
                                  int blocks,
                                  sonder::backends::llamacpp::RoutedMoeQ8* h) noexcept;
+void sonder_routed_moe_pair_had32_avx2(const sonder::backends::llamacpp::RoutedMoePair* w,
+                                       const sonder::backends::llamacpp::RoutedMoeQ8* x,
+                                       int blocks,
+                                       sonder::backends::llamacpp::RoutedMoeQ8* h) noexcept;
 void sonder_routed_moe_probe_avx2(const sonder::backends::llamacpp::RoutedMoePair* w,
                                   const sonder::backends::llamacpp::RoutedMoeQ8* x,
                                   int blocks,
@@ -109,4 +118,7 @@ sonder::backends::llamacpp::RoutedMoeFitResult sonder_routed_moe_fit_avx2(
     const float* gate, const float* up, int k,
     sonder::backends::llamacpp::RoutedMoePair* w, int row,
     const float* design, const float* route2, float* scratch) noexcept;
+sonder::backends::llamacpp::RoutedMoeFitResult sonder_routed_moe_down_fit_avx2(
+    const float* rot, sonder::backends::llamacpp::RoutedMoePanel* panel, int row,
+    const float* design) noexcept;
 }

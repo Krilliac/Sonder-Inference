@@ -91,6 +91,8 @@ struct LlamaCppBackendOptions {
     bool enable_shared_prefix_gqa_cpu_hook = false;
     // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
     bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
+    bool enable_cplm_q8_projections = false;
     // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
     bool enable_fused_q4_cpu_moe_swiglu = false;
     // Bounded pending queue limits forwarded into LoadOptions (0 = backend default).

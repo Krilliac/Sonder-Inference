@@ -38,6 +38,73 @@ inline constexpr std::uint32_t kFirHad32SignMasks[4] = {
     2118016365u,
 };
 
+// Native unaligned 34-byte ggml `block_q8_0` (`binary16` scale + 32 signed int8 codes).
+// Separate ABI from `SharedKvBlockQ8_0` (which uses `d_bf16`!) — NEVER reinterpret one as the other.
+struct GgmlBlockQ8_0 {
+    std::uint16_t d_f16 = 0;
+    std::int8_t qs[32]{};
+};
+static_assert(sizeof(GgmlBlockQ8_0) == 34, "GgmlBlockQ8_0 must match ggml block_q8_0 (34 bytes)");
+
+inline constexpr int kGgmlQ8HeadDim = 128;
+inline constexpr int kGgmlQ8NumHq = 16;
+inline constexpr int kGgmlQ8NumHkv = 4;
+inline constexpr int kGgmlQ8Group = 4;
+inline constexpr int kGgmlQ8MaxAgents = 16;
+inline constexpr int kGgmlQ8MaxSplit = 2;
+inline constexpr int kGgmlQ8MaxRows = kGgmlQ8MaxAgents * kGgmlQ8Group;
+inline constexpr int kGgmlQ8Tile = 32;
+
+// Exact accumulator-domain Q8_1 working query representation (`d * s` stays exact in int32).
+struct alignas(32) GgmlQ8WorkingQuery {
+    std::int8_t qs[kGgmlQ8HeadDim]{};
+    float d[4]{};
+    std::int32_t s[4]{};
+    const float* f32 = nullptr;
+    float nan = 0.0F;
+    std::uint8_t pad[20]{};
+};
+
+struct alignas(64) GgmlQ8ScanRow {
+    float u[kGgmlQ8HeadDim]{};
+    float m = 0.0F;
+    float l = 0.0F;
+    float* logits = nullptr;
+    std::uint8_t pad[48]{};
+};
+
+struct GgmlQ8ScanDesc {
+    const std::uint8_t* kh = nullptr;
+    const std::uint8_t* vh = nullptr;
+    std::uint64_t ks = 0;
+    std::uint64_t vs = 0;
+    const std::int32_t* ids = nullptr;
+    int first = 0;
+    int count = 0;
+    int trace_offset = 0;
+    float scale = 0.0F;
+    const GgmlQ8WorkingQuery* q = nullptr;
+    GgmlQ8ScanRow* rows = nullptr;
+    int nr = 0;
+};
+
+// All nonzero constants live in the baseline TU (`shared_prefix_gqa_decode.cpp`)
+// so the isolated `/arch:AVX2` TU emits 0 new `__real@`/`__ymm@` COMDATs.
+struct GgmlQ8SharedPrefixMath {
+    double poly[9];
+    double log2e;
+    double lo;
+    double hi;
+    double bias;
+    int sign;
+    int ones;
+    int quiet;
+};
+
+extern "C" {
+extern const GgmlQ8SharedPrefixMath g_ggml_q8_shared_prefix_math;
+}
+
 namespace detail {
 
 // In-register 4-YMM normalized orthogonal 32-point Fast Walsh-Hadamard Transform (`y = H_32 * x / sqrt(32)`).
@@ -58,6 +125,9 @@ void Avx2QuantizeRowBf16ToQ4_0(const std::uint16_t* src_bf16, std::size_t num_ro
 
 void Avx2UnpackQ4_0ToFp32(const SharedKvBlockQ4_0* src_blocks, float* dst_fp32,
                           std::size_t num_blocks) noexcept;
+
+// Wave-15 lane03 A3: zero-repack native-ggml 34-byte `block_q8_0` shared-prefix scan (128-D, 4 blocks).
+void Avx2GgmlQ8SharedPrefixScan(const GgmlQ8ScanDesc& scan) noexcept;
 
 // Vectorized BF16 -> (optional 4-YMM FWHT-32) -> symmetric `Q8_0` block quantizer with IEEE NaN/Inf fail-safe.
 void Avx2QuantizeRowBf16ToQ8_0(const std::uint16_t* src_bf16, std::size_t num_blocks32,

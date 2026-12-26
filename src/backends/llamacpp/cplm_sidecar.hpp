@@ -76,6 +76,7 @@ struct CplmConfig {
     bool use_subword_morphology = false; // Wave-13A subword morphology stem CSR + causal cousin transfer.
     std::string lex_score_encoding = "raw_counts_v1";  // "raw_counts_v1" (or "count_v1"), "mkn_u16_v1", or "none".
     bool use_q8_pointer_keys = false;    // Opt-in 72 B/key/stream symmetric Q8_0 pointer ring (`dim % 32 == 0`).
+    bool use_q8_projections = false;      // Wave-15B lane10 Q2 fused Q8_0 4-projection (`dim % 8 == 0 && D % 32 == 0`).
     double rope_theta = 10000.0;
     float rms_norm_eps = 1.0e-6F;
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
@@ -427,8 +428,17 @@ public:
     [[nodiscard]] const CplmConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const CplmWeights& weights() const noexcept { return w_; }
     [[nodiscard]] const std::string& lex_receipt_sha256() const noexcept { return lex_receipt_sha256_; }
+    [[nodiscard]] const std::string& lex_format() const noexcept { return lex_format_; }
     [[nodiscard]] std::size_t LexicalResidentBytes() const noexcept;
     [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
+    // Wave-15B lane10 Q2 fused Q8_0 4-projection toggle (`[q_sym; k_sym; q_ind; k_ind]`).
+    // Init-time configuration mutator: must not race concurrent session readers.
+    // Returns false when `enabled == true` and `dim % 8 != 0 || hidden_size % 32 != 0`.
+    bool SetUseQ8Projections(bool enabled) noexcept;
+    [[nodiscard]] bool use_q8_projections() const noexcept { return use_q8_projections_; }
+    [[nodiscard]] std::size_t q8_projection_bytes() const noexcept {
+        return q8_proj_tiles_.size() * sizeof(CplmQ8ProjTile8);
+    }
     [[nodiscard]] std::span<const float> inv_freq_sym() const noexcept { return inv_freq_sym_; }
     [[nodiscard]] std::span<const float> inv_freq_ind() const noexcept { return inv_freq_ind_; }
     [[nodiscard]] std::span<const float> k_sym_sink_normed() const noexcept { return k_sym_sink_normed_; }
@@ -437,6 +447,10 @@ public:
     // Projects `h_normed` into RoPE'd Q and K vectors for `doc_pos` (used by `CplmSession::Append`).
     void ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept;
     void ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept;
+    // Projects all active Q/K streams in one pass (uses fused Q8_0 4-projection when enabled).
+    void ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
+                      float* out_q_sym, float* out_k_sym,
+                      float* out_q_ind, float* out_k_ind) const noexcept;
 
     // Computes normalized CPLM log-probabilities `[V]` and `copy_gate` scalar for step `t`.
     // When `commit_to_session == true` (default), appends `(h_normed, current_token_id)` into `session`
@@ -489,6 +503,9 @@ private:
     CplmConfig cfg_{};
     CplmWeights w_{};
     std::string lex_receipt_sha256_;
+    std::string lex_format_ = "none";
+    bool use_q8_projections_ = false;
+    std::vector<CplmQ8ProjTile8> q8_proj_tiles_;
     std::vector<float> inv_freq_sym_;       // [d_c / 2]
     std::vector<float> inv_freq_ind_;       // [ind_rope_dim / 2]
     std::vector<float> k_sym_sink_normed_;  // [d_c]
