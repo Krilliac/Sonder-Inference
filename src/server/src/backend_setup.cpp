@@ -96,6 +96,9 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     lo.spec_route_rules = setup.llamacpp_spec_route_rules;
     if (setup.llamacpp_use_mlock) lo.use_mlock = *setup.llamacpp_use_mlock;
     if (setup.llamacpp_prefix_coalesce) lo.prefix_coalesce = *setup.llamacpp_prefix_coalesce;
+    if (setup.llamacpp_enable_shared_prefix_gqa_cpu_hook) {
+        lo.enable_shared_prefix_gqa_cpu_hook = *setup.llamacpp_enable_shared_prefix_gqa_cpu_hook;
+    }
     if (setup.llamacpp_checkpoint_spacing_tokens) {
         lo.checkpoint_spacing_tokens = *setup.llamacpp_checkpoint_spacing_tokens;
     }

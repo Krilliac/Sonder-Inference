@@ -94,4 +94,18 @@ void Avx2CplmPointerDotsQ8_0(const CplmPointerBlockQ8_0* q_blocks, const CplmPoi
                              std::size_t n_keys, std::size_t num_blocks32, float scale,
                              float* out_scores) noexcept;
 
+// Pure-leaf AVX2 fast Remez `exp2`-based shifted exp sum:
+//   *sum_out = sum_j exp(scores[j] - max_val) in FP64.
+// Entries with (scores[j] - max_val) * log2(e) < -126.0F contribute exact +0.0F;
+// upper differences are clamped to 126.0F / log2(e). Propagates quiet NaN deterministically.
+void Avx2CplmExpSubMaxSum(const float* scores, std::size_t n, float max_val,
+                          double* sum_out) noexcept;
+
+// Pure-leaf AVX2 fast Remez `exp2` max+sum+exp-weight sweep for pointer streams.
+// Writes `exp(scores[j] - *max_out)` to `exp_out[j]` (when non-null) and returns
+// `sum(exp(scores[j] - *max_out))` in FP64 (`< 1.06 ULP` per lane via Lane 07 `exp2_normal_8`).
+// Propagates quiet NaN deterministically regardless of lane position.
+double Avx2CplmPointerLseAndSub(const float* scores, std::size_t n, float* exp_out,
+                                float* max_out) noexcept;
+
 }  // namespace sonder::backends::llamacpp::detail

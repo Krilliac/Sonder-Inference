@@ -1023,6 +1023,8 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.kv_unified = o.kv_unified;
     lo.prefix_cache = o.prefix_cache;
     lo.prefix_coalesce = o.prefix_coalesce;
+    lo.enable_shared_prefix_gqa_cpu_hook = o.enable_shared_prefix_gqa_cpu_hook;
+    lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
     lo.min_coalesce_prefix_tokens = o.min_coalesce_prefix_tokens;
     lo.max_followers_per_producer = o.max_followers_per_producer;
     lo.max_coalesce_wait_ms = o.max_coalesce_wait_ms;

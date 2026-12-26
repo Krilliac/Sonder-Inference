@@ -4600,11 +4600,14 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                 cp.n_outputs_max = cp.n_batch;
                 cp.n_outputs_max_per_seq = cp.n_batch;
 #endif
-                const std::string line = "cplm_sidecar: active ('" + sidecar_path->string() +
-                                         "' arch=" + model_arch +
-                                         " dim=" + std::to_string(impl_->cplm_head->config().dim) +
-                                         " lex=" + (impl_->cplm_head->config().use_novel_lexical_mem ? "1" : "0") +
-                                         ")\n";
+                const std::string line =
+                    "cplm_sidecar: active ('" + sidecar_path->string() +
+                    "' arch=" + model_arch +
+                    " dim=" + std::to_string(impl_->cplm_head->config().dim) +
+                    " lex=" + (impl_->cplm_head->config().use_novel_lexical_mem ? "1" : "0") +
+                    " lex_resident_bytes=" + std::to_string(impl_->cplm_head->LexicalResidentBytes()) +
+                    " lex_allocated_bytes=" + std::to_string(impl_->cplm_head->LexicalAllocatedBytes()) +
+                    ")\n";
                 RouteLog(LogLevel::kInfo, line.c_str());
             }
         }
@@ -4704,12 +4707,28 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->slot_mtp_synced.assign(n_slots, false);
         impl_->cplm_sessions.resize(n_slots);
         if (impl_->cplm_head != nullptr) {
+            if (options.enable_cplm_q8_pointer_keys &&
+                (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
+                impl_->Release();
+                return Status(ErrorCode::kInvalidArgument,
+                              "enable_cplm_q8_pointer_keys requires CPLM dim divisible by 32");
+            }
             const std::size_t n_vocab_sz = static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)));
             impl_->cplm_ws.EnsureVocab(n_vocab_sz);
             impl_->cplm_ws.EnsureDim(impl_->cplm_head->config().dim);
+            if (impl_->cplm_head->weights().morph_indptr.size() > 1u) {
+                impl_->cplm_ws.EnsureMorph(impl_->cplm_head->weights().morph_indptr.size() - 1u);
+            }
             impl_->cplm_lp_scratch.resize(n_vocab_sz);
             for (std::uint32_t i = 0; i < n_slots; ++i) {
                 impl_->cplm_sessions[i].Init(impl_->cplm_head.get());
+                if (options.enable_cplm_q8_pointer_keys) {
+                    if (!impl_->cplm_sessions[i].SetUseQ8PointerKeys(true)) {
+                        impl_->Release();
+                        return Status(ErrorCode::kInvalidArgument,
+                                      "enable_cplm_q8_pointer_keys requires CPLM dim divisible by 32");
+                    }
+                }
             }
         }
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
@@ -5000,6 +5019,10 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
     info.n_params = llama_model_n_params(impl_->model);
     info.n_vocab = llama_vocab_n_tokens(impl_->vocab);
     info.n_ctx = Impl::EffectiveCtxSeq(impl_->ctx);
+    if (impl_->cplm_head != nullptr) {
+        info.cplm_lexical_resident_bytes = impl_->cplm_head->LexicalResidentBytes();
+        info.cplm_lexical_allocated_bytes = impl_->cplm_head->LexicalAllocatedBytes();
+    }
     info.architecture = impl_->architecture;
     return info;
 }

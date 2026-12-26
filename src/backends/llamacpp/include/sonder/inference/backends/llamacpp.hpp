@@ -87,6 +87,10 @@ struct LlamaCppBackendOptions {
     // Coalesce simultaneous cold shared-prefix prefills on attention-only models
     // (requires slots > 1 and prefix_cache = true; bypassed on hybrid/recurrent).
     bool prefix_coalesce = true;
+    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16 GQA execution hook (default off).
+    bool enable_shared_prefix_gqa_cpu_hook = false;
+    // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
+    bool enable_cplm_q8_pointer_keys = false;
     std::uint32_t min_coalesce_prefix_tokens = 64;
     std::uint32_t max_followers_per_producer = 8;
     std::uint32_t max_coalesce_wait_ms = 5000;

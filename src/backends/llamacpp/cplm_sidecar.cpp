@@ -1,6 +1,7 @@
 #include "cplm_sidecar.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -71,6 +72,157 @@ namespace {
 [[nodiscard]] bool HasCplmAvx2FmaSupport() noexcept {
     static const bool supported = DetectCplmAvx2FmaOnce();
     return supported;
+}
+
+thread_local bool g_force_cplm_scalar_for_test = false;
+
+[[nodiscard]] inline bool UseCplmAvx2() noexcept {
+    return !g_force_cplm_scalar_for_test && HasCplmAvx2FmaSupport();
+}
+
+// ---- Baseline-TU scalar fallbacks & ISA-dispatched CPLM helpers (Orphan #1 fix) ----
+
+[[nodiscard]] float ScalarCplmDot(const float* a, const float* b, std::size_t dim) noexcept {
+    float s = 0.0F;
+    for (std::size_t i = 0u; i < dim; ++i) s += a[i] * b[i];
+    return s;
+}
+
+[[nodiscard]] inline float DispatchCplmDot(const float* a, const float* b, std::size_t dim) noexcept {
+    return UseCplmAvx2() ? detail::Avx2CplmDot(a, b, dim) : ScalarCplmDot(a, b, dim);
+}
+
+inline void DispatchCplmMatVec(const float* w, const float* x, std::size_t rows, std::size_t cols,
+                               float* out) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmMatVec(w, x, rows, cols, out);
+        return;
+    }
+    for (std::size_t r = 0u; r < rows; ++r) {
+        out[r] = ScalarCplmDot(w + r * cols, x, cols);
+    }
+}
+
+inline void DispatchCplmPointerDots(const float* q, const float* keys, std::size_t n_keys,
+                                    std::size_t dim, float scale, float* out_scores) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmPointerDots(q, keys, n_keys, dim, scale, out_scores);
+        return;
+    }
+    for (std::size_t j = 0u; j < n_keys; ++j) {
+        out_scores[j] = ScalarCplmDot(q, keys + j * dim, dim) * scale;
+    }
+}
+
+[[nodiscard]] detail::CplmVocabStatsRaw DispatchCplmVocabStats(const float* logits, std::size_t vocab_size,
+                                                               const std::uint32_t* seen_gen,
+                                                               std::uint32_t cur_gen) noexcept {
+    if (UseCplmAvx2()) {
+        return detail::Avx2CplmVocabStats(logits, vocab_size, seen_gen, cur_gen);
+    }
+    detail::CplmVocabStatsRaw out{};
+    const float neg_inf = -std::numeric_limits<float>::infinity();
+    out.top1 = neg_inf;
+    out.top2 = neg_inf;
+    out.unseen_max = neg_inf;
+    if (vocab_size == 0u) return out;
+    float top1 = neg_inf;
+    float top2 = neg_inf;
+    std::int32_t top1_idx = 0;
+    float unseen_max = neg_inf;
+    int has_finite = 0;
+    int has_unseen = 0;
+    for (std::size_t v = 0u; v < vocab_size; ++v) {
+        const float z = logits[v];
+        if (!std::isfinite(z)) continue;
+        has_finite = 1;
+        if (z > top1) {
+            top2 = top1;
+            top1 = z;
+            top1_idx = static_cast<std::int32_t>(v);
+        } else if (z > top2) {
+            top2 = z;
+        }
+        if (seen_gen != nullptr && seen_gen[v] != cur_gen) {
+            if (!has_unseen || z > unseen_max) {
+                unseen_max = z;
+                has_unseen = 1;
+            }
+        }
+    }
+    out.top1 = top1;
+    out.top2 = (vocab_size >= 2u) ? top2 : top1;
+    out.top1_idx = top1_idx;
+    out.unseen_max = unseen_max;
+    out.has_finite = has_finite;
+    out.has_unseen = has_unseen;
+    if (!has_finite) return out;
+    float s = 0.0F;
+    float t = 0.0F;
+    float s_unseen = 0.0F;
+    for (std::size_t v = 0u; v < vocab_size; ++v) {
+        const float z = logits[v];
+        if (!std::isfinite(z)) continue;
+        const float d = std::max(z - top1, -120.0F);
+        const float e = std::exp(d);
+        s += e;
+        t -= d * e;
+        if (seen_gen != nullptr && has_unseen && seen_gen[v] != cur_gen) {
+            const float du = std::max(z - unseen_max, -120.0F);
+            s_unseen += std::exp(du);
+        }
+    }
+    out.sum_exp = s;
+    out.sum_neg_d_exp = t;
+    out.unseen_sum_exp = s_unseen;
+    return out;
+}
+
+inline void DispatchCplmFillBaseLogProbs(const float* logits, std::size_t vocab_size,
+                                         float base_offset, float* out_lp) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmFillBaseLogProbs(logits, vocab_size, base_offset, out_lp);
+        return;
+    }
+    for (std::size_t v = 0u; v < vocab_size; ++v) out_lp[v] = logits[v] + base_offset;
+}
+
+inline void DispatchCplmAddCenteredPrior(const float* src_logits, std::size_t vocab_size,
+                                         float centering_bias, float prior_scale,
+                                         const float* unigram_prior, const float* lm_delta_bias,
+                                         float* dst_logits) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmAddCenteredPrior(src_logits, vocab_size, centering_bias, prior_scale,
+                                         unigram_prior, lm_delta_bias, dst_logits);
+        return;
+    }
+    for (std::size_t v = 0u; v < vocab_size; ++v) {
+        dst_logits[v] = src_logits[v] + centering_bias + prior_scale * unigram_prior[v] + lm_delta_bias[v];
+    }
+}
+
+inline void DispatchCplmApplySupportTilt(float* lp, std::size_t vocab_size,
+                                         const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+                                         float delta, float log_z) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmApplySupportTilt(lp, vocab_size, seen_gen, cur_gen, delta, log_z);
+        return;
+    }
+    for (std::size_t v = 0u; v < vocab_size; ++v) {
+        lp[v] = (lp[v] + ((seen_gen[v] == cur_gen) ? 0.0F : delta)) - log_z;
+    }
+}
+
+inline void DispatchCplmAddToUnseen(float* lp, std::size_t vocab_size,
+                                    const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+                                    float add_unseen) noexcept {
+    if (UseCplmAvx2()) {
+        detail::Avx2CplmAddToUnseen(lp, vocab_size, seen_gen, cur_gen, add_unseen);
+        return;
+    }
+    for (std::size_t v = 0u; v < vocab_size; ++v) {
+        if (seen_gen[v] != cur_gen) lp[v] += add_unseen;
+    }
 }
 
 void ScalarPackCplmQ8_0(const float* src, std::size_t num_blocks32, CplmPointerBlockQ8_0* dst) noexcept {
@@ -163,6 +315,100 @@ void ScalarPointerDotsCplmQ8_0(const CplmPointerBlockQ8_0* q_blocks, const CplmP
         return a + std::log1p(std::exp(b - a));
     }
     return b + std::log1p(std::exp(a - b));
+}
+
+// Exact Wave-13A MKN_U16 log2 fixed-point decode (`orrery/cplm_lexical.py:149-160`).
+// Code 0 is reserved and rejected at load/build time.
+[[nodiscard]] inline float DecodeMknU16(std::uint16_t code, bool is_uni) noexcept {
+    const double rate = is_uni ? 3072.0 : 2048.0;
+    const double offset = is_uni ? 21.0 : 18.0;
+    return static_cast<float>(std::exp2((static_cast<double>(code) - 1.0) / rate - offset));
+}
+
+// Exact Orrery `cplm_novel_lex_gate_in_features` width (`modeling_orrery.py:7566-7752`).
+[[nodiscard]] inline std::size_t ExpectedNovelLexGateWidth(const CplmConfig& cfg) noexcept {
+    if (cfg.use_dirichlet_backoff) {
+        std::size_t extra = cfg.use_skip_bigram ? 6u : 4u;
+        if (cfg.use_rich_lex_gate) {
+            extra += 1u;  // `modeling_orrery.py:7613,7631` appends `cards`.
+        }
+        return 12u + extra;
+    }
+    if (cfg.use_rich_lex_gate) {
+        return 12u + (cfg.use_skip_bigram ? 9u : 6u);
+    }
+    return 12u + (cfg.use_skip_bigram ? 3u : 2u);
+}
+
+[[nodiscard]] inline bool ValidateMorphCsr(const std::vector<std::int16_t>& stem_of_tok,
+                                           const std::vector<std::uint16_t>& indptr,
+                                           const std::vector<std::uint16_t>& members,
+                                           std::size_t vocab_size,
+                                           std::int32_t sep_token_id,
+                                           std::string& err_out) {
+    if (stem_of_tok.size() != vocab_size) {
+        err_out = "CPLM morph_stem_of_tok length must equal vocab_size";
+        return false;
+    }
+    if (indptr.empty()) {
+        err_out = "CPLM morph_indptr must have length >= 1";
+        return false;
+    }
+    if (indptr.front() != 0u || static_cast<std::size_t>(indptr.back()) != members.size()) {
+        err_out = "CPLM morph_indptr endpoints must match [0, len(morph_members)]";
+        return false;
+    }
+    const std::size_t num_classes = indptr.size() - 1u;
+    if (num_classes > 32767u) {
+        err_out = "CPLM morph_indptr class count exceeds INT16_MAX (32767)";
+        return false;
+    }
+    if (num_classes == 0u) {
+        for (std::int16_t s : stem_of_tok) {
+            if (s != -1) {
+                err_out = "CPLM morph_stem_of_tok has non-negative stem with 0 classes";
+                return false;
+            }
+        }
+        return true;
+    }
+    std::size_t eligible = 0u;
+    for (std::size_t t = 0u; t < vocab_size; ++t) {
+        const std::int32_t s = stem_of_tok[t];
+        if (s < -1 || (s >= 0 && static_cast<std::size_t>(s) >= num_classes)) {
+            err_out = "CPLM morph_stem_of_tok entry out of [-1, num_classes)";
+            return false;
+        }
+        if (s >= 0) ++eligible;
+    }
+    if (sep_token_id >= 0 && static_cast<std::size_t>(sep_token_id) < vocab_size &&
+        stem_of_tok[static_cast<std::size_t>(sep_token_id)] != -1) {
+        err_out = "CPLM morph_stem_of_tok[bos_token_id] must be -1";
+        return false;
+    }
+    if (eligible != members.size()) {
+        err_out = "CPLM morph_members length does not match eligible token count";
+        return false;
+    }
+    std::vector<std::uint8_t> seen(vocab_size, 0u);
+    for (std::size_t c = 0u; c < num_classes; ++c) {
+        const std::size_t beg = indptr[c];
+        const std::size_t end = indptr[c + 1u];
+        if (end <= beg) {
+            err_out = "CPLM morph_indptr contains an empty or decreasing stem class";
+            return false;
+        }
+        for (std::size_t idx = beg; idx < end; ++idx) {
+            const std::size_t tok = members[idx];
+            if (tok >= vocab_size || seen[tok] != 0u ||
+                stem_of_tok[tok] != static_cast<std::int16_t>(c)) {
+                err_out = "CPLM morph_members contains invalid, duplicate, or mismatched token ID";
+                return false;
+            }
+            seen[tok] = 1u;
+        }
+    }
+    return true;
 }
 
 [[nodiscard]] inline float Bf16ToFp32Cplm(std::uint16_t b) noexcept {
@@ -866,7 +1112,7 @@ bool CplmCsrLexTable::find_row(std::int32_t prev_tok, std::int32_t cur_tok,
             if (cur_keys_u16[mid] < q) lo = mid + 1u;
             else hi = mid + 1u;  // Retain equality at mid inside [lo, hi).
         }
-        if (allow_avx2 && rows >= 16u && HasCplmAvx2FmaSupport()) {
+        if (allow_avx2 && rows >= 16u && UseCplmAvx2()) {
             return detail::Avx2CplmCsrFindU16(cur_keys_u16.data(), static_cast<std::size_t>(rows),
                                                lo, hi, q, &out_row);
         }
@@ -929,6 +1175,13 @@ void CplmWorkspace::EnsureDocLen(std::size_t doc_len) {
     if (la_sym.size() < doc_len) la_sym.resize(doc_len);
     if (sc_ind.size() < doc_len) sc_ind.resize(doc_len);
     if (la_ind.size() < doc_len) la_ind.resize(doc_len);
+    if (log_dist.size() < doc_len) {
+        const std::size_t old_n = log_dist.size();
+        log_dist.resize(doc_len);
+        for (std::size_t i = old_n; i < doc_len; ++i) {
+            log_dist[i] = std::log(static_cast<float>(i + 1u));
+        }
+    }
 }
 
 std::uint32_t CplmWorkspace::NextAccumGen() {
@@ -948,6 +1201,28 @@ std::uint32_t CplmWorkspace::NextSeenGen() {
         cur_seen_gen = 1u;
     }
     return cur_seen_gen;
+}
+
+void CplmWorkspace::EnsureMorph(std::size_t num_stems) {
+    if (morph_stem_stamp.size() < num_stems) {
+        morph_stem_stamp.assign(num_stems, 0u);
+        morph_occ.assign(num_stems, 0u);
+        morph_wleft.assign(num_stems, 0.0);
+        morph_shift.assign(num_stems, 0.0);
+        morph_votes.assign(num_stems, 0.0);
+        morph_active_stems.reserve(num_stems < 256u ? num_stems : 256u);
+        cur_morph_gen = 0u;
+    }
+}
+
+std::uint32_t CplmWorkspace::NextMorphGen() noexcept {
+    ++cur_morph_gen;
+    if (cur_morph_gen == 0u) {
+        std::fill(morph_stem_stamp.begin(), morph_stem_stamp.end(), 0u);
+        cur_morph_gen = 1u;
+    }
+    morph_active_stems.clear();
+    return cur_morph_gen;
 }
 
 // ---- CplmSession ----
@@ -1426,7 +1701,53 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         !ParseBoolMeta(meta, "orrery_cplm_use_uncertainty_gate", false, cfg.use_uncertainty_gate, err_out) ||
         !ParseBoolMeta(meta, "orrery_cplm_use_support_tilt", false, cfg.use_support_tilt, err_out) ||
         !ParseBoolMeta(meta, "orrery_cplm_use_novel_lexical_mem", false, cfg.use_novel_lexical_mem, err_out) ||
-        !ParseBoolMeta(meta, "orrery_cplm_use_dirichlet_backoff", false, cfg.use_dirichlet_backoff, err_out)) {
+        !ParseBoolMeta(meta, "orrery_cplm_use_dirichlet_backoff", false, cfg.use_dirichlet_backoff, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_mkn_backoff", false, cfg.use_mkn_backoff, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_skip_bigram", false, cfg.use_skip_bigram, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_rich_lex_gate", false, cfg.use_rich_lex_gate, err_out) ||
+        !ParseBoolMeta(meta, "orrery_cplm_use_subword_morphology", false, cfg.use_subword_morphology, err_out)) {
+        return false;
+    }
+    if (const auto it = meta.find("orrery_cplm_lex_score_encoding"); it != meta.end()) {
+        cfg.lex_score_encoding = it->second;
+    } else if (cfg.use_mkn_backoff) {
+        cfg.lex_score_encoding = "mkn_u16_v1";
+    } else if (!cfg.use_novel_lexical_mem) {
+        cfg.lex_score_encoding = "none";
+    } else {
+        cfg.lex_score_encoding = "raw_counts_v1";
+    }
+    if (cfg.lex_score_encoding != "raw_counts_v1" &&
+        cfg.lex_score_encoding != "count_v1" &&
+        cfg.lex_score_encoding != "mkn_u16_v1" &&
+        cfg.lex_score_encoding != "none") {
+        err_out = "CPLM metadata 'orrery_cplm_lex_score_encoding' has unsupported value '" +
+                  cfg.lex_score_encoding + "'";
+        return false;
+    }
+    if (cfg.use_mkn_backoff && cfg.use_dirichlet_backoff) {
+        err_out = "CPLM metadata 'orrery_cplm_use_mkn_backoff=1' is mutually exclusive with dirichlet backoff";
+        return false;
+    }
+    if ((cfg.use_mkn_backoff || cfg.use_skip_bigram || cfg.use_rich_lex_gate) &&
+        !(cfg.use_induction && cfg.use_uncertainty_gate && cfg.use_novel_lexical_mem)) {
+        err_out = "CPLM metadata MKN/skip/rich_lex_gate requires induction, uncertainty gate, and novel lexical memory";
+        return false;
+    }
+    if (cfg.use_subword_morphology && !(cfg.use_induction && cfg.use_uncertainty_gate)) {
+        err_out = "CPLM metadata 'orrery_cplm_use_subword_morphology=1' requires induction and uncertainty gate";
+        return false;
+    }
+    if (cfg.use_mkn_backoff && cfg.lex_score_encoding != "mkn_u16_v1") {
+        err_out = "CPLM metadata 'orrery_cplm_use_mkn_backoff=1' requires orrery_cplm_lex_score_encoding='mkn_u16_v1'";
+        return false;
+    }
+    if (!cfg.use_mkn_backoff && cfg.lex_score_encoding == "mkn_u16_v1") {
+        err_out = "CPLM metadata orrery_cplm_lex_score_encoding='mkn_u16_v1' requires orrery_cplm_use_mkn_backoff=1";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem && cfg.lex_score_encoding == "none") {
+        err_out = "CPLM metadata orrery_cplm_use_novel_lexical_mem=1 cannot use lex_score_encoding='none'";
         return false;
     }
     if (const auto it = meta.find("orrery_cplm_lexical_top_k"); it != meta.end()) {
@@ -1518,6 +1839,14 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         }
         cfg.vocab_size = static_cast<std::size_t>(it->second.shape[0]);
     }
+    if (cfg.vocab_size == 0u && cfg.use_subword_morphology) {
+        const auto it = tensors.find("cplm_head.morph_stem_of_tok");
+        if (it == tensors.end() || it->second.shape.size() != 1u || it->second.shape[0] == 0u) {
+            err_out = "CPLM sidecar missing valid 'cplm_head.morph_stem_of_tok' to infer vocab_size";
+            return false;
+        }
+        cfg.vocab_size = static_cast<std::size_t>(it->second.shape[0]);
+    }
 
     const std::uint64_t dc = static_cast<std::uint64_t>(cfg.dim);
     const std::uint64_t d = static_cast<std::uint64_t>(cfg.hidden_size);
@@ -1581,8 +1910,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     }
 
     if (cfg.use_novel_lexical_mem) {
-        const std::uint64_t expected_lex_feats =
-            cfg.use_dirichlet_backoff ? kCplmDirichletLexGateFeatures : kCplmNovelLexGateFeatures;
+        const std::uint64_t expected_lex_feats = static_cast<std::uint64_t>(ExpectedNovelLexGateWidth(cfg));
         if (!require_tensor("cplm_head.novel_lex_gate_proj.weight", {1u, expected_lex_feats}, w.novel_lex_gate_w) ||
             !require_scalar("cplm_head.novel_lex_gate_proj.bias", true, w.novel_lex_gate_b)) {
             return false;
@@ -1591,6 +1919,17 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             if (!require_scalar("cplm_head.raw_dirichlet_tau", true, w.raw_dirichlet_tau) ||
                 !require_scalar("cplm_head.raw_count_gamma", true, w.raw_count_gamma)) {
                 return false;
+            }
+        }
+        if (cfg.use_skip_bigram) {
+            if (cfg.use_dirichlet_backoff) {
+                if (!require_scalar("cplm_head.raw_skip_tau", true, w.raw_skip_tau)) {
+                    return false;
+                }
+            } else {
+                if (!require_scalar("cplm_head.raw_beta_skip", true, w.raw_beta_skip)) {
+                    return false;
+                }
             }
         }
         // Optional provenance gate: fail closed if overlap_detected is present and != "0".
@@ -1606,6 +1945,10 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             lex_format = fmt_it->second;
         }
         if (lex_format == "dense_v1") {
+            if (cfg.use_skip_bigram) {
+                err_out = "CPLM sidecar orrery_cplm_use_skip_bigram=1 is supported only with orrery_cplm_lex_format='csr_v1'";
+                return false;
+            }
             auto require_i64 = [&](const std::string& name, std::vector<std::int64_t>& dst) -> bool {
                 const auto it = tensors.find(name);
                 if (it == tensors.end()) {
@@ -1772,13 +2115,78 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 out_b = t0 + t1;
                 return true;
             };
-            std::uint64_t uni_bytes = 0u, bi_bytes = 0u;
+            const bool has_skip_meta = [&]() {
+                for (const auto& [mk, _] : meta) {
+                    if (mk.rfind("orrery_cplm_lex_skip_", 0) == 0) return true;
+                }
+                return false;
+            }();
+            if (!cfg.use_skip_bigram && has_skip_meta) {
+                err_out = "CPLM CSR v1 has unexpected orrery_cplm_lex_skip_* metadata while use_skip_bigram=0";
+                return false;
+            }
+            std::uint64_t skip_rows = 0u, skip_nnz = 0u, skip_shift = 0u;
+            std::string skip_keys_dt, skip_cnts_dt;
+            if (cfg.use_skip_bigram) {
+                if (!require_meta_u64("orrery_cplm_lex_skip_rows", skip_rows) ||
+                    !require_meta_u64("orrery_cplm_lex_skip_nnz", skip_nnz) ||
+                    !require_meta_str("orrery_cplm_lex_skip_keys_dtype", skip_keys_dt) ||
+                    !require_meta_u64("orrery_cplm_lex_skip_key_shift", skip_shift) ||
+                    !require_meta_str("orrery_cplm_lex_skip_cnts_dtype", skip_cnts_dt)) {
+                    return false;
+                }
+                if (eff_v <= std::numeric_limits<std::uint64_t>::max() / eff_v && skip_rows > eff_v * eff_v) {
+                    err_out = "CPLM CSR v1 metadata 'orrery_cplm_lex_skip_rows' exceeds vocab_size^2";
+                    return false;
+                }
+                if (skip_nnz < skip_rows || (skip_rows > 0u && skip_nnz / skip_rows > k_u64) ||
+                    (skip_rows == 0u && skip_nnz != 0u) ||
+                    (skip_rows > std::numeric_limits<std::uint64_t>::max() / k_u64) || skip_nnz > skip_rows * k_u64) {
+                    err_out = "CPLM CSR v1 metadata skip_nnz violates rows <= nnz <= rows * lexical_top_k";
+                    return false;
+                }
+                if (skip_rows >= u32_max || skip_nnz > u32_max) {
+                    err_out = "CPLM CSR v1 skip table rows or nnz exceed uint32_t capacity";
+                    return false;
+                }
+            }
+            std::uint64_t uni_bytes = 0u, bi_bytes = 0u, skip_bytes = 0u;
             if (!table_compact_bytes(uni_rows, uni_nnz, false, uni_cnts_dt, uni_bytes) ||
                 !table_compact_bytes(bi_rows, bi_nnz, true, bi_cnts_dt, bi_bytes) ||
+                (cfg.use_skip_bigram &&
+                 !table_compact_bytes(skip_rows, skip_nnz, true, skip_cnts_dt, skip_bytes)) ||
                 uni_bytes > std::numeric_limits<std::uint64_t>::max() - bi_bytes ||
-                (uni_bytes + bi_bytes) > kMaxCsrBytes) {
+                (uni_bytes + bi_bytes) > std::numeric_limits<std::uint64_t>::max() - skip_bytes ||
+                (uni_bytes + bi_bytes + skip_bytes) > kMaxCsrBytes) {
                 err_out = "CPLM CSR v1 compact resident table exceeds 256 MiB cap";
                 return false;
+            }
+            if (cfg.use_skip_bigram) {
+                if (skip_keys_dt == "U32") {
+                    if (skip_shift != 16ULL || eff_v > 65536ULL) {
+                        err_out = "CPLM CSR v1 skip_keys_dtype 'U32' requires skip_key_shift=16 and vocab_size <= 65536";
+                        return false;
+                    }
+                } else if (skip_keys_dt == "I64") {
+                    if (skip_shift != 32ULL) {
+                        err_out = "CPLM CSR v1 skip_keys_dtype 'I64' requires skip_key_shift=32";
+                        return false;
+                    }
+                } else {
+                    err_out = "CPLM CSR v1 invalid skip_keys_dtype '" + skip_keys_dt + "'";
+                    return false;
+                }
+                if (skip_cnts_dt != "U16" && skip_cnts_dt != "U32" && skip_cnts_dt != "F32") {
+                    err_out = "CPLM CSR v1 invalid skip_cnts_dtype";
+                    return false;
+                }
+            }
+            if (cfg.lex_score_encoding == "mkn_u16_v1") {
+                if (uni_cnts_dt != "U16" || bi_cnts_dt != "U16" ||
+                    (cfg.use_skip_bigram && skip_cnts_dt != "U16")) {
+                    err_out = "CPLM CSR v1 score_encoding='mkn_u16_v1' requires U16 cnts dtype on all lexical tables";
+                    return false;
+                }
             }
             if (uni_keys_dt != "U16" && uni_keys_dt != "U32" && uni_keys_dt != "I64") {
                 err_out = "CPLM CSR v1 invalid uni_keys_dtype '" + uni_keys_dt + "'";
@@ -1847,6 +2255,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                                         std::uint64_t nnz,
                                         const std::string& keys_dt,
                                         bool is_bigram,
+                                        std::uint64_t key_shift,
                                         const std::string& cnts_dt,
                                         CplmCsrLexTable& out_table) -> bool {
                 const std::string prefix = std::string("cplm_head.lex_") + label;
@@ -1883,6 +2292,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 out_table.is_bigram = is_bigram;
                 out_table.compact_u16_vocab = compact_u16_vocab;
                 out_table.cnts_is_u16 = (cnts_dt == "U16");
+                out_table.is_mkn_u16 = (cfg.lex_score_encoding == "mkn_u16_v1");
 
                 // 1. Decode & validate indptr directly into uint32_t storage (no transient U64 copy).
                 out_table.indptr.resize(m + 1u);
@@ -1920,7 +2330,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                     else out_table.keys_bi_u64.resize(m);
                 }
                 const std::uint8_t* p_k = payload + e_keys->begin;
-                const std::uint64_t mask_lo = (bi_shift == 16ULL) ? 0xFFFFULL : 0xFFFFFFFFULL;
+                const std::uint64_t mask_lo = (key_shift == 16ULL) ? 0xFFFFULL : 0xFFFFFFFFULL;
                 std::uint64_t prev_key = 0u;
                 for (std::size_t r = 0; r < m; ++r) {
                     std::uint64_t raw_key = 0u;
@@ -1944,7 +2354,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                         }
                         compact_key = raw_key;
                     } else {
-                        const std::uint64_t prev_t = raw_key >> bi_shift;
+                        const std::uint64_t prev_t = raw_key >> key_shift;
                         const std::uint64_t cur_t = raw_key & mask_lo;
                         if (prev_t >= eff_v || cur_t >= eff_v) {
                             err_out = "CPLM CSR v1 bi_keys unpacked token ID >= vocab_size";
@@ -2043,12 +2453,78 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 return true;
             };
 
-            if (!decode_csr_table("uni", uni_rows, uni_nnz, uni_keys_dt, false, uni_cnts_dt, w.lex_uni_csr) ||
-                !decode_csr_table("bi", bi_rows, bi_nnz, bi_keys_dt, true, bi_cnts_dt, w.lex_bi_csr)) {
+            if (!decode_csr_table("uni", uni_rows, uni_nnz, uni_keys_dt, false, 0ULL, uni_cnts_dt, w.lex_uni_csr) ||
+                !decode_csr_table("bi", bi_rows, bi_nnz, bi_keys_dt, true, bi_shift, bi_cnts_dt, w.lex_bi_csr)) {
                 return false;
+            }
+            if (cfg.use_skip_bigram) {
+                if (!decode_csr_table("skip", skip_rows, skip_nnz, skip_keys_dt, true, skip_shift, skip_cnts_dt, w.lex_skip_csr)) {
+                    return false;
+                }
             }
         } else {
             err_out = "CPLM sidecar has unsupported orrery_cplm_lex_format '" + lex_format + "'";
+            return false;
+        }
+    }
+
+    if (cfg.use_subword_morphology) {
+        auto require_raw_1d = [&](const std::string& name, const std::string& exp_dt,
+                                  const TensorEntry*& out_entry) -> bool {
+            const auto it = tensors.find(name);
+            if (it == tensors.end()) {
+                err_out = "CPLM sidecar missing required morphology tensor '" + name + "'";
+                return false;
+            }
+            consumed.insert(name);
+            if (it->second.dtype != exp_dt || it->second.shape.size() != 1u) {
+                err_out = "CPLM morphology tensor '" + name + "' must be 1-D " + exp_dt;
+                return false;
+            }
+            out_entry = &it->second;
+            return true;
+        };
+        const TensorEntry* e_stem = nullptr;
+        const TensorEntry* e_ip = nullptr;
+        const TensorEntry* e_mem = nullptr;
+        if (!require_raw_1d("cplm_head.morph_stem_of_tok", "I16", e_stem) ||
+            !require_raw_1d("cplm_head.morph_indptr", "U16", e_ip) ||
+            !require_raw_1d("cplm_head.morph_members", "U16", e_mem) ||
+            !require_tensor("cplm_head.morph_gate_proj.weight", {1u, kCplmMorphGateFeatures}, w.morph_gate_w) ||
+            !require_scalar("cplm_head.morph_gate_proj.bias", true, w.morph_gate_b)) {
+            return false;
+        }
+        const std::uint64_t n_stem_u64 = e_stem->shape[0];
+        const std::uint64_t n_ip_u64 = e_ip->shape[0];
+        const std::uint64_t n_mem_u64 = e_mem->shape[0];
+        if (n_stem_u64 != static_cast<std::uint64_t>(cfg.vocab_size) ||
+            n_ip_u64 < 1u ||
+            n_ip_u64 > static_cast<std::uint64_t>(cfg.vocab_size) + 1u ||
+            (n_ip_u64 - 1u) > 32767u ||
+            n_mem_u64 > static_cast<std::uint64_t>(cfg.vocab_size)) {
+            err_out = "CPLM morphology tensor shapes out of valid vocab/INT16_MAX bounds";
+            return false;
+        }
+        const std::size_t n_stem = static_cast<std::size_t>(n_stem_u64);
+        const std::size_t n_ip = static_cast<std::size_t>(n_ip_u64);
+        const std::size_t n_mem = static_cast<std::size_t>(n_mem_u64);
+        w.morph_stem_of_tok.resize(n_stem);
+        w.morph_indptr.resize(n_ip);
+        w.morph_members.resize(n_mem);
+        const std::uint8_t* p_stem = payload + e_stem->begin;
+        for (std::size_t i = 0u; i < n_stem; ++i) {
+            w.morph_stem_of_tok[i] = std::bit_cast<std::int16_t>(ReadLeU16(p_stem + i * 2u));
+        }
+        const std::uint8_t* p_ip = payload + e_ip->begin;
+        for (std::size_t i = 0u; i < n_ip; ++i) {
+            w.morph_indptr[i] = ReadLeU16(p_ip + i * 2u);
+        }
+        const std::uint8_t* p_mem = payload + e_mem->begin;
+        for (std::size_t i = 0u; i < n_mem; ++i) {
+            w.morph_members[i] = ReadLeU16(p_mem + i * 2u);
+        }
+        if (!ValidateMorphCsr(w.morph_stem_of_tok, w.morph_indptr, w.morph_members,
+                              cfg.vocab_size, cfg.bos_token_id, err_out)) {
             return false;
         }
     }
@@ -2090,6 +2566,38 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
     if (cfg.use_dirichlet_backoff &&
         !(cfg.use_induction && cfg.use_uncertainty_gate && cfg.use_novel_lexical_mem)) {
         err_out = "CplmHead use_dirichlet_backoff requires use_induction, use_uncertainty_gate, and use_novel_lexical_mem";
+        return false;
+    }
+    if (cfg.use_mkn_backoff && cfg.use_dirichlet_backoff) {
+        err_out = "CplmHead use_mkn_backoff is mutually exclusive with use_dirichlet_backoff";
+        return false;
+    }
+    if ((cfg.use_mkn_backoff || cfg.use_skip_bigram || cfg.use_rich_lex_gate) &&
+        !(cfg.use_induction && cfg.use_uncertainty_gate && cfg.use_novel_lexical_mem)) {
+        err_out = "CplmHead MKN/skip/rich_lex_gate requires induction, uncertainty gate, and novel lexical memory";
+        return false;
+    }
+    if (cfg.use_subword_morphology && !(cfg.use_induction && cfg.use_uncertainty_gate)) {
+        err_out = "CplmHead use_subword_morphology requires induction and uncertainty gate";
+        return false;
+    }
+    if (cfg.lex_score_encoding != "raw_counts_v1" &&
+        cfg.lex_score_encoding != "count_v1" &&
+        cfg.lex_score_encoding != "mkn_u16_v1" &&
+        cfg.lex_score_encoding != "none") {
+        err_out = "CplmHead unsupported lex_score_encoding '" + cfg.lex_score_encoding + "'";
+        return false;
+    }
+    if (cfg.use_mkn_backoff && cfg.lex_score_encoding != "mkn_u16_v1") {
+        err_out = "CplmHead use_mkn_backoff requires lex_score_encoding='mkn_u16_v1'";
+        return false;
+    }
+    if (!cfg.use_mkn_backoff && cfg.lex_score_encoding == "mkn_u16_v1") {
+        err_out = "CplmHead lex_score_encoding='mkn_u16_v1' requires use_mkn_backoff=true";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem && cfg.lex_score_encoding == "none") {
+        err_out = "CplmHead use_novel_lexical_mem=true cannot use lex_score_encoding='none'";
         return false;
     }
     if (cfg.use_novel_lexical_mem && (cfg.lexical_top_k == 0u || cfg.lexical_top_k > 256u)) {
@@ -2194,8 +2702,7 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
         }
     }
     if (cfg.use_novel_lexical_mem) {
-        const std::size_t expected_lex_feats =
-            cfg.use_dirichlet_backoff ? kCplmDirichletLexGateFeatures : kCplmNovelLexGateFeatures;
+        const std::size_t expected_lex_feats = ExpectedNovelLexGateWidth(cfg);
         if (weights.novel_lex_gate_w.size() != expected_lex_feats) {
             err_out = "CplmHead novel_lex_gate_w shape mismatch";
             return false;
@@ -2209,6 +2716,16 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
             (!std::isfinite(weights.raw_dirichlet_tau) || !std::isfinite(weights.raw_count_gamma))) {
             err_out = "CplmHead non-finite Dirichlet backoff scalar";
             return false;
+        }
+        if (cfg.use_skip_bigram) {
+            if (cfg.use_dirichlet_backoff && !std::isfinite(weights.raw_skip_tau)) {
+                err_out = "CplmHead non-finite raw_skip_tau";
+                return false;
+            }
+            if (!cfg.use_dirichlet_backoff && !std::isfinite(weights.raw_beta_skip)) {
+                err_out = "CplmHead non-finite raw_beta_skip";
+                return false;
+            }
         }
         const std::size_t k_lex = cfg.lexical_top_k;
         const bool compact_u16_vocab = (v <= 65536u);
@@ -2484,6 +3001,51 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
                 return false;
             }
         }
+        if (cfg.use_skip_bigram) {
+            if (!validate_csr_table("skip", true, weights.lex_skip_csr)) {
+                return false;
+            }
+            if (cfg.use_mkn_backoff && !weights.lex_skip_csr.empty() &&
+                (!weights.lex_skip_csr.is_mkn_u16 || !weights.lex_skip_csr.cnts_is_u16)) {
+                err_out = "CplmHead skip CSR must use MKN U16 encoding when use_mkn_backoff=true";
+                return false;
+            }
+            if (compact_u16_vocab && !weights.lex_skip_csr.empty()) {
+                if (!weights.lex_skip_csr.build_bigram_directory(static_cast<std::uint32_t>(v))) {
+                    err_out = "CplmHead failed to build compact skip-bigram prefix directory";
+                    return false;
+                }
+            }
+        } else if (weights.lex_skip_csr.has_any_storage()) {
+            err_out = "CplmHead unexpected lex_skip_csr storage while use_skip_bigram=false";
+            return false;
+        }
+        if (cfg.use_mkn_backoff) {
+            if ((!weights.lex_uni_csr.empty() && (!weights.lex_uni_csr.is_mkn_u16 || !weights.lex_uni_csr.cnts_is_u16)) ||
+                (!weights.lex_bi_csr.empty() && (!weights.lex_bi_csr.is_mkn_u16 || !weights.lex_bi_csr.cnts_is_u16))) {
+                err_out = "CplmHead uni/bi CSR must use MKN U16 encoding when use_mkn_backoff=true";
+                return false;
+            }
+        }
+    }
+    if (cfg.use_subword_morphology) {
+        if (weights.morph_gate_w.size() != kCplmMorphGateFeatures) {
+            err_out = "CplmHead morph_gate_w shape mismatch (expected 14)";
+            return false;
+        }
+        if (!check_all_finite(weights.morph_gate_w, "morph_gate_w") ||
+            !std::isfinite(weights.morph_gate_b)) {
+            if (err_out.empty()) err_out = "CplmHead non-finite morph_gate_b";
+            return false;
+        }
+        if (!ValidateMorphCsr(weights.morph_stem_of_tok, weights.morph_indptr, weights.morph_members,
+                              v, cfg.bos_token_id, err_out)) {
+            return false;
+        }
+    } else if (!weights.morph_stem_of_tok.empty() || !weights.morph_indptr.empty() ||
+               !weights.morph_members.empty() || !weights.morph_gate_w.empty()) {
+        err_out = "CplmHead unexpected morphology storage while use_subword_morphology=false";
+        return false;
     }
 
     CplmHead candidate;
@@ -2550,6 +3112,11 @@ bool CplmHead::Finalize(std::string& err_out) {
 std::size_t CplmHead::LexicalResidentBytes() const noexcept {
     return w_.lex_uni_csr.resident_bytes() +
            w_.lex_bi_csr.resident_bytes() +
+           w_.lex_skip_csr.resident_bytes() +
+           w_.morph_stem_of_tok.size() * sizeof(std::int16_t) +
+           w_.morph_indptr.size() * sizeof(std::uint16_t) +
+           w_.morph_members.size() * sizeof(std::uint16_t) +
+           w_.morph_gate_w.size() * sizeof(float) +
            w_.lex_uni_keys.size() * sizeof(std::int64_t) +
            w_.lex_uni_ids.size() * sizeof(std::int32_t) +
            w_.lex_uni_cnts.size() * sizeof(float) +
@@ -2561,6 +3128,11 @@ std::size_t CplmHead::LexicalResidentBytes() const noexcept {
 std::size_t CplmHead::LexicalAllocatedBytes() const noexcept {
     return w_.lex_uni_csr.allocated_bytes() +
            w_.lex_bi_csr.allocated_bytes() +
+           w_.lex_skip_csr.allocated_bytes() +
+           w_.morph_stem_of_tok.capacity() * sizeof(std::int16_t) +
+           w_.morph_indptr.capacity() * sizeof(std::uint16_t) +
+           w_.morph_members.capacity() * sizeof(std::uint16_t) +
+           w_.morph_gate_w.capacity() * sizeof(float) +
            w_.lex_uni_keys.capacity() * sizeof(std::int64_t) +
            w_.lex_uni_ids.capacity() * sizeof(std::int32_t) +
            w_.lex_uni_cnts.capacity() * sizeof(float) +
@@ -2572,8 +3144,8 @@ std::size_t CplmHead::LexicalAllocatedBytes() const noexcept {
 void CplmHead::ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept {
     const std::size_t dc = cfg_.dim;
     const std::size_t d = cfg_.hidden_size;
-    detail::Avx2CplmMatVec(w_.q_sym_proj.data(), h_normed, dc, d, out_q);
-    detail::Avx2CplmMatVec(w_.k_sym_proj.data(), h_normed, dc, d, out_k);
+    DispatchCplmMatVec(w_.q_sym_proj.data(), h_normed, dc, d, out_q);
+    DispatchCplmMatVec(w_.k_sym_proj.data(), h_normed, dc, d, out_k);
     RmsNormInPlace(out_q, w_.q_sym_norm.data(), dc, cfg_.rms_norm_eps);
     RmsNormInPlace(out_k, w_.k_sym_norm.data(), dc, cfg_.rms_norm_eps);
     ApplySplitHalfRopeInPlace(out_q, dc, doc_pos, inv_freq_sym_);
@@ -2585,8 +3157,8 @@ void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* 
     const std::size_t d = cfg_.hidden_size;
     const std::size_t rdim = cfg_.ind_rope_dim;
     const std::size_t off = dc - rdim;
-    detail::Avx2CplmMatVec(w_.q_ind_proj.data(), h_normed, dc, d, out_q);
-    detail::Avx2CplmMatVec(w_.k_ind_proj.data(), h_normed, dc, d, out_k);
+    DispatchCplmMatVec(w_.q_ind_proj.data(), h_normed, dc, d, out_q);
+    DispatchCplmMatVec(w_.k_ind_proj.data(), h_normed, dc, d, out_k);
     RmsNormInPlace(out_q, w_.q_ind_norm.data(), dc, cfg_.rms_norm_eps);
     RmsNormInPlace(out_k, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
     ApplySplitHalfRopeInPlace(out_q + off, rdim, doc_pos, inv_freq_ind_);
@@ -2790,7 +3362,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                 }
                 return false;
             }
-            centering_bias = -detail::Avx2CplmDot(h_normed, lm_w_mean_opt, d);
+            centering_bias = -DispatchCplmDot(h_normed, lm_w_mean_opt, d);
         }
         if (softcap > 0.0F) {
             const float inv_sc = 1.0F / softcap;
@@ -2803,15 +3375,15 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                 ws.logits_buf[i] = z;
             }
         } else {
-            detail::Avx2CplmAddCenteredPrior(base_logits, v, centering_bias, w_.prior_scale,
-                                             w_.unigram_log_prior.data(), w_.lm_delta_bias.data(),
-                                             ws.logits_buf.data());
+            DispatchCplmAddCenteredPrior(base_logits, v, centering_bias, w_.prior_scale,
+                                         w_.unigram_log_prior.data(), w_.lm_delta_bias.data(),
+                                         ws.logits_buf.data());
         }
         eff_logits = ws.logits_buf.data();
     }
 
     // 2. Mark active-doc seen tokens for `support_tilt` / `novel_lexical_mem` (O(doc_len), generation-stamped).
-    const bool need_support = cfg_.use_support_tilt || cfg_.use_novel_lexical_mem;
+    const bool need_support = cfg_.use_support_tilt || cfg_.use_novel_lexical_mem || cfg_.use_subword_morphology;
     const std::uint32_t* seen_ptr = nullptr;
     std::uint32_t cur_seen = 0u;
     if (need_support) {
@@ -2826,7 +3398,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     }
 
     // 3. Base LM vocab stats: exact LSE + optional uncertainty features + unseen-support LSE.
-    const detail::CplmVocabStatsRaw stats = detail::Avx2CplmVocabStats(eff_logits, v, seen_ptr, cur_seen);
+    const detail::CplmVocabStatsRaw stats = DispatchCplmVocabStats(eff_logits, v, seen_ptr, cur_seen);
     if (!stats.has_finite || !(stats.sum_exp > 0.0F)) {
         if (err_out != nullptr) *err_out = "CplmHead received non-finite base logits";
         return false;
@@ -2841,35 +3413,42 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         PointerDotsCplmQ8_0(q_sym, k_sym_q8_ptr + doc_start * bpk, doc_len, bpk, inv_sqrt_dim_, ws.sc_sym.data());
     } else {
         const float* doc_ks = k_sym_ptr + doc_start * dc;
-        detail::Avx2CplmPointerDots(q_sym, doc_ks, doc_len, dc, inv_sqrt_dim_, ws.sc_sym.data());
+        DispatchCplmPointerDots(q_sym, doc_ks, doc_len, dc, inv_sqrt_dim_, ws.sc_sym.data());
     }
-    const float sk_sym = detail::Avx2CplmDot(q_sym, k_sym_sink_normed_.data(), dc) * inv_sqrt_dim_ + w_.sink_sym_bias;
+    const float sk_sym = DispatchCplmDot(q_sym, k_sym_sink_normed_.data(), dc) * inv_sqrt_dim_ + w_.sink_sym_bias;
 
     float max_sc_sym = ws.sc_sym[0];
-    for (std::size_t j = 1; j < doc_len; ++j) {
-        if (ws.sc_sym[j] > max_sc_sym) max_sc_sym = ws.sc_sym[j];
+    double sum_exp_sc_sym = 0.0;
+    const bool use_avx2_lse = UseCplmAvx2();
+    bool sym_has_exp = false;
+    if (use_avx2_lse) {
+        sum_exp_sc_sym = detail::Avx2CplmPointerLseAndSub(ws.sc_sym.data(), doc_len, ws.la_sym.data(), &max_sc_sym);
+        sym_has_exp = std::isfinite(max_sc_sym) && sum_exp_sc_sym > 0.0;
+    } else {
+        for (std::size_t j = 1; j < doc_len; ++j) {
+            if (ws.sc_sym[j] > max_sc_sym) max_sc_sym = ws.sc_sym[j];
+        }
+        for (std::size_t j = 0; j < doc_len; ++j) {
+            const double ev = std::exp(static_cast<double>(ws.sc_sym[j] - max_sc_sym));
+            ws.la_sym[j] = static_cast<float>(ev);
+            sum_exp_sc_sym += ev;
+        }
+        sym_has_exp = std::isfinite(max_sc_sym) && sum_exp_sc_sym > 0.0;
     }
     const float max_sym_all = std::max(max_sc_sym, sk_sym);
-    double sum_exp_sc_sym = 0.0;
-    for (std::size_t j = 0; j < doc_len; ++j) {
-        sum_exp_sc_sym += std::exp(static_cast<double>(ws.sc_sym[j] - max_sc_sym));
-    }
     const float lse_sc_sym = max_sc_sym + static_cast<float>(std::log(sum_exp_sc_sym));
-    double sum_exp_sym_all = 0.0;
-    for (std::size_t j = 0; j < doc_len; ++j) {
-        sum_exp_sym_all += std::exp(static_cast<double>(ws.sc_sym[j] - max_sym_all));
-    }
-    sum_exp_sym_all += std::exp(static_cast<double>(sk_sym - max_sym_all));
+    // Exact single-pass reuse of sum_exp_sc_sym (eliminates the redundant second doc_len exp pass!).
+    const double sum_exp_sym_all = sum_exp_sc_sym * std::exp(static_cast<double>(max_sc_sym) - max_sym_all) +
+                                   std::exp(static_cast<double>(sk_sym) - max_sym_all);
     const float lse_sym_all = max_sym_all + static_cast<float>(std::log(sum_exp_sym_all));
-    for (std::size_t j = 0; j < doc_len; ++j) {
-        ws.la_sym[j] = ws.sc_sym[j] - lse_sym_all;
-    }
     const float ls_sym = sk_sym - lse_sym_all;
 
     // 5. Induction stream pointer attention over `j in [0, doc_len - 1)` -> token `j + 1`.
     const std::size_t n_ind = (cfg_.use_induction && doc_len > 1u) ? (doc_len - 1u) : 0u;
     float ls_ind = -std::numeric_limits<float>::infinity();
     float max_sc_ind = 0.0F;
+    float lse_ind_all = 0.0F;
+    bool ind_has_exp = false;
     float sk_ind = 0.0F;
     bool has_m1 = false;
     bool has_m2 = false;
@@ -2879,7 +3458,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         const float dp_q_f = static_cast<float>(dp_q);
         const float ss_mult_ind = 1.0F + ssmax_coef_ * std::log(dp_q_f + 2.718281828459045F) * 0.25F;
         const float sink_len_ind = sink_len_coef_ * std::log(dp_q_f + 1.0F);
-        sk_ind = detail::Avx2CplmDot(q_ind, k_ind_sink_normed_.data(), dc) * inv_sqrt_dim_ +
+        sk_ind = DispatchCplmDot(q_ind, k_ind_sink_normed_.data(), dc) * inv_sqrt_dim_ +
                  w_.sink_ind_bias + sink_len_ind;
 
         if (n_ind > 0u) {
@@ -2889,7 +3468,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                 PointerDotsCplmQ8_0(q_ind, k_ind_q8_ptr + doc_start * bpk, n_ind, bpk, ind_scale, ws.sc_ind.data());
             } else {
                 const float* doc_ki = k_ind_ptr + doc_start * dc;
-                detail::Avx2CplmPointerDots(q_ind, doc_ki, n_ind, dc, ind_scale, ws.sc_ind.data());
+                DispatchCplmPointerDots(q_ind, doc_ki, n_ind, dc, ind_scale, ws.sc_ind.data());
             }
 
             const std::size_t q_abs_in_doc = doc_len - 1u;
@@ -2914,24 +3493,29 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                     }
                 }
                 const float sfx_bonus = m3 ? sfx_c3_ : (m2 ? sfx_c2_ : (m1 ? sfx_c1_ : 0.0F));
-                const float dist = static_cast<float>(q_abs_in_doc - j);
-                ws.sc_ind[j] += sfx_bonus - recency_coef_ * std::log(dist);
+                ws.sc_ind[j] += sfx_bonus - recency_coef_ * ws.log_dist[q_abs_in_doc - j - 1u];
             }
 
             max_sc_ind = ws.sc_ind[0];
-            for (std::size_t j = 1; j < n_ind; ++j) {
-                if (ws.sc_ind[j] > max_sc_ind) max_sc_ind = ws.sc_ind[j];
+            double sum_exp_sc_ind = 0.0;
+            if (use_avx2_lse) {
+                sum_exp_sc_ind = detail::Avx2CplmPointerLseAndSub(ws.sc_ind.data(), n_ind, ws.la_ind.data(), &max_sc_ind);
+                ind_has_exp = std::isfinite(max_sc_ind) && sum_exp_sc_ind > 0.0;
+            } else {
+                for (std::size_t j = 1; j < n_ind; ++j) {
+                    if (ws.sc_ind[j] > max_sc_ind) max_sc_ind = ws.sc_ind[j];
+                }
+                for (std::size_t j = 0; j < n_ind; ++j) {
+                    const double ev = std::exp(static_cast<double>(ws.sc_ind[j] - max_sc_ind));
+                    ws.la_ind[j] = static_cast<float>(ev);
+                    sum_exp_sc_ind += ev;
+                }
+                ind_has_exp = std::isfinite(max_sc_ind) && sum_exp_sc_ind > 0.0;
             }
             const float max_ind_all = std::max(max_sc_ind, sk_ind);
-            double sum_exp_ind_all = 0.0;
-            for (std::size_t j = 0; j < n_ind; ++j) {
-                sum_exp_ind_all += std::exp(static_cast<double>(ws.sc_ind[j] - max_ind_all));
-            }
-            sum_exp_ind_all += std::exp(static_cast<double>(sk_ind - max_ind_all));
-            const float lse_ind_all = max_ind_all + static_cast<float>(std::log(sum_exp_ind_all));
-            for (std::size_t j = 0; j < n_ind; ++j) {
-                ws.la_ind[j] = ws.sc_ind[j] - lse_ind_all;
-            }
+            const double sum_exp_ind_all = sum_exp_sc_ind * std::exp(static_cast<double>(max_sc_ind) - max_ind_all) +
+                                           std::exp(static_cast<double>(sk_ind) - max_ind_all);
+            lse_ind_all = max_ind_all + static_cast<float>(std::log(sum_exp_ind_all));
             ls_ind = sk_ind - lse_ind_all;
         } else {
             // No valid induction keys (`doc_pos == 0`): sink absorbs 100% of induction mass.
@@ -2941,14 +3525,14 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
 
     // 6. Mixture gate (`log_w_lm0`, `log_w_sym`, `log_w_ind`).
     float phi[kCplmNumGateFeatures]{};
-    const float base_z_sym = detail::Avx2CplmDot(h_normed, w_.w_copy_sym.data(), d) + w_.copy_sym_bias;
+    const float base_z_sym = DispatchCplmDot(h_normed, w_.w_copy_sym.data(), d) + w_.copy_sym_bias;
     float base_z_ind = -std::numeric_limits<float>::infinity();
     float log_w_lm0 = 0.0F;
     float log_w_sym = 0.0F;
     float log_w_ind = -std::numeric_limits<float>::infinity();
 
     if (cfg_.use_induction) {
-        base_z_ind = detail::Avx2CplmDot(h_normed, w_.w_copy_ind.data(), d) + w_.copy_ind_bias;
+        base_z_ind = DispatchCplmDot(h_normed, w_.w_copy_ind.data(), d) + w_.copy_ind_bias;
     }
 
     if (cfg_.use_uncertainty_gate) {
@@ -3019,35 +3603,92 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                                 : LogAddExp(log_w_lm0, log_w_sym + ls_sym);
 
     // 7. Fill dense generative log-probs, then fuse ONLY O(|S_t|) copy entries via generation-stamped LogAddExp.
-    detail::Avx2CplmFillBaseLogProbs(eff_logits, v, log_w_gen - lse_base, out_log_probs);
+    DispatchCplmFillBaseLogProbs(eff_logits, v, log_w_gen - lse_base, out_log_probs);
 
     const std::uint32_t cur_gen = ws.NextAccumGen();
-    auto scatter_copy = [&](std::int32_t tok_id, float log_val) noexcept {
-        if (tok_id < 0 || static_cast<std::size_t>(tok_id) >= v || !std::isfinite(log_val)) {
-            return;
-        }
-        const std::size_t uid = static_cast<std::size_t>(tok_id);
-        if (ws.accum_gen[uid] != cur_gen) {
-            ws.accum_gen[uid] = cur_gen;
-            ws.accum_val[uid] = log_val;
-            ws.touched_ids.push_back(tok_id);
+    const double log_sym_scale = static_cast<double>(log_w_sym) + static_cast<double>(max_sc_sym) - static_cast<double>(lse_sym_all);
+    const double log_ind_scale = (n_ind > 0u)
+                                     ? (static_cast<double>(log_w_ind) + static_cast<double>(max_sc_ind) - static_cast<double>(lse_ind_all))
+                                     : -1000.0;
+    const bool fast_linear = sym_has_exp && std::isfinite(log_sym_scale) && log_sym_scale > -80.0 &&
+                             (!cfg_.use_induction || n_ind == 0u ||
+                              (ind_has_exp && std::isfinite(log_ind_scale) && log_ind_scale > -80.0));
+    if (fast_linear) {
+        // Linear-domain scatter using AVX2 Remez exp weights already stored in ws.la_sym / ws.la_ind.
+        // Cuts ~2*L scalar LogAddExp calls down to O(|unique_touched|) std::log calls.
+        const float w_sym_f = static_cast<float>(std::exp(log_sym_scale));
+        const float w_ind_f = (n_ind > 0u) ? static_cast<float>(std::exp(log_ind_scale)) : 0.0F;
+        const std::size_t v_sz = v;
+        if (cfg_.use_induction && n_ind > 0u) {
+            const std::int32_t t0 = tok_ptr[doc_start];
+            if (static_cast<std::size_t>(t0) < v_sz) {
+                ws.accum_gen[static_cast<std::size_t>(t0)] = cur_gen;
+                ws.accum_val[static_cast<std::size_t>(t0)] = w_sym_f * ws.la_sym[0];
+                ws.touched_ids.push_back(t0);
+            }
+            for (std::size_t j = 1u; j < doc_len; ++j) {
+                const std::int32_t tok_id = tok_ptr[doc_start + j];
+                if (static_cast<std::size_t>(tok_id) < v_sz) {
+                    const std::size_t uid = static_cast<std::size_t>(tok_id);
+                    const float add = w_sym_f * ws.la_sym[j] + w_ind_f * ws.la_ind[j - 1u];
+                    if (ws.accum_gen[uid] != cur_gen) {
+                        ws.accum_gen[uid] = cur_gen;
+                        ws.accum_val[uid] = add;
+                        ws.touched_ids.push_back(tok_id);
+                    } else {
+                        ws.accum_val[uid] += add;
+                    }
+                }
+            }
         } else {
-            ws.accum_val[uid] = LogAddExp(ws.accum_val[uid], log_val);
+            for (std::size_t j = 0u; j < doc_len; ++j) {
+                const std::int32_t tok_id = tok_ptr[doc_start + j];
+                if (static_cast<std::size_t>(tok_id) < v_sz) {
+                    const std::size_t uid = static_cast<std::size_t>(tok_id);
+                    const float add = w_sym_f * ws.la_sym[j];
+                    if (ws.accum_gen[uid] != cur_gen) {
+                        ws.accum_gen[uid] = cur_gen;
+                        ws.accum_val[uid] = add;
+                        ws.touched_ids.push_back(tok_id);
+                    } else {
+                        ws.accum_val[uid] += add;
+                    }
+                }
+            }
         }
-    };
-
-    for (std::size_t j = 0; j < doc_len; ++j) {
-        scatter_copy(tok_ptr[doc_start + j], log_w_sym + ws.la_sym[j]);
-    }
-    if (cfg_.use_induction) {
-        for (std::size_t j = 0; j < n_ind; ++j) {
-            scatter_copy(tok_ptr[doc_start + j + 1u], log_w_ind + ws.la_ind[j]);
+        for (std::int32_t tok_id : ws.touched_ids) {
+            const std::size_t uid = static_cast<std::size_t>(tok_id);
+            const float mass = ws.accum_val[uid];
+            if (mass > 0.0F) {
+                out_log_probs[uid] = LogAddExp(out_log_probs[uid], std::log(mass));
+            }
         }
-    }
-
-    for (std::int32_t tok_id : ws.touched_ids) {
-        const std::size_t uid = static_cast<std::size_t>(tok_id);
-        out_log_probs[uid] = LogAddExp(out_log_probs[uid], ws.accum_val[uid]);
+    } else {
+        auto scatter_copy = [&](std::int32_t tok_id, float log_val) noexcept {
+            if (tok_id < 0 || static_cast<std::size_t>(tok_id) >= v || !std::isfinite(log_val)) {
+                return;
+            }
+            const std::size_t uid = static_cast<std::size_t>(tok_id);
+            if (ws.accum_gen[uid] != cur_gen) {
+                ws.accum_gen[uid] = cur_gen;
+                ws.accum_val[uid] = log_val;
+                ws.touched_ids.push_back(tok_id);
+            } else {
+                ws.accum_val[uid] = LogAddExp(ws.accum_val[uid], log_val);
+            }
+        };
+        for (std::size_t j = 0; j < doc_len; ++j) {
+            scatter_copy(tok_ptr[doc_start + j], ws.sc_sym[j] - lse_sym_all + log_w_sym);
+        }
+        if (cfg_.use_induction) {
+            for (std::size_t j = 0; j < n_ind; ++j) {
+                scatter_copy(tok_ptr[doc_start + j + 1u], ws.sc_ind[j] - lse_ind_all + log_w_ind);
+            }
+        }
+        for (std::int32_t tok_id : ws.touched_ids) {
+            const std::size_t uid = static_cast<std::size_t>(tok_id);
+            out_log_probs[uid] = LogAddExp(out_log_probs[uid], ws.accum_val[uid]);
+        }
     }
 
     const std::size_t sym_ind_touched = ws.touched_ids.size();
@@ -3095,6 +3736,18 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
             const std::size_t q_abs_in_doc = doc_len - 1u;
             const std::int32_t q_tok = tok_ptr[doc_start + q_abs_in_doc];
             const std::int32_t q_prev_tok = (dp_q >= 1) ? tok_ptr[doc_start + q_abs_in_doc - 1u] : -1;
+            const std::int32_t q_prev2_tok = (dp_q >= 2) ? tok_ptr[doc_start + q_abs_in_doc - 2u] : -1;
+            const std::int32_t sep_id = cfg_.bos_token_id;
+            const bool not_sep_q = (sep_id < 0) || (q_tok != sep_id);
+            const bool not_sep_p1 = (sep_id < 0) || (q_prev_tok != sep_id);
+
+            auto csr_val = [](const CplmCsrLexTable& tbl, std::uint32_t idx) noexcept -> float {
+                if (tbl.cnts_is_u16) {
+                    const std::uint16_t raw = tbl.cnts_u16[idx];
+                    return tbl.is_mkn_u16 ? DecodeMknU16(raw, !tbl.is_bigram) : static_cast<float>(raw);
+                }
+                return tbl.cnts_f32[idx];
+            };
 
             auto lookup_csr = [&](const CplmCsrLexTable& tbl,
                                   bool valid_q,
@@ -3107,47 +3760,16 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                 out_end = 0u;
                 out_unseen_sum = 0.0F;
                 std::size_t row = 0u;
-                if (!valid_q || !tbl.find_row(prev_tok, cur_tok, row, /*allow_avx2=*/true)) return false;
+                if (!valid_q || !tbl.find_row(prev_tok, cur_tok, row, UseCplmAvx2())) return false;
                 out_beg = tbl.indptr[row];
                 out_end = tbl.indptr[row + 1u];
                 double s = 0.0;
-                if (tbl.compact_u16_vocab) {
-                    const std::uint16_t* ids_p = tbl.ids_u16.data();
-                    if (tbl.cnts_is_u16) {
-                        const std::uint16_t* cnts_p = tbl.cnts_u16.data();
-                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
-                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
-                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
-                                s += static_cast<double>(cnts_p[idx]);
-                            }
-                        }
-                    } else {
-                        const float* cnts_p = tbl.cnts_f32.data();
-                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
-                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
-                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
-                                s += static_cast<double>(cnts_p[idx]);
-                            }
-                        }
-                    }
-                } else {
-                    const std::uint32_t* ids_p = tbl.ids_u32.data();
-                    if (tbl.cnts_is_u16) {
-                        const std::uint16_t* cnts_p = tbl.cnts_u16.data();
-                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
-                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
-                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
-                                s += static_cast<double>(cnts_p[idx]);
-                            }
-                        }
-                    } else {
-                        const float* cnts_p = tbl.cnts_f32.data();
-                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
-                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
-                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
-                                s += static_cast<double>(cnts_p[idx]);
-                            }
-                        }
+                for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
+                    const std::size_t cid = tbl.compact_u16_vocab
+                                                ? static_cast<std::size_t>(tbl.ids_u16[idx])
+                                                : static_cast<std::size_t>(tbl.ids_u32[idx]);
+                    if (cid < v && ws.seen_gen[cid] != cur_seen) {
+                        s += static_cast<double>(csr_val(tbl, idx));
                     }
                 }
                 out_unseen_sum = static_cast<float>(s);
@@ -3167,60 +3789,100 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
             const bool uni_ok = lookup_csr(w_.lex_uni_csr, uni_valid, -1, q_tok,
                                            uni_beg, uni_end, uni_unseen_sum);
 
+            std::uint32_t sk_beg = 0u, sk_end = 0u;
+            float sk_unseen_sum = 0.0F;
+            // Strict `<|file_sep|>` isolation: `q-2` must lie inside active doc (`dp_q >= 2`) and neither q nor q-1 is sep.
+            const bool sk_valid = cfg_.use_skip_bigram && (dp_q >= 2) && not_sep_q && not_sep_p1 &&
+                                  (q_prev2_tok >= 0) && (static_cast<std::size_t>(q_prev2_tok) < v) &&
+                                  (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
+            const bool sk_ok = sk_valid && lookup_csr(w_.lex_skip_csr, true, q_prev2_tok, q_tok,
+                                                      sk_beg, sk_end, sk_unseen_sum);
+
+            auto gather_raw_unmasked = [&](const CplmCsrLexTable& tbl,
+                                           bool ok,
+                                           std::uint32_t beg,
+                                           std::uint32_t end,
+                                           std::size_t* out_ids,
+                                           float* out_vals,
+                                           std::size_t& out_n,
+                                           double& out_sum) noexcept {
+                out_n = 0u;
+                out_sum = 0.0;
+                if (!ok || beg >= end) return;
+                constexpr std::size_t kMaxLexStack = 256u;
+                for (std::uint32_t idx = beg; idx < end && out_n < kMaxLexStack; ++idx) {
+                    const std::size_t cid = tbl.compact_u16_vocab
+                                                ? static_cast<std::size_t>(tbl.ids_u16[idx])
+                                                : static_cast<std::size_t>(tbl.ids_u32[idx]);
+                    if (cid >= v || ws.seen_gen[cid] == cur_seen) continue;
+                    const float c = csr_val(tbl, idx);
+                    if (!std::isfinite(c) || c <= 0.0F) continue;
+                    out_ids[out_n] = cid;
+                    out_vals[out_n] = c;
+                    out_sum += static_cast<double>(c);
+                    ++out_n;
+                }
+            };
+
+            auto commit_lex_mix = [&](std::span<const float> gate_feats,
+                                      double count_tot_d) noexcept {
+                if (!std::isfinite(count_tot_d) || count_tot_d <= 0.0 ||
+                    !has_outside || !std::isfinite(lu)) {
+                    return;
+                }
+                float lex_dot = w_.novel_lex_gate_b;
+                for (std::size_t i = 0u; i < gate_feats.size() && i < w_.novel_lex_gate_w.size(); ++i) {
+                    lex_dot += w_.novel_lex_gate_w[i] * gate_feats[i];
+                }
+                const float raw_b = lex_dot + kCplmNovelLexPriorBias;
+                const float log_keep = LogSigmoid(-raw_b);
+                const float log_mem_w = lu + LogSigmoid(raw_b);
+                const float cand_alpha = Sigmoid(raw_b);
+                if (std::isfinite(raw_b) && std::isfinite(log_keep) &&
+                    std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
+                    novel_lex_alpha = cand_alpha;
+                    DispatchCplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, log_keep);
+                    lex_touched = ws.touched_ids.size();
+                    for (std::int32_t cid : ws.touched_ids) {
+                        const std::size_t uid = static_cast<std::size_t>(cid);
+                        const float r_prob = ws.accum_val[uid];
+                        if (std::isfinite(r_prob) && r_prob > 0.0F) {
+                            out_log_probs[uid] = LogAddExp(out_log_probs[uid], log_mem_w + std::log(r_prob));
+                        }
+                    }
+                }
+            };
+
             if (cfg_.use_dirichlet_backoff) {
-                // Wave-11 A/B #13 H1 champion (`modeling_orrery.py:7174-7250`):
-                // Smooth Bayesian Dirichlet interpolation of novel 2-gram (bi) + 1-gram (uni)
-                // distributions with learnable precision tau >= 0.25 and count power gamma in (0.5, 1.0).
                 const float raw_tau = w_.raw_dirichlet_tau;
                 const float softplus_tau = (raw_tau > 20.0F) ? raw_tau : std::log1p(std::exp(raw_tau));
                 const float tau = std::max(softplus_tau, 0.25F);
                 const float gamma = 0.5F + 0.5F * Sigmoid(w_.raw_count_gamma);
 
-                auto gather_unmasked = [&](const CplmCsrLexTable& tbl,
-                                           bool ok,
-                                           std::uint32_t beg,
-                                           std::uint32_t end,
-                                           std::size_t* out_ids,
-                                           float* out_p,
-                                           std::size_t& out_n,
-                                           float& out_sum_c) noexcept {
-                    out_n = 0u;
-                    out_sum_c = 0.0F;
-                    if (!ok || beg >= end) return;
-                    constexpr std::size_t kMaxLexStack = 256u;
-                    float sum_p_num = 0.0F;
-                    for (std::uint32_t idx = beg; idx < end && out_n < kMaxLexStack; ++idx) {
-                        const std::size_t cid = tbl.compact_u16_vocab
-                                                    ? static_cast<std::size_t>(tbl.ids_u16[idx])
-                                                    : static_cast<std::size_t>(tbl.ids_u32[idx]);
-                        if (cid >= v || ws.seen_gen[cid] == cur_seen) continue;
-                        const float c = tbl.cnts_is_u16 ? static_cast<float>(tbl.cnts_u16[idx])
-                                                        : tbl.cnts_f32[idx];
-                        if (!std::isfinite(c) || c <= 0.0F) continue;
-                        out_ids[out_n] = cid;
-                        out_sum_c += c;
-                        const float pnum = std::pow(c, gamma);
-                        out_p[out_n] = pnum;
-                        sum_p_num += pnum;
-                        ++out_n;
-                    }
-                    const float denom = std::max(sum_p_num, 1.0e-12F);
+                auto gather_pow_norm = [&](const CplmCsrLexTable& tbl, bool ok, std::uint32_t beg, std::uint32_t end,
+                                           std::size_t* out_ids, float* out_p, std::size_t& out_n, float& out_sum_c) noexcept {
+                    double s_d = 0.0;
+                    gather_raw_unmasked(tbl, ok, beg, end, out_ids, out_p, out_n, s_d);
+                    out_sum_c = static_cast<float>(s_d);
+                    float sum_p = 0.0F;
                     for (std::size_t i = 0u; i < out_n; ++i) {
-                        out_p[i] /= denom;
+                        const float pn = std::pow(out_p[i], gamma);
+                        out_p[i] = pn;
+                        sum_p += pn;
                     }
+                    const float denom = std::max(sum_p, cfg_.use_skip_bigram ? 1.0e-30F : 1.0e-12F);
+                    for (std::size_t i = 0u; i < out_n; ++i) out_p[i] /= denom;
                 };
 
-                std::size_t bi_ids[256];
-                float bi_p[256];
-                std::size_t bi_n = 0u;
-                float s_bi = 0.0F;
-                gather_unmasked(w_.lex_bi_csr, bi_ok, bi_beg, bi_end, bi_ids, bi_p, bi_n, s_bi);
-
-                std::size_t uni_ids[256];
-                float uni_p[256];
-                std::size_t uni_n = 0u;
-                float s_uni = 0.0F;
-                gather_unmasked(w_.lex_uni_csr, uni_ok, uni_beg, uni_end, uni_ids, uni_p, uni_n, s_uni);
+                std::size_t bi_ids[256], uni_ids[256], sk_ids[256];
+                float bi_p[256], uni_p[256], sk_p[256];
+                std::size_t bi_n = 0u, uni_n = 0u, sk_n = 0u;
+                float s_bi = 0.0F, s_uni = 0.0F, s_sk = 0.0F;
+                gather_pow_norm(w_.lex_bi_csr, bi_ok, bi_beg, bi_end, bi_ids, bi_p, bi_n, s_bi);
+                gather_pow_norm(w_.lex_uni_csr, uni_ok, uni_beg, uni_end, uni_ids, uni_p, uni_n, s_uni);
+                if (cfg_.use_skip_bigram) {
+                    gather_pow_norm(w_.lex_skip_csr, sk_ok, sk_beg, sk_end, sk_ids, sk_p, sk_n, s_sk);
+                }
 
                 const bool has_bi = (s_bi > 0.0F);
                 const bool has_uni = (s_uni > 0.0F);
@@ -3228,11 +3890,23 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                                          ? (s_bi / (s_bi + tau))
                                          : (has_bi ? 1.0F : 0.0F);
                 dirichlet_lam_bi = lam_bi;
-                const float count_tot = s_bi + s_uni;
-                const bool has_cand = std::isfinite(count_tot) && (count_tot > 0.0F) &&
-                                      has_outside && std::isfinite(lu);
 
-                if (has_cand) {
+                const bool has_bu = (s_bi + s_uni) > 0.0F;
+                const bool has_sk = (s_sk > 0.0F);
+                float lam_sk = 0.0F;
+                if (cfg_.use_skip_bigram) {
+                    const float softplus_sk = (w_.raw_skip_tau > 20.0F)
+                                                  ? w_.raw_skip_tau
+                                                  : std::log1p(std::exp(w_.raw_skip_tau));
+                    const float tau_sk = std::max(softplus_sk, 0.25F);
+                    lam_sk = (has_bu && has_sk)
+                                 ? (0.5F * s_sk / (s_sk + tau_sk))
+                                 : (has_sk ? 1.0F : 0.0F);
+                }
+
+                const double count_tot = static_cast<double>(s_bi) + static_cast<double>(s_uni) +
+                                         static_cast<double>(s_sk);
+                if (std::isfinite(count_tot) && count_tot > 0.0 && has_outside && std::isfinite(lu)) {
                     const std::uint32_t lex_gen = ws.NextAccumGen();
                     auto scatter_w = [&](std::size_t uid, float w_sc) noexcept {
                         if (!std::isfinite(w_sc) || w_sc <= 0.0F) return;
@@ -3241,49 +3915,109 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                             ws.accum_val[uid] = w_sc;
                             ws.touched_ids.push_back(static_cast<std::int32_t>(uid));
                         } else {
-                            // Deduplicates overlapping bi+uni token IDs (`match_bu`).
                             ws.accum_val[uid] += w_sc;
                         }
                     };
-                    for (std::size_t i = 0u; i < bi_n; ++i) {
-                        scatter_w(bi_ids[i], lam_bi * bi_p[i]);
-                    }
-                    const float lam_uni = 1.0F - lam_bi;
-                    for (std::size_t j = 0u; j < uni_n; ++j) {
-                        scatter_w(uni_ids[j], lam_uni * uni_p[j]);
-                    }
+                    const float keep_bu = cfg_.use_skip_bigram ? (1.0F - lam_sk) : 1.0F;
+                    for (std::size_t i = 0u; i < bi_n; ++i) scatter_w(bi_ids[i], keep_bu * lam_bi * bi_p[i]);
+                    for (std::size_t j = 0u; j < uni_n; ++j) scatter_w(uni_ids[j], keep_bu * (1.0F - lam_bi) * uni_p[j]);
+                    for (std::size_t k = 0u; k < sk_n; ++k) scatter_w(sk_ids[k], lam_sk * sk_p[k]);
+                    double w_sum = 0.0;
+                    for (std::int32_t cid : ws.touched_ids) w_sum += ws.accum_val[static_cast<std::size_t>(cid)];
+                    const float inv_w = (w_sum > 1.0e-30) ? static_cast<float>(1.0 / w_sum) : 0.0F;
                     float max_w_norm = 0.0F;
                     for (std::int32_t cid : ws.touched_ids) {
-                        const float wm = ws.accum_val[static_cast<std::size_t>(cid)];
-                        if (wm > max_w_norm) max_w_norm = wm;
+                        float& wv = ws.accum_val[static_cast<std::size_t>(cid)];
+                        if (cfg_.use_skip_bigram) wv *= inv_w;
+                        if (wv > max_w_norm) max_w_norm = wv;
                     }
-                    float lex_dot = w_.novel_lex_gate_b;
-                    for (std::size_t i = 0u; i < kCplmNumGateFeatures; ++i) {
-                        lex_dot += w_.novel_lex_gate_w[i] * phi[i];
+                    std::array<float, 24> feats_buf{};
+                    std::size_t n_feats = 0u;
+                    for (std::size_t i = 0u; i < kCplmNumGateFeatures; ++i) feats_buf[n_feats++] = phi[i];
+                    feats_buf[n_feats++] = top1_seen;
+                    feats_buf[n_feats++] = u_prob;
+                    feats_buf[n_feats++] = std::log1p(s_bi) / 8.0F;
+                    feats_buf[n_feats++] = std::log1p(s_uni) / 8.0F;
+                    feats_buf[n_feats++] = lam_bi;
+                    if (cfg_.use_skip_bigram) {
+                        feats_buf[n_feats++] = std::log1p(s_sk) / 8.0F;
+                        feats_buf[n_feats++] = lam_sk;
                     }
-                    lex_dot += w_.novel_lex_gate_w[10] * top1_seen;
-                    lex_dot += w_.novel_lex_gate_w[11] * u_prob;
-                    lex_dot += w_.novel_lex_gate_w[12] * (std::log1p(s_bi) / 8.0F);
-                    lex_dot += w_.novel_lex_gate_w[13] * (std::log1p(s_uni) / 8.0F);
-                    lex_dot += w_.novel_lex_gate_w[14] * lam_bi;
-                    lex_dot += w_.novel_lex_gate_w[15] * max_w_norm;
-                    const float raw_b = lex_dot + kCplmNovelLexPriorBias;
-                    const float log_keep = LogSigmoid(-raw_b);
-                    const float log_mem_w = lu + LogSigmoid(raw_b);
-                    const float cand_alpha = Sigmoid(raw_b);
-                    if (std::isfinite(raw_b) && std::isfinite(log_keep) &&
-                        std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
-                        novel_lex_alpha = cand_alpha;
-                        detail::Avx2CplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, log_keep);
-                        lex_touched = ws.touched_ids.size();
-                        for (std::int32_t cid : ws.touched_ids) {
-                            const std::size_t uid = static_cast<std::size_t>(cid);
-                            const float r_prob = ws.accum_val[uid];
-                            if (std::isfinite(r_prob) && r_prob > 0.0F) {
-                                out_log_probs[uid] = LogAddExp(out_log_probs[uid], log_mem_w + std::log(r_prob));
-                            }
+                    feats_buf[n_feats++] = max_w_norm;
+                    if (cfg_.use_rich_lex_gate) {
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(bi_n)) / 4.0F;
+                    }
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot);
+                }
+            } else if (cfg_.use_mkn_backoff || cfg_.use_skip_bigram) {
+                std::size_t bi_ids[256], uni_ids[256], sk_ids[256];
+                float bi_c[256], uni_c[256], sk_c[256];
+                std::size_t bi_n = 0u, uni_n = 0u, sk_n = 0u;
+                double sb = 0.0, su = 0.0, ssk = 0.0;
+                gather_raw_unmasked(w_.lex_bi_csr, bi_ok, bi_beg, bi_end, bi_ids, bi_c, bi_n, sb);
+                gather_raw_unmasked(w_.lex_uni_csr, uni_ok, uni_beg, uni_end, uni_ids, uni_c, uni_n, su);
+                double beta = 1.0;
+                if (cfg_.use_skip_bigram) {
+                    beta = std::clamp(static_cast<double>(Softplus(w_.raw_beta_skip)), 0.01, 10.0);
+                    gather_raw_unmasked(w_.lex_skip_csr, sk_ok, sk_beg, sk_end, sk_ids, sk_c, sk_n, ssk);
+                    for (std::size_t k = 0u; k < sk_n; ++k) sk_c[k] = static_cast<float>(beta * sk_c[k]);
+                    ssk *= beta;
+                }
+                const double count_tot = sb + su + ssk;
+                if (std::isfinite(count_tot) && count_tot > 0.0 && has_outside && std::isfinite(lu)) {
+                    const double inv_tot = 1.0 / std::max(count_tot, 1.0e-30);
+                    const std::uint32_t lex_gen = ws.NextAccumGen();
+                    float max_w_norm = 0.0F;
+                    auto scatter_norm = [&](std::size_t uid, float vraw) noexcept {
+                        const float wn = static_cast<float>(static_cast<double>(vraw) * inv_tot);
+                        if (!std::isfinite(wn) || wn <= 0.0F) return;
+                        if (ws.accum_gen[uid] != lex_gen) {
+                            ws.accum_gen[uid] = lex_gen;
+                            ws.accum_val[uid] = wn;
+                            ws.touched_ids.push_back(static_cast<std::int32_t>(uid));
+                        } else {
+                            ws.accum_val[uid] += wn;
                         }
+                        if (ws.accum_val[uid] > max_w_norm) max_w_norm = ws.accum_val[uid];
+                    };
+                    for (std::size_t i = 0u; i < bi_n; ++i) scatter_norm(bi_ids[i], bi_c[i]);
+                    for (std::size_t j = 0u; j < uni_n; ++j) scatter_norm(uni_ids[j], uni_c[j]);
+                    for (std::size_t k = 0u; k < sk_n; ++k) scatter_norm(sk_ids[k], sk_c[k]);
+
+                    const double tot_w = std::max(count_tot, 1.0e-30);
+                    std::array<float, 24> feats_buf{};
+                    std::size_t n_feats = 0u;
+                    for (std::size_t i = 0u; i < kCplmNumGateFeatures; ++i) feats_buf[n_feats++] = phi[i];
+                    feats_buf[n_feats++] = top1_seen;
+                    feats_buf[n_feats++] = u_prob;
+                    if (cfg_.use_rich_lex_gate) {
+                        feats_buf[n_feats++] = static_cast<float>(std::log1p(sb) / 4.0);
+                        feats_buf[n_feats++] = static_cast<float>(su);
+                        if (cfg_.use_skip_bigram) {
+                            feats_buf[n_feats++] = static_cast<float>(std::log1p(ssk) / 4.0);
+                        }
+                        feats_buf[n_feats++] = static_cast<float>(sb / tot_w);
+                        if (cfg_.use_skip_bigram) {
+                            feats_buf[n_feats++] = static_cast<float>(ssk / tot_w);
+                        }
+                        feats_buf[n_feats++] = max_w_norm;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(bi_n)) / 4.0F;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(uni_n)) / 4.0F;
+                        if (cfg_.use_skip_bigram) {
+                            feats_buf[n_feats++] = std::log1p(static_cast<float>(sk_n)) / 4.0F;
+                        }
+                    } else if (cfg_.use_mkn_backoff) {
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(bi_n)) / 4.0F;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(uni_n)) / 4.0F;
+                        if (cfg_.use_skip_bigram) {
+                            feats_buf[n_feats++] = std::log1p(static_cast<float>(sk_n)) / 4.0F;
+                        }
+                    } else {
+                        feats_buf[n_feats++] = static_cast<float>(std::log1p(count_tot) / 8.0);
+                        feats_buf[n_feats++] = static_cast<float>(std::log1p(ssk) / 8.0);
+                        feats_buf[n_feats++] = max_w_norm;
                     }
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot);
                 }
             } else {
                 const bool use2 = bi_ok && (bi_unseen_sum > 0.0F);
@@ -3299,9 +4033,20 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                     const float inv_tot = 1.0F / std::max(count_tot, 1.0F);
                     const std::uint32_t lex_gen = ws.NextAccumGen();
                     float max_w_norm = 0.0F;
-                    auto scatter_lex = [&](std::size_t uid, float cval) noexcept {
+                    std::size_t bi_card = 0u, uni_card = 0u;
+                    if (cfg_.use_rich_lex_gate) {
+                        std::size_t tmp_ids[256];
+                        float tmp_c[256];
+                        double tmp_s = 0.0;
+                        gather_raw_unmasked(w_.lex_bi_csr, bi_ok, bi_beg, bi_end, tmp_ids, tmp_c, bi_card, tmp_s);
+                        gather_raw_unmasked(w_.lex_uni_csr, uni_ok, uni_beg, uni_end, tmp_ids, tmp_c, uni_card, tmp_s);
+                    }
+                    for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
+                        const std::size_t uid = sel_tbl.compact_u16_vocab
+                                                    ? static_cast<std::size_t>(sel_tbl.ids_u16[idx])
+                                                    : static_cast<std::size_t>(sel_tbl.ids_u32[idx]);
                         if (uid < v && ws.seen_gen[uid] != cur_seen) {
-                            const float wn = cval * inv_tot;
+                            const float wn = csr_val(sel_tbl, idx) * inv_tot;
                             if (std::isfinite(wn) && wn > 0.0F) {
                                 if (wn > max_w_norm) max_w_norm = wn;
                                 if (ws.accum_gen[uid] != lex_gen) {
@@ -3313,56 +4058,139 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                                 }
                             }
                         }
-                    };
-                    if (sel_tbl.compact_u16_vocab) {
-                        const std::uint16_t* ids_p = sel_tbl.ids_u16.data();
-                        if (sel_tbl.cnts_is_u16) {
-                            const std::uint16_t* cnts_p = sel_tbl.cnts_u16.data();
-                            for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
-                                scatter_lex(static_cast<std::size_t>(ids_p[idx]), static_cast<float>(cnts_p[idx]));
-                            }
-                        } else {
-                            const float* cnts_p = sel_tbl.cnts_f32.data();
-                            for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
-                                scatter_lex(static_cast<std::size_t>(ids_p[idx]), cnts_p[idx]);
-                            }
-                        }
+                    }
+                    std::array<float, 24> feats_buf{};
+                    std::size_t n_feats = 0u;
+                    for (std::size_t i = 0u; i < kCplmNumGateFeatures; ++i) feats_buf[n_feats++] = phi[i];
+                    feats_buf[n_feats++] = top1_seen;
+                    feats_buf[n_feats++] = u_prob;
+                    if (cfg_.use_rich_lex_gate) {
+                        const double sb_d = static_cast<double>(bi_unseen_sum);
+                        const double su_d = static_cast<double>(uni_unseen_sum);
+                        const double tot_w = std::max(sb_d + su_d, 1.0e-30);
+                        feats_buf[n_feats++] = static_cast<float>(std::log1p(sb_d) / 4.0);
+                        feats_buf[n_feats++] = static_cast<float>(su_d);
+                        feats_buf[n_feats++] = static_cast<float>(sb_d / tot_w);
+                        feats_buf[n_feats++] = max_w_norm;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(bi_card)) / 4.0F;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(uni_card)) / 4.0F;
                     } else {
-                        const std::uint32_t* ids_p = sel_tbl.ids_u32.data();
-                        if (sel_tbl.cnts_is_u16) {
-                            const std::uint16_t* cnts_p = sel_tbl.cnts_u16.data();
-                            for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
-                                scatter_lex(static_cast<std::size_t>(ids_p[idx]), static_cast<float>(cnts_p[idx]));
-                            }
-                        } else {
-                            const float* cnts_p = sel_tbl.cnts_f32.data();
-                            for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
-                                scatter_lex(static_cast<std::size_t>(ids_p[idx]), cnts_p[idx]);
-                            }
-                        }
+                        feats_buf[n_feats++] = std::log1p(count_tot) / 8.0F;
+                        feats_buf[n_feats++] = max_w_norm;
                     }
-                    float lex_dot = w_.novel_lex_gate_b;
-                    for (std::size_t i = 0; i < kCplmNumGateFeatures; ++i) {
-                        lex_dot += w_.novel_lex_gate_w[i] * phi[i];
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), static_cast<double>(count_tot));
+                }
+            }
+        }
+
+        if (cfg_.use_subword_morphology && w_.morph_indptr.size() > 1u && has_outside && std::isfinite(lu)) {
+            // Causal `<|file_sep|>`-isolated subword morphology stem transfer (FP64 conservation,
+            // matching `modeling_orrery.py:_compute_subword_morphology_route` and lines 7776-7796).
+            // Uses pre-allocated generation-stamped flat arrays in `ws` (0 heap allocs per steady-state token).
+            const std::size_t num_stems = w_.morph_indptr.size() - 1u;
+            ws.EnsureMorph(num_stems);
+            const std::uint32_t m_gen = ws.NextMorphGen();
+            const std::int32_t q_tok_m = tok_ptr[doc_start + doc_len - 1u];
+            const std::int32_t g_q = (q_tok_m >= 0 && static_cast<std::size_t>(q_tok_m) < v)
+                                         ? static_cast<std::int32_t>(w_.morph_stem_of_tok[static_cast<std::size_t>(q_tok_m)])
+                                         : -1;
+            std::size_t live_count = 0u;
+            bool any_ind_live = false;
+            double z_votes = 0.0;
+
+            auto touch_stem = [&](std::size_t s_idx) -> double {
+                if (ws.morph_stem_stamp[s_idx] == m_gen) {
+                    return ws.morph_wleft[s_idx];
+                }
+                ws.morph_stem_stamp[s_idx] = m_gen;
+                ws.morph_occ[s_idx] = 0u;
+                ws.morph_votes[s_idx] = 0.0;
+                ws.morph_active_stems.push_back(static_cast<std::int32_t>(s_idx));
+                const std::size_t beg = w_.morph_indptr[s_idx];
+                const std::size_t end = w_.morph_indptr[s_idx + 1u];
+                double max_hlp = -std::numeric_limits<double>::infinity();
+                if (cfg_.use_pmi_prior) {
+                    for (std::size_t idx = beg; idx < end; ++idx) {
+                        const std::size_t mt = w_.morph_members[idx];
+                        const double hlp = 0.5 * static_cast<double>(w_.unigram_log_prior[mt]);
+                        if (hlp > max_hlp) max_hlp = hlp;
                     }
-                    lex_dot += w_.novel_lex_gate_w[10] * top1_seen;
-                    lex_dot += w_.novel_lex_gate_w[11] * u_prob;
-                    lex_dot += w_.novel_lex_gate_w[12] * (std::log1p(count_tot) / 8.0F);
-                    lex_dot += w_.novel_lex_gate_w[13] * max_w_norm;
-                    const float raw_b = lex_dot + kCplmNovelLexPriorBias;
-                    const float log_keep = LogSigmoid(-raw_b);
-                    const float log_mem_w = lu + LogSigmoid(raw_b);
-                    const float cand_alpha = Sigmoid(raw_b);
-                    if (std::isfinite(raw_b) && std::isfinite(log_keep) &&
-                        std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
-                        novel_lex_alpha = cand_alpha;
-                        detail::Avx2CplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, log_keep);
-                        lex_touched = ws.touched_ids.size();
-                        for (std::int32_t cid : ws.touched_ids) {
-                            const std::size_t uid = static_cast<std::size_t>(cid);
-                            const float r_prob = ws.accum_val[uid];
-                            if (std::isfinite(r_prob) && r_prob > 0.0F) {
-                                out_log_probs[uid] = LogAddExp(out_log_probs[uid], log_mem_w + std::log(r_prob));
+                } else {
+                    max_hlp = 0.0;
+                }
+                double wleft = 0.0;
+                for (std::size_t idx = beg; idx < end; ++idx) {
+                    const std::size_t mt = w_.morph_members[idx];
+                    if (ws.seen_gen[mt] == cur_seen) continue;
+                    const double pw = cfg_.use_pmi_prior
+                                          ? std::exp(std::min(0.0, 0.5 * static_cast<double>(w_.unigram_log_prior[mt]) - max_hlp))
+                                          : 1.0;
+                    wleft += pw;
+                }
+                ws.morph_wleft[s_idx] = wleft;
+                ws.morph_shift[s_idx] = max_hlp;
+                return wleft;
+            };
+
+            std::int32_t prev_g = -1;
+            const std::size_t q_pos = doc_len - 1u;
+            for (std::size_t j = 0u; j < doc_len; ++j) {
+                const std::int32_t tj = tok_ptr[doc_start + j];
+                const std::int32_t gj = (tj >= 0 && static_cast<std::size_t>(tj) < v)
+                                            ? static_cast<std::int32_t>(w_.morph_stem_of_tok[static_cast<std::size_t>(tj)])
+                                            : -1;
+                if (gj >= 0 && static_cast<std::size_t>(gj) < num_stems) {
+                    const std::size_t s_idx = static_cast<std::size_t>(gj);
+                    const double wleft = touch_stem(s_idx);
+                    const std::size_t occ = ++ws.morph_occ[s_idx];
+                    if (wleft > 0.0) {
+                        const bool ind_hit = (g_q >= 0 && g_q == prev_g);
+                        const double lag = static_cast<double>(q_pos - j);
+                        const double vote = ((1.0 / std::sqrt(1.0 + lag)) + (ind_hit ? 8.0 : 0.0)) /
+                                            std::sqrt(static_cast<double>(occ));
+                        ws.morph_votes[s_idx] += vote;
+                        z_votes += vote;
+                        ++live_count;
+                        if (ind_hit) any_ind_live = true;
+                    }
+                }
+                prev_g = gj;
+            }
+
+            if (z_votes > 0.0 && live_count > 0u) {
+                float morph_dot = w_.morph_gate_b;
+                for (std::size_t i = 0u; i < kCplmNumGateFeatures; ++i) {
+                    morph_dot += w_.morph_gate_w[i] * phi[i];
+                }
+                morph_dot += w_.morph_gate_w[10] * top1_seen;
+                morph_dot += w_.morph_gate_w[11] * u_prob;
+                morph_dot += w_.morph_gate_w[12] * (std::log1p(static_cast<float>(live_count)) / 4.0F);
+                morph_dot += w_.morph_gate_w[13] * (any_ind_live ? 1.0F : 0.0F);
+                const float raw_m = morph_dot + kCplmMorphPriorShift;
+                const float m_keep = LogSigmoid(-raw_m);
+                const float m_mem_w = lu + LogSigmoid(raw_m);
+                if (std::isfinite(raw_m) && std::isfinite(m_keep) && std::isfinite(m_mem_w)) {
+                    DispatchCplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, m_keep);
+                    for (std::int32_t stem_id : ws.morph_active_stems) {
+                        const std::size_t s_idx = static_cast<std::size_t>(stem_id);
+                        const double vsum = ws.morph_votes[s_idx];
+                        const double wleft = ws.morph_wleft[s_idx];
+                        if (vsum <= 0.0 || wleft <= 0.0) continue;
+                        const double coef = (vsum / z_votes) / wleft;
+                        const double max_hlp = ws.morph_shift[s_idx];
+                        const std::size_t beg = w_.morph_indptr[s_idx];
+                        const std::size_t end = w_.morph_indptr[s_idx + 1u];
+                        for (std::size_t idx = beg; idx < end; ++idx) {
+                            const std::size_t mt = w_.morph_members[idx];
+                            if (ws.seen_gen[mt] == cur_seen) continue;
+                            const double pw = cfg_.use_pmi_prior
+                                                  ? std::exp(std::min(0.0, 0.5 * static_cast<double>(w_.unigram_log_prior[mt]) - max_hlp))
+                                                  : 1.0;
+                            const double r_prob = coef * pw;
+                            if (std::isfinite(r_prob) && r_prob > 0.0) {
+                                out_log_probs[mt] = LogAddExp(out_log_probs[mt],
+                                                              m_mem_w + static_cast<float>(std::log(r_prob)));
+                                ++lex_touched;
                             }
                         }
                     }
@@ -3371,7 +4199,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         }
 
         if (cfg_.use_support_tilt) {
-            detail::Avx2CplmApplySupportTilt(out_log_probs, v, ws.seen_gen.data(), cur_seen,
+            DispatchCplmApplySupportTilt(out_log_probs, v, ws.seen_gen.data(), cur_seen,
                                              support_tilt_delta, log_z);
         }
     }
@@ -3393,7 +4221,16 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
 }
 
 bool HasCplmPointerAvx2Support() noexcept {
-    return HasCplmAvx2FmaSupport();
+    return UseCplmAvx2();
+}
+
+ScopedForceCplmScalarForTest::ScopedForceCplmScalarForTest(bool force) noexcept
+    : prev_(g_force_cplm_scalar_for_test) {
+    g_force_cplm_scalar_for_test = force;
+}
+
+ScopedForceCplmScalarForTest::~ScopedForceCplmScalarForTest() noexcept {
+    g_force_cplm_scalar_for_test = prev_;
 }
 
 void QuantizeCplmKeyFp32ToQ8_0(const float* src, std::size_t num_blocks32,
@@ -3401,7 +4238,7 @@ void QuantizeCplmKeyFp32ToQ8_0(const float* src, std::size_t num_blocks32,
     if (src == nullptr || dst == nullptr || num_blocks32 == 0u) {
         return;
     }
-    if (allow_avx2 && HasCplmAvx2FmaSupport()) {
+    if (allow_avx2 && UseCplmAvx2()) {
         detail::Avx2CplmPackQ8_0(src, num_blocks32, dst);
         return;
     }
@@ -3413,7 +4250,7 @@ float DotCplmKeyQ8_0(const CplmPointerBlockQ8_0* a, const CplmPointerBlockQ8_0* 
     if (a == nullptr || b == nullptr || num_blocks32 == 0u) {
         return 0.0F;
     }
-    if (allow_avx2 && HasCplmAvx2FmaSupport()) {
+    if (allow_avx2 && UseCplmAvx2()) {
         return detail::Avx2CplmDotQ8_0(a, b, num_blocks32);
     }
     return ScalarDotCplmQ8_0(a, b, num_blocks32);
@@ -3432,7 +4269,7 @@ void PointerDotsCplmQ8_0(const float* q_fp32, const CplmPointerBlockQ8_0* keys, 
         q_heap.resize(num_blocks32);
         q_blocks = q_heap.data();
     }
-    const bool use_avx2 = allow_avx2 && HasCplmAvx2FmaSupport();
+    const bool use_avx2 = allow_avx2 && UseCplmAvx2();
     if (use_avx2) {
         detail::Avx2CplmPackQ8_0(q_fp32, num_blocks32, q_blocks);
         detail::Avx2CplmPointerDotsQ8_0(q_blocks, keys, n_keys, num_blocks32, scale, out_scores);

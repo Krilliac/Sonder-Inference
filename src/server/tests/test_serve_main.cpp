@@ -1867,7 +1867,8 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
     std::string out;
     std::string err;
     CHECK(run({"--help"}, out, err) == 0);
-    for (const char* flag : {"--mlock", "--no-prefix-coalesce", "--checkpoint-spacing-tokens",
+    for (const char* flag : {"--mlock", "--no-prefix-coalesce", "--enable-shared-prefix-gqa-cpu-hook",
+                             "--checkpoint-spacing-tokens",
                              "--checkpoint-max-per-slot", "--spec-route-rule", "--spec-batch", "--embed-batch-tokens",
                              "--lora-root", "--lora-alias", "--graph-telemetry-sample-every", "--spill-preemption",
                              "--stage-profiling", "--heartbeat-ms", "--no-keep-alive"}) {
@@ -1882,6 +1883,7 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         const auto& b = cfg.options.backend;
         CHECK_FALSE(b.llamacpp_use_mlock.has_value());
         CHECK_FALSE(b.llamacpp_prefix_coalesce.has_value());
+        CHECK_FALSE(b.llamacpp_enable_shared_prefix_gqa_cpu_hook.has_value());
         CHECK_FALSE(b.llamacpp_checkpoint_spacing_tokens.has_value());
         CHECK(b.llamacpp_spec_route_rules.empty());
         CHECK_FALSE(b.llamacpp_spec_batch_enabled.has_value());
@@ -1893,6 +1895,7 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
 
     det::ServeCliConfig cfg;
     const int rc = build_cli({"--backend", "llamacpp", "--model", "x", "--mlock", "--no-prefix-coalesce",
+                              "--enable-shared-prefix-gqa-cpu-hook",
                               "--checkpoint-spacing-tokens", "4096", "--checkpoint-dense-spacing-tokens", "512",
                               "--checkpoint-max-per-slot", "12", "--spec-route-rule", "chat=ngram",
                               "--spec-route-rule", "code=suffix", "--spec-batch", "--spec-batch-max-slots", "6",
@@ -1908,6 +1911,7 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
     const auto& b = cfg.options.backend;
     CHECK(b.llamacpp_use_mlock == std::optional<bool>(true));
     CHECK(b.llamacpp_prefix_coalesce == std::optional<bool>(false));
+    CHECK(b.llamacpp_enable_shared_prefix_gqa_cpu_hook == std::optional<bool>(true));
     CHECK(b.llamacpp_checkpoint_spacing_tokens == std::optional<std::uint32_t>(4096u));
     CHECK(b.llamacpp_checkpoint_dense_spacing_tokens == std::optional<std::uint32_t>(512u));
     CHECK(b.llamacpp_checkpoint_max_per_slot == std::optional<std::uint32_t>(12u));
@@ -1997,7 +2001,8 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
 
     // Any other backend would ignore them: refused, never silently dropped.
     for (const auto& flag : std::vector<std::vector<std::string>>{
-             {"--mlock"}, {"--no-prefix-coalesce"}, {"--spec-batch"}, {"--no-graph-telemetry-timings"},
+             {"--mlock"}, {"--no-prefix-coalesce"}, {"--enable-shared-prefix-gqa-cpu-hook"},
+             {"--spec-batch"}, {"--no-graph-telemetry-timings"},
              {"--checkpoint-max-per-slot", "4"}, {"--spec-route-rule", "a=b"}, {"--embed-max-sequences", "4"},
              {"--lora-root", "x"}, {"--lora-alias", "a=b=c"}, {"--graph-telemetry-sample-every", "2"}}) {
         CAPTURE(flag.front());

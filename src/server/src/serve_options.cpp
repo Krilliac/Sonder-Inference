@@ -133,6 +133,9 @@ Backend:
   --mlock                 llama.cpp: lock model weights in RAM
   --no-prefix-coalesce    llama.cpp: do not coalesce simultaneous cold shared-prefix
                           prefills (--slots > 1)
+  --enable-shared-prefix-gqa-cpu-hook
+                          llama.cpp: enable live CPU BF16 shared-prefix GQA hook
+                          (Patch 0009, opt-in, default off)
   --checkpoint-spacing-tokens N  llama.cpp: context checkpoint spacing (64..1048576,
                           default 2048)
   --checkpoint-dense-spacing-tokens N  same for hybrid/recurrent models (64..1048576,
@@ -272,6 +275,7 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"native-token-probabilities", Kind::flag}, {"token-candidates-stride", Kind::value},
         {"token-candidates-max-events", Kind::value},
         {"mlock", Kind::flag},                   {"no-prefix-coalesce", Kind::flag},
+        {"enable-shared-prefix-gqa-cpu-hook", Kind::flag},
         {"checkpoint-spacing-tokens", Kind::value}, {"checkpoint-dense-spacing-tokens", Kind::value},
         {"checkpoint-max-per-slot", Kind::value}, {"spec-route-rule", Kind::repeat},
         {"spec-batch", Kind::flag},              {"spec-batch-max-slots", Kind::value},
@@ -768,7 +772,8 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         }
         for (const char* flag :
              {"no-mmap", "no-kv-unified", "no-prefix-cache", "startup-smoke-test", "allow-q4-k-cache", "mlock",
-              "no-prefix-coalesce", "spec-batch", "no-graph-telemetry-timings", "native-tools"}) {
+              "no-prefix-coalesce", "enable-shared-prefix-gqa-cpu-hook",
+              "spec-batch", "no-graph-telemetry-timings", "native-tools"}) {
             if (a.flags.count(flag) != 0) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -847,6 +852,9 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     }
     if (a.flags.count("mlock") != 0) o.backend.llamacpp_use_mlock = true;
     if (a.flags.count("no-prefix-coalesce") != 0) o.backend.llamacpp_prefix_coalesce = false;
+    if (a.flags.count("enable-shared-prefix-gqa-cpu-hook") != 0) {
+        o.backend.llamacpp_enable_shared_prefix_gqa_cpu_hook = true;
+    }
     for (const auto& [flag, dst] :
          {std::pair<const char*, std::optional<std::uint32_t>*>{"checkpoint-spacing-tokens",
                                                                 &o.backend.llamacpp_checkpoint_spacing_tokens},

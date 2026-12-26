@@ -230,6 +230,9 @@ struct LoadOptions {
     // invokes the hook for verified `seq_cp` decode groups and records callback-measured
     // `executed_saved_kv_bytes` separately from `planned_saved_kv_bytes`.
     bool enable_shared_prefix_gqa_cpu_hook = false;
+    // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
+    // Fails closed at load time when an active CPLM sidecar has `dim % 32 != 0`.
+    bool enable_cplm_q8_pointer_keys = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
     std::uint32_t max_coalesce_wait_ms = kDefaultMaxCoalesceWaitMs;
@@ -848,6 +851,8 @@ struct ModelInfo {
     std::uint64_t n_params = 0;
     std::int32_t n_vocab = 0;
     std::uint32_t n_ctx = 0;  // context actually allocated (0 when vocab_only)
+    std::uint64_t cplm_lexical_resident_bytes = 0;
+    std::uint64_t cplm_lexical_allocated_bytes = 0;
     sonder::inference::ModelArchitecture architecture =
         sonder::inference::ModelArchitecture::attention_only;
 };

@@ -32,7 +32,27 @@ inline constexpr std::size_t kCplmGateHiddenDim = 16u;
 inline constexpr std::size_t kCplmSupportTiltFeatures = 12u;
 inline constexpr std::size_t kCplmNovelLexGateFeatures = 14u;
 inline constexpr std::size_t kCplmDirichletLexGateFeatures = 16u;
+inline constexpr std::size_t kCplmH3SkipLexGateFeatures = 18u;
+inline constexpr std::size_t kCplmMknCardLexGateFeatures = 14u;
+inline constexpr std::size_t kCplmMknSkipCardLexGateFeatures = 15u;
+inline constexpr std::size_t kCplmMknRichLexGateFeatures = 18u;
+inline constexpr std::size_t kCplmMknSkipRichLexGateFeatures = 21u;
+inline constexpr std::size_t kCplmMorphGateFeatures = 14u;
 inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
+inline constexpr float kCplmMorphPriorShift = -3.5F;
+
+// RAII test hook: forces baseline scalar execution across all CPLM sidecar kernels on the
+// calling thread (ProjectSymQK, ProjectIndQK, dots, vocab stats, fill, tilt, CSR lookup).
+class ScopedForceCplmScalarForTest {
+public:
+    explicit ScopedForceCplmScalarForTest(bool force = true) noexcept;
+    ~ScopedForceCplmScalarForTest() noexcept;
+    ScopedForceCplmScalarForTest(const ScopedForceCplmScalarForTest&) = delete;
+    ScopedForceCplmScalarForTest& operator=(const ScopedForceCplmScalarForTest&) = delete;
+
+private:
+    bool prev_ = false;
+};
 
 struct CplmConfig {
     std::size_t dim = 64;             // `d_c` (`orrery_cplm_dim`)
@@ -46,7 +66,12 @@ struct CplmConfig {
     bool use_support_tilt = false;
     bool use_novel_lexical_mem = false;
     bool use_dirichlet_backoff = false;
-    bool use_q8_pointer_keys = false;  // Opt-in 72 B/key/stream symmetric Q8_0 pointer ring (`dim % 32 == 0`).
+    bool use_mkn_backoff = false;        // Wave-13A MKN_U16 backoff (mutually exclusive with dirichlet).
+    bool use_skip_bigram = false;        // Wave-13A 3rd skip-bigram CSR table (`dp_q >= 2` isolated).
+    bool use_rich_lex_gate = false;      // Wave-13A rich lexical gate features (`18`/`21` widths).
+    bool use_subword_morphology = false; // Wave-13A subword morphology stem CSR + causal cousin transfer.
+    std::string lex_score_encoding = "raw_counts_v1";  // "raw_counts_v1" (or "count_v1"), "mkn_u16_v1", or "none".
+    bool use_q8_pointer_keys = false;    // Opt-in 72 B/key/stream symmetric Q8_0 pointer ring (`dim % 32 == 0`).
     double rope_theta = 10000.0;
     float rms_norm_eps = 1.0e-6F;
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
@@ -58,6 +83,7 @@ struct CplmCsrLexTable {
     bool is_bigram = false;
     bool compact_u16_vocab = false;  // true when vocab_size <= 65536
     bool cnts_is_u16 = false;        // true when counts are lossless uint16_t in [1, 65535]
+    bool is_mkn_u16 = false;         // true when cnts_u16 holds MKN_U16 codes (code 0 reserved)
 
     // Exactly one key representation is populated when rows > 0:
     //   !is_bigram &&  compact_u16_vocab -> keys_uni_u16 (2 B/row)
@@ -147,6 +173,7 @@ struct CplmCsrLexTable {
         is_bigram = false;
         compact_u16_vocab = false;
         cnts_is_u16 = false;
+        is_mkn_u16 = false;
         std::vector<std::uint16_t>{}.swap(keys_uni_u16);
         std::vector<std::uint32_t>{}.swap(keys_uni_u32);
         std::vector<std::uint32_t>{}.swap(keys_bi_u32);
@@ -202,13 +229,22 @@ struct CplmWeights {
     float support_tilt_b = 0.0F;              // scalar (from [1])
 
     // Optional disjoint exclusive novel-token lexical memory (required iff `use_novel_lexical_mem`).
-    std::vector<float> novel_lex_gate_w;      // [14] or [16] when `use_dirichlet_backoff`
+    std::vector<float> novel_lex_gate_w;      // [14/15/16/18/21] matching Orrery cplm_novel_lex_gate_in_features
     float novel_lex_gate_b = 0.0F;            // scalar (from [1])
     float raw_dirichlet_tau = 0.0F;           // scalar (required iff `use_dirichlet_backoff`)
     float raw_count_gamma = 0.0F;             // scalar (required iff `use_dirichlet_backoff`)
+    float raw_skip_tau = 0.0F;                // scalar (optional/required with skip+dirichlet or skip+mkn)
+    float raw_beta_skip = 0.0F;               // scalar (optional/required with skip)
     // Native compact in-RAM CSR tables (always used by CplmHead::ScoreInternal).
     CplmCsrLexTable lex_uni_csr;
     CplmCsrLexTable lex_bi_csr;
+    CplmCsrLexTable lex_skip_csr;
+    // Optional subword morphology CSR (Wave-12 Lane 02 / Wave-13A Orrery parity).
+    std::vector<std::int16_t> morph_stem_of_tok;  // [V], -1 = ineligible, else stem class id in [0, C)
+    std::vector<std::uint16_t> morph_indptr;      // [C + 1], monotonic, indptr[0]==0, indptr[C]==members.size()
+    std::vector<std::uint16_t> morph_members;     // [I], token ids < V matching stem_of_tok[id]==stem
+    std::vector<float> morph_gate_w;              // [14] (NUM_GATE_FEATURES + 4)
+    float morph_gate_b = 0.0F;                    // scalar
     // Legacy dense input vectors kept for backward-compatible BuildFromWeights callers and dense_v1 loads;
     // BuildFromWeights compacts them into lex_*_csr and clears/shrinks these to 0 bytes.
     std::vector<std::int64_t> lex_uni_keys;   // [M_uni], strictly sorted ascending
@@ -243,10 +279,20 @@ struct CplmWorkspace {
     std::vector<std::uint32_t> seen_gen;
     std::uint32_t cur_seen_gen = 0;
 
+    // Pre-allocated generation-stamped flat scratch for zero-allocation subword morphology.
+    std::vector<std::uint32_t> morph_stem_stamp;
+    std::vector<std::size_t> morph_occ;
+    std::vector<double> morph_wleft;
+    std::vector<double> morph_shift;
+    std::vector<double> morph_votes;
+    std::vector<std::int32_t> morph_active_stems;
+    std::uint32_t cur_morph_gen = 0;
+
     std::vector<float> sc_sym;
     std::vector<float> sc_ind;
     std::vector<float> la_sym;
     std::vector<float> la_ind;
+    std::vector<float> log_dist;  // precomputed std::log(d) for d in [1, max_doc_len]
     std::vector<float> logits_buf;
     std::vector<float> q_sym;
     std::vector<float> k_sym;
@@ -256,8 +302,10 @@ struct CplmWorkspace {
     void EnsureVocab(std::size_t vocab_size);
     void EnsureDim(std::size_t dim);
     void EnsureDocLen(std::size_t doc_len);
+    void EnsureMorph(std::size_t num_stems);
     std::uint32_t NextAccumGen();
     std::uint32_t NextSeenGen();
+    std::uint32_t NextMorphGen() noexcept;
 };
 
 class CplmHead;
