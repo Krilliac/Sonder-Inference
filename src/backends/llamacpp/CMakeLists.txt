@@ -694,7 +694,7 @@ target_include_directories(sonder_backend_llamacpp
 )
 target_compile_features(sonder_backend_llamacpp PUBLIC cxx_std_20)
 # llama.h stays private: nothing outside this directory sees llama.cpp types.
-target_link_libraries(sonder_backend_llamacpp PRIVATE llama ggml ${SONDER_LLAMACPP_EXTRA_LIBS} sonder_cuda_prio_state ${SONDER_LLGUIDANCE_LINK_LIBS})
+target_link_libraries(sonder_backend_llamacpp PRIVATE llama ggml ${SONDER_LLAMACPP_EXTRA_LIBS} sonder_cuda_prio_state ${SONDER_LLGUIDANCE_LINK_LIBS} $<$<PLATFORM_ID:Windows>:bcrypt>)
 if(SONDER_WITH_LLGUIDANCE)
     add_dependencies(sonder_backend_llamacpp sonder_llguidance_ext)
 endif()

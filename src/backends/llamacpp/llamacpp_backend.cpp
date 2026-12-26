@@ -10843,15 +10843,16 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const auto step_start = Clock::now();
         auto decode_start = step_start;
         Status decode_err;
-        // Opt-in live CPU BF16 shared-prefix FlashAttention hook (Patch 0009):
-        // attaches `ggml_custom_4d` only when CPU-only, BF16 KV cache, and at least one
+        // Opt-in live CPU BF16 / Q8_0 shared-prefix FlashAttention hook (Patch 0009):
+        // attaches `ggml_custom_4d` only when CPU-only, BF16 or Q8_0 KV cache, and at least one
         // `SlotSharedKvLineageTable`-verified `seq_cp` decode group is packed in `plan`.
         LiveSharedPrefixFaHookState live_fa_hook_state;
+        const bool kv_pair_bf16 = (options.type_k == KvCacheType::kBF16 && options.type_v == KvCacheType::kBF16);
+        const bool kv_pair_q8_0 = (options.type_k == KvCacheType::kQ8_0 && options.type_v == KvCacheType::kQ8_0);
         const bool can_install_live_fa_hook =
             options.enable_shared_prefix_gqa_cpu_hook &&
             (options.n_gpu_layers == 0) &&
-            (options.type_k == KvCacheType::kBF16) &&
-            (options.type_v == KvCacheType::kBF16) &&
+            (kv_pair_bf16 || kv_pair_q8_0) &&
             (decode_group_plan.fused_groups > 0u) &&
             (!is_aux_workload || !gate_active || batch_slice_guard.acquired());
         auto build_live_fa_hook_state = [&](const PlannedBatchStep& step_plan,
@@ -10860,6 +10861,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             live_fa_hook_state.layer_states.clear();
             live_fa_hook_state.batch_n_tokens = static_cast<std::size_t>(std::max<int32_t>(0, batch.n_tokens));
             live_fa_hook_state.allow_avx2 = true;
+            live_fa_hook_state.enable_q8_native = kv_pair_q8_0;
             live_fa_hook_state.pool = shared_prefix_gqa_pool.get();
             live_fa_hook_state.callback_invocations.store(0u, std::memory_order_relaxed);
             live_fa_hook_state.failed_layers.store(0u, std::memory_order_relaxed);
@@ -10953,8 +10955,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     recompute_decode_group_plan(step_plan);
                     pack_plan(step_plan);
                     if (options.enable_shared_prefix_gqa_cpu_hook &&
-                        options.n_gpu_layers == 0 && options.type_k == KvCacheType::kBF16 &&
-                        options.type_v == KvCacheType::kBF16) {
+                        options.n_gpu_layers == 0 && (kv_pair_bf16 || kv_pair_q8_0)) {
                         build_live_fa_hook_state(step_plan, decode_group_plan);
                         live_fa_hook_guard.Install(ctx, live_fa_hook_state);
                     }

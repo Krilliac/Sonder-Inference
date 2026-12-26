@@ -96,7 +96,7 @@ diff --git a/src/llama-context.cpp b/src/llama-context.cpp
 diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 --- a/src/llama-graph.cpp
 +++ b/src/llama-graph.cpp
-@@ -3247,20 +3247,34 @@
+@@ -3247,20 +3247,36 @@
              v = ggml_cast(ctx0, v, GGML_TYPE_F16);
          }
  
@@ -119,7 +119,9 @@ diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
 +            (n_stream == 1 || (kv_rows != nullptr && k->ne[3] == 1 && v->ne[3] == 1)) &&
 +            !v_trans && !bias && !sinks && !v_mla &&
 +            !k_scale && !v_scale && n_kv_max == 0 && hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
-+            q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_BF16 && v->type == GGML_TYPE_BF16 &&
++            q->type == GGML_TYPE_F32 &&
++            ((k->type == GGML_TYPE_BF16 && v->type == GGML_TYPE_BF16) ||
++             (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0)) &&
 +            q->ne[1] * q->ne[3] >= 2 && k->ne[0] == v->ne[0] && q->ne[0] == k->ne[0] &&
 +            k->ne[2] > 0 && (q->ne[2] % k->ne[2]) == 0 &&
 +            kq_mask != nullptr && kq_mask->ne[1] == q->ne[1] && kq_mask->ne[3] == q->ne[3] &&

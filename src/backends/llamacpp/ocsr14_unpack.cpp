@@ -1,13 +1,32 @@
-// Wave-14 lane01 portable C++20 + runtime-AVX2 `OCSR14\x00\x01` (mode=5, C2 rANS) unpacker.
+// OCSR14 v1 mode 5. The caller and up to three workers share one invocation.
 #include "ocsr14_unpack.hpp"
-
+#include "ocsr14_unpack_avx2_internal.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
+#include <semaphore>
+#include <thread>
+#include <utility>
 
-#include "ocsr14_unpack_avx2_internal.hpp"
+#if defined(_WIN32) && !defined(SONDER_OCSR14_PORTABLE_SHA)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <bcrypt.h>
+#if defined(_MSC_VER)
+#pragma comment(lib, "bcrypt.lib")
+#endif
+#define OCSR14_CNG 1
+#else
+#define OCSR14_CNG 0
+#endif
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #include <intrin.h>
@@ -25,10 +44,40 @@
 
 namespace sonder::backends::llamacpp::detail {
 
-const Ocsr14Avx2Constants g_ocsr14_avx2_constants = {
-    {4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u, 4095u},
-    {1u, 1u, 1u, 1u, 1u, 1u, 1u, 1u},
-};
+void PublishOcsr14Prefix(void* context, std::uint32_t count) noexcept {
+    auto& done=*static_cast<std::atomic<std::uint32_t>*>(context);
+    std::uint32_t prior=done.load(std::memory_order_relaxed);
+    // Never overwrite a cancellation from another thread.
+    if (prior!=0xffffffffu && done.compare_exchange_strong(prior,count,std::memory_order_release))
+        done.notify_all();
+}
+
+constinit const Ocsr14Avx2Constants g_ocsr14_avx2_constants = []() constexpr {
+    Ocsr14Avx2Constants c{};
+    for (unsigned i=0; i<8; ++i) {
+        c.mask4095[i]=4095;
+        c.one[i]=1;
+        c.escape[i]=255;
+        c.min_state[i]=65536;
+        c.vocab[i]=32768;
+        c.sep[i]=15;
+        c.row_max[i]=32;
+    }
+    for (unsigned m=0; m<256; ++m) {
+        unsigned consumed=0;
+        for (unsigned j=0; j<8; ++j) {
+            const bool set=(m & (1u<<j))!=0;
+            for (unsigned b=0; b<2; ++b) {
+                const auto k=static_cast<std::uint8_t>(2*consumed+b);
+                c.rows[m][2*j+b]=k;
+                c.expand[m][2*j+b]=set ? k : std::uint8_t{128};
+            }
+            if (set) ++consumed;
+        }
+        c.count[m]=static_cast<std::uint8_t>(consumed);
+    }
+    return c;
+}();
 
 }  // namespace sonder::backends::llamacpp::detail
 
@@ -87,7 +136,7 @@ constexpr std::uint8_t kOcsr14Magic[8] = {'O', 'C', 'S', 'R', '1', '4', 0x00u, 0
 #endif
 }
 
-// Self-contained FIPS 180-4 SHA-256 so `sonder_backend_llamacpp` has zero external crypto deps.
+// Self-contained FIPS 180-4 fallback for non-Windows targets.
 class PortableSha256 {
 public:
     void Update(const std::uint8_t* data, std::size_t size) noexcept {
@@ -243,6 +292,64 @@ private:
     std::uint64_t total_bytes_ = 0ULL;
 };
 
+using Digest = std::array<std::uint8_t,32>;
+using U8 = std::uint8_t;
+using U16 = std::uint16_t;
+using U32 = std::uint32_t;
+
+bool BlobHash(const U8* data, std::size_t size, Digest& value) noexcept {
+#if OCSR14_CNG
+    if (size<=std::numeric_limits<ULONG>::max()) {
+        return BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,const_cast<PUCHAR>(data),
+                          static_cast<ULONG>(size),value.data(),32)==0;
+    }
+#endif
+    PortableSha256 sha;
+    sha.Update(data,size);
+    value=sha.Finish();
+    return true;
+}
+
+// One SHA-256 context in canonical little-endian tensor order. The provider
+// chooses CPU instructions. A CNG error aborts validation.
+class PayloadHash {
+public:
+#if OCSR14_CNG
+    PayloadHash() noexcept {
+        ok_=BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE,&hash_,nullptr,0,nullptr,0,0)==0;
+        if (!ok_) hash_=nullptr;
+    }
+    ~PayloadHash() { if (hash_) BCryptDestroyHash(hash_); }
+    PayloadHash(const PayloadHash&)=delete;
+    PayloadHash& operator=(const PayloadHash&)=delete;
+    template<class T> void range(const T* data, std::size_t n) noexcept {
+        if (ok_ && n) {
+            if (n > static_cast<std::size_t>((std::numeric_limits<ULONG>::max)()) / sizeof(T)) {
+                ok_=false;
+                return;
+            }
+            ok_=BCryptHashData(hash_,reinterpret_cast<PUCHAR>(const_cast<T*>(data)),
+                               static_cast<ULONG>(n*sizeof(T)),0)==0;
+        }
+    }
+    template<class T> void add(const std::vector<T>& v) noexcept { range(v.data(),v.size()); }
+    bool matches(const Digest& expected) noexcept {
+        Digest value{};
+        return ok_ && BCryptFinishHash(hash_,value.data(),32,0)==0 && value==expected;
+    }
+private:
+    BCRYPT_HASH_HANDLE hash_=nullptr;
+    bool ok_=false;
+#else
+    void add(const std::vector<U32>& v) noexcept { sha_.UpdateU32Vec(v); }
+    void add(const std::vector<U16>& v) noexcept { sha_.UpdateU16Vec(v); }
+    void add(const std::vector<std::int16_t>& v) noexcept { sha_.UpdateI16Vec(v); }
+    bool matches(const Digest& expected) noexcept { return sha_.Finish()==expected; }
+private:
+    PortableSha256 sha_;
+#endif
+};
+
 enum class FrameForm : int { Direct = 0, Mapped = 1, High = 2 };
 
 struct ByteCursor {
@@ -326,245 +433,497 @@ bool DecodeAnsFrameScalar(FrameForm form,
     return true;
 }
 
-bool DecodeAnsFrame(ByteCursor& cur,
-                    std::uint32_t n,
-                    FrameForm form,
-                    std::vector<std::uint16_t>& out_buf,
-                    bool use_avx2,
-                    const char* label,
-                    std::string& err_out) {
-    const std::uint8_t* hdr = nullptr;
-    if (!cur.Take(kFrameFixedBytes, hdr)) {
-        err_out = std::string("OCSR14 truncated frame header for ") + label;
-        return false;
+struct Frame {
+    FrameForm form{};
+    U32 n{},m{},e{};
+    const U8 *hdr{}, *renorm{}, *literals{};
+    std::vector<U16> data;
+
+    bool parse(ByteCursor& cur, U32 count, FrameForm type) noexcept {
+        n=count;
+        form=type;
+        if (!cur.Take(kFrameFixedBytes,hdr)) return false;
+        m=ReadLe32(hdr);
+        e=ReadLe32(hdr+4);
+        const U32 padded=(n+63u)&~63u;
+        return !(m&1u) && m<=2u*padded && e<=2u*n &&
+               (form==FrameForm::High ? e==n : (e&1u)==0) &&
+               cur.Take(m,renorm) && cur.Take(e,literals);
     }
-    const std::uint32_t m = ReadLe32(hdr);
-    const std::uint32_t e = ReadLe32(hdr + 4u);
-    const std::uint64_t padded = (static_cast<std::uint64_t>(n) + 63ULL) & ~63ULL;
-    if ((m & 1u) != 0u || static_cast<std::uint64_t>(m) > 2ULL * padded ||
-        static_cast<std::uint64_t>(e) > 2ULL * static_cast<std::uint64_t>(n)) {
-        err_out = std::string("OCSR14 invalid frame plane bounds for ") + label;
-        return false;
-    }
-    if (form == FrameForm::High && e != n) {
-        err_out = std::string("OCSR14 high-byte frame literal size mismatch for ") + label;
-        return false;
+    bool decode(bool simd, const detail::PrefixStream* stream=nullptr) {
+        alignas(32) U32 table[kScale],lut[256],states[64];
+        U32 sum=0;
+        for (U32 s=0; s<256; ++s) {
+            const U32 f=ReadLe16(hdr+8+2*s);
+            if (f>kScale-sum) return false;
+            lut[s]=ReadLe16(hdr+520+2*s);
+            for (U32 j=0; j<f; ++j) table[sum++]=(s<<24)|((f-1u)<<12)|j;
+        }
+        if (sum!=kScale) return false;
+        for (U32 k=0; k<64; ++k) states[k]=ReadLe32(hdr+1032+4*k);
+        data.resize(((n+63u)&~63u)+8u);
+        if (simd) return detail::Avx2Ocsr14DecodeFrame(static_cast<int>(form),n,table,lut,states,
+                                                      renorm,m,literals,e,data.data(),stream)!=0;
+        return DecodeAnsFrameScalar(form,n,table,lut,states,renorm,m,literals,e,data.data());
     }
 
-    const std::uint8_t* renorm = nullptr;
-    const std::uint8_t* literals = nullptr;
-    if (!cur.Take(m, renorm) || !cur.Take(e, literals)) {
-        err_out = std::string("OCSR14 truncated frame payload for ") + label;
-        return false;
+    bool prefix(std::vector<U32>& out, U32 expected, bool lengths, bool simd) const {
+        out.resize(n+1u);
+        if (simd) return detail::Avx2Prefix(data.data(),n,out.data(),expected,lengths);
+        U32 sum=0;
+        out[0]=0;
+        for (U32 i=0; i<n; ++i) {
+            const U32 x=data[i];
+            if (lengths ? (x<1 || x>32) : x>=kOcsr14VocabSize) return false;
+            out[i+1]=sum+=x;
+        }
+        return sum==expected;
+    }
+};
+
+struct Group {
+    Frame counts,kd,lengths,ranks,last,diff;
+    std::vector<U8> ends;
+    Ocsr14UnpackedGroup* g{};
+
+    bool parse(ByteCursor& cur, Ocsr14UnpackedGroup& group) noexcept {
+        g=&group;
+        const bool uni=g->is_uni;
+        const auto r=g->rows, n=g->nnz;
+        using enum FrameForm;
+        return (uni || counts.parse(cur,kOcsr14VocabSize,Direct)) &&
+               kd.parse(cur,r,uni ? Direct : High) && lengths.parse(cur,r,Direct) &&
+               ranks.parse(cur,n,uni ? Mapped : Direct) &&
+               (uni || last.parse(cur,r,Mapped)) && diff.parse(cur,uni ? n : n-r,uni ? High : Mapped);
+    }
+    bool rows(bool simd) {
+        return lengths.decode(simd) && lengths.prefix(g->indptr,g->nnz,true,simd);
+    }
+    void mark_ends() {
+        ends.assign(g->nnz,0);
+        for (U32 r=1; r<=g->rows; ++r) ends[g->indptr[r]-1]=255;
+    }
+    bool offsets(bool simd) {
+        return counts.decode(simd) && counts.prefix(g->prev_offsets,g->rows,false,simd);
+    }
+    bool keys(bool simd, std::vector<U32>* dictionary=nullptr) {
+        if (!kd.decode(simd)) return false;
+        const bool uni=g->is_uni;
+        const U32 buckets=uni ? 1u : kOcsr14VocabSize;
+        U32 invalid=0;
+        for (U32 b=0; b<buckets; ++b) {
+            const U32 lo=uni ? 0 : g->prev_offsets[b];
+            const U32 hi=uni ? g->rows : g->prev_offsets[b+1];
+            U32 val=0;
+            for (U32 j=lo; j<hi; ++j) {
+                const U32 d=kd.data[j];
+                val+=d;
+                invalid|=val;
+                invalid|=static_cast<U32>((j!=lo && d==0) || (!uni && val==kOcsr14SepToken))<<15;
+                kd.data[j]=static_cast<U16>(val);
+            }
+        }
+        if (invalid>=kOcsr14VocabSize) return false;
+        g->keys.assign(kd.data.begin(),kd.data.begin()+g->rows);
+        if (dictionary) dictionary->assign(g->keys.begin(),g->keys.end());
+        return true;
+    }
+    bool decode_ranks(bool simd) {
+        g->ids.resize(g->nnz);
+        if (!g->is_uni) g->codes.resize(g->nnz);
+        return ranks.decode(simd);
+    }
+    bool uni_codes(bool simd) {
+        if (!diff.decode(simd)) return false;
+        g->codes.resize(g->nnz);
+        U16 carry=0;
+        for (U32 j=0; j<g->nnz; ++j) {
+            carry=static_cast<U16>(carry-diff.data[j]);
+            if (!carry) return false;
+            g->codes[j]=carry;
+        }
+        return true;
     }
 
-    alignas(32) std::uint32_t decode_table[kScale];
-    alignas(32) std::uint32_t lut[256];
-    alignas(32) std::uint32_t init_states[64];
+    bool finish(const Ocsr14UnpackedGroup& bi, const std::vector<U32>& dictionary,
+                U32 first, U32 stop, bool simd) const noexcept {
+        const auto& ptr=g->indptr;
+        const auto row_at=[&](U32 i) {
+            return static_cast<U32>(std::upper_bound(ptr.begin(),ptr.end(),i)-ptr.begin()-1);
+        };
+        U32 i=first;
+        if (simd && first+8<=stop) {
+            const detail::RankJob job{ends.data(),kd.data.data(),ranks.data.data(),
+                g->is_uni ? nullptr : last.data.data(),diff.data.data(),bi.prev_offsets.data(),
+                dictionary.data(),g->ids.data(),g->codes.data()};
+            i=stop&~7u;
+            if (!detail::Avx2Ranks(job,first,i,row_at(first))) return false;
+        }
+        if (i==stop) return true;
+        for (U32 row=row_at(i); i<stop; ++row) {
+            const U32 key=g->keys[row];
+            const U32 base=bi.prev_offsets[key];
+            const U32 limit=bi.prev_offsets[key+1];
+            const U32 hi=ptr[row+1];
+            for (; i<hi && i<stop; ++i) {
+                const U32 rank=ranks.data[i];
+                if (rank<kOcsr14VocabSize && base+rank>=limit) return false;
+                const U32 id=rank<kOcsr14VocabSize ? bi.keys[base+rank] : rank-kOcsr14VocabSize;
+                if (id==kOcsr14SepToken) return false;
+                g->ids[i]=static_cast<U16>(id);
+                if (!g->is_uni) {
+                    const U16 delta=i+1==hi ? U16{0} : diff.data[i-row];
+                    g->codes[i]=static_cast<U16>(last.data[row]+delta);
+                    if (!g->codes[i]) return false;
+                }
+            }
+        }
+        return true;
+    }
+};
+struct Scratch {
+    Group bi,skip,uni;
+    std::vector<U32> dictionary;
+};
 
-    const std::uint8_t* freq_ptr = hdr + 8u;
-    const std::uint8_t* lut_ptr = hdr + 520u;
-    const std::uint8_t* st_ptr = hdr + 1032u;
+bool ValidateStems(Ocsr14Unpacked& tmp, const U8* tail, std::string& err_out) {
+    const auto& h=tmp.header;
+    const std::size_t n_ip = static_cast<std::size_t>(h.stems) + 1u;
+    const std::size_t n_mem = static_cast<std::size_t>(h.members);
+    tmp.stem_indptr.resize(n_ip);
+    tmp.stem_members.resize(n_mem);
+    tmp.stem_of_tok.resize(kOcsr14VocabSize);
 
-    std::uint32_t sum = 0u;
-    for (std::uint32_t s = 0u; s < 256u; ++s) {
-        const std::uint32_t f = ReadLe16(freq_ptr + s * 2u);
-        if (f > kScale || sum > kScale - f) {
-            err_out = std::string("OCSR14 rANS frequency sum overflow for ") + label;
+    for (std::size_t i = 0u; i < n_ip; ++i) {
+        tmp.stem_indptr[i] = ReadLe16(tail + i * 2u);
+    }
+    const std::uint8_t* mem_p = tail + n_ip * 2u;
+    for (std::size_t i = 0u; i < n_mem; ++i) {
+        tmp.stem_members[i] = ReadLe16(mem_p + i * 2u);
+    }
+    const std::uint8_t* sof_p = mem_p + n_mem * 2u;
+    for (std::size_t i = 0u; i < kOcsr14VocabSize; ++i) {
+        tmp.stem_of_tok[i] = ReadLeI16(sof_p + i * 2u);
+    }
+
+    // Validate stem partition forward and reverse consistency.
+    if (tmp.stem_indptr.front() != 0u || tmp.stem_indptr.back() != h.members) {
+        err_out = "OCSR14 stem_indptr endpoints invalid";
+        return false;
+    }
+    if (tmp.stem_of_tok[kOcsr14SepToken] != -1) {
+        err_out = "OCSR14 stem_of_tok[SEP] must be -1";
+        return false;
+    }
+    std::size_t eligible = 0u;
+    for (std::size_t t = 0u; t < kOcsr14VocabSize; ++t) {
+        const std::int16_t s = tmp.stem_of_tok[t];
+        if (s < -1 || s >= static_cast<std::int16_t>(h.stems)) {
+            err_out = "OCSR14 stem_of_tok entry out of bounds";
             return false;
         }
-        lut[s] = ReadLe16(lut_ptr + s * 2u);
-        for (std::uint32_t j = 0u; j < f; ++j) {
-            decode_table[sum++] = (s << 24) | ((f - 1u) << 12) | j;
-        }
+        if (s >= 0) ++eligible;
     }
-    if (sum != kScale) {
-        err_out = std::string("OCSR14 rANS frequency sum != 4096 for ") + label;
+    if (eligible != n_mem) {
+        err_out = "OCSR14 stem_members count does not match eligible tokens";
         return false;
     }
-    for (std::size_t k = 0u; k < 64u; ++k) {
-        init_states[k] = ReadLe32(st_ptr + k * 4u);
-        if (init_states[k] < kMinState) {
-            err_out = std::string("OCSR14 rANS initial state below 65536 for ") + label;
+    for (std::uint32_t s = 0u; s < h.stems; ++s) {
+        const std::uint16_t lo = tmp.stem_indptr[s];
+        const std::uint16_t hi = tmp.stem_indptr[s + 1u];
+        if (lo >= hi || hi > h.members) {
+            err_out = "OCSR14 stem_indptr empty or non-monotonic";
             return false;
+        }
+        for (std::uint16_t j = lo; j < hi; ++j) {
+            const std::uint16_t tok = tmp.stem_members[j];
+            if (tok >= kOcsr14VocabSize || tmp.stem_of_tok[tok] != static_cast<std::int16_t>(s)) {
+                err_out = "OCSR14 stem_members inverse LUT mismatch";
+                return false;
+            }
+            if (j > lo && tok <= tmp.stem_members[j - 1u]) {
+                err_out = "OCSR14 stem_members not strictly sorted within class";
+                return false;
+            }
         }
     }
 
-    out_buf.resize(static_cast<std::size_t>(padded));
-    const bool ok = use_avx2
-                        ? (detail::Avx2Ocsr14DecodeFrame(static_cast<int>(form), n, decode_table, lut,
-                                                         init_states, renorm, m, literals, e, out_buf.data()) != 0)
-                        : DecodeAnsFrameScalar(form, n, decode_table, lut, init_states,
-                                               renorm, m, literals, e, out_buf.data());
-    if (!ok) {
-        err_out = std::string("OCSR14 rANS decode/final-state validation failed for ") + label;
-        return false;
-    }
-    out_buf.resize(n);
     return true;
 }
 
-bool ValidateAndBuildGroup(const Ocsr14UnpackedGroup* bi_ref,
-                           Ocsr14UnpackedGroup& g,
-                           ByteCursor& cur,
-                           bool use_avx2,
-                           const char* name,
-                           std::string& err_out) {
-    std::vector<std::uint16_t> counts_buf;
-    std::vector<std::uint16_t> kd_buf;
-    std::vector<std::uint16_t> len_buf;
-    std::vector<std::uint16_t> ranks_buf;
-    std::vector<std::uint16_t> last_buf;
-    std::vector<std::uint16_t> diff_buf;
+// Every ready bit is published with release semantics. Only the caller touches
+// the payload hash. An error releases all waits, including partial thread start.
+struct Work {
+    Scratch& s;
+    Ocsr14Unpacked& out;
+    const U8* blob;
+    std::size_t size;
+    const U8* tail;
+    const Digest* receipt;
+    bool simd;
+    enum : unsigned {
+        BiPrev=1, BiKeys=2, SkipRows=4, SkipPrev=8, UniRows=16, BiRows=32,
+        AllFrames=64, BiDone=128, SkipDone=256, UniDone=512, Failed=1024, BiFrames=2048, BiHead=4096, SkipKeys=8192
+    };
+    // Waiters observe all earlier releases through the chain of atomic ORs.
+    std::atomic<unsigned> ready{0};
+    std::atomic<U32> prefix_size{0};
+    std::atomic<unsigned> next{0}, arrived{0}, bi_ready{0};
+    std::atomic<unsigned> head_tiles{0};
+    std::atomic<unsigned> tile[3]{};
+    std::atomic<unsigned> finished[3]{};
+    static constexpr U32 block=32768;
+    static constexpr unsigned tasks=17;
+    static U32 blocks(U32 n) noexcept { return (n+block-1)/block; }
 
-    if (!g.is_uni) {
-        if (!DecodeAnsFrame(cur, kOcsr14VocabSize, FrameForm::Direct, counts_buf, use_avx2, "counts", err_out)) {
-            return false;
-        }
-    }
-    if (!DecodeAnsFrame(cur, g.rows, g.is_uni ? FrameForm::Direct : FrameForm::High, kd_buf, use_avx2, "kd", err_out) ||
-        !DecodeAnsFrame(cur, g.rows, FrameForm::Direct, len_buf, use_avx2, "lengths", err_out) ||
-        !DecodeAnsFrame(cur, g.nnz, g.is_uni ? FrameForm::Mapped : FrameForm::Direct, ranks_buf, use_avx2, "ranks", err_out)) {
-        return false;
-    }
-    if (g.is_uni) {
-        if (!DecodeAnsFrame(cur, g.nnz, FrameForm::High, diff_buf, use_avx2, "uni.diff", err_out)) {
-            return false;
-        }
-    } else {
-        if (!DecodeAnsFrame(cur, g.rows, FrameForm::Mapped, last_buf, use_avx2, "last", err_out) ||
-            !DecodeAnsFrame(cur, g.nnz - g.rows, FrameForm::Mapped, diff_buf, use_avx2, "diff", err_out)) {
-            return false;
-        }
-    }
+    U32 head_blocks() const noexcept { return (blocks(out.bi.nnz)+3)/4; }
 
-    // Reconstruct prev_offsets (for bi/skip) and keys with strict monotonicity.
-    if (!g.is_uni) {
-        g.prev_offsets.resize(static_cast<std::size_t>(kOcsr14VocabSize) + 1u);
-        g.prev_offsets[0] = 0u;
-        std::uint64_t sum = 0ULL;
-        for (std::uint32_t b = 0u; b < kOcsr14VocabSize; ++b) {
-            const std::uint32_t c = counts_buf[b];
-            if (c >= kOcsr14VocabSize || sum + c > g.rows) {
-                err_out = std::string("OCSR14 invalid bucket count in ") + name;
-                return false;
-            }
-            sum += c;
-            g.prev_offsets[b + 1u] = static_cast<std::uint32_t>(sum);
+    void signal(unsigned flag) noexcept {
+        if (flag==Failed) {
+            prefix_size.store(0xffffffffu,std::memory_order_release);
+            prefix_size.notify_all();
         }
-        if (sum != g.rows) {
-            err_out = std::string("OCSR14 bucket counts do not sum to rows in ") + name;
-            return false;
+        ready.fetch_or(flag,std::memory_order_release);
+        ready.notify_all();
+    }
+    bool wait(unsigned flag) const noexcept {
+        for (;;) {
+            const auto flags=ready.load(std::memory_order_acquire);
+            if (flags&Failed) return false;
+            if (flags&flag) return true;
+            ready.wait(flags,std::memory_order_relaxed);
         }
     }
-
-    g.keys.resize(g.rows);
-    const std::uint32_t buckets = g.is_uni ? 1u : kOcsr14VocabSize;
-    for (std::uint32_t b = 0u; b < buckets; ++b) {
-        const std::uint32_t lo = g.is_uni ? 0u : g.prev_offsets[b];
-        const std::uint32_t hi = g.is_uni ? g.rows : g.prev_offsets[b + 1u];
-        std::uint32_t val = 0u;
-        for (std::uint32_t j = lo; j < hi; ++j) {
-            const std::uint32_t d = kd_buf[j];
-            if (j > lo && d == 0u) {
-                err_out = std::string("OCSR14 non-strict key order in ") + name;
-                return false;
-            }
-            val = (val + d) & 0xFFFFu;
-            if (val >= kOcsr14VocabSize || (!g.is_uni && val == kOcsr14SepToken)) {
-                err_out = std::string("OCSR14 key out of range or separator in ") + name;
-                return false;
-            }
-            if (j > lo && val <= g.keys[j - 1u]) {
-                err_out = std::string("OCSR14 key wrap/order violation in ") + name;
-                return false;
-            }
-            g.keys[j] = static_cast<std::uint16_t>(val);
+    bool finish_tiles(unsigned index) noexcept {
+        Group* groups[]={&s.bi,&s.skip,&s.uni};
+        const Group& group=*groups[index];
+        const U32 n=group.g->nnz;
+        for (;;) {
+            const U32 t=tile[index].fetch_add(1,std::memory_order_relaxed);
+            if (t>=blocks(n)) return true;
+            if (!group.finish(out.bi,s.dictionary,t*block,std::min(n,(t+1)*block),simd)) return false;
+            // Only publish the first contiguous quarter after EVERY tile in
+            // that range completed. Later workers write disjoint elements.
+            if (index==0 && t<head_blocks() &&
+                head_tiles.fetch_add(1,std::memory_order_acq_rel)+1==head_blocks())
+                signal(BiHead);
+            if (finished[index].fetch_add(1,std::memory_order_acq_rel)+1==blocks(n))
+                signal(BiDone<<index);
         }
     }
 
-    // Reconstruct row indptr.
-    g.indptr.resize(static_cast<std::size_t>(g.rows) + 1u);
-    g.indptr[0] = 0u;
-    std::uint64_t nnz_sum = 0ULL;
-    for (std::uint32_t r = 0u; r < g.rows; ++r) {
-        const std::uint32_t l = len_buf[r];
-        if (l < 1u || l > 32u || nnz_sum + l > g.nnz) {
-            err_out = std::string("OCSR14 row length out of [1, 32] in ") + name;
-            return false;
+    // Start IDs for the first group as soon as its five prerequisites
+    // complete. This overlaps the bigram gathers with the other groups.
+    bool task(unsigned i) {
+        switch (i) {
+        case 0:
+            if (!s.bi.offsets(simd)) return false;
+            signal(BiPrev);
+            if (!s.bi.keys(simd,&s.dictionary)) return false;
+            signal(BiKeys);
+            break;
+        case 1:
+            if (!s.bi.decode_ranks(simd)) return false;
+            break;
+        case 2:
+            if (!s.skip.rows(simd)) return false;
+            signal(SkipRows);
+            if (!s.skip.offsets(simd)) return false;
+            signal(SkipPrev);
+            s.skip.mark_ends();
+            return true;
+        case 3:
+            if (!s.uni.rows(simd)) return false;
+            signal(UniRows);
+            s.uni.mark_ends();
+            return s.uni.keys(simd);
+        case 4:
+            if (!s.bi.last.decode(simd)) return false;
+            break;
+        case 5:
+            if (!s.bi.diff.decode(simd)) return false;
+            break;
+        case 6: {
+            if (!receipt) return true;
+            Digest hash{};
+            return BlobHash(blob,size,hash) && hash==*receipt;
         }
-        nnz_sum += l;
-        g.indptr[r + 1u] = static_cast<std::uint32_t>(nnz_sum);
+        case 7:
+            if (!wait(BiRows)) return false;
+            s.bi.mark_ends();
+            break;
+        case 8:
+        case 9: return wait(BiFrames) && finish_tiles(0);
+        case 10:
+            if (!wait(SkipPrev) || !s.skip.keys(simd)) return false;
+            signal(SkipKeys);
+            return true;
+        case 11: return s.skip.decode_ranks(simd);
+        case 12: return s.skip.last.decode(simd);
+        case 13: return s.uni.decode_ranks(simd);
+        case 14: return s.uni.uni_codes(simd);
+        case 15: return s.skip.diff.decode(simd);
+        default: {
+            std::string error;
+            return ValidateStems(out,tail,error);
+        }
+        }
+        if (bi_ready.fetch_add(1,std::memory_order_acq_rel)==4) signal(BiFrames);
+        return true;
     }
-    if (nnz_sum != g.nnz) {
-        err_out = std::string("OCSR14 row lengths do not sum to nnz in ") + name;
-        return false;
+
+    bool phase_two() noexcept {
+        return finish_tiles(1) && finish_tiles(2);
     }
 
-    // Resolve candidate IDs from bigram dictionary ranks and restore MKN log2_weights.
-    const Ocsr14UnpackedGroup& bi = (bi_ref != nullptr) ? *bi_ref : g;
-    g.ids.resize(g.nnz);
-    g.codes.resize(g.nnz);
-    std::uint16_t uni_carry = 0u;
-    std::uint32_t diff_pos = 0u;
-
-    for (std::uint32_t r = 0u; r < g.rows; ++r) {
-        const std::uint32_t lo = g.indptr[r];
-        const std::uint32_t hi = g.indptr[r + 1u];
-        const std::uint32_t cur_tok = g.keys[r];
-        const std::uint32_t bi_lo = bi.prev_offsets[cur_tok];
-        const std::uint32_t bi_hi = bi.prev_offsets[cur_tok + 1u];
-        const std::uint32_t bi_len = bi_hi - bi_lo;
-        const std::uint16_t last_code = g.is_uni ? 0u : last_buf[r];
-
-        for (std::uint32_t i = lo; i < hi; ++i) {
-            const std::uint32_t rk = ranks_buf[i];
-            std::uint32_t cid = 0u;
-            if (rk < kOcsr14VocabSize) {
-                if (rk >= bi_len) {
-                    err_out = std::string("OCSR14 dictionary rank out of bucket bounds in ") + name;
-                    return false;
-                }
-                cid = bi.keys[bi_lo + rk];
-            } else {
-                cid = rk - kOcsr14VocabSize;
+    bool first_rows() {
+#if OCSR14_CNG
+        if (simd && !s.bi.lengths.e) {
+            out.bi.indptr.resize(out.bi.rows+1);
+            const detail::PrefixStream stream{out.bi.indptr.data(),out.bi.nnz,&prefix_size};
+            return s.bi.lengths.decode(true,&stream);
+        }
+#endif
+        if (!s.bi.rows(simd)) return false;
+        detail::PublishOcsr14Prefix(&prefix_size,out.bi.rows+1);
+        return true;
+    }
+    void worker(bool first) noexcept {
+        try {
+            if (first) {
+                if (!first_rows()) { signal(Failed); return; }
+                signal(BiRows);
             }
-            if (cid >= kOcsr14VocabSize || cid == kOcsr14SepToken) {
-                err_out = std::string("OCSR14 decoded candidate ID invalid in ") + name;
-                return false;
+            for (;;) {
+                const unsigned i=next.fetch_add(1,std::memory_order_relaxed);
+                if (i>=tasks) break;
+                if (ready.load(std::memory_order_relaxed)&Failed) return;
+                if (!task(i)) { signal(Failed); return; }
             }
-            g.ids[i] = static_cast<std::uint16_t>(cid);
-
-            std::uint16_t code = 0u;
-            if (g.is_uni) {
-                uni_carry = static_cast<std::uint16_t>(uni_carry - diff_buf[i]);
-                code = uni_carry;
-            } else if (i + 1u == hi) {
-                code = last_code;
-            } else {
-                if (diff_pos >= diff_buf.size()) {
-                    err_out = std::string("OCSR14 weight diff underflow in ") + name;
-                    return false;
-                }
-                code = static_cast<std::uint16_t>(last_code + diff_buf[diff_pos++]);
-            }
-            if (code == 0u) {
-                err_out = std::string("OCSR14 reserved zero MKN code in ") + name;
-                return false;
-            }
-            g.codes[i] = code;
+            if (arrived.fetch_add(1,std::memory_order_acq_rel)==2) signal(AllFrames);
+            if (wait(AllFrames) && !phase_two()) signal(Failed);
+        } catch (...) {
+            signal(Failed);
         }
     }
-    if (!g.is_uni && diff_pos != diff_buf.size()) {
-        err_out = std::string("OCSR14 unused weight diff entries in ") + name;
-        return false;
+    bool payload() const noexcept {
+        PayloadHash sha;
+#if OCSR14_CNG
+        U32 hashed=0;
+        while (hashed<=out.bi.rows) {
+            const U32 done=prefix_size.load(std::memory_order_acquire);
+            if (done==0xffffffffu) return false;
+            if (done==hashed) { prefix_size.wait(done,std::memory_order_relaxed); continue; }
+            sha.range(out.bi.indptr.data()+hashed,done-hashed);
+            hashed=done;
+        }
+#else
+        if (!wait(BiRows)) return false;
+        sha.add(out.bi.indptr);
+#endif
+        if (!wait(BiPrev)) return false;
+        sha.add(out.bi.prev_offsets);
+        if (!wait(SkipRows)) return false;
+        sha.add(out.skip.indptr);
+        if (!wait(SkipPrev)) return false;
+        sha.add(out.skip.prev_offsets);
+        if (!wait(UniRows)) return false;
+        sha.add(out.uni.indptr);
+        if (!wait(BiKeys)) return false;
+        sha.add(out.bi.keys);
+#if OCSR14_CNG
+        if (!wait(BiHead)) return false;
+        const U32 head=std::min(out.bi.nnz,head_blocks()*block);
+        sha.range(out.bi.ids.data(),head);
+        if (!wait(BiDone)) return false;
+        sha.range(out.bi.ids.data()+head,out.bi.nnz-head);
+#else
+        if (!wait(BiDone)) return false;
+        sha.add(out.bi.ids);
+#endif
+        sha.add(out.bi.codes);
+        if (!wait(SkipKeys)) return false;
+        sha.add(out.skip.keys);
+        if (!wait(SkipDone)) return false;
+        sha.add(out.skip.ids);
+        sha.add(out.skip.codes);
+        if (!wait(UniDone)) return false;
+        sha.add(out.uni.ids);
+        sha.add(out.uni.keys);
+        sha.add(out.uni.codes);
+        sha.add(out.stem_indptr);
+        sha.add(out.stem_members);
+        sha.add(out.stem_of_tok);
+        return sha.matches(out.header.payload_sha256);
     }
-    return true;
-}
+    bool run(bool parallel) {
+        if (!parallel) {
+            if (!first_rows()) return false;
+            signal(BiRows);
+            for (unsigned i=0; i<tasks; ++i) if (!task(i)) return false;
+            signal(AllFrames);
+            return phase_two() && payload();
+        }
+        // No global pool, no work after the lifetime of the input or output.
+        bool ok=false;
+        {
+            std::jthread workers[3];
+            try {
+                for (unsigned i=0; i<3; ++i) workers[i]=std::jthread([this,i]{ worker(i==0); });
+                ok=payload();
+            } catch (...) {
+                signal(Failed);
+                throw;
+            }
+        }
+        return ok && !(ready.load(std::memory_order_acquire)&Failed);
+    }
+};
+
+// One outstanding invocation per owner. Releasing start publishes the job,
+// and acquiring done keeps its stack and all input buffers alive through exit.
+struct WorkerSlot {
+    std::binary_semaphore start{0}, done{0};
+    Work* item=nullptr;
+    bool first=false;
+    std::thread thread{[this] {
+        for (;;) {
+            start.acquire();
+            if (!item) return;
+            item->worker(first);
+            done.release();
+        }
+    }};
+    ~WorkerSlot() {
+        item=nullptr;
+        start.release();
+        thread.join();
+    }
+};
+
+struct WorkerTeam {
+    WorkerSlot slots[3];
+    bool run(Work& job) noexcept {
+        for (auto& slot: slots) {
+            slot.item=&job;
+            slot.first=(&slot==slots);
+            slot.start.release();
+        }
+        const bool ok=job.payload();
+        for (auto& slot: slots) slot.done.acquire();
+        return ok && !(job.ready.load(std::memory_order_acquire)&Work::Failed);
+    }
+};
 
 }  // namespace
 
+struct Ocsr14Decoder4T::Impl : WorkerTeam {
+    Scratch scratch;
+};
+
 std::array<std::uint8_t, 32> Ocsr14Sha256(const std::uint8_t* data, std::size_t size) noexcept {
+    Digest value{};
+    if (data && BlobHash(data,size,value)) return value;
     PortableSha256 sha;
     sha.Update(data, size);
     return sha.Finish();
@@ -598,24 +957,20 @@ bool Ocsr14ParseHexSha256(std::string_view hex, std::array<std::uint8_t, 32>& ou
     return true;
 }
 
-bool UnpackOcsr14Ans(const std::uint8_t* blob,
+static bool UnpackImpl(const std::uint8_t* blob,
                       std::size_t blob_size,
                       Ocsr14Unpacked& out,
                       std::string& err_out,
                       bool allow_avx2,
-                      const std::array<std::uint8_t, 32>* expected_blob_sha256) {
+                      const std::array<std::uint8_t, 32>* expected_blob_sha256, bool parallel,
+                      WorkerTeam* team=nullptr,
+                      Scratch* reusable_scratch=nullptr) try {
+    Ocsr14Unpacked tmp=std::move(out);
+    err_out.clear();
     out = {};
     if (blob == nullptr || blob_size < kOcsr14HeaderBytes || blob_size > kOcsr14MaxBytes) {
         err_out = "OCSR14 blob null or outside [108, 16 MiB] size bounds";
         return false;
-    }
-
-    if (expected_blob_sha256 != nullptr) {
-        const auto actual = Ocsr14Sha256(blob, blob_size);
-        if (actual != *expected_blob_sha256) {
-            err_out = "OCSR14 blob SHA-256 does not match receipt";
-            return false;
-        }
     }
 
     if (std::memcmp(blob, kOcsr14Magic, sizeof(kOcsr14Magic)) != 0) {
@@ -678,7 +1033,6 @@ bool UnpackOcsr14Ans(const std::uint8_t* blob,
     static const bool kAvx2Supported = ProbeAvx2Support();
     const bool use_avx2 = allow_avx2 && kAvx2Supported;
 
-    Ocsr14Unpacked tmp{};
     tmp.header = h;
     tmp.bi.rows = h.bi_rows;
     tmp.bi.nnz = h.bi_nnz;
@@ -690,106 +1044,46 @@ bool UnpackOcsr14Ans(const std::uint8_t* blob,
     tmp.uni.nnz = h.uni_nnz;
     tmp.uni.is_uni = true;
 
-    ByteCursor cur{blob + kOcsr14HeaderBytes, blob + blob_size};
-    if (!ValidateAndBuildGroup(nullptr, tmp.bi, cur, use_avx2, "bi", err_out) ||
-        !ValidateAndBuildGroup(&tmp.bi, tmp.skip, cur, use_avx2, "skip", err_out) ||
-        !ValidateAndBuildGroup(&tmp.bi, tmp.uni, cur, use_avx2, "uni", err_out)) {
+    // Reuse caller-owned decoder team scratch on repeated loads; keep one-shot scratch local
+    // so transient callers do not pin 20+ MiB in thread-local storage after return.
+    tmp.uni.prev_offsets.clear();
+    Scratch local_scratch;
+    Scratch& scratch = reusable_scratch ? *reusable_scratch : local_scratch;
+    ByteCursor cur{blob+kOcsr14HeaderBytes,blob+blob_size};
+    if (!scratch.bi.parse(cur,tmp.bi) || !scratch.skip.parse(cur,tmp.skip) ||
+        !scratch.uni.parse(cur,tmp.uni) || cur.Remaining()!=stem_bytes) {
+        err_out="OCSR14 invalid frame bounds or stem tail length";
         return false;
     }
-
-    if (cur.Remaining() != static_cast<std::size_t>(stem_bytes)) {
-        err_out = "OCSR14 trailing or missing bytes in stem tail";
+    Work job{scratch,tmp,blob,blob_size,cur.ptr,expected_blob_sha256,use_avx2};
+    if (!(team ? team->run(job) : job.run(parallel))) {
+        err_out="OCSR14 frame, CSR, stem or SHA-256 validation failed";
         return false;
     }
-
-    const std::uint8_t* tail = cur.ptr;
-    const std::size_t n_ip = static_cast<std::size_t>(h.stems) + 1u;
-    const std::size_t n_mem = static_cast<std::size_t>(h.members);
-    tmp.stem_indptr.resize(n_ip);
-    tmp.stem_members.resize(n_mem);
-    tmp.stem_of_tok.resize(kOcsr14VocabSize);
-
-    for (std::size_t i = 0u; i < n_ip; ++i) {
-        tmp.stem_indptr[i] = ReadLe16(tail + i * 2u);
-    }
-    const std::uint8_t* mem_p = tail + n_ip * 2u;
-    for (std::size_t i = 0u; i < n_mem; ++i) {
-        tmp.stem_members[i] = ReadLe16(mem_p + i * 2u);
-    }
-    const std::uint8_t* sof_p = mem_p + n_mem * 2u;
-    for (std::size_t i = 0u; i < kOcsr14VocabSize; ++i) {
-        tmp.stem_of_tok[i] = ReadLeI16(sof_p + i * 2u);
-    }
-
-    // Validate stem partition forward and reverse consistency.
-    if (tmp.stem_indptr.front() != 0u || tmp.stem_indptr.back() != h.members) {
-        err_out = "OCSR14 stem_indptr endpoints invalid";
-        return false;
-    }
-    if (tmp.stem_of_tok[kOcsr14SepToken] != -1) {
-        err_out = "OCSR14 stem_of_tok[SEP] must be -1";
-        return false;
-    }
-    std::size_t eligible = 0u;
-    for (std::size_t t = 0u; t < kOcsr14VocabSize; ++t) {
-        const std::int16_t s = tmp.stem_of_tok[t];
-        if (s < -1 || s >= static_cast<std::int16_t>(h.stems)) {
-            err_out = "OCSR14 stem_of_tok entry out of bounds";
-            return false;
-        }
-        if (s >= 0) ++eligible;
-    }
-    if (eligible != n_mem) {
-        err_out = "OCSR14 stem_members count does not match eligible tokens";
-        return false;
-    }
-    for (std::uint32_t s = 0u; s < h.stems; ++s) {
-        const std::uint16_t lo = tmp.stem_indptr[s];
-        const std::uint16_t hi = tmp.stem_indptr[s + 1u];
-        if (lo >= hi || hi > h.members) {
-            err_out = "OCSR14 stem_indptr empty or non-monotonic";
-            return false;
-        }
-        for (std::uint16_t j = lo; j < hi; ++j) {
-            const std::uint16_t tok = tmp.stem_members[j];
-            if (tok >= kOcsr14VocabSize || tmp.stem_of_tok[tok] != static_cast<std::int16_t>(s)) {
-                err_out = "OCSR14 stem_members inverse LUT mismatch";
-                return false;
-            }
-            if (j > lo && tok <= tmp.stem_members[j - 1u]) {
-                err_out = "OCSR14 stem_members not strictly sorted within class";
-                return false;
-            }
-        }
-    }
-
-    // Verify canonical raw payload SHA-256 (exact order matching `csrv2_compact_codec.py:layout`).
-    PortableSha256 sha;
-    sha.UpdateU32Vec(tmp.bi.indptr);
-    sha.UpdateU32Vec(tmp.bi.prev_offsets);
-    sha.UpdateU32Vec(tmp.skip.indptr);
-    sha.UpdateU32Vec(tmp.skip.prev_offsets);
-    sha.UpdateU32Vec(tmp.uni.indptr);
-    sha.UpdateU16Vec(tmp.bi.keys);
-    sha.UpdateU16Vec(tmp.bi.ids);
-    sha.UpdateU16Vec(tmp.bi.codes);
-    sha.UpdateU16Vec(tmp.skip.keys);
-    sha.UpdateU16Vec(tmp.skip.ids);
-    sha.UpdateU16Vec(tmp.skip.codes);
-    sha.UpdateU16Vec(tmp.uni.ids);
-    sha.UpdateU16Vec(tmp.uni.keys);
-    sha.UpdateU16Vec(tmp.uni.codes);
-    sha.UpdateU16Vec(tmp.stem_indptr);
-    sha.UpdateU16Vec(tmp.stem_members);
-    sha.UpdateI16Vec(tmp.stem_of_tok);
-    const auto got_digest = sha.Finish();
-    if (got_digest != h.payload_sha256) {
-        err_out = "OCSR14 decoded payload SHA-256 mismatch";
-        return false;
-    }
-
-    out = std::move(tmp);
+    out=std::move(tmp);
     return true;
+} catch (const std::exception&) {
+    out={};
+    err_out="OCSR14 allocation or worker startup failed";
+    return false;
+}
+
+bool UnpackOcsr14Ans(const U8* blob, std::size_t size, Ocsr14Unpacked& out, std::string& error,
+                     bool allow_avx2, const Digest* receipt) {
+    return UnpackImpl(blob,size,out,error,allow_avx2,receipt,allow_avx2);
+}
+
+bool UnpackOcsr14Ans1T(const U8* blob, std::size_t size, Ocsr14Unpacked& out, std::string& error,
+                       bool allow_avx2, const Digest* receipt) {
+    return UnpackImpl(blob,size,out,error,allow_avx2,receipt,false);
+}
+
+Ocsr14Decoder4T::Ocsr14Decoder4T() : impl_(std::make_unique<Impl>()) {}
+Ocsr14Decoder4T::~Ocsr14Decoder4T()=default;
+
+bool Ocsr14Decoder4T::unpack(const U8* blob, std::size_t size, Ocsr14Unpacked& out,
+                             std::string& error, const Digest* receipt) {
+    return UnpackImpl(blob,size,out,error,true,receipt,true,impl_.get(),&impl_->scratch);
 }
 
 }  // namespace sonder::backends::llamacpp

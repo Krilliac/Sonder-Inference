@@ -1,4 +1,4 @@
-// Wave-14 lane01 portable C++20 + runtime-AVX2 `OCSR14\x00\x01` (mode=5, C2 rANS) unpacker.
+// Wave-15C portable C++20 + runtime-AVX2 `OCSR14\x00\x01` (mode=5, C2 rANS) unpacker.
 // Zero AVX-512 requirement; fail-closed validation of header, frame bounds, rANS states,
 // SHA-256 payload digest, CSR monotonicity, and stem partition invariants.
 #pragma once
@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -54,19 +55,45 @@ struct Ocsr14Unpacked {
     std::vector<std::int16_t> stem_of_tok;       // [V]
 };
 
-// Portable FIPS 180-4 SHA-256 helpers (raw 32-byte digest and lowercase hex string).
+// FIPS 180-4 SHA-256 helpers (raw 32-byte digest and lowercase hex string).
 [[nodiscard]] std::array<std::uint8_t, 32> Ocsr14Sha256(const std::uint8_t* data, std::size_t size) noexcept;
 [[nodiscard]] std::string Ocsr14BytesToHex(const std::uint8_t* data, std::size_t size);
 [[nodiscard]] bool Ocsr14ParseHexSha256(std::string_view hex, std::array<std::uint8_t, 32>& out) noexcept;
 
 // Unpacks and fully validates an OCSR14 mode=5 (C2 rANS) blob.
 // Fail-closed: returns false with a diagnostic message in `err_out` and clears `out` on any error.
-// If `expected_blob_sha256` is non-null, verifies SHA-256(blob) before parsing.
+// If `expected_blob_sha256` is non-null, verifies SHA-256(blob) before publication.
+// The input must remain immutable throughout the call. Disabling AVX2 selects scalar 1T.
 bool UnpackOcsr14Ans(const std::uint8_t* blob,
                       std::size_t blob_size,
                       Ocsr14Unpacked& out,
                       std::string& err_out,
                       bool allow_avx2 = true,
                       const std::array<std::uint8_t, 32>* expected_blob_sha256 = nullptr);
+
+// Same contract, with no helper threads even when AVX2 is available.
+bool UnpackOcsr14Ans1T(const std::uint8_t* blob,
+                      std::size_t blob_size,
+                      Ocsr14Unpacked& out,
+                      std::string& err_out,
+                      bool allow_avx2 = true,
+                      const std::array<std::uint8_t, 32>* expected_blob_sha256 = nullptr);
+
+// Optional repeated-load API. Owns three sleeping workers. Use one instance per
+// caller, with no concurrent calls on the same instance. Destroy before unloading
+// the backend. Worker startup can throw std::system_error or std::bad_alloc.
+class Ocsr14Decoder4T {
+public:
+    Ocsr14Decoder4T();
+    ~Ocsr14Decoder4T();
+    Ocsr14Decoder4T(const Ocsr14Decoder4T&)=delete;
+    Ocsr14Decoder4T& operator=(const Ocsr14Decoder4T&)=delete;
+
+    bool unpack(const std::uint8_t* blob, std::size_t size, Ocsr14Unpacked& out,
+                std::string& error, const std::array<std::uint8_t,32>* receipt=nullptr);
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
 
 }  // namespace sonder::backends::llamacpp
