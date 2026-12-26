@@ -22,6 +22,37 @@ static_assert(sizeof(SharedKvBlockQ8_0) == 34, "SharedKvBlockQ8_0 must be tightl
 
 namespace detail {
 
+// In-register 4-YMM normalized orthogonal 32-point Fast Walsh-Hadamard Transform (`y = H_32 * x / sqrt(32)`).
+void Avx2Fwht32InPlace(float* data, std::size_t num_blocks32) noexcept;
+
+void Avx2Fwht32Copy(const float* src, float* dst, std::size_t num_blocks32) noexcept;
+
+// Vectorized BF16 -> (optional 4-YMM FWHT-32) -> symmetric `Q8_0` block quantizer with IEEE NaN/Inf fail-safe.
+void Avx2QuantizeRowBf16ToQ8_0(const std::uint16_t* src_bf16, std::size_t num_blocks32,
+                               SharedKvBlockQ8_0* dst_blocks, bool apply_hadamard32) noexcept;
+
+// SIMD 8x8 matrix transpose helpers for packing `[8, dim] -> [dim, 8]` once before an L2-tile sweep
+// and unpacking `[dim, 8] -> [8, dim]` once after all tiles finish (eliminating per-tile transposes).
+void Avx2PackQueries8(const float* q_row8, std::size_t dim, float* q_t8) noexcept;
+
+void Avx2UnpackOutputs8(const float* o_t8, std::size_t dim, float* o_row8) noexcept;
+
+void Avx2ScaleAndPackBf16(const float* src_fp32, float scale, std::size_t count, std::uint16_t* dst_bf16,
+                          float* dst_fp32) noexcept;
+
+// Pre-packed 16-query (`2` YMMs x `4` tokens / `4` dims = `8` YMM FMA accumulators) L2-tile microkernel.
+// `q_t_lo`, `q_t_hi`, `o_t_lo`, `o_t_hi` are `[dim, 8]`; `scratch_sc_w16` has capacity `>= 16 * tlen`.
+void Avx2SweepFp32TileQuery16Prepacked(const float* q_t_lo, const float* q_t_hi, const float* k_tile_fp32,
+                                       const float* v_tile_fp32, std::size_t tlen, std::size_t dim, float scale,
+                                       float* m_acc16, float* l_acc16, float* o_t_lo, float* o_t_hi,
+                                       float* scratch_sc_w16) noexcept;
+
+// Pre-packed 8-query (`[dim, 8]` `q_t` and `o_t`, zero per-tile 8x8 transposes) L2-tile microkernel.
+// `scratch_sc_w8` has capacity `>= 8 * tlen`.
+void Avx2SweepFp32TileQuery8Prepacked(const float* q_t, const float* k_tile_fp32, const float* v_tile_fp32,
+                                      std::size_t tlen, std::size_t dim, float scale, float* m_acc8, float* l_acc8,
+                                      float* o_t, float* scratch_sc_w8) noexcept;
+
 void Avx2SweepFp32TileQuery8(const float* q_base8, const float* k_tile_fp32, const float* v_tile_fp32,
                              std::size_t tlen, std::size_t dim, float scale, float* m_acc8, float* l_acc8,
                              float* o_base8, float* scratch_q_t, float* scratch_sc_w) noexcept;

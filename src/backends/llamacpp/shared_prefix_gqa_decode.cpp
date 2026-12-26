@@ -313,40 +313,81 @@ void ScalarAxpyQ8_0Single(float w, const SharedKvBlockQ8_0* v_blocks, std::size_
     return true;
 }
 
-// High-throughput L2-unpacked FP32 tile sweep used when `use_avx2 && num_queries >= 8`.
-void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
-                               std::size_t num_queries,   // M >= 8
-                               const float* k_tile_fp32,  // [tlen, D]
-                               const float* v_tile_fp32,  // [tlen, D]
-                               std::size_t tlen,
-                               std::size_t dim,
-                               float scale,
-                               float* m_acc,              // [M]
-                               float* l_acc,              // [M]
-                               float* o_acc,              // [M, D]
-                               std::vector<float>& score_mat,
-                               std::vector<float>& weight_mat) {
-    score_mat.resize(std::max<std::size_t>(num_queries * tlen, 8u * tlen));
-    weight_mat.resize(std::max<std::size_t>(4u * tlen, 8u * dim));
+// Reusable per-worker-thread scratch buffers eliminating per-layer `std::vector` heap churn
+// across 20+ layer decode steps (with re-entrancy guard falling back to stack-owned scratch).
+struct GqaThreadScratch {
+    std::vector<float> q_unrot;
+    std::vector<float> q_rot;
+    std::vector<float> q_t;
+    std::vector<float> o_t;
+    std::vector<float> m_acc;
+    std::vector<float> l_acc;
+    std::vector<float> o_acc;
+    std::vector<float> k_tile_fp32;
+    std::vector<float> v_tile_fp32;
+    std::vector<float> score_buf;
+    std::vector<float> weight_buf;
+    bool in_use = false;
+};
 
-    // Pass 1a: 8-query-packed Zero-HorizontalSum / Register-Resident O_T AVX2 GEMM microkernel.
-    std::size_t m = 0;
-    for (; m + 8u <= num_queries; m += 8u) {
-        detail::Avx2SweepFp32TileQuery8(q_fp32 + m * dim, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
-                                        m_acc + m, l_acc + m, o_acc + m * dim,
-                                        weight_mat.data(), score_mat.data());
+struct ScopedGqaScratch {
+    GqaThreadScratch* ptr = nullptr;
+    GqaThreadScratch fallback{};
+    bool owns_tls = false;
+
+    ScopedGqaScratch() {
+        thread_local GqaThreadScratch tls;
+        if (!tls.in_use) {
+            tls.in_use = true;
+            owns_tls = true;
+            ptr = &tls;
+        } else {
+            ptr = &fallback;
+        }
     }
 
-    // Pass 1b: 4-query remainder block (`(num_queries % 8) >= 4`)
-    for (; m + 4u <= num_queries; m += 4u) {
+    ~ScopedGqaScratch() noexcept {
+        if (owns_tls && ptr != nullptr) {
+            ptr->in_use = false;
+        }
+    }
+
+    ScopedGqaScratch(const ScopedGqaScratch&) = delete;
+    ScopedGqaScratch& operator=(const ScopedGqaScratch&) = delete;
+
+    [[nodiscard]] GqaThreadScratch& get() noexcept { return *ptr; }
+};
+
+[[nodiscard]] inline float* EnsureScratchFloats(std::vector<float>& buf, std::size_t needed) {
+    if (buf.size() < needed) {
+        buf.resize(needed);
+    }
+    return buf.data();
+}
+
+// High-throughput L2-unpacked FP32 remainder tile sweep for `0 < rem_queries < 8`.
+void SweepUnpackedFp32RemainderTileAvx2(const float* q_fp32,       // [rem_queries, D]
+                                        std::size_t rem_queries,   // 1..7
+                                        const float* k_tile_fp32,  // [tlen, D]
+                                        const float* v_tile_fp32,  // [tlen, D]
+                                        std::size_t tlen,
+                                        std::size_t dim,
+                                        float scale,
+                                        float* m_acc,              // [rem_queries]
+                                        float* l_acc,              // [rem_queries]
+                                        float* o_acc,              // [rem_queries, D]
+                                        float* score_mat,          // [>= rem_queries * tlen]
+                                        float* weight_mat) noexcept {
+    std::size_t m = 0;
+    for (; m + 4u <= rem_queries; m += 4u) {
         const float* q0 = q_fp32 + (m + 0u) * dim;
         const float* q1 = q_fp32 + (m + 1u) * dim;
         const float* q2 = q_fp32 + (m + 2u) * dim;
         const float* q3 = q_fp32 + (m + 3u) * dim;
-        float* sc0 = score_mat.data() + (m + 0u) * tlen;
-        float* sc1 = score_mat.data() + (m + 1u) * tlen;
-        float* sc2 = score_mat.data() + (m + 2u) * tlen;
-        float* sc3 = score_mat.data() + (m + 3u) * tlen;
+        float* sc0 = score_mat + (m + 0u) * tlen;
+        float* sc1 = score_mat + (m + 1u) * tlen;
+        float* sc2 = score_mat + (m + 2u) * tlen;
+        float* sc3 = score_mat + (m + 3u) * tlen;
 
         float mt0 = -std::numeric_limits<float>::infinity();
         float mt1 = -std::numeric_limits<float>::infinity();
@@ -392,10 +433,10 @@ void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
         const float a2 = RescalePriorOnlineSoftmaxRow(m_acc[m + 2u], mn2, o2, dim);
         const float a3 = RescalePriorOnlineSoftmaxRow(m_acc[m + 3u], mn3, o3, dim);
 
-        float* w0_row = weight_mat.data() + 0u * tlen;
-        float* w1_row = weight_mat.data() + 1u * tlen;
-        float* w2_row = weight_mat.data() + 2u * tlen;
-        float* w3_row = weight_mat.data() + 3u * tlen;
+        float* w0_row = weight_mat + 0u * tlen;
+        float* w1_row = weight_mat + 1u * tlen;
+        float* w2_row = weight_mat + 2u * tlen;
+        float* w3_row = weight_mat + 3u * tlen;
         float lsum0 = 0.0F, lsum1 = 0.0F, lsum2 = 0.0F, lsum3 = 0.0F;
         detail::Avx2ExpSubMaxAndSum(sc0, mn0, tlen, w0_row, &lsum0);
         detail::Avx2ExpSubMaxAndSum(sc1, mn1, tlen, w1_row, &lsum1);
@@ -424,9 +465,9 @@ void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
         m_acc[m + 3u] = mn3;
     }
 
-    for (; m < num_queries; ++m) {
+    for (; m < rem_queries; ++m) {
         const float* q = q_fp32 + m * dim;
-        float* sc = score_mat.data() + m * tlen;
+        float* sc = score_mat + m * tlen;
         float mt = -std::numeric_limits<float>::infinity();
         for (std::size_t t = 0; t < tlen; ++t) {
             float s = 0.0F;
@@ -440,7 +481,7 @@ void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
         float* o = o_acc + m * dim;
         const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
         float lsum = 0.0F;
-        detail::Avx2ExpSubMaxAndSum(sc, mn, tlen, weight_mat.data(), &lsum);
+        detail::Avx2ExpSubMaxAndSum(sc, mn, tlen, weight_mat, &lsum);
         for (std::size_t t = 0; t < tlen; ++t) {
             const float w = weight_mat[t];
             const float* vt = v_tile_fp32 + t * dim;
@@ -448,6 +489,59 @@ void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
         }
         l_acc[m] = a * l_acc[m] + lsum;
         m_acc[m] = mn;
+    }
+}
+
+void PackPrepackedQueryAndOutputBlocksAvx2(const float* q_fp32, const float* m_acc, const float* o_acc,
+                                           std::size_t m8, std::size_t dim, float* q_t_all, float* o_t_all) noexcept {
+    for (std::size_t m = 0; m < m8; m += 8u) {
+        detail::Avx2PackQueries8(q_fp32 + m * dim, dim, q_t_all + m * dim);
+        bool all_neginf = true;
+        for (std::size_t r = 0; r < 8u; ++r) {
+            if (!IsNegInfFp32(m_acc[m + r])) {
+                all_neginf = false;
+                break;
+            }
+        }
+        if (all_neginf) {
+            std::memset(o_t_all + m * dim, 0, 8u * dim * sizeof(float));
+        } else {
+            detail::Avx2PackQueries8(o_acc + m * dim, dim, o_t_all + m * dim);
+        }
+    }
+}
+
+void UnpackPrepackedOutputBlocksAvx2(const float* o_t_all, std::size_t m8, std::size_t dim, float* o_acc,
+                                     bool apply_fwht32_per_block = false) noexcept {
+    const std::size_t blocks32_per_8q = 8u * (dim / 32u);
+    for (std::size_t m = 0; m < m8; m += 8u) {
+        float* dst8 = o_acc + m * dim;
+        detail::Avx2UnpackOutputs8(o_t_all + m * dim, dim, dst8);
+        if (apply_fwht32_per_block) {
+            // Transform while this 4 KiB 8-query block is still hot in L1D!
+            detail::Avx2Fwht32InPlace(dst8, blocks32_per_8q);
+        }
+    }
+}
+
+void DispatchPrepackedFp32TileAvx2(const float* q_fp32, const float* q_t_all, std::size_t num_queries,
+                                   const float* k_tile_fp32, const float* v_tile_fp32, std::size_t tlen,
+                                   std::size_t dim, float scale, float* m_acc, float* l_acc, float* o_t_all,
+                                   float* o_acc, float* score_scratch, float* weight_scratch) noexcept {
+    std::size_t m = 0;
+    for (; m + 16u <= num_queries; m += 16u) {
+        detail::Avx2SweepFp32TileQuery16Prepacked(q_t_all + m * dim, q_t_all + (m + 8u) * dim, k_tile_fp32,
+                                                  v_tile_fp32, tlen, dim, scale, m_acc + m, l_acc + m,
+                                                  o_t_all + m * dim, o_t_all + (m + 8u) * dim, score_scratch);
+    }
+    for (; m + 8u <= num_queries; m += 8u) {
+        detail::Avx2SweepFp32TileQuery8Prepacked(q_t_all + m * dim, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                                 m_acc + m, l_acc + m, o_t_all + m * dim, score_scratch);
+    }
+    if (m < num_queries) {
+        SweepUnpackedFp32RemainderTileAvx2(q_fp32 + m * dim, num_queries - m, k_tile_fp32, v_tile_fp32, tlen, dim,
+                                           scale, m_acc + m, l_acc + m, o_acc + m * dim, score_scratch,
+                                           weight_scratch);
     }
 }
 
@@ -465,27 +559,39 @@ void SweepBf16SpanOnlineSoftmax(const float* q_fp32,       // [M, D]
                                 float* m_acc,              // [M]
                                 float* l_acc,              // [M]
                                 float* o_acc,              // [M, D]
-                                std::vector<float>& score_buf) {
+                                GqaThreadScratch& scratch) {
     if (span_len == 0u) {
         return;
     }
     const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
     const std::size_t max_tlen = std::min(tile, span_len);
     if (use_avx2 && num_queries >= 8u) {
-        std::vector<float> k_tile_fp32(max_tlen * dim);
-        std::vector<float> v_tile_fp32(max_tlen * dim);
-        std::vector<float> weight_buf;
-        for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
-            const std::size_t tlen = std::min(tile, span_len - t0);
-            detail::Avx2UnpackBf16ToFp32(k_h + t0 * dim, k_tile_fp32.data(), tlen * dim);
-            detail::Avx2UnpackBf16ToFp32(v_h + t0 * dim, v_tile_fp32.data(), tlen * dim);
-            SweepUnpackedFp32TileAvx2(q_fp32, num_queries, k_tile_fp32.data(), v_tile_fp32.data(), tlen, dim, scale,
-                                      m_acc, l_acc, o_acc, score_buf, weight_buf);
+        // When `M * D * 4B > 48 KiB` L1D (`M >= 96` @ D=128), sub-tile K/V at 64 tokens (`32 KiB`)
+        // so `k_tile_fp32` / `v_tile_fp32` stay L1D-resident while `q_t_all` streams across `Query16` passes.
+        const std::size_t eff_tile =
+            (num_queries >= 96u && dim >= 128u) ? std::min<std::size_t>(tile, 64u) : tile;
+        const std::size_t eff_max_tlen = std::min(eff_tile, span_len);
+        const std::size_t m8 = (num_queries / 8u) * 8u;
+        float* q_t_all = EnsureScratchFloats(scratch.q_t, m8 * dim);
+        float* o_t_all = EnsureScratchFloats(scratch.o_t, m8 * dim);
+        float* k_tile_fp32 = EnsureScratchFloats(scratch.k_tile_fp32, eff_max_tlen * dim);
+        float* v_tile_fp32 = EnsureScratchFloats(scratch.v_tile_fp32, eff_max_tlen * dim);
+        float* score_scratch = EnsureScratchFloats(scratch.score_buf, 16u * eff_max_tlen);
+        float* weight_scratch = EnsureScratchFloats(scratch.weight_buf, 4u * eff_max_tlen);
+
+        PackPrepackedQueryAndOutputBlocksAvx2(q_fp32, m_acc, o_acc, m8, dim, q_t_all, o_t_all);
+        for (std::size_t t0 = 0; t0 < span_len; t0 += eff_tile) {
+            const std::size_t tlen = std::min(eff_tile, span_len - t0);
+            detail::Avx2UnpackBf16ToFp32(k_h + t0 * dim, k_tile_fp32, tlen * dim);
+            detail::Avx2UnpackBf16ToFp32(v_h + t0 * dim, v_tile_fp32, tlen * dim);
+            DispatchPrepackedFp32TileAvx2(q_fp32, q_t_all, num_queries, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                          m_acc, l_acc, o_t_all, o_acc, score_scratch, weight_scratch);
         }
+        UnpackPrepackedOutputBlocksAvx2(o_t_all, m8, dim, o_acc);
         return;
     }
     // Pre-allocate `[4*max_tlen interleaved | 4*max_tlen sc_t | 4*max_tlen wt_t]` once (zero inner-loop allocations!).
-    score_buf.resize((use_avx2 ? 12u : 4u) * max_tlen);
+    float* score_buf = EnsureScratchFloats(scratch.score_buf, (use_avx2 ? 12u : 4u) * max_tlen);
 
     for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
         const std::size_t tlen = std::min(tile, span_len - t0);
@@ -540,8 +646,8 @@ void SweepBf16SpanOnlineSoftmax(const float* q_fp32,       // [M, D]
             float lsum2 = 0.0F;
             float lsum3 = 0.0F;
             if (use_avx2) {
-                float* sc_t = score_buf.data() + 4u * max_tlen;
-                float* wt_t = score_buf.data() + 8u * max_tlen;
+                float* sc_t = score_buf + 4u * max_tlen;
+                float* wt_t = score_buf + 8u * max_tlen;
                 for (std::size_t t = 0; t < tlen; ++t) {
                     sc_t[0u * tlen + t] = score_buf[t * 4u + 0u];
                     sc_t[1u * tlen + t] = score_buf[t * 4u + 1u];
@@ -595,8 +701,8 @@ void SweepBf16SpanOnlineSoftmax(const float* q_fp32,       // [M, D]
             const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
             float lsum = 0.0F;
             if (use_avx2) {
-                float* wt = score_buf.data() + 4u * max_tlen;
-                detail::Avx2ExpSubMaxAndSum(score_buf.data(), mn, tlen, wt, &lsum);
+                float* wt = score_buf + 4u * max_tlen;
+                detail::Avx2ExpSubMaxAndSum(score_buf, mn, tlen, wt, &lsum);
                 for (std::size_t t = 0; t < tlen; ++t) {
                     detail::Avx2AxpyBf16Single(wt[t], vt_base + t * dim, dim, o);
                 }
@@ -622,10 +728,11 @@ void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
                                 std::size_t tile_tokens,
                                 float scale,
                                 bool use_avx2,
+                                bool fuse_inverse_fwht32,
                                 float* m_acc,                       // [M]
                                 float* l_acc,                       // [M]
                                 float* o_acc,                       // [M, D]
-                                std::vector<float>& score_buf) {
+                                GqaThreadScratch& scratch) {
     if (span_len == 0u) {
         return;
     }
@@ -633,19 +740,32 @@ void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
     const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
     const std::size_t max_tlen = std::min(tile, span_len);
     if (use_avx2 && num_queries >= 8u) {
-        std::vector<float> k_tile_fp32(max_tlen * dim);
-        std::vector<float> v_tile_fp32(max_tlen * dim);
-        std::vector<float> weight_buf;
-        for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
-            const std::size_t tlen = std::min(tile, span_len - t0);
-            detail::Avx2UnpackQ8_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32.data(), tlen * blocks_per_tok);
-            detail::Avx2UnpackQ8_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32.data(), tlen * blocks_per_tok);
-            SweepUnpackedFp32TileAvx2(q_fp32, num_queries, k_tile_fp32.data(), v_tile_fp32.data(), tlen, dim, scale,
-                                      m_acc, l_acc, o_acc, score_buf, weight_buf);
+        const std::size_t eff_tile =
+            (num_queries >= 96u && dim >= 128u) ? std::min<std::size_t>(tile, 64u) : tile;
+        const std::size_t eff_max_tlen = std::min(eff_tile, span_len);
+        const std::size_t m8 = (num_queries / 8u) * 8u;
+        float* q_t_all = EnsureScratchFloats(scratch.q_t, m8 * dim);
+        float* o_t_all = EnsureScratchFloats(scratch.o_t, m8 * dim);
+        float* k_tile_fp32 = EnsureScratchFloats(scratch.k_tile_fp32, eff_max_tlen * dim);
+        float* v_tile_fp32 = EnsureScratchFloats(scratch.v_tile_fp32, eff_max_tlen * dim);
+        float* score_scratch = EnsureScratchFloats(scratch.score_buf, 16u * eff_max_tlen);
+        float* weight_scratch = EnsureScratchFloats(scratch.weight_buf, 4u * eff_max_tlen);
+
+        PackPrepackedQueryAndOutputBlocksAvx2(q_fp32, m_acc, o_acc, m8, dim, q_t_all, o_t_all);
+        for (std::size_t t0 = 0; t0 < span_len; t0 += eff_tile) {
+            const std::size_t tlen = std::min(eff_tile, span_len - t0);
+            detail::Avx2UnpackQ8_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32, tlen * blocks_per_tok);
+            detail::Avx2UnpackQ8_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32, tlen * blocks_per_tok);
+            DispatchPrepackedFp32TileAvx2(q_fp32, q_t_all, num_queries, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                          m_acc, l_acc, o_t_all, o_acc, score_scratch, weight_scratch);
+        }
+        UnpackPrepackedOutputBlocksAvx2(o_t_all, m8, dim, o_acc, fuse_inverse_fwht32);
+        if (fuse_inverse_fwht32 && m8 < num_queries) {
+            detail::Avx2Fwht32InPlace(o_acc + m8 * dim, (num_queries - m8) * blocks_per_tok);
         }
         return;
     }
-    score_buf.resize((use_avx2 ? 12u : 4u) * max_tlen);
+    float* score_buf = EnsureScratchFloats(scratch.score_buf, (use_avx2 ? 12u : 4u) * max_tlen);
 
     for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
         const std::size_t tlen = std::min(tile, span_len - t0);
@@ -700,8 +820,8 @@ void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
             float lsum2 = 0.0F;
             float lsum3 = 0.0F;
             if (use_avx2) {
-                float* sc_t = score_buf.data() + 4u * max_tlen;
-                float* wt_t = score_buf.data() + 8u * max_tlen;
+                float* sc_t = score_buf + 4u * max_tlen;
+                float* wt_t = score_buf + 8u * max_tlen;
                 for (std::size_t t = 0; t < tlen; ++t) {
                     sc_t[0u * tlen + t] = score_buf[t * 4u + 0u];
                     sc_t[1u * tlen + t] = score_buf[t * 4u + 1u];
@@ -758,8 +878,8 @@ void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
             const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
             float lsum = 0.0F;
             if (use_avx2) {
-                float* wt = score_buf.data() + 4u * max_tlen;
-                detail::Avx2ExpSubMaxAndSum(score_buf.data(), mn, tlen, wt, &lsum);
+                float* wt = score_buf + 4u * max_tlen;
+                detail::Avx2ExpSubMaxAndSum(score_buf, mn, tlen, wt, &lsum);
                 for (std::size_t t = 0; t < tlen; ++t) {
                     detail::Avx2AxpyQ8_0Single(wt[t], vt_base + t * blocks_per_tok, blocks_per_tok, o);
                 }
@@ -794,8 +914,12 @@ bool HasSharedPrefixAvx2FmaSupport() noexcept {
     return supported;
 }
 
-void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim) noexcept {
+void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim, bool allow_avx2) noexcept {
     if (data == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    if (allow_avx2 && HasSharedPrefixAvx2FmaSupport()) {
+        detail::Avx2Fwht32InPlace(data, head_dim / 32u);
         return;
     }
     constexpr float kInvSqrt32 = 0.17677669529663689F;  // 1.0f / sqrt(32.0f)
@@ -823,7 +947,8 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
                                 std::size_t shared_len,
                                 std::size_t head_dim,
                                 SharedKvBlockQ8_0* dst_blocks,
-                                bool apply_hadamard32) noexcept {
+                                bool apply_hadamard32,
+                                bool allow_avx2) noexcept {
     if (src_bf16 == nullptr || dst_blocks == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
         return;
     }
@@ -837,6 +962,11 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
         return;
     }
 
+    if (allow_avx2 && HasSharedPrefixAvx2FmaSupport()) {
+        detail::Avx2QuantizeRowBf16ToQ8_0(src_bf16, total_blocks, dst_blocks, apply_hadamard32);
+        return;
+    }
+
     try {
         std::vector<float> tmp(head_dim);
         for (std::size_t v = 0; v < total_vecs; ++v) {
@@ -845,7 +975,7 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
                 tmp[d] = Bf16ToFp32(src[d]);
             }
             if (apply_hadamard32) {
-                ApplyNormalizedFwht32InPlace(tmp.data(), head_dim);
+                ApplyNormalizedFwht32InPlace(tmp.data(), head_dim, /*allow_avx2=*/false);
             }
             SharedKvBlockQ8_0* dst = dst_blocks + v * blocks_per_vec;
             for (std::size_t b = 0; b < blocks_per_vec; ++b) {
@@ -1105,11 +1235,12 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
         const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
 
         RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
-            std::vector<float> q_buf(groups * dim);
-            std::vector<float> m_acc(groups);
-            std::vector<float> l_acc(groups);
-            std::vector<float> o_acc(groups * dim);
-            std::vector<float> score_buf;
+            ScopedGqaScratch scratch_guard;
+            GqaThreadScratch& scratch = scratch_guard.get();
+            float* q_buf = EnsureScratchFloats(scratch.q_unrot, groups * dim);
+            float* m_acc = EnsureScratchFloats(scratch.m_acc, groups);
+            float* l_acc = EnsureScratchFloats(scratch.l_acc, groups);
+            float* o_acc = EnsureScratchFloats(scratch.o_acc, groups * dim);
 
             const std::uint16_t* k_sh_h =
                 (geom.shared_len > 0u) ? (k_shared_bf16 + kv_idx * geom.shared_len * dim) : nullptr;
@@ -1118,45 +1249,54 @@ bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
 
             for (std::size_t ag = 0; ag < n_agents; ++ag) {
                 const std::size_t q_base_head = kv_idx * groups;
-                for (std::size_t g = 0; g < groups; ++g) {
-                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
-                    float* q_dst = q_buf.data() + g * dim;
-                    for (std::size_t d = 0; d < dim; ++d) {
-                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                const std::uint16_t* q_ag_src = q_agents_bf16 + (ag * h_q + q_base_head) * dim;
+                if (use_avx2) {
+                    detail::Avx2UnpackBf16ToFp32(q_ag_src, q_buf, groups * dim);
+                } else {
+                    for (std::size_t i = 0; i < groups * dim; ++i) {
+                        q_buf[i] = Bf16ToFp32(q_ag_src[i]);
                     }
+                }
+                for (std::size_t g = 0; g < groups; ++g) {
                     m_acc[g] = -std::numeric_limits<float>::infinity();
                     l_acc[g] = 0.0F;
                 }
-                std::fill(o_acc.begin(), o_acc.end(), 0.0F);
+                std::memset(o_acc, 0, groups * dim * sizeof(float));
 
                 if (geom.shared_len > 0u) {
-                    SweepBf16SpanOnlineSoftmax(q_buf.data(), groups, k_sh_h, v_sh_h, geom.shared_len, dim,
-                                               geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
-                                               o_acc.data(), score_buf);
+                    SweepBf16SpanOnlineSoftmax(q_buf, groups, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc, l_acc,
+                                               o_acc, scratch);
                 }
 
                 const std::size_t slen = suffix_lens[ag];
                 if (slen > 0u) {
                     const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
                     const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
-                    SweepBf16SpanOnlineSoftmax(q_buf.data(), groups, k_suf_h, v_suf_h, slen, dim, geom.tile_tokens,
-                                               scale, use_avx2, m_acc.data(), l_acc.data(), o_acc.data(), score_buf);
+                    SweepBf16SpanOnlineSoftmax(q_buf, groups, k_suf_h, v_suf_h, slen, dim, geom.tile_tokens,
+                                               scale, use_avx2, m_acc, l_acc, o_acc, scratch);
                 }
 
                 for (std::size_t g = 0; g < groups; ++g) {
                     const float inv_l = 1.0F / l_acc[g];
-                    const float* o_src = o_acc.data() + g * dim;
+                    const float* o_src = o_acc + g * dim;
                     const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
-                    if (out_fp32 != nullptr) {
-                        float* dst_f = out_fp32 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_f[d] = o_src[d] * inv_l;
+                    if (use_avx2) {
+                        detail::Avx2ScaleAndPackBf16(o_src, inv_l, dim,
+                                                     out_bf16 != nullptr ? (out_bf16 + out_offset) : nullptr,
+                                                     out_fp32 != nullptr ? (out_fp32 + out_offset) : nullptr);
+                    } else {
+                        if (out_fp32 != nullptr) {
+                            float* dst_f = out_fp32 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_f[d] = o_src[d] * inv_l;
+                            }
                         }
-                    }
-                    if (out_bf16 != nullptr) {
-                        std::uint16_t* dst_b = out_bf16 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        if (out_bf16 != nullptr) {
+                            std::uint16_t* dst_b = out_bf16 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                            }
                         }
                     }
                 }
@@ -1198,19 +1338,27 @@ bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
         const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
 
         RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            ScopedGqaScratch scratch_guard;
+            GqaThreadScratch& scratch = scratch_guard.get();
             const std::size_t q_base_head = kv_idx * groups;
-            std::vector<float> q_packed(m_total * dim);
-            std::vector<float> m_acc(m_total, -std::numeric_limits<float>::infinity());
-            std::vector<float> l_acc(m_total, 0.0F);
-            std::vector<float> o_acc(m_total * dim, 0.0F);
-            std::vector<float> score_buf;
+            float* q_packed = EnsureScratchFloats(scratch.q_unrot, m_total * dim);
+            float* m_acc = EnsureScratchFloats(scratch.m_acc, m_total);
+            float* l_acc = EnsureScratchFloats(scratch.l_acc, m_total);
+            float* o_acc = EnsureScratchFloats(scratch.o_acc, m_total * dim);
+            for (std::size_t m = 0; m < m_total; ++m) {
+                m_acc[m] = -std::numeric_limits<float>::infinity();
+                l_acc[m] = 0.0F;
+            }
+            std::memset(o_acc, 0, m_total * dim * sizeof(float));
 
             for (std::size_t ag = 0; ag < n_agents; ++ag) {
-                for (std::size_t g = 0; g < groups; ++g) {
-                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
-                    float* q_dst = q_packed.data() + (ag * groups + g) * dim;
-                    for (std::size_t d = 0; d < dim; ++d) {
-                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head) * dim;
+                float* q_dst = q_packed + (ag * groups) * dim;
+                if (use_avx2) {
+                    detail::Avx2UnpackBf16ToFp32(q_src, q_dst, groups * dim);
+                } else {
+                    for (std::size_t i = 0; i < groups * dim; ++i) {
+                        q_dst[i] = Bf16ToFp32(q_src[i]);
                     }
                 }
             }
@@ -1219,9 +1367,9 @@ bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
             if (geom.shared_len > 0u) {
                 const std::uint16_t* k_sh_h = k_shared_bf16 + kv_idx * geom.shared_len * dim;
                 const std::uint16_t* v_sh_h = v_shared_bf16 + kv_idx * geom.shared_len * dim;
-                SweepBf16SpanOnlineSoftmax(q_packed.data(), m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
-                                           geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
-                                           o_acc.data(), score_buf);
+                SweepBf16SpanOnlineSoftmax(q_packed, m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                           geom.tile_tokens, scale, use_avx2, m_acc, l_acc,
+                                           o_acc, scratch);
             }
 
             // Stage 2: Per-agent divergent suffix sweep merged seamlessly into `(m_acc, l_acc, o_acc)`.
@@ -1231,25 +1379,31 @@ bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
                 if (slen > 0u) {
                     const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
                     const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
-                    SweepBf16SpanOnlineSoftmax(q_packed.data() + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
-                                               geom.tile_tokens, scale, use_avx2, m_acc.data() + ag_off,
-                                               l_acc.data() + ag_off, o_acc.data() + ag_off * dim, score_buf);
+                    SweepBf16SpanOnlineSoftmax(q_packed + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc + ag_off,
+                                               l_acc + ag_off, o_acc + ag_off * dim, scratch);
                 }
 
                 for (std::size_t g = 0; g < groups; ++g) {
                     const float inv_l = 1.0F / l_acc[ag_off + g];
-                    const float* o_src = o_acc.data() + (ag_off + g) * dim;
+                    const float* o_src = o_acc + (ag_off + g) * dim;
                     const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
-                    if (out_fp32 != nullptr) {
-                        float* dst_f = out_fp32 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_f[d] = o_src[d] * inv_l;
+                    if (use_avx2) {
+                        detail::Avx2ScaleAndPackBf16(o_src, inv_l, dim,
+                                                     out_bf16 != nullptr ? (out_bf16 + out_offset) : nullptr,
+                                                     out_fp32 != nullptr ? (out_fp32 + out_offset) : nullptr);
+                    } else {
+                        if (out_fp32 != nullptr) {
+                            float* dst_f = out_fp32 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_f[d] = o_src[d] * inv_l;
+                            }
                         }
-                    }
-                    if (out_bf16 != nullptr) {
-                        std::uint16_t* dst_b = out_bf16 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        if (out_bf16 != nullptr) {
+                            std::uint16_t* dst_b = out_bf16 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                            }
                         }
                     }
                 }
@@ -1296,45 +1450,58 @@ bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
         const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
 
         RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            ScopedGqaScratch scratch_guard;
+            GqaThreadScratch& scratch = scratch_guard.get();
             const std::size_t q_base_head = kv_idx * groups;
-            std::vector<float> q_unrot(m_total * dim);
-            std::vector<float> q_scan;
-            std::vector<float> m_acc(m_total, -std::numeric_limits<float>::infinity());
-            std::vector<float> l_acc(m_total, 0.0F);
-            std::vector<float> o_acc(m_total * dim, 0.0F);
-            std::vector<float> score_buf;
+            float* q_unrot = EnsureScratchFloats(scratch.q_unrot, m_total * dim);
+            float* m_acc = EnsureScratchFloats(scratch.m_acc, m_total);
+            float* l_acc = EnsureScratchFloats(scratch.l_acc, m_total);
+            float* o_acc = EnsureScratchFloats(scratch.o_acc, m_total * dim);
+            for (std::size_t m = 0; m < m_total; ++m) {
+                m_acc[m] = -std::numeric_limits<float>::infinity();
+                l_acc[m] = 0.0F;
+            }
+            std::memset(o_acc, 0, m_total * dim * sizeof(float));
+
+            float* q_scan = (geom.shared_len > 0u && hadamard32_rotated)
+                                ? EnsureScratchFloats(scratch.q_rot, m_total * dim)
+                                : nullptr;
 
             for (std::size_t ag = 0; ag < n_agents; ++ag) {
-                for (std::size_t g = 0; g < groups; ++g) {
-                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
-                    float* q_dst = q_unrot.data() + (ag * groups + g) * dim;
-                    for (std::size_t d = 0; d < dim; ++d) {
-                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head) * dim;
+                float* q_dst = q_unrot + (ag * groups) * dim;
+                if (use_avx2) {
+                    detail::Avx2UnpackBf16ToFp32(q_src, q_dst, groups * dim);
+                    if (q_scan != nullptr) {
+                        detail::Avx2Fwht32Copy(q_dst, q_scan + (ag * groups) * dim, groups * blocks_per_tok);
+                    }
+                } else {
+                    for (std::size_t i = 0; i < groups * dim; ++i) {
+                        q_dst[i] = Bf16ToFp32(q_src[i]);
                     }
                 }
             }
 
             // Stage 1: Single L2-tiled `Q8_0` / `KVarN-Q8_0` shared-prefix sweep across all `N * G` queries.
             if (geom.shared_len > 0u) {
-                const float* q_for_shared = q_unrot.data();
+                const float* q_for_shared = q_unrot;
                 if (hadamard32_rotated) {
-                    q_scan = q_unrot;
-                    for (std::size_t m = 0; m < m_total; ++m) {
-                        ApplyNormalizedFwht32InPlace(q_scan.data() + m * dim, dim);
+                    if (!use_avx2) {
+                        std::memcpy(q_scan, q_unrot, m_total * dim * sizeof(float));
+                        ApplyNormalizedFwht32InPlace(q_scan, m_total * dim, /*allow_avx2=*/false);
                     }
-                    q_for_shared = q_scan.data();
+                    q_for_shared = q_scan;
                 }
 
                 const SharedKvBlockQ8_0* k_sh_h = k_shared_q8 + kv_idx * geom.shared_len * blocks_per_tok;
                 const SharedKvBlockQ8_0* v_sh_h = v_shared_q8 + kv_idx * geom.shared_len * blocks_per_tok;
+                const bool fused_inv_fwht = hadamard32_rotated && use_avx2 && (m_total >= 8u);
                 SweepQ8_0SpanOnlineSoftmax(q_for_shared, m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
-                                           geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
-                                           o_acc.data(), score_buf);
+                                           geom.tile_tokens, scale, use_avx2, fused_inv_fwht, m_acc, l_acc,
+                                           o_acc, scratch);
 
-                if (hadamard32_rotated) {
-                    for (std::size_t m = 0; m < m_total; ++m) {
-                        ApplyNormalizedFwht32InPlace(o_acc.data() + m * dim, dim);
-                    }
+                if (hadamard32_rotated && !fused_inv_fwht) {
+                    ApplyNormalizedFwht32InPlace(o_acc, m_total * dim, use_avx2);
                 }
             }
 
@@ -1345,25 +1512,31 @@ bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
                 if (slen > 0u) {
                     const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
                     const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
-                    SweepBf16SpanOnlineSoftmax(q_unrot.data() + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
-                                               geom.tile_tokens, scale, use_avx2, m_acc.data() + ag_off,
-                                               l_acc.data() + ag_off, o_acc.data() + ag_off * dim, score_buf);
+                    SweepBf16SpanOnlineSoftmax(q_unrot + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc + ag_off,
+                                               l_acc + ag_off, o_acc + ag_off * dim, scratch);
                 }
 
                 for (std::size_t g = 0; g < groups; ++g) {
                     const float inv_l = 1.0F / l_acc[ag_off + g];
-                    const float* o_src = o_acc.data() + (ag_off + g) * dim;
+                    const float* o_src = o_acc + (ag_off + g) * dim;
                     const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
-                    if (out_fp32 != nullptr) {
-                        float* dst_f = out_fp32 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_f[d] = o_src[d] * inv_l;
+                    if (use_avx2) {
+                        detail::Avx2ScaleAndPackBf16(o_src, inv_l, dim,
+                                                     out_bf16 != nullptr ? (out_bf16 + out_offset) : nullptr,
+                                                     out_fp32 != nullptr ? (out_fp32 + out_offset) : nullptr);
+                    } else {
+                        if (out_fp32 != nullptr) {
+                            float* dst_f = out_fp32 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_f[d] = o_src[d] * inv_l;
+                            }
                         }
-                    }
-                    if (out_bf16 != nullptr) {
-                        std::uint16_t* dst_b = out_bf16 + out_offset;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        if (out_bf16 != nullptr) {
+                            std::uint16_t* dst_b = out_bf16 + out_offset;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                            }
                         }
                     }
                 }

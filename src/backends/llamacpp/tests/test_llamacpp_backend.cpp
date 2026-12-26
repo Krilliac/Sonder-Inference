@@ -1195,3 +1195,149 @@ TEST_CASE("llamacpp backend: fatal decode device faults clear checkpoint_host_ti
         UnbindBackendDeviceHealth(&be);
     }
 }
+
+TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix decode lineage") {
+    const std::string gguf_path = WriteTinyVariedLlamaGguf("exclusive_lineage_reset.gguf");
+    ScopedFileRemove cleanup{gguf_path};
+
+    LoadOptions opts;
+    opts.model_path = gguf_path;
+    opts.n_gpu_layers = 0;
+    opts.n_ctx = 128;
+    opts.n_batch = 64;
+    opts.n_threads = 1;
+    opts.n_slots = 2;
+    opts.kv_unified = true;
+    opts.prefix_cache = true;
+    opts.prefix_coalesce = true;
+    opts.min_coalesce_prefix_tokens = 8;
+    opts.max_coalesce_wait_ms = 200;
+
+    LlamaCppBackend be;
+    REQUIRE(be.Load(opts).ok());
+
+    // 1. Two concurrent agents sharing a 12-token prefix coalesce via `llama_memory_seq_cp`
+    //    and establish physical KV sharing lineage across slot 0 and slot 1.
+    const std::vector<Token> shared_p = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+    std::vector<Token> p_a = shared_p;
+    p_a.push_back(13);
+    p_a.push_back(14);
+    std::vector<Token> p_b = shared_p;
+    p_b.push_back(15);
+    p_b.push_back(16);
+
+    {
+        std::mutex mu;
+        std::condition_variable cv;
+        int at_tok0 = 0;
+
+        auto sync_tok0 = [&](const TokenEvent& ev) {
+            if (ev.index == 0) {
+                std::unique_lock<std::mutex> lk(mu);
+                ++at_tok0;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::seconds(2), [&] { return at_tok0 >= 2; });
+            }
+            return true;
+        };
+
+        auto fa = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_a;
+            req.session_key = "lin-a";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        auto fb = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_b;
+            req.session_key = "lin-b";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        REQUIRE(fa.get().status.ok());
+        REQUIRE(fb.get().status.ok());
+    }
+    REQUIRE(be.GetPrefixCoalescerStats().coalesced_followers >= 1u);
+    REQUIRE(be.GetSharedPrefixDecodeStats().fused_decode_steps >= 1u);
+
+    // 2. Evict ONLY slot 0 via an exclusive single-slot `no_cache_retain` + `!reset_context` request,
+    //    then repopulate slot 0 with `shared_p` into FRESH disjoint KV cells via a `capture_at_tokens`
+    //    + `!reset_context` exclusive task (leaving slot 1 untouched in unified KV memory!).
+    {
+        GenerateRequest wipe_slot0;
+        wipe_slot0.prompt = {1, 2};
+        wipe_slot0.max_new_tokens = 1;
+        wipe_slot0.reset_context = false;
+        wipe_slot0.no_cache_retain = true;
+        wipe_slot0.sampling.temperature = 0.0f;
+        REQUIRE(be.Generate(wipe_slot0, {}).status.ok());
+
+        GenerateRequest refill_slot0;
+        refill_slot0.prompt = shared_p;
+        refill_slot0.prompt.push_back(13);
+        refill_slot0.max_new_tokens = 1;
+        refill_slot0.reset_context = false;
+        refill_slot0.capture_at_tokens = 4;
+        refill_slot0.sampling.temperature = 0.0f;
+        const auto cap_res = be.Generate(refill_slot0, {});
+        REQUIRE(cap_res.status.ok());
+        CHECK(cap_res.state_captured);
+    }
+
+    // 3. Now slot 0 and slot 1 both hold cached `shared_p` tokens (`>= 12`), but on DISJOINT physical KV cells!
+    //    Concurrent decode on slot 0 + slot 1 (< 32 prompt tokens so cross-slot re-clone does not fire)
+    //    MUST NOT report false `fused_decode_steps` from stale pre-exclusive `seq_cp` lineage.
+    const std::uint64_t fused_before = be.GetSharedPrefixDecodeStats().fused_decode_steps;
+    const std::uint64_t followers_before = be.GetPrefixCoalescerStats().coalesced_followers;
+    {
+        std::vector<Token> p_c = shared_p;
+        p_c.push_back(13);
+        p_c.push_back(17);
+        std::vector<Token> p_d = shared_p;
+        p_d.push_back(15);
+        p_d.push_back(17);
+
+        std::mutex mu;
+        std::condition_variable cv;
+        int at_tok0 = 0;
+        auto sync_tok0 = [&](const TokenEvent& ev) {
+            if (ev.index == 0) {
+                std::unique_lock<std::mutex> lk(mu);
+                ++at_tok0;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::seconds(2), [&] { return at_tok0 >= 2; });
+            }
+            return true;
+        };
+
+        auto fc = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_c;
+            req.session_key = "lin-c";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        auto fd = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_d;
+            req.session_key = "lin-d";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        const auto rc = fc.get();
+        const auto rd = fd.get();
+        REQUIRE(rc.status.ok());
+        REQUIRE(rd.status.ok());
+        CHECK(rc.cached_tokens >= 12);
+        CHECK(rd.cached_tokens >= 12);
+    }
+    CHECK(be.GetPrefixCoalescerStats().coalesced_followers == followers_before);
+    CHECK(be.GetSharedPrefixDecodeStats().fused_decode_steps == fused_before);
+
+    be.Unload();
+}

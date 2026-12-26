@@ -40,6 +40,15 @@ namespace {
     return BitsToFloatLocal(static_cast<std::uint32_t>(b) << 16u);
 }
 
+[[nodiscard]] inline std::uint16_t Fp32ToBf16RneLocal(float f) noexcept {
+    std::uint32_t u = FloatToBitsLocal(f);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<std::uint16_t>((u >> 16u) | 0x0040u);
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<std::uint16_t>(u >> 16u);
+}
+
 [[nodiscard]] inline bool IsNanBits(std::uint32_t u) noexcept {
     return ((u & 0x7F800000u) == 0x7F800000u) && ((u & 0x007FFFFFu) != 0u);
 }
@@ -85,6 +94,86 @@ SONDER_AVX2_TARGET inline __m256 LoadInt8x8AsFp32(const std::int8_t* p) noexcept
     return _mm256_cvtepi32_ps(q32);
 }
 
+// Bit-exact 4-YMM in-register normalized 32-point Fast Walsh-Hadamard Transform.
+// Executes butterfly stages `len = 1, 2, 4, 8, 16` in identical IEEE-754 evaluation order
+// to scalar `ApplyNormalizedFwht32InPlace` with zero L1 stack spills.
+SONDER_AVX2_TARGET inline void Avx2Fwht32Regs(__m256& v0, __m256& v1, __m256& v2, __m256& v3) noexcept {
+    // Stage len = 1 (adjacent even/odd pairs within each YMM)
+    {
+        const __m256 s0 = _mm256_permute_ps(v0, 0xB1);
+        const __m256 s1 = _mm256_permute_ps(v1, 0xB1);
+        const __m256 s2 = _mm256_permute_ps(v2, 0xB1);
+        const __m256 s3 = _mm256_permute_ps(v3, 0xB1);
+        v0 = _mm256_blend_ps(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0), 0xAA);
+        v1 = _mm256_blend_ps(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1), 0xAA);
+        v2 = _mm256_blend_ps(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2), 0xAA);
+        v3 = _mm256_blend_ps(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3), 0xAA);
+    }
+    // Stage len = 2 (64-bit pair swaps within each 128-bit lane)
+    {
+        const __m256 s0 = _mm256_permute_ps(v0, 0x4E);
+        const __m256 s1 = _mm256_permute_ps(v1, 0x4E);
+        const __m256 s2 = _mm256_permute_ps(v2, 0x4E);
+        const __m256 s3 = _mm256_permute_ps(v3, 0x4E);
+        v0 = _mm256_blend_ps(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0), 0xCC);
+        v1 = _mm256_blend_ps(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1), 0xCC);
+        v2 = _mm256_blend_ps(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2), 0xCC);
+        v3 = _mm256_blend_ps(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3), 0xCC);
+    }
+    // Stage len = 4 (128-bit lane swaps within each YMM)
+    {
+        const __m256 s0 = _mm256_permute2f128_ps(v0, v0, 0x01);
+        const __m256 s1 = _mm256_permute2f128_ps(v1, v1, 0x01);
+        const __m256 s2 = _mm256_permute2f128_ps(v2, v2, 0x01);
+        const __m256 s3 = _mm256_permute2f128_ps(v3, v3, 0x01);
+        v0 = _mm256_blend_ps(_mm256_add_ps(v0, s0), _mm256_sub_ps(s0, v0), 0xF0);
+        v1 = _mm256_blend_ps(_mm256_add_ps(v1, s1), _mm256_sub_ps(s1, v1), 0xF0);
+        v2 = _mm256_blend_ps(_mm256_add_ps(v2, s2), _mm256_sub_ps(s2, v2), 0xF0);
+        v3 = _mm256_blend_ps(_mm256_add_ps(v3, s3), _mm256_sub_ps(s3, v3), 0xF0);
+    }
+    // Stages len = 8 and len = 16 + orthogonal `1 / sqrt(32)` normalization (zero shuffles!)
+    const __m256 t0 = _mm256_add_ps(v0, v1);
+    const __m256 t1 = _mm256_sub_ps(v0, v1);
+    const __m256 t2 = _mm256_add_ps(v2, v3);
+    const __m256 t3 = _mm256_sub_ps(v2, v3);
+    const __m256 vnorm = _mm256_set1_ps(0.17677669529663689F);
+    v0 = _mm256_mul_ps(_mm256_add_ps(t0, t2), vnorm);
+    v1 = _mm256_mul_ps(_mm256_add_ps(t1, t3), vnorm);
+    v2 = _mm256_mul_ps(_mm256_sub_ps(t0, t2), vnorm);
+    v3 = _mm256_mul_ps(_mm256_sub_ps(t1, t3), vnorm);
+}
+
+// In-register 8x8 FP32 transpose (`r0..r7` replaced by their 8 transposed columns).
+SONDER_AVX2_TARGET inline void Transpose8x8Regs(__m256& r0, __m256& r1, __m256& r2, __m256& r3, __m256& r4,
+                                                __m256& r5, __m256& r6, __m256& r7) noexcept {
+    const __m256 t0 = _mm256_unpacklo_ps(r0, r1);
+    const __m256 t1 = _mm256_unpackhi_ps(r0, r1);
+    const __m256 t2 = _mm256_unpacklo_ps(r2, r3);
+    const __m256 t3 = _mm256_unpackhi_ps(r2, r3);
+    const __m256 t4 = _mm256_unpacklo_ps(r4, r5);
+    const __m256 t5 = _mm256_unpackhi_ps(r4, r5);
+    const __m256 t6 = _mm256_unpacklo_ps(r6, r7);
+    const __m256 t7 = _mm256_unpackhi_ps(r6, r7);
+
+    const __m256 s0 = _mm256_shuffle_ps(t0, t2, 0x44);
+    const __m256 s1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+    const __m256 s2 = _mm256_shuffle_ps(t1, t3, 0x44);
+    const __m256 s3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+    const __m256 s4 = _mm256_shuffle_ps(t4, t6, 0x44);
+    const __m256 s5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+    const __m256 s6 = _mm256_shuffle_ps(t5, t7, 0x44);
+    const __m256 s7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+    r0 = _mm256_permute2f128_ps(s0, s4, 0x20);
+    r1 = _mm256_permute2f128_ps(s1, s5, 0x20);
+    r2 = _mm256_permute2f128_ps(s2, s6, 0x20);
+    r3 = _mm256_permute2f128_ps(s3, s7, 0x20);
+    r4 = _mm256_permute2f128_ps(s0, s4, 0x31);
+    r5 = _mm256_permute2f128_ps(s1, s5, 0x31);
+    r6 = _mm256_permute2f128_ps(s2, s6, 0x31);
+    r7 = _mm256_permute2f128_ps(s3, s7, 0x31);
+}
+
 // 1-ULP (~1.2e-7 rel err) vectorized Cody-Waite + degree-6 Horner `expf` on `[-inf, +88]`,
 // preserving IEEE quiet NaNs on unordered lanes.
 SONDER_AVX2_TARGET inline __m256 Avx2ExpPs(__m256 x_in) noexcept {
@@ -120,24 +209,307 @@ SONDER_AVX2_TARGET inline float ExpScalarLocal(float x) noexcept {
     return _mm_cvtss_f32(_mm256_castps256_ps128(Avx2ExpPs(_mm256_set1_ps(x))));
 }
 
-}  // namespace
+// Vectorized online-softmax rescale operating directly on transposed `[dim, 8]` `o_t8` layout:
+// handles first-tile `-inf` initialization, FP32 underflow (`a_old == 0.0F` bit-clear), and sticky NaNs
+// without any `[dim, 8] <-> [8, dim]` transpose!
+SONDER_AVX2_TARGET inline void RescaleTransposedOutput8(const float* m_prev8, const float* tile_max8, float* m_new8,
+                                                        float* a_old8, float* o_t8, std::size_t dim) noexcept {
+    alignas(32) std::uint32_t zero_mask[8];
+    alignas(32) std::uint32_t nan_fill_mask[8];
+    alignas(32) float scale_lane[8];
+    bool need_touch_o = false;
 
-SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const float* k_tile_fp32,
-                                                const float* v_tile_fp32, std::size_t tlen, std::size_t dim,
-                                                float scale, float* m_acc8, float* l_acc8, float* o_base8,
-                                                float* scratch_q_t, float* scratch_sc_w) noexcept {
-    // 1. Pack 8 queries `[8, dim]` -> `[dim, 8]` in L1D (`4 KiB` @ dim=128) so 1 YMM holds all 8 queries.
-    for (std::size_t d = 0; d < dim; ++d) {
-        float* dst = scratch_q_t + d * 8u;
-        for (std::size_t r = 0; r < 8u; ++r) {
-            dst[r] = q_base8[r * dim + d];
+    for (std::size_t r = 0; r < 8u; ++r) {
+        const float m_prev = m_prev8[r];
+        const std::uint32_t u_prev = FloatToBitsLocal(m_prev);
+        const bool had_prior = !IsNegInfBits(u_prev);
+        const float mn = MaxPreservingNanLocal(m_prev, tile_max8[r]);
+        m_new8[r] = mn;
+        const std::uint32_t u_mn = FloatToBitsLocal(mn);
+
+        if (!had_prior) {
+            a_old8[r] = 0.0F;
+            if (IsNanBits(u_mn)) {
+                zero_mask[r] = 0xFFFFFFFFu;
+                nan_fill_mask[r] = 0x7FC00000u;
+                scale_lane[r] = 0.0F;
+                need_touch_o = true;
+            } else {
+                // `o_t8` lane is already zero-initialized prior to the first non-empty tile.
+                zero_mask[r] = 0u;
+                nan_fill_mask[r] = 0u;
+                scale_lane[r] = 1.0F;
+            }
+        } else if (IsNanBits(u_prev) || IsNanBits(u_mn)) {
+            a_old8[r] = QuietNanLocal();
+            zero_mask[r] = 0xFFFFFFFFu;
+            nan_fill_mask[r] = 0x7FC00000u;
+            scale_lane[r] = 0.0F;
+            need_touch_o = true;
+        } else if (!IsFiniteBits(u_prev)) {
+            const float diff = m_prev - mn;
+            if (IsNanBits(FloatToBitsLocal(diff))) {
+                a_old8[r] = QuietNanLocal();
+                zero_mask[r] = 0xFFFFFFFFu;
+                nan_fill_mask[r] = 0x7FC00000u;
+                scale_lane[r] = 0.0F;
+                need_touch_o = true;
+            } else {
+                a_old8[r] = 1.0F;
+                zero_mask[r] = 0u;
+                nan_fill_mask[r] = 0u;
+                scale_lane[r] = 1.0F;
+            }
+        } else {
+            const float a = ExpScalarLocal(m_prev - mn);
+            a_old8[r] = a;
+            if (a == 0.0F) {
+                // FP32 underflow (`m_prev - mn < -87.34F`): bit-clear `o_t8` lane before multiplying!
+                zero_mask[r] = 0xFFFFFFFFu;
+                nan_fill_mask[r] = 0u;
+                scale_lane[r] = 0.0F;
+                need_touch_o = true;
+            } else if (a == 1.0F) {
+                zero_mask[r] = 0u;
+                nan_fill_mask[r] = 0u;
+                scale_lane[r] = 1.0F;
+            } else {
+                zero_mask[r] = 0u;
+                nan_fill_mask[r] = 0u;
+                scale_lane[r] = a;
+                need_touch_o = true;
+            }
         }
     }
 
-    // 2. Zero-HorizontalSum 8-Query x 4-Token AVX2 FMA Score GEMM (IEEE -inf seed + sticky NaN mask).
+    if (!need_touch_o) {
+        return;
+    }
+
+    const __m256 v_zero_m =
+        _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(zero_mask)));
+    const __m256 v_nan_m =
+        _mm256_castsi256_ps(_mm256_load_si256(reinterpret_cast<const __m256i*>(nan_fill_mask)));
+    const __m256 v_scale = _mm256_load_ps(scale_lane);
+
+    for (std::size_t d = 0; d < dim; ++d) {
+        __m256 vo = _mm256_loadu_ps(o_t8 + d * 8u);
+        vo = _mm256_andnot_ps(v_zero_m, vo);
+        vo = _mm256_mul_ps(vo, v_scale);
+        vo = _mm256_or_ps(vo, v_nan_m);
+        _mm256_storeu_ps(o_t8 + d * 8u, vo);
+    }
+}
+
+}  // namespace
+
+SONDER_AVX2_TARGET void Avx2Fwht32InPlace(float* data, std::size_t num_blocks32) noexcept {
+    for (std::size_t b = 0; b < num_blocks32; ++b) {
+        float* x = data + b * 32u;
+        __m256 v0 = _mm256_loadu_ps(x + 0u);
+        __m256 v1 = _mm256_loadu_ps(x + 8u);
+        __m256 v2 = _mm256_loadu_ps(x + 16u);
+        __m256 v3 = _mm256_loadu_ps(x + 24u);
+        Avx2Fwht32Regs(v0, v1, v2, v3);
+        _mm256_storeu_ps(x + 0u, v0);
+        _mm256_storeu_ps(x + 8u, v1);
+        _mm256_storeu_ps(x + 16u, v2);
+        _mm256_storeu_ps(x + 24u, v3);
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2Fwht32Copy(const float* src, float* dst, std::size_t num_blocks32) noexcept {
+    for (std::size_t b = 0; b < num_blocks32; ++b) {
+        const float* x = src + b * 32u;
+        float* y = dst + b * 32u;
+        __m256 v0 = _mm256_loadu_ps(x + 0u);
+        __m256 v1 = _mm256_loadu_ps(x + 8u);
+        __m256 v2 = _mm256_loadu_ps(x + 16u);
+        __m256 v3 = _mm256_loadu_ps(x + 24u);
+        Avx2Fwht32Regs(v0, v1, v2, v3);
+        _mm256_storeu_ps(y + 0u, v0);
+        _mm256_storeu_ps(y + 8u, v1);
+        _mm256_storeu_ps(y + 16u, v2);
+        _mm256_storeu_ps(y + 24u, v3);
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2QuantizeRowBf16ToQ8_0(const std::uint16_t* src_bf16, std::size_t num_blocks32,
+                                                  SharedKvBlockQ8_0* dst_blocks, bool apply_hadamard32) noexcept {
+    const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
+    const __m256i exp_mask = _mm256_set1_epi32(0x7F800000);
+    const __m256 v_zero = _mm256_setzero_ps();
+    const __m256 v_neg127 = _mm256_set1_ps(-127.0F);
+    const __m256 v_pos127 = _mm256_set1_ps(127.0F);
+    const std::uint16_t qnan_bf16 = Fp32ToBf16RneLocal(QuietNanLocal());
+
+    for (std::size_t b = 0; b < num_blocks32; ++b) {
+        const std::uint16_t* src = src_bf16 + b * 32u;
+        __m256 v0 = LoadBf16x8AsFp32(src + 0u);
+        __m256 v1 = LoadBf16x8AsFp32(src + 8u);
+        __m256 v2 = LoadBf16x8AsFp32(src + 16u);
+        __m256 v3 = LoadBf16x8AsFp32(src + 24u);
+
+        if (apply_hadamard32) {
+            Avx2Fwht32Regs(v0, v1, v2, v3);
+        }
+
+        // Sign-stripped IEEE-754 bits `[0, 0x7FFFFFFF]` are strictly monotonic as signed `int32_t`:
+        // finite `<= 0x7F7FFFFF`, `+/-Inf == 0x7F800000`, `NaN >= 0x7F800001`.
+        const __m256i a01 = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v0), abs_mask),
+                                             _mm256_and_si256(_mm256_castps_si256(v1), abs_mask));
+        const __m256i a23 = _mm256_max_epi32(_mm256_and_si256(_mm256_castps_si256(v2), abs_mask),
+                                             _mm256_and_si256(_mm256_castps_si256(v3), abs_mask));
+        const __m256i a0123 = _mm256_max_epi32(a01, a23);
+        const __m128i m128 = _mm_max_epi32(_mm256_castsi256_si128(a0123), _mm256_extracti128_si256(a0123, 1));
+        const __m128i m64 = _mm_max_epi32(m128, _mm_shuffle_epi32(m128, 0x4E));
+        const __m128i m32 = _mm_max_epi32(m64, _mm_shuffle_epi32(m64, 0xB1));
+        const std::uint32_t max_bits = static_cast<std::uint32_t>(_mm_cvtsi128_si32(m32));
+
+        if (max_bits >= 0x7F800000u) {
+            dst_blocks[b].d_bf16 = qnan_bf16;
+            std::memset(dst_blocks[b].qs, 0, sizeof(dst_blocks[b].qs));
+            continue;
+        }
+
+        const float amax = BitsToFloatLocal(max_bits);
+        const std::uint16_t scale_bf16 = Fp32ToBf16RneLocal(amax / 127.0F);
+        const float scale_eff = Bf16ToFp32Local(scale_bf16);
+        const float inv_scale =
+            (scale_eff > 0.0F && IsFiniteBits(FloatToBitsLocal(scale_eff))) ? (1.0F / scale_eff) : 0.0F;
+        dst_blocks[b].d_bf16 = scale_bf16;
+
+        const __m256 v_inv = _mm256_set1_ps(inv_scale);
+        auto quant8 = [&](__m256 v) noexcept -> __m256i {
+            const __m256 prod = _mm256_mul_ps(v, v_inv);
+            const __m256i p_exp = _mm256_and_si256(_mm256_castps_si256(prod), exp_mask);
+            const __m256 nonfinite_m = _mm256_castsi256_ps(_mm256_cmpeq_epi32(p_exp, exp_mask));
+            const __m256 ge_zero = _mm256_cmp_ps(v, v_zero, _CMP_GE_OQ);
+            const __m256 sat_fallback = _mm256_blendv_ps(v_neg127, v_pos127, ge_zero);
+            const __m256 clamped = _mm256_min_ps(_mm256_max_ps(prod, v_neg127), v_pos127);
+            const __m256 safe = _mm256_blendv_ps(clamped, sat_fallback, nonfinite_m);
+            const __m256 rne = _mm256_round_ps(safe, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+            return _mm256_cvtps_epi32(rne);
+        };
+
+        const __m256i q0 = quant8(v0);
+        const __m256i q1 = quant8(v1);
+        const __m256i q2 = quant8(v2);
+        const __m256i q3 = quant8(v3);
+
+        const __m256i p01 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q0, q1), 0xD8);
+        const __m256i p23 = _mm256_permute4x64_epi64(_mm256_packs_epi32(q2, q3), 0xD8);
+        const __m256i b32 = _mm256_permute4x64_epi64(_mm256_packs_epi16(p01, p23), 0xD8);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst_blocks[b].qs), b32);
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2PackQueries8(const float* q_row8, std::size_t dim, float* q_t8) noexcept {
+    std::size_t d0 = 0;
+    for (; d0 + 8u <= dim; d0 += 8u) {
+        __m256 r0 = _mm256_loadu_ps(q_row8 + 0u * dim + d0);
+        __m256 r1 = _mm256_loadu_ps(q_row8 + 1u * dim + d0);
+        __m256 r2 = _mm256_loadu_ps(q_row8 + 2u * dim + d0);
+        __m256 r3 = _mm256_loadu_ps(q_row8 + 3u * dim + d0);
+        __m256 r4 = _mm256_loadu_ps(q_row8 + 4u * dim + d0);
+        __m256 r5 = _mm256_loadu_ps(q_row8 + 5u * dim + d0);
+        __m256 r6 = _mm256_loadu_ps(q_row8 + 6u * dim + d0);
+        __m256 r7 = _mm256_loadu_ps(q_row8 + 7u * dim + d0);
+        Transpose8x8Regs(r0, r1, r2, r3, r4, r5, r6, r7);
+        _mm256_storeu_ps(q_t8 + (d0 + 0u) * 8u, r0);
+        _mm256_storeu_ps(q_t8 + (d0 + 1u) * 8u, r1);
+        _mm256_storeu_ps(q_t8 + (d0 + 2u) * 8u, r2);
+        _mm256_storeu_ps(q_t8 + (d0 + 3u) * 8u, r3);
+        _mm256_storeu_ps(q_t8 + (d0 + 4u) * 8u, r4);
+        _mm256_storeu_ps(q_t8 + (d0 + 5u) * 8u, r5);
+        _mm256_storeu_ps(q_t8 + (d0 + 6u) * 8u, r6);
+        _mm256_storeu_ps(q_t8 + (d0 + 7u) * 8u, r7);
+    }
+    for (; d0 < dim; ++d0) {
+        float* dst = q_t8 + d0 * 8u;
+        for (std::size_t r = 0; r < 8u; ++r) {
+            dst[r] = q_row8[r * dim + d0];
+        }
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2UnpackOutputs8(const float* o_t8, std::size_t dim, float* o_row8) noexcept {
+    std::size_t d0 = 0;
+    for (; d0 + 8u <= dim; d0 += 8u) {
+        __m256 r0 = _mm256_loadu_ps(o_t8 + (d0 + 0u) * 8u);
+        __m256 r1 = _mm256_loadu_ps(o_t8 + (d0 + 1u) * 8u);
+        __m256 r2 = _mm256_loadu_ps(o_t8 + (d0 + 2u) * 8u);
+        __m256 r3 = _mm256_loadu_ps(o_t8 + (d0 + 3u) * 8u);
+        __m256 r4 = _mm256_loadu_ps(o_t8 + (d0 + 4u) * 8u);
+        __m256 r5 = _mm256_loadu_ps(o_t8 + (d0 + 5u) * 8u);
+        __m256 r6 = _mm256_loadu_ps(o_t8 + (d0 + 6u) * 8u);
+        __m256 r7 = _mm256_loadu_ps(o_t8 + (d0 + 7u) * 8u);
+        Transpose8x8Regs(r0, r1, r2, r3, r4, r5, r6, r7);
+        _mm256_storeu_ps(o_row8 + 0u * dim + d0, r0);
+        _mm256_storeu_ps(o_row8 + 1u * dim + d0, r1);
+        _mm256_storeu_ps(o_row8 + 2u * dim + d0, r2);
+        _mm256_storeu_ps(o_row8 + 3u * dim + d0, r3);
+        _mm256_storeu_ps(o_row8 + 4u * dim + d0, r4);
+        _mm256_storeu_ps(o_row8 + 5u * dim + d0, r5);
+        _mm256_storeu_ps(o_row8 + 6u * dim + d0, r6);
+        _mm256_storeu_ps(o_row8 + 7u * dim + d0, r7);
+    }
+    for (; d0 < dim; ++d0) {
+        const float* src = o_t8 + d0 * 8u;
+        for (std::size_t r = 0; r < 8u; ++r) {
+            o_row8[r * dim + d0] = src[r];
+        }
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2ScaleAndPackBf16(const float* src_fp32, float scale, std::size_t count,
+                                             std::uint16_t* dst_bf16, float* dst_fp32) noexcept {
     const __m256 vscale = _mm256_set1_ps(scale);
-    __m256 vmax = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
-    __m256 vnan = _mm256_setzero_ps();
+    const __m256i v_bias = _mm256_set1_epi32(0x7FFF);
+    const __m256i v_one = _mm256_set1_epi32(1);
+    const __m256i v_qnan_bit = _mm256_set1_epi32(0x0040);
+
+    std::size_t i = 0;
+    for (; i + 8u <= count; i += 8u) {
+        const __m256 vf = _mm256_mul_ps(_mm256_loadu_ps(src_fp32 + i), vscale);
+        if (dst_fp32 != nullptr) {
+            _mm256_storeu_ps(dst_fp32 + i, vf);
+        }
+        if (dst_bf16 != nullptr) {
+            const __m256i u = _mm256_castps_si256(vf);
+            const __m256i nan_m = _mm256_castps_si256(_mm256_cmp_ps(vf, vf, _CMP_UNORD_Q));
+            const __m256i hi16 = _mm256_srli_epi32(u, 16);
+            const __m256i lsb = _mm256_and_si256(hi16, v_one);
+            const __m256i rnd = _mm256_srli_epi32(_mm256_add_epi32(u, _mm256_add_epi32(v_bias, lsb)), 16);
+            const __m256i qnan = _mm256_or_si256(hi16, v_qnan_bit);
+            const __m256i res32 = _mm256_blendv_epi8(rnd, qnan, nan_m);
+            const __m128i lo = _mm256_castsi256_si128(res32);
+            const __m128i hi = _mm256_extracti128_si256(res32, 1);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_bf16 + i), _mm_packus_epi32(lo, hi));
+        }
+    }
+    for (; i < count; ++i) {
+        const float f = src_fp32[i] * scale;
+        if (dst_fp32 != nullptr) {
+            dst_fp32[i] = f;
+        }
+        if (dst_bf16 != nullptr) {
+            dst_bf16[i] = Fp32ToBf16RneLocal(f);
+        }
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery16Prepacked(const float* q_t_lo, const float* q_t_hi,
+                                                          const float* k_tile_fp32, const float* v_tile_fp32,
+                                                          std::size_t tlen, std::size_t dim, float scale,
+                                                          float* m_acc16, float* l_acc16, float* o_t_lo,
+                                                          float* o_t_hi, float* scratch_sc_w16) noexcept {
+    // 1. 16-Query x 4-Token AVX2 FMA Score GEMM (`8` independent YMM accumulators saturate dual FMA pipes!).
+    const __m256 vscale = _mm256_set1_ps(scale);
+    __m256 vmax_lo = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
+    __m256 vmax_hi = vmax_lo;
+    __m256 vnan_lo = _mm256_setzero_ps();
+    __m256 vnan_hi = _mm256_setzero_ps();
 
     std::size_t t = 0;
     for (; t + 4u <= tlen; t += 4u) {
@@ -146,36 +518,369 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const floa
         const float* k2 = k_tile_fp32 + (t + 2u) * dim;
         const float* k3 = k_tile_fp32 + (t + 3u) * dim;
 
-        __m256 a0 = _mm256_setzero_ps();
-        __m256 a1 = _mm256_setzero_ps();
-        __m256 a2 = _mm256_setzero_ps();
-        __m256 a3 = _mm256_setzero_ps();
+        __m256 a0_lo = _mm256_setzero_ps(), a0_hi = _mm256_setzero_ps();
+        __m256 a1_lo = _mm256_setzero_ps(), a1_hi = _mm256_setzero_ps();
+        __m256 a2_lo = _mm256_setzero_ps(), a2_hi = _mm256_setzero_ps();
+        __m256 a3_lo = _mm256_setzero_ps(), a3_hi = _mm256_setzero_ps();
 
         for (std::size_t d = 0; d < dim; ++d) {
-            const __m256 vq = _mm256_loadu_ps(scratch_q_t + d * 8u);
+            const __m256 vq_lo = _mm256_loadu_ps(q_t_lo + d * 8u);
+            const __m256 vq_hi = _mm256_loadu_ps(q_t_hi + d * 8u);
+
+            const __m256 vk0 = _mm256_broadcast_ss(k0 + d);
+            a0_lo = _mm256_fmadd_ps(vq_lo, vk0, a0_lo);
+            a0_hi = _mm256_fmadd_ps(vq_hi, vk0, a0_hi);
+
+            const __m256 vk1 = _mm256_broadcast_ss(k1 + d);
+            a1_lo = _mm256_fmadd_ps(vq_lo, vk1, a1_lo);
+            a1_hi = _mm256_fmadd_ps(vq_hi, vk1, a1_hi);
+
+            const __m256 vk2 = _mm256_broadcast_ss(k2 + d);
+            a2_lo = _mm256_fmadd_ps(vq_lo, vk2, a2_lo);
+            a2_hi = _mm256_fmadd_ps(vq_hi, vk2, a2_hi);
+
+            const __m256 vk3 = _mm256_broadcast_ss(k3 + d);
+            a3_lo = _mm256_fmadd_ps(vq_lo, vk3, a3_lo);
+            a3_hi = _mm256_fmadd_ps(vq_hi, vk3, a3_hi);
+        }
+
+        a0_lo = _mm256_mul_ps(a0_lo, vscale);
+        a0_hi = _mm256_mul_ps(a0_hi, vscale);
+        a1_lo = _mm256_mul_ps(a1_lo, vscale);
+        a1_hi = _mm256_mul_ps(a1_hi, vscale);
+        a2_lo = _mm256_mul_ps(a2_lo, vscale);
+        a2_hi = _mm256_mul_ps(a2_hi, vscale);
+        a3_lo = _mm256_mul_ps(a3_lo, vscale);
+        a3_hi = _mm256_mul_ps(a3_hi, vscale);
+
+        const __m256 s_all_lo = _mm256_add_ps(_mm256_add_ps(a0_lo, a1_lo), _mm256_add_ps(a2_lo, a3_lo));
+        const __m256 s_all_hi = _mm256_add_ps(_mm256_add_ps(a0_hi, a1_hi), _mm256_add_ps(a2_hi, a3_hi));
+        vnan_lo = _mm256_or_ps(vnan_lo, _mm256_cmp_ps(s_all_lo, s_all_lo, _CMP_UNORD_Q));
+        vnan_hi = _mm256_or_ps(vnan_hi, _mm256_cmp_ps(s_all_hi, s_all_hi, _CMP_UNORD_Q));
+        vmax_lo = _mm256_max_ps(vmax_lo, _mm256_max_ps(_mm256_max_ps(a0_lo, a1_lo), _mm256_max_ps(a2_lo, a3_lo)));
+        vmax_hi = _mm256_max_ps(vmax_hi, _mm256_max_ps(_mm256_max_ps(a0_hi, a1_hi), _mm256_max_ps(a2_hi, a3_hi)));
+
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 0u) * 16u + 0u, a0_lo);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 0u) * 16u + 8u, a0_hi);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 1u) * 16u + 0u, a1_lo);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 1u) * 16u + 8u, a1_hi);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 2u) * 16u + 0u, a2_lo);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 2u) * 16u + 8u, a2_hi);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 3u) * 16u + 0u, a3_lo);
+        _mm256_storeu_ps(scratch_sc_w16 + (t + 3u) * 16u + 8u, a3_hi);
+    }
+    for (; t < tlen; ++t) {
+        const float* kt = k_tile_fp32 + t * dim;
+        __m256 a_lo = _mm256_setzero_ps();
+        __m256 a_hi = _mm256_setzero_ps();
+        for (std::size_t d = 0; d < dim; ++d) {
+            const __m256 vk = _mm256_broadcast_ss(kt + d);
+            a_lo = _mm256_fmadd_ps(_mm256_loadu_ps(q_t_lo + d * 8u), vk, a_lo);
+            a_hi = _mm256_fmadd_ps(_mm256_loadu_ps(q_t_hi + d * 8u), vk, a_hi);
+        }
+        a_lo = _mm256_mul_ps(a_lo, vscale);
+        a_hi = _mm256_mul_ps(a_hi, vscale);
+        vnan_lo = _mm256_or_ps(vnan_lo, _mm256_cmp_ps(a_lo, a_lo, _CMP_UNORD_Q));
+        vnan_hi = _mm256_or_ps(vnan_hi, _mm256_cmp_ps(a_hi, a_hi, _CMP_UNORD_Q));
+        vmax_lo = _mm256_max_ps(vmax_lo, a_lo);
+        vmax_hi = _mm256_max_ps(vmax_hi, a_hi);
+        _mm256_storeu_ps(scratch_sc_w16 + t * 16u + 0u, a_lo);
+        _mm256_storeu_ps(scratch_sc_w16 + t * 16u + 8u, a_hi);
+    }
+    vmax_lo = _mm256_or_ps(vmax_lo, vnan_lo);
+    vmax_hi = _mm256_or_ps(vmax_hi, vnan_hi);
+
+    // 2. Vectorized 16-Query Online-Softmax Rescale directly on `[dim, 8]` `o_t_lo` and `o_t_hi`.
+    alignas(32) float tile_max[16];
+    alignas(32) float m_new[16];
+    alignas(32) float a_old[16];
+    _mm256_store_ps(tile_max + 0u, vmax_lo);
+    _mm256_store_ps(tile_max + 8u, vmax_hi);
+    RescaleTransposedOutput8(m_acc16 + 0u, tile_max + 0u, m_new + 0u, a_old + 0u, o_t_lo, dim);
+    RescaleTransposedOutput8(m_acc16 + 8u, tile_max + 8u, m_new + 8u, a_old + 8u, o_t_hi, dim);
+
+    const __m256 vm_new_lo = _mm256_load_ps(m_new + 0u);
+    const __m256 vm_new_hi = _mm256_load_ps(m_new + 8u);
+    __m256 vlsum_lo = _mm256_setzero_ps();
+    __m256 vlsum_hi = _mm256_setzero_ps();
+    for (std::size_t ti = 0; ti < tlen; ++ti) {
+        float* sw = scratch_sc_w16 + ti * 16u;
+        const __m256 w_lo = Avx2ExpPs(_mm256_sub_ps(_mm256_loadu_ps(sw + 0u), vm_new_lo));
+        const __m256 w_hi = Avx2ExpPs(_mm256_sub_ps(_mm256_loadu_ps(sw + 8u), vm_new_hi));
+        _mm256_storeu_ps(sw + 0u, w_lo);
+        _mm256_storeu_ps(sw + 8u, w_hi);
+        vlsum_lo = _mm256_add_ps(vlsum_lo, w_lo);
+        vlsum_hi = _mm256_add_ps(vlsum_hi, w_hi);
+    }
+    alignas(32) float lsum[16];
+    _mm256_store_ps(lsum + 0u, vlsum_lo);
+    _mm256_store_ps(lsum + 8u, vlsum_hi);
+    for (std::size_t r = 0; r < 16u; ++r) {
+        l_acc16[r] = a_old[r] * l_acc16[r] + lsum[r];
+        m_acc16[r] = m_new[r];
+    }
+
+    // 3. Register-Resident 16-Query x 4-Dim (`8` YMM accumulators, ZERO 8x8 transposes!) Weighted V GEMM.
+    std::size_t d0 = 0;
+    for (; d0 + 4u <= dim; d0 += 4u) {
+        __m256 o0_lo = _mm256_loadu_ps(o_t_lo + (d0 + 0u) * 8u);
+        __m256 o0_hi = _mm256_loadu_ps(o_t_hi + (d0 + 0u) * 8u);
+        __m256 o1_lo = _mm256_loadu_ps(o_t_lo + (d0 + 1u) * 8u);
+        __m256 o1_hi = _mm256_loadu_ps(o_t_hi + (d0 + 1u) * 8u);
+        __m256 o2_lo = _mm256_loadu_ps(o_t_lo + (d0 + 2u) * 8u);
+        __m256 o2_hi = _mm256_loadu_ps(o_t_hi + (d0 + 2u) * 8u);
+        __m256 o3_lo = _mm256_loadu_ps(o_t_lo + (d0 + 3u) * 8u);
+        __m256 o3_hi = _mm256_loadu_ps(o_t_hi + (d0 + 3u) * 8u);
+
+        for (std::size_t ti = 0; ti < tlen; ++ti) {
+            const float* sw = scratch_sc_w16 + ti * 16u;
+            const __m256 vw_lo = _mm256_loadu_ps(sw + 0u);
+            const __m256 vw_hi = _mm256_loadu_ps(sw + 8u);
+            const float* vt = v_tile_fp32 + ti * dim + d0;
+
+            const __m256 vv0 = _mm256_broadcast_ss(vt + 0u);
+            o0_lo = _mm256_fmadd_ps(vw_lo, vv0, o0_lo);
+            o0_hi = _mm256_fmadd_ps(vw_hi, vv0, o0_hi);
+
+            const __m256 vv1 = _mm256_broadcast_ss(vt + 1u);
+            o1_lo = _mm256_fmadd_ps(vw_lo, vv1, o1_lo);
+            o1_hi = _mm256_fmadd_ps(vw_hi, vv1, o1_hi);
+
+            const __m256 vv2 = _mm256_broadcast_ss(vt + 2u);
+            o2_lo = _mm256_fmadd_ps(vw_lo, vv2, o2_lo);
+            o2_hi = _mm256_fmadd_ps(vw_hi, vv2, o2_hi);
+
+            const __m256 vv3 = _mm256_broadcast_ss(vt + 3u);
+            o3_lo = _mm256_fmadd_ps(vw_lo, vv3, o3_lo);
+            o3_hi = _mm256_fmadd_ps(vw_hi, vv3, o3_hi);
+        }
+
+        _mm256_storeu_ps(o_t_lo + (d0 + 0u) * 8u, o0_lo);
+        _mm256_storeu_ps(o_t_hi + (d0 + 0u) * 8u, o0_hi);
+        _mm256_storeu_ps(o_t_lo + (d0 + 1u) * 8u, o1_lo);
+        _mm256_storeu_ps(o_t_hi + (d0 + 1u) * 8u, o1_hi);
+        _mm256_storeu_ps(o_t_lo + (d0 + 2u) * 8u, o2_lo);
+        _mm256_storeu_ps(o_t_hi + (d0 + 2u) * 8u, o2_hi);
+        _mm256_storeu_ps(o_t_lo + (d0 + 3u) * 8u, o3_lo);
+        _mm256_storeu_ps(o_t_hi + (d0 + 3u) * 8u, o3_hi);
+    }
+    for (; d0 < dim; ++d0) {
+        __m256 o_lo = _mm256_loadu_ps(o_t_lo + d0 * 8u);
+        __m256 o_hi = _mm256_loadu_ps(o_t_hi + d0 * 8u);
+        for (std::size_t ti = 0; ti < tlen; ++ti) {
+            const float* sw = scratch_sc_w16 + ti * 16u;
+            const __m256 vv = _mm256_broadcast_ss(v_tile_fp32 + ti * dim + d0);
+            o_lo = _mm256_fmadd_ps(_mm256_loadu_ps(sw + 0u), vv, o_lo);
+            o_hi = _mm256_fmadd_ps(_mm256_loadu_ps(sw + 8u), vv, o_hi);
+        }
+        _mm256_storeu_ps(o_t_lo + d0 * 8u, o_lo);
+        _mm256_storeu_ps(o_t_hi + d0 * 8u, o_hi);
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8Prepacked(const float* q_t, const float* k_tile_fp32,
+                                                         const float* v_tile_fp32, std::size_t tlen, std::size_t dim,
+                                                         float scale, float* m_acc8, float* l_acc8, float* o_t,
+                                                         float* scratch_sc_w8) noexcept {
+    // 1. 8-Query x 8-Token (2-way unrolled = `8` YMM accumulators) AVX2 FMA Score GEMM.
+    const __m256 vscale = _mm256_set1_ps(scale);
+    __m256 vmax = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
+    __m256 vnan = _mm256_setzero_ps();
+
+    std::size_t t = 0;
+    for (; t + 8u <= tlen; t += 8u) {
+        const float* k0 = k_tile_fp32 + (t + 0u) * dim;
+        const float* k1 = k_tile_fp32 + (t + 1u) * dim;
+        const float* k2 = k_tile_fp32 + (t + 2u) * dim;
+        const float* k3 = k_tile_fp32 + (t + 3u) * dim;
+        const float* k4 = k_tile_fp32 + (t + 4u) * dim;
+        const float* k5 = k_tile_fp32 + (t + 5u) * dim;
+        const float* k6 = k_tile_fp32 + (t + 6u) * dim;
+        const float* k7 = k_tile_fp32 + (t + 7u) * dim;
+
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        __m256 a4 = _mm256_setzero_ps(), a5 = _mm256_setzero_ps();
+        __m256 a6 = _mm256_setzero_ps(), a7 = _mm256_setzero_ps();
+
+        for (std::size_t d = 0; d < dim; ++d) {
+            const __m256 vq = _mm256_loadu_ps(q_t + d * 8u);
             a0 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k0 + d), a0);
             a1 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k1 + d), a1);
             a2 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k2 + d), a2);
             a3 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k3 + d), a3);
+            a4 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k4 + d), a4);
+            a5 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k5 + d), a5);
+            a6 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k6 + d), a6);
+            a7 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k7 + d), a7);
         }
 
         a0 = _mm256_mul_ps(a0, vscale);
         a1 = _mm256_mul_ps(a1, vscale);
         a2 = _mm256_mul_ps(a2, vscale);
         a3 = _mm256_mul_ps(a3, vscale);
+        a4 = _mm256_mul_ps(a4, vscale);
+        a5 = _mm256_mul_ps(a5, vscale);
+        a6 = _mm256_mul_ps(a6, vscale);
+        a7 = _mm256_mul_ps(a7, vscale);
 
-        const __m256 sum01 = _mm256_add_ps(a0, a1);
-        const __m256 sum23 = _mm256_add_ps(a2, a3);
-        const __m256 sum_all = _mm256_add_ps(sum01, sum23);
-        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(sum_all, sum_all, _CMP_UNORD_Q));
+        const __m256 s03 = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        const __m256 s47 = _mm256_add_ps(_mm256_add_ps(a4, a5), _mm256_add_ps(a6, a7));
+        const __m256 s_all = _mm256_add_ps(s03, s47);
+        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(s_all, s_all, _CMP_UNORD_Q));
+
+        const __m256 m03 = _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3));
+        const __m256 m47 = _mm256_max_ps(_mm256_max_ps(a4, a5), _mm256_max_ps(a6, a7));
+        vmax = _mm256_max_ps(vmax, _mm256_max_ps(m03, m47));
+
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 0u) * 8u, a0);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 1u) * 8u, a1);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 2u) * 8u, a2);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 3u) * 8u, a3);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 4u) * 8u, a4);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 5u) * 8u, a5);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 6u) * 8u, a6);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 7u) * 8u, a7);
+    }
+    for (; t + 4u <= tlen; t += 4u) {
+        const float* k0 = k_tile_fp32 + (t + 0u) * dim;
+        const float* k1 = k_tile_fp32 + (t + 1u) * dim;
+        const float* k2 = k_tile_fp32 + (t + 2u) * dim;
+        const float* k3 = k_tile_fp32 + (t + 3u) * dim;
+
+        __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+        for (std::size_t d = 0; d < dim; ++d) {
+            const __m256 vq = _mm256_loadu_ps(q_t + d * 8u);
+            a0 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k0 + d), a0);
+            a1 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k1 + d), a1);
+            a2 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k2 + d), a2);
+            a3 = _mm256_fmadd_ps(vq, _mm256_broadcast_ss(k3 + d), a3);
+        }
+        a0 = _mm256_mul_ps(a0, vscale);
+        a1 = _mm256_mul_ps(a1, vscale);
+        a2 = _mm256_mul_ps(a2, vscale);
+        a3 = _mm256_mul_ps(a3, vscale);
+
+        const __m256 s_all = _mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3));
+        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(s_all, s_all, _CMP_UNORD_Q));
         vmax = _mm256_max_ps(vmax, _mm256_max_ps(_mm256_max_ps(a0, a1), _mm256_max_ps(a2, a3)));
 
-        _mm256_storeu_ps(scratch_sc_w + (t + 0u) * 8u, a0);
-        _mm256_storeu_ps(scratch_sc_w + (t + 1u) * 8u, a1);
-        _mm256_storeu_ps(scratch_sc_w + (t + 2u) * 8u, a2);
-        _mm256_storeu_ps(scratch_sc_w + (t + 3u) * 8u, a3);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 0u) * 8u, a0);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 1u) * 8u, a1);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 2u) * 8u, a2);
+        _mm256_storeu_ps(scratch_sc_w8 + (t + 3u) * 8u, a3);
     }
     for (; t < tlen; ++t) {
+        const float* kt = k_tile_fp32 + t * dim;
+        __m256 a0 = _mm256_setzero_ps();
+        for (std::size_t d = 0; d < dim; ++d) {
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q_t + d * 8u), _mm256_broadcast_ss(kt + d), a0);
+        }
+        a0 = _mm256_mul_ps(a0, vscale);
+        vnan = _mm256_or_ps(vnan, _mm256_cmp_ps(a0, a0, _CMP_UNORD_Q));
+        vmax = _mm256_max_ps(vmax, a0);
+        _mm256_storeu_ps(scratch_sc_w8 + t * 8u, a0);
+    }
+    vmax = _mm256_or_ps(vmax, vnan);
+
+    // 2. Vectorized 8-Query Online-Softmax Rescale directly on `[dim, 8]` `o_t`.
+    alignas(32) float tile_max[8];
+    alignas(32) float m_new[8];
+    alignas(32) float a_old[8];
+    _mm256_store_ps(tile_max, vmax);
+    RescaleTransposedOutput8(m_acc8, tile_max, m_new, a_old, o_t, dim);
+
+    const __m256 vm_new = _mm256_load_ps(m_new);
+    __m256 vlsum = _mm256_setzero_ps();
+    for (std::size_t ti = 0; ti < tlen; ++ti) {
+        const __m256 w = Avx2ExpPs(_mm256_sub_ps(_mm256_loadu_ps(scratch_sc_w8 + ti * 8u), vm_new));
+        _mm256_storeu_ps(scratch_sc_w8 + ti * 8u, w);
+        vlsum = _mm256_add_ps(vlsum, w);
+    }
+    alignas(32) float lsum[8];
+    _mm256_store_ps(lsum, vlsum);
+    for (std::size_t r = 0; r < 8u; ++r) {
+        l_acc8[r] = a_old[r] * l_acc8[r] + lsum[r];
+        m_acc8[r] = m_new[r];
+    }
+
+    // 3. Register-Resident 8-Dim x 8-Query (`8` YMM accumulators, ZERO 8x8 transposes!) Weighted V GEMM.
+    std::size_t d0 = 0;
+    for (; d0 + 8u <= dim; d0 += 8u) {
+        __m256 o0 = _mm256_loadu_ps(o_t + (d0 + 0u) * 8u);
+        __m256 o1 = _mm256_loadu_ps(o_t + (d0 + 1u) * 8u);
+        __m256 o2 = _mm256_loadu_ps(o_t + (d0 + 2u) * 8u);
+        __m256 o3 = _mm256_loadu_ps(o_t + (d0 + 3u) * 8u);
+        __m256 o4 = _mm256_loadu_ps(o_t + (d0 + 4u) * 8u);
+        __m256 o5 = _mm256_loadu_ps(o_t + (d0 + 5u) * 8u);
+        __m256 o6 = _mm256_loadu_ps(o_t + (d0 + 6u) * 8u);
+        __m256 o7 = _mm256_loadu_ps(o_t + (d0 + 7u) * 8u);
+
+        for (std::size_t ti = 0; ti < tlen; ++ti) {
+            const __m256 vw = _mm256_loadu_ps(scratch_sc_w8 + ti * 8u);
+            const float* vt = v_tile_fp32 + ti * dim + d0;
+            o0 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 0u), o0);
+            o1 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 1u), o1);
+            o2 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 2u), o2);
+            o3 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 3u), o3);
+            o4 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 4u), o4);
+            o5 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 5u), o5);
+            o6 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 6u), o6);
+            o7 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 7u), o7);
+        }
+
+        _mm256_storeu_ps(o_t + (d0 + 0u) * 8u, o0);
+        _mm256_storeu_ps(o_t + (d0 + 1u) * 8u, o1);
+        _mm256_storeu_ps(o_t + (d0 + 2u) * 8u, o2);
+        _mm256_storeu_ps(o_t + (d0 + 3u) * 8u, o3);
+        _mm256_storeu_ps(o_t + (d0 + 4u) * 8u, o4);
+        _mm256_storeu_ps(o_t + (d0 + 5u) * 8u, o5);
+        _mm256_storeu_ps(o_t + (d0 + 6u) * 8u, o6);
+        _mm256_storeu_ps(o_t + (d0 + 7u) * 8u, o7);
+    }
+    for (; d0 < dim; ++d0) {
+        __m256 od = _mm256_loadu_ps(o_t + d0 * 8u);
+        for (std::size_t ti = 0; ti < tlen; ++ti) {
+            od = _mm256_fmadd_ps(_mm256_loadu_ps(scratch_sc_w8 + ti * 8u),
+                                 _mm256_broadcast_ss(v_tile_fp32 + ti * dim + d0), od);
+        }
+        _mm256_storeu_ps(o_t + d0 * 8u, od);
+    }
+}
+
+SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const float* k_tile_fp32,
+                                                const float* v_tile_fp32, std::size_t tlen, std::size_t dim,
+                                                float scale, float* m_acc8, float* l_acc8, float* o_base8,
+                                                float* scratch_q_t, float* scratch_sc_w) noexcept {
+    Avx2PackQueries8(q_base8, dim, scratch_q_t);
+    // Use `scratch_q_t` for `q_t`; pack `o_base8` in-place via `o_t` at `scratch_q_t`? No: `scratch_q_t` only had `8*dim`,
+    // so keep row-major `o_base8` wrapper via stack/L1 buffer when `dim <= 256` or pack/unpack cleanly.
+    alignas(32) float stack_o_t[8u * 256u];
+    if (dim <= 256u) {
+        bool all_neginf = true;
+        for (std::size_t r = 0; r < 8u; ++r) {
+            if (!IsNegInfBits(FloatToBitsLocal(m_acc8[r]))) {
+                all_neginf = false;
+                break;
+            }
+        }
+        if (all_neginf) {
+            std::memset(stack_o_t, 0, dim * 8u * sizeof(float));
+        } else {
+            Avx2PackQueries8(o_base8, dim, stack_o_t);
+        }
+        Avx2SweepFp32TileQuery8Prepacked(scratch_q_t, k_tile_fp32, v_tile_fp32, tlen, dim, scale, m_acc8, l_acc8,
+                                         stack_o_t, scratch_sc_w);
+        Avx2UnpackOutputs8(stack_o_t, dim, o_base8);
+        return;
+    }
+
+    // Fallback for unusually wide `dim > 256`
+    const __m256 vscale = _mm256_set1_ps(scale);
+    __m256 vmax = _mm256_castsi256_ps(_mm256_set1_epi32(static_cast<int>(0xFF800000u)));
+    __m256 vnan = _mm256_setzero_ps();
+    for (std::size_t t = 0; t < tlen; ++t) {
         const float* kt = k_tile_fp32 + t * dim;
         __m256 a0 = _mm256_setzero_ps();
         for (std::size_t d = 0; d < dim; ++d) {
@@ -188,7 +893,6 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const floa
     }
     vmax = _mm256_or_ps(vmax, vnan);
 
-    // 3. Vectorized 8-Query Online-Softmax Rescale (handles FP32 underflow `a_old == 0` and NaNs exactly!)
     alignas(32) float tile_max[8];
     _mm256_storeu_ps(tile_max, vmax);
     alignas(32) float m_new[8];
@@ -200,48 +904,29 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const floa
         const float mn = MaxPreservingNanLocal(m_prev, tile_max[r]);
         m_new[r] = mn;
         const std::uint32_t u_mn = FloatToBitsLocal(mn);
-
         float* out_r = o_base8 + r * dim;
         if (!had_prior) {
             a_old[r] = 0.0F;
         } else if (IsNanBits(u_prev) || IsNanBits(u_mn)) {
             const float qnan = QuietNanLocal();
             a_old[r] = qnan;
-            const __m256 vnan_fill = _mm256_set1_ps(qnan);
-            std::size_t d = 0;
-            for (; d + 8u <= dim; d += 8u) {
-                _mm256_storeu_ps(out_r + d, vnan_fill);
-            }
-            for (; d < dim; ++d) {
-                out_r[d] = qnan;
-            }
+            for (std::size_t d = 0; d < dim; ++d) out_r[d] = qnan;
         } else if (!IsFiniteBits(u_prev)) {
-            // Prior max was +inf; m_prev - mn is NaN if mn == +inf, propagating NaN cleanly.
             const float diff = m_prev - mn;
             a_old[r] = IsNanBits(FloatToBitsLocal(diff)) ? QuietNanLocal() : 1.0F;
             if (IsNanBits(FloatToBitsLocal(a_old[r]))) {
-                const float qnan = a_old[r];
-                for (std::size_t d = 0; d < dim; ++d) out_r[d] = qnan;
+                for (std::size_t d = 0; d < dim; ++d) out_r[d] = a_old[r];
             }
         } else {
             const float a = ExpScalarLocal(m_prev - mn);
             a_old[r] = a;
             if (a == 0.0F) {
-                // FP32 underflow (`m_prev - mn < -87.34F`): MUST zero prior `o_acc`!
                 std::memset(out_r, 0, dim * sizeof(float));
             } else if (a != 1.0F) {
-                const __m256 va = _mm256_set1_ps(a);
-                std::size_t d = 0;
-                for (; d + 8u <= dim; d += 8u) {
-                    _mm256_storeu_ps(out_r + d, _mm256_mul_ps(_mm256_loadu_ps(out_r + d), va));
-                }
-                for (; d < dim; ++d) {
-                    out_r[d] *= a;
-                }
+                for (std::size_t d = 0; d < dim; ++d) out_r[d] *= a;
             }
         }
     }
-
     const __m256 vm_new = _mm256_loadu_ps(m_new);
     __m256 vlsum = _mm256_setzero_ps();
     for (std::size_t ti = 0; ti < tlen; ++ti) {
@@ -255,53 +940,7 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const floa
         l_acc8[r] = a_old[r] * l_acc8[r] + lsum[r];
         m_acc8[r] = m_new[r];
     }
-
-    // 4. Register-Resident 8-Dim x 8-Query (`64` floats in `ymm0..ymm7`) Weighted V GEMM
-    std::size_t d0 = 0;
-    for (; d0 + 8u <= dim; d0 += 8u) {
-        alignas(32) float block8x8[8][8];
-        for (std::size_t k = 0; k < 8u; ++k) {
-            for (std::size_t r = 0; r < 8u; ++r) {
-                block8x8[k][r] = o_base8[r * dim + d0 + k];
-            }
-        }
-        __m256 o0 = _mm256_load_ps(block8x8[0]);
-        __m256 o1 = _mm256_load_ps(block8x8[1]);
-        __m256 o2 = _mm256_load_ps(block8x8[2]);
-        __m256 o3 = _mm256_load_ps(block8x8[3]);
-        __m256 o4 = _mm256_load_ps(block8x8[4]);
-        __m256 o5 = _mm256_load_ps(block8x8[5]);
-        __m256 o6 = _mm256_load_ps(block8x8[6]);
-        __m256 o7 = _mm256_load_ps(block8x8[7]);
-
-        for (std::size_t ti = 0; ti < tlen; ++ti) {
-            const __m256 vw = _mm256_loadu_ps(scratch_sc_w + ti * 8u);
-            const float* vt = v_tile_fp32 + ti * dim + d0;
-            o0 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 0u), o0);
-            o1 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 1u), o1);
-            o2 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 2u), o2);
-            o3 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 3u), o3);
-            o4 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 4u), o4);
-            o5 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 5u), o5);
-            o6 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 6u), o6);
-            o7 = _mm256_fmadd_ps(vw, _mm256_broadcast_ss(vt + 7u), o7);
-        }
-
-        _mm256_store_ps(block8x8[0], o0);
-        _mm256_store_ps(block8x8[1], o1);
-        _mm256_store_ps(block8x8[2], o2);
-        _mm256_store_ps(block8x8[3], o3);
-        _mm256_store_ps(block8x8[4], o4);
-        _mm256_store_ps(block8x8[5], o5);
-        _mm256_store_ps(block8x8[6], o6);
-        _mm256_store_ps(block8x8[7], o7);
-        for (std::size_t k = 0; k < 8u; ++k) {
-            for (std::size_t r = 0; r < 8u; ++r) {
-                o_base8[r * dim + d0 + k] = block8x8[k][r];
-            }
-        }
-    }
-    for (; d0 < dim; ++d0) {
+    for (std::size_t d0 = 0; d0 < dim; ++d0) {
         for (std::size_t ti = 0; ti < tlen; ++ti) {
             const float vv = v_tile_fp32[ti * dim + d0];
             const float* wr = scratch_sc_w + ti * 8u;
@@ -315,9 +954,11 @@ SONDER_AVX2_TARGET void Avx2SweepFp32TileQuery8(const float* q_base8, const floa
 SONDER_AVX2_TARGET void Avx2UnpackBf16ToFp32(const std::uint16_t* src_bf16, float* dst_fp32,
                                              std::size_t count) noexcept {
     std::size_t i = 0;
-    for (; i + 16u <= count; i += 16u) {
-        _mm256_storeu_ps(dst_fp32 + i, LoadBf16x8AsFp32(src_bf16 + i));
+    for (; i + 32u <= count; i += 32u) {
+        _mm256_storeu_ps(dst_fp32 + i + 0u, LoadBf16x8AsFp32(src_bf16 + i + 0u));
         _mm256_storeu_ps(dst_fp32 + i + 8u, LoadBf16x8AsFp32(src_bf16 + i + 8u));
+        _mm256_storeu_ps(dst_fp32 + i + 16u, LoadBf16x8AsFp32(src_bf16 + i + 16u));
+        _mm256_storeu_ps(dst_fp32 + i + 24u, LoadBf16x8AsFp32(src_bf16 + i + 24u));
     }
     for (; i + 8u <= count; i += 8u) {
         _mm256_storeu_ps(dst_fp32 + i, LoadBf16x8AsFp32(src_bf16 + i));
@@ -329,14 +970,46 @@ SONDER_AVX2_TARGET void Avx2UnpackBf16ToFp32(const std::uint16_t* src_bf16, floa
 
 SONDER_AVX2_TARGET void Avx2UnpackQ8_0ToFp32(const SharedKvBlockQ8_0* src_blocks, float* dst_fp32,
                                              std::size_t num_blocks) noexcept {
-    for (std::size_t b = 0; b < num_blocks; ++b) {
+    std::size_t b = 0;
+    for (; b + 2u <= num_blocks; b += 2u) {
+        const __m256 vd0 = _mm256_set1_ps(Bf16ToFp32Local(src_blocks[b + 0u].d_bf16));
+        const __m256 vd1 = _mm256_set1_ps(Bf16ToFp32Local(src_blocks[b + 1u].d_bf16));
+        const std::int8_t* qs0 = src_blocks[b + 0u].qs;
+        const std::int8_t* qs1 = src_blocks[b + 1u].qs;
+        float* out0 = dst_fp32 + (b + 0u) * 32u;
+        float* out1 = dst_fp32 + (b + 1u) * 32u;
+
+        const __m128i q0_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs0 + 0u));
+        const __m128i q0_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs0 + 16u));
+        const __m128i q1_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs1 + 0u));
+        const __m128i q1_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs1 + 16u));
+
+        _mm256_storeu_ps(out0 + 0u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0_lo)), vd0));
+        _mm256_storeu_ps(out0 + 8u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q0_lo, 8))), vd0));
+        _mm256_storeu_ps(out0 + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q0_hi)), vd0));
+        _mm256_storeu_ps(out0 + 24u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q0_hi, 8))), vd0));
+
+        _mm256_storeu_ps(out1 + 0u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1_lo)), vd1));
+        _mm256_storeu_ps(out1 + 8u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q1_lo, 8))), vd1));
+        _mm256_storeu_ps(out1 + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q1_hi)), vd1));
+        _mm256_storeu_ps(out1 + 24u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q1_hi, 8))), vd1));
+    }
+    for (; b < num_blocks; ++b) {
         const __m256 vd = _mm256_set1_ps(Bf16ToFp32Local(src_blocks[b].d_bf16));
         const std::int8_t* qs = src_blocks[b].qs;
         float* out = dst_fp32 + b * 32u;
-        _mm256_storeu_ps(out + 0u, _mm256_mul_ps(LoadInt8x8AsFp32(qs + 0u), vd));
-        _mm256_storeu_ps(out + 8u, _mm256_mul_ps(LoadInt8x8AsFp32(qs + 8u), vd));
-        _mm256_storeu_ps(out + 16u, _mm256_mul_ps(LoadInt8x8AsFp32(qs + 16u), vd));
-        _mm256_storeu_ps(out + 24u, _mm256_mul_ps(LoadInt8x8AsFp32(qs + 24u), vd));
+        const __m128i q_lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 0u));
+        const __m128i q_hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qs + 16u));
+        _mm256_storeu_ps(out + 0u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_lo)), vd));
+        _mm256_storeu_ps(out + 8u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q_lo, 8))), vd));
+        _mm256_storeu_ps(out + 16u, _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q_hi)), vd));
+        _mm256_storeu_ps(out + 24u,
+                         _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_bsrli_si128(q_hi, 8))), vd));
     }
 }
 
@@ -646,6 +1319,16 @@ SONDER_AVX2_TARGET void Avx2AxpyQ8_0Single(float w, const SharedKvBlockQ8_0* v_b
 
 #else
 
+void Avx2Fwht32InPlace(float*, std::size_t) noexcept {}
+void Avx2Fwht32Copy(const float*, float*, std::size_t) noexcept {}
+void Avx2QuantizeRowBf16ToQ8_0(const std::uint16_t*, std::size_t, SharedKvBlockQ8_0*, bool) noexcept {}
+void Avx2PackQueries8(const float*, std::size_t, float*) noexcept {}
+void Avx2UnpackOutputs8(const float*, std::size_t, float*) noexcept {}
+void Avx2ScaleAndPackBf16(const float*, float, std::size_t, std::uint16_t*, float*) noexcept {}
+void Avx2SweepFp32TileQuery16Prepacked(const float*, const float*, const float*, const float*, std::size_t, std::size_t,
+                                       float, float*, float*, float*, float*, float*) noexcept {}
+void Avx2SweepFp32TileQuery8Prepacked(const float*, const float*, const float*, std::size_t, std::size_t, float, float*,
+                                      float*, float*, float*) noexcept {}
 void Avx2SweepFp32TileQuery8(const float*, const float*, const float*, std::size_t, std::size_t, float, float*, float*,
                              float*, float*, float*) noexcept {}
 void Avx2UnpackBf16ToFp32(const std::uint16_t*, float*, std::size_t) noexcept {}

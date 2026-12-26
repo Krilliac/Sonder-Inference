@@ -1182,6 +1182,9 @@ struct LlamaCppBackend::Impl {
     }
 
     SharedPrefixDecodePlanner shared_prefix_decode_planner;
+    SlotSharedKvLineageTable shared_kv_lineage;
+    std::size_t last_single_touched_slot = 0;
+    bool last_single_wiped_all_slots = false;
     std::atomic<std::uint64_t> stat_fused_decode_steps{0};
     std::atomic<std::uint64_t> stat_fused_decode_groups{0};
     std::atomic<std::uint64_t> stat_fused_decode_agents{0};
@@ -1563,6 +1566,8 @@ struct LlamaCppBackend::Impl {
             ckpts.clear();
         }
         prefix_coalescer.ResetActive();
+        shared_kv_lineage.ClearAll();
+        last_single_wiped_all_slots = true;
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -4318,6 +4323,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         decode_coalesce_cfg.swa_window_tokens =
             (impl_->swa_window > 0) ? static_cast<std::size_t>(impl_->swa_window) : 0u;
         impl_->shared_prefix_decode_planner.Configure(decode_coalesce_cfg);
+        impl_->shared_kv_lineage.Resize(n_slots);
         impl_->SyncSharedPrefixDecodeStats();
 
 #if defined(SONDER_LLAMACPP_HAS_MTMD)
@@ -6001,6 +6007,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     int64_t prefill_start_offset = 0;
     bool restored_from_l2 = false;
     bool l2_mtp_synced = false;
+    last_single_touched_slot = 0;
+    last_single_wiped_all_slots = false;
     const bool has_media = !request.media_blobs.empty();
     const bool has_restore = !has_media && !request.restore_state.empty() && request.restore_tokens > 0 &&
                              request.restore_tokens < request.prompt.size();
@@ -6009,6 +6017,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
 
     if (has_media) {
         llama_memory_seq_rm(mem, 0, -1, -1);
+        shared_kv_lineage.ClearSlot(0);
         ClearSlotCheckpoints(0);
         if (!slots.empty()) {
             slots[0].tokens.clear();
@@ -6054,6 +6063,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                                       ? SelectPrefixSlot(slots, {}, {})
                                       : SelectPrefixSlot(slots, request.prompt, request.session_key);
         slot_idx = sel.slot_index;
+        last_single_touched_slot = slot_idx;
         slot_id = static_cast<llama_seq_id>(slots[slot_idx].id);
         std::size_t lcp = request.no_cache_retain ? 0u : sel.matched_prefix;
 
@@ -6442,6 +6452,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         slot_valid = false;
         llama_memory_seq_rm(mem, slot_id, -1, -1);
         ResetSwaSlot(slot_idx);
+        shared_kv_lineage.ClearSlot(slot_idx);
         if (slot_idx < slots.size()) {
             slots[slot_idx].tokens.clear();
             slots[slot_idx].session_key.clear();
@@ -7515,37 +7526,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
     std::vector<std::unique_ptr<ActiveBatchSlot>> active;
     std::vector<std::uint8_t> slot_no_cache_retain(slots.size(), 0u);
-    std::vector<std::uint64_t> slot_shared_kv_lineage(slots.size(), 0u);
-    std::vector<std::size_t> slot_shared_kv_len(slots.size(), 0u);
-    std::uint64_t next_shared_kv_lineage = 1u;
+    if (shared_kv_lineage.size() != slots.size()) {
+        shared_kv_lineage.Resize(slots.size());
+    }
     auto clear_slot_shared_kv = [&](std::size_t idx) noexcept {
-        if (idx < slot_shared_kv_lineage.size()) {
-            slot_shared_kv_lineage[idx] = 0u;
-            slot_shared_kv_len[idx] = 0u;
-        }
+        shared_kv_lineage.ClearSlot(idx);
     };
     auto clamp_slot_shared_kv = [&](std::size_t idx, std::size_t keep_len) noexcept {
-        if (idx < slot_shared_kv_lineage.size()) {
-            if (keep_len == 0u) {
-                slot_shared_kv_lineage[idx] = 0u;
-                slot_shared_kv_len[idx] = 0u;
-            } else {
-                slot_shared_kv_len[idx] = std::min(slot_shared_kv_len[idx], keep_len);
-            }
-        }
+        shared_kv_lineage.ClampSlot(idx, keep_len);
     };
     auto link_shared_kv_clone = [&](std::size_t src_idx, std::size_t dst_idx, std::size_t shared_len) noexcept {
-        if (src_idx >= slot_shared_kv_lineage.size() || dst_idx >= slot_shared_kv_lineage.size() || shared_len == 0u) {
-            return;
-        }
-        if (slot_shared_kv_lineage[src_idx] == 0u) {
-            slot_shared_kv_lineage[src_idx] = next_shared_kv_lineage++;
-            slot_shared_kv_len[src_idx] = shared_len;
-        } else {
-            slot_shared_kv_len[src_idx] = std::max(slot_shared_kv_len[src_idx], shared_len);
-        }
-        slot_shared_kv_lineage[dst_idx] = slot_shared_kv_lineage[src_idx];
-        slot_shared_kv_len[dst_idx] = shared_len;
+        shared_kv_lineage.LinkClone(src_idx, dst_idx, shared_len);
     };
     std::size_t rr_cursor = 0;
     const auto coalesce_clock_origin = Clock::now();
@@ -8568,6 +8559,15 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     GenerateResult res = GenerateSingleLocked(*exclusive_task->req, *exclusive_task->on_token,
                                                               *exclusive_task->should_cancel);
                     inflight_exclusive = nullptr;
+                    std::vector<std::size_t> surviving_slot_lens(slots.size(), 0u);
+                    for (std::size_t si = 0; si < slots.size(); ++si) {
+                        const auto sid = static_cast<llama_seq_id>(slots[si].id);
+                        const int64_t kv_max = (mem != nullptr) ? (llama_memory_seq_pos_max(mem, sid) + 1) : 0;
+                        const std::size_t kv_sz = (kv_max > 0) ? static_cast<std::size_t>(kv_max) : 0u;
+                        surviving_slot_lens[si] = std::min(slots[si].tokens.size(), kv_sz);
+                    }
+                    shared_kv_lineage.OnExclusiveTaskCompleted(last_single_touched_slot, last_single_wiped_all_slots,
+                                                               surviving_slot_lens);
                     complete_task(exclusive_task, std::move(res));
                     continue;
                 }
@@ -10064,10 +10064,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 dv.committed_tokens = s->committed_tokens;
                 dv.kv_pos = static_cast<std::size_t>(std::max<std::int64_t>(0, item.pos_start));
                 dv.require_physical_kv_sharing = true;
-                if (s->slot_idx < slot_shared_kv_lineage.size()) {
-                    dv.physical_kv_lineage = slot_shared_kv_lineage[s->slot_idx];
-                    dv.physical_shared_kv_len = slot_shared_kv_len[s->slot_idx];
-                }
+                dv.physical_kv_lineage = shared_kv_lineage.lineage(s->slot_idx);
+                dv.physical_shared_kv_len = shared_kv_lineage.shared_len(s->slot_idx);
                 decode_views.push_back(dv);
             }
             if (decode_views.size() >= 2u) {

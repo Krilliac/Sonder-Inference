@@ -605,6 +605,175 @@ TEST_CASE("llamacpp shared-prefix gqa: extreme >110 logit jump FP32 underflow Na
     }
 }
 
+TEST_CASE("llamacpp shared-prefix gqa: Avx2Fwht32 Avx2QuantizeBlockQ8_0 Query16 microkernel and lineage reset") {
+    // 1. Bit-accurate 4-YMM `Avx2Fwht32InPlace` vs scalar (`allow_avx2=false`) across 1024 blocks + subnormals/NaN/Inf
+    {
+        std::mt19937 rng(20261225u);
+        std::uniform_real_distribution<float> dist(-32.0F, 32.0F);
+        constexpr std::size_t kVecs = 256u;
+        constexpr std::size_t kDim = 128u;  // 4 blocks of 32 = 1024 blocks total
+        std::vector<float> x_avx2(kVecs * kDim);
+        for (float& v : x_avx2) {
+            v = dist(rng);
+        }
+        // Inject subnormals and extreme finite dynamic range into block 0
+        x_avx2[0] = std::numeric_limits<float>::denorm_min();
+        x_avx2[1] = -std::numeric_limits<float>::denorm_min() * 17.0F;
+        x_avx2[2] = 65504.0F;
+        x_avx2[3] = -65504.0F;
+        x_avx2[4] = -0.0F;
+
+        std::vector<float> x_scalar = x_avx2;
+        ApplyNormalizedFwht32InPlace(x_avx2.data(), x_avx2.size(), /*allow_avx2=*/true);
+        ApplyNormalizedFwht32InPlace(x_scalar.data(), x_scalar.size(), /*allow_avx2=*/false);
+        CHECK(MaxAbsDiff(x_avx2, x_scalar) < 1e-6F);
+        for (std::size_t i = 0; i < x_avx2.size(); ++i) {
+            CHECK(std::bit_cast<std::uint32_t>(x_avx2[i]) == std::bit_cast<std::uint32_t>(x_scalar[i]));
+        }
+
+        // Verify involution `H * H = I` on AVX2 FWHT-32
+        std::vector<float> roundtrip = x_avx2;
+        ApplyNormalizedFwht32InPlace(roundtrip.data(), roundtrip.size(), /*allow_avx2=*/true);
+        // Re-create original input for round-trip check
+        std::mt19937 rng2(20261225u);
+        std::vector<float> orig(kVecs * kDim);
+        for (float& v : orig) v = dist(rng2);
+        orig[0] = std::numeric_limits<float>::denorm_min();
+        orig[1] = -std::numeric_limits<float>::denorm_min() * 17.0F;
+        orig[2] = 65504.0F;
+        orig[3] = -65504.0F;
+        orig[4] = -0.0F;
+        CHECK(MaxAbsDiff(roundtrip, orig) < 1e-2F);
+
+        // NaN and +/-Inf propagation parity
+        std::vector<float> nonfin_avx2(64u, 1.25F);
+        nonfin_avx2[7] = std::numeric_limits<float>::quiet_NaN();
+        nonfin_avx2[35] = -std::numeric_limits<float>::infinity();
+        std::vector<float> nonfin_scalar = nonfin_avx2;
+        ApplyNormalizedFwht32InPlace(nonfin_avx2.data(), nonfin_avx2.size(), /*allow_avx2=*/true);
+        ApplyNormalizedFwht32InPlace(nonfin_scalar.data(), nonfin_scalar.size(), /*allow_avx2=*/false);
+        for (std::size_t j = 0; j < 32u; ++j) {
+            CHECK(std::isnan(nonfin_avx2[j]));
+            CHECK(std::isnan(nonfin_scalar[j]));
+        }
+        for (std::size_t j = 32u; j < 64u; ++j) {
+            CHECK(std::isinf(nonfin_avx2[j]));
+            CHECK(nonfin_avx2[j] == nonfin_scalar[j]);
+        }
+    }
+
+    // 2. `Avx2QuantizeRowBf16ToQ8_0` exact block parity vs scalar (`allow_avx2=false`) + NaN/Inf/subnormal safety
+    {
+        constexpr std::size_t kHkv = 2u;
+        constexpr std::size_t kLen = 128u;
+        constexpr std::size_t kDim = 128u;
+        auto src = MakeRandomBf16(kHkv * kLen * kDim, 8801u);
+
+        // Edge blocks: all-zero, BF16 subnormal (`scale_eff` tiny -> `1/scale_eff` overflows FP32),
+        // exact half-way rounding ties, quiet NaN, +Inf, and -Inf!
+        std::fill(src.begin() + 0u, src.begin() + 32u, std::uint16_t{0x0000u});
+        std::fill(src.begin() + 32u, src.begin() + 64u, std::uint16_t{0x0001u});  // tiny BF16 subnormal
+        src[33u] = std::uint16_t{0x8001u};                                        // negative BF16 subnormal
+        src[34u] = std::uint16_t{0x0000u};                                        // zero * (+Inf inv_scale)
+        src[64u + 5u] = Fp32ToBf16Rne(std::numeric_limits<float>::quiet_NaN());
+        src[96u + 19u] = Fp32ToBf16Rne(std::numeric_limits<float>::infinity());
+        src[128u + 31u] = Fp32ToBf16Rne(-std::numeric_limits<float>::infinity());
+
+        const std::size_t n_blocks = kHkv * kLen * (kDim / 32u);
+        for (const bool had : {false, true}) {
+            std::vector<SharedKvBlockQ8_0> q_avx2(n_blocks);
+            std::vector<SharedKvBlockQ8_0> q_scalar(n_blocks);
+            QuantizeSharedKvBf16ToQ8_0(src.data(), kHkv, kLen, kDim, q_avx2.data(), had, /*allow_avx2=*/true);
+            QuantizeSharedKvBf16ToQ8_0(src.data(), kHkv, kLen, kDim, q_scalar.data(), had, /*allow_avx2=*/false);
+
+            for (std::size_t b = 0; b < n_blocks; ++b) {
+                CHECK(q_avx2[b].d_bf16 == q_scalar[b].d_bf16);
+                for (std::size_t j = 0; j < 32u; ++j) {
+                    CHECK(q_avx2[b].qs[j] == q_scalar[b].qs[j]);
+                }
+            }
+            // Verify NaN/Inf blocks poisoned `d_bf16` to NaN and zeroed `qs`
+            if (!had) {
+                CHECK(std::isnan(Bf16ToFp32(q_avx2[2].d_bf16)));
+                CHECK(std::isnan(Bf16ToFp32(q_avx2[3].d_bf16)));
+                CHECK(std::isnan(Bf16ToFp32(q_avx2[4].d_bf16)));
+                for (std::size_t j = 0; j < 32u; ++j) {
+                    CHECK(q_avx2[2].qs[j] == 0);
+                    CHECK(q_avx2[3].qs[j] == 0);
+                    CHECK(q_avx2[4].qs[j] == 0);
+                }
+            }
+        }
+    }
+
+    // 3. `Query16Prepacked` + `Query8Prepacked` + `Batch4x2` + `1`-query tail (`M = 31 = 16 + 8 + 4 + 3`)
+    //    exact parity + >110 logit jump FP32 underflow across non-multiple-of-8 `dim` (BF16) & `KVarN-Q8_0`
+    {
+        SharedPrefixGqaGeometry geom{1u, 31u, 1u, 128u, 77u, 32u};  // M = 31, non-multiple tile lengths (32, 32, 13)
+        auto q = MakeRandomBf16(31u * 128u, 9911u);
+        auto k_sh = MakeRandomBf16(77u * 128u, 9912u);
+        auto v_sh = MakeRandomBf16(77u * 128u, 9913u);
+        auto k_suf = MakeRandomBf16(19u * 128u, 9914u);
+        auto v_suf = MakeRandomBf16(19u * 128u, 9915u);
+        // Inject a sharp >115 logit jump on query 0..15 in suffix token 7 to test `Query16Prepacked` underflow zeroing
+        for (std::size_t d = 0; d < 128u; ++d) {
+            q[0u * 128u + d] = Fp32ToBf16Rne(4.0F);
+            q[9u * 128u + d] = Fp32ToBf16Rne(4.0F);
+            q[19u * 128u + d] = Fp32ToBf16Rne(4.0F);
+            k_suf[7u * 128u + d] = Fp32ToBf16Rne(3.0F);
+        }
+        std::vector<const std::uint16_t*> kp{k_suf.data()};
+        std::vector<const std::uint16_t*> vp{v_suf.data()};
+        std::vector<std::size_t> sl{19u};
+
+        std::vector<float> f_avx2(31u * 128u), f_scalar(31u * 128u);
+        std::vector<std::uint16_t> b_avx2(31u * 128u), b_scalar(31u * 128u);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), kp, vp, sl,
+                                                 b_avx2.data(), f_avx2.data(), nullptr, /*allow_avx2=*/true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), kp, vp, sl,
+                                                 b_scalar.data(), f_scalar.data(), nullptr, /*allow_avx2=*/false));
+        CHECK(MaxAbsDiff(f_avx2, f_scalar) < 1e-4F);
+
+        std::vector<SharedKvBlockQ8_0> k_q8(77u * 4u), v_q8(77u * 4u);
+        QuantizeSharedKvBf16ToQ8_0(k_sh.data(), 1u, 77u, 128u, k_q8.data(), /*apply_hadamard32=*/true);
+        QuantizeSharedKvBf16ToQ8_0(v_sh.data(), 1u, 77u, 128u, v_q8.data(), /*apply_hadamard32=*/true);
+        std::vector<float> fq_avx2(31u * 128u), fq_scalar(31u * 128u);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.data(), v_q8.data(), kp, vp, sl,
+                                                 nullptr, fq_avx2.data(), true, nullptr, /*allow_avx2=*/true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.data(), v_q8.data(), kp, vp, sl,
+                                                 nullptr, fq_scalar.data(), true, nullptr, /*allow_avx2=*/false));
+        CHECK(MaxAbsDiff(fq_avx2, fq_scalar) < 1e-4F);
+    }
+
+    // 4. `SlotSharedKvLineageTable` clears touched slot (or all slots) after `exclusive_task` completion
+    {
+        SlotSharedKvLineageTable tbl;
+        tbl.Resize(4u);
+        tbl.LinkClone(0u, 1u, 256u);
+        tbl.LinkClone(0u, 2u, 256u);
+        CHECK(tbl.lineage(0u) != 0u);
+        CHECK(tbl.lineage(0u) == tbl.lineage(1u));
+        CHECK(tbl.lineage(0u) == tbl.lineage(2u));
+
+        // Single-slot exclusive task (`capture_at_tokens` + `!reset_context`) overwrote slot 0 only;
+        // slot 1 trimmed to 192 tokens, slot 2 intact at 300 tokens.
+        const std::vector<std::size_t> surviving{256u, 192u, 300u, 0u};
+        tbl.OnExclusiveTaskCompleted(/*touched_slot=*/0u, /*wiped_all_slots=*/false, surviving);
+        CHECK(tbl.lineage(0u) == 0u);
+        CHECK(tbl.shared_len(0u) == 0u);
+        CHECK(tbl.lineage(1u) == tbl.lineage(2u));
+        CHECK(tbl.shared_len(1u) == 192u);
+        CHECK(tbl.shared_len(2u) == 256u);
+
+        // Whole-context exclusive task (`ResetAllSlots`) clears every slot's lineage.
+        tbl.OnExclusiveTaskCompleted(/*touched_slot=*/0u, /*wiped_all_slots=*/true, surviving);
+        for (std::size_t s = 0; s < 4u; ++s) {
+            CHECK(tbl.lineage(s) == 0u);
+            CHECK(tbl.shared_len(s) == 0u);
+        }
+    }
+}
+
 TEST_CASE("llamacpp shared-prefix gqa: 20-layer Orrery 3x1 multi-agent decode benchmark BF16 Q8_0 and KVarN-Q8_0") {
     constexpr std::size_t kLayers = 20;
     constexpr std::size_t kHq = 16;
@@ -652,6 +821,41 @@ TEST_CASE("llamacpp shared-prefix gqa: 20-layer Orrery 3x1 multi-agent decode be
         std::printf(
             "[CPP-GQA-BENCH-CFG] layers=%zu H_q=%zu H_kv=%zu D=%zu prefix=%zu suffix=%zu iters=%d avx2=%d\n",
             kLayers, kHq, kHkv, kDim, kSharedLen, kSuffixLen, iters, HasSharedPrefixAvx2FmaSupport() ? 1 : 0);
+
+        auto measure_quant_median_ms = [&](bool use_avx2_quant) -> double {
+            // Warmup once
+            QuantizeSharedKvBf16ToQ8_0(k_sh[0].data(), kHkv, kSharedLen, kDim, k_q8_kvarn[0].data(),
+                                       /*apply_hadamard32=*/true, use_avx2_quant);
+            std::vector<double> q_samples;
+            q_samples.reserve(static_cast<std::size_t>(iters));
+            for (int it = 0; it < iters; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (std::size_t l = 0; l < kLayers; ++l) {
+                    QuantizeSharedKvBf16ToQ8_0(k_sh[l].data(), kHkv, kSharedLen, kDim, k_q8_kvarn[l].data(),
+                                               /*apply_hadamard32=*/true, use_avx2_quant);
+                    QuantizeSharedKvBf16ToQ8_0(v_sh[l].data(), kHkv, kSharedLen, kDim, v_q8_kvarn[l].data(),
+                                               /*apply_hadamard32=*/true, use_avx2_quant);
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                q_samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            std::sort(q_samples.begin(), q_samples.end());
+            return q_samples[q_samples.size() / 2u];
+        };
+
+        const double quant_bf16_mib =
+            static_cast<double>(kLayers * 2u * kHkv * kSharedLen * kDim * sizeof(std::uint16_t)) / (1024.0 * 1024.0);
+        const double quant_q8_mib =
+            static_cast<double>(kLayers * 2u * blocks_per_layer * sizeof(SharedKvBlockQ8_0)) / (1024.0 * 1024.0);
+        const double ms_quant_scalar = measure_quant_median_ms(/*use_avx2_quant=*/false);
+        const double ms_quant_avx2 = measure_quant_median_ms(/*use_avx2_quant=*/true);
+        const double mbs_scalar = quant_bf16_mib * 1000.0 / ms_quant_scalar;
+        const double mbs_avx2 = quant_bf16_mib * 1000.0 / ms_quant_avx2;
+        std::printf(
+            "[CPP-GQA-QUANT-BENCH] QuantizeSharedKvBf16ToQ8_0(Had32) 20L K+V (%.2f MiB BF16 -> %.2f MiB Q8_0) "
+            "| scalar=%.3f ms (%.1f MiB/s) | avx2=%.3f ms (%.1f MiB/s, %.2fx speedup)\n",
+            quant_bf16_mib, quant_q8_mib, ms_quant_scalar, mbs_scalar, ms_quant_avx2, mbs_avx2,
+            ms_quant_scalar / ms_quant_avx2);
         std::fflush(stdout);
     }
 

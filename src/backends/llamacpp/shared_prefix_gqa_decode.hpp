@@ -62,7 +62,7 @@ namespace sonder::backends::llamacpp {
 // In-place normalized orthogonal 32-point Fast Walsh-Hadamard Transform:
 //   y = (1 / sqrt(32)) * H_32 * x, satisfying H^T = H and H * H = I_32.
 // No-op if `data == nullptr`, `head_dim == 0`, or `head_dim % 32 != 0`.
-void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim) noexcept;
+void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim, bool allow_avx2 = true) noexcept;
 
 // Quantizes BF16 shared-prefix KV `[num_kv_heads, shared_len, head_dim]`
 // (`head_dim` must be a multiple of 32) into `SharedKvBlockQ8_0` tiles.
@@ -73,7 +73,8 @@ void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
                                 std::size_t shared_len,
                                 std::size_t head_dim,
                                 SharedKvBlockQ8_0* dst_blocks,
-                                bool apply_hadamard32 = false) noexcept;
+                                bool apply_hadamard32 = false,
+                                bool allow_avx2 = true) noexcept;
 
 // Reports whether runtime CPU + OS context support AVX2 + FMA (`OSXSAVE` + YMM XCR0 + AVX2 + FMA).
 [[nodiscard]] bool HasSharedPrefixAvx2FmaSupport() noexcept;
@@ -258,6 +259,89 @@ public:
 private:
     SharedPrefixDecodePlannerConfig config_{};
     SharedPrefixDecodeStats stats_{};
+};
+
+// Tracks unified-KV `llama_memory_seq_cp` physical prefix-sharing lineage across slots
+// so `SharedPrefixDecodePlanner` only coalesces slots that still share physical KV cells,
+// and clears/clamps lineage whenever `ResetAllSlots()` or an `exclusive_task` (`GenerateSingleLocked`)
+// mutates one or all slots outside `BatchWorkerLoop::admit_request`.
+class SlotSharedKvLineageTable {
+public:
+    void Resize(std::size_t num_slots) {
+        lineage_.assign(num_slots, 0u);
+        shared_len_.assign(num_slots, 0u);
+        next_lineage_ = 1u;
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return lineage_.size(); }
+
+    void ClearAll() noexcept {
+        std::fill(lineage_.begin(), lineage_.end(), 0u);
+        std::fill(shared_len_.begin(), shared_len_.end(), 0u);
+    }
+
+    void ClearSlot(std::size_t idx) noexcept {
+        if (idx < lineage_.size()) {
+            lineage_[idx] = 0u;
+            shared_len_[idx] = 0u;
+        }
+    }
+
+    void ClampSlot(std::size_t idx, std::size_t keep_len) noexcept {
+        if (idx >= lineage_.size()) {
+            return;
+        }
+        if (keep_len == 0u || lineage_[idx] == 0u) {
+            lineage_[idx] = 0u;
+            shared_len_[idx] = 0u;
+        } else {
+            shared_len_[idx] = std::min(shared_len_[idx], keep_len);
+        }
+    }
+
+    void LinkClone(std::size_t src_idx, std::size_t dst_idx, std::size_t shared_len) noexcept {
+        if (src_idx >= lineage_.size() || dst_idx >= lineage_.size() || src_idx == dst_idx || shared_len == 0u) {
+            return;
+        }
+        if (lineage_[src_idx] == 0u) {
+            lineage_[src_idx] = next_lineage_++;
+            shared_len_[src_idx] = shared_len;
+        } else {
+            shared_len_[src_idx] = std::max(shared_len_[src_idx], shared_len);
+        }
+        lineage_[dst_idx] = lineage_[src_idx];
+        shared_len_[dst_idx] = shared_len;
+    }
+
+    void OnExclusiveTaskCompleted(std::size_t touched_slot,
+                                  bool wiped_all_slots,
+                                  std::span<const std::size_t> surviving_slot_lens) noexcept {
+        if (wiped_all_slots) {
+            ClearAll();
+            return;
+        }
+        ClearSlot(touched_slot);
+        const std::size_t n = std::min(lineage_.size(), surviving_slot_lens.size());
+        for (std::size_t i = 0; i < n; ++i) {
+            if (i == touched_slot) {
+                continue;
+            }
+            ClampSlot(i, surviving_slot_lens[i]);
+        }
+    }
+
+    [[nodiscard]] std::uint64_t lineage(std::size_t idx) const noexcept {
+        return (idx < lineage_.size()) ? lineage_[idx] : 0u;
+    }
+
+    [[nodiscard]] std::size_t shared_len(std::size_t idx) const noexcept {
+        return (idx < shared_len_.size()) ? shared_len_[idx] : 0u;
+    }
+
+private:
+    std::vector<std::uint64_t> lineage_;
+    std::vector<std::size_t> shared_len_;
+    std::uint64_t next_lineage_ = 1u;
 };
 
 }  // namespace sonder::backends::llamacpp
