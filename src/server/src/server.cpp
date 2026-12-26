@@ -1145,6 +1145,11 @@ struct Server::Impl {
             inflight.insert(session);
         }
 
+        Headers completion_extra_headers;
+        if (!job.infill && !job.fim.has_value() && has_raw_fim_tags_in_completion_prompt(job.prompt)) {
+            completion_extra_headers.emplace_back("X-Sonder-Warning", kRawFimPromptWarningHeader);
+        }
+
         ChatExchange exchange{
             opts, ex.sock, ex.request_id, ex.status, synthetic,
             ex.started, admission, hard_stop, engine_ptr()->telemetry(),
@@ -1161,9 +1166,12 @@ struct Server::Impl {
                 ex.keep_alive = false;
                 Headers h = base_headers(ex, "text/event-stream; charset=utf-8");
                 h.emplace_back("X-Accel-Buffering", "no");
+                for (const auto& kv : completion_extra_headers) {
+                    h.push_back(kv);
+                }
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
+            [&](int status, const json::Object& doc) { write_json(ex, status, doc, completion_extra_headers); },
             [&](const ApiError& error) { write_error(ex, error); },
             [&] { log_message("warning", "cannot start a request thread; completion request refused (503)"); }};
         execute_completion(exchange, job, corr, pin.id(), pin.backend(), session);

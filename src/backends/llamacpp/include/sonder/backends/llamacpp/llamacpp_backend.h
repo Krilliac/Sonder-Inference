@@ -857,6 +857,24 @@ struct PrefixCoalescerStats {
     std::uint64_t coalesce_fallbacks_producer_failed = 0;
 };
 
+// Telemetry counters for shared-prefix multi-agent GQA decode group scheduling.
+// In `LlamaCppBackend::BatchWorkerLoop` (`kv_unified=true`), tracks active decode steps where
+// >= 2 non-`no_cache_retain` slots physically share cloned unified-KV prefix cells (`llama_memory_seq_cp`)
+// and packs sibling decode items contiguously in `llama_batch` for cache-warm `seq_cp` execution.
+// NOTE: `llama_decode` itself still evaluates upstream `ggml` attention per sequence
+// (`ExecuteSharedPrefixGqaDecodeBf16` / `ExecuteSharedPrefixGqaDecodeQ8_0` in `shared_prefix_gqa_decode.hpp`
+// provide the standalone CPU L2-tiled single-read kernel), so `kv_token_reads_saved` counts
+// *planned/coalescable* shared-prefix KV-token reads across physical `seq_cp` groups
+// (`(group_size - 1) * shared_prefix_len`) rather than reads physically elided inside `llama_decode`.
+// Wire the `ggml` custom-op kernel (or rename the counter) before emitting `kv_token_reads_saved`
+// as physical KV bandwidth savings in live telemetry.
+struct SharedPrefixDecodeStats {
+    std::uint64_t fused_decode_steps = 0;
+    std::uint64_t fused_decode_groups = 0;
+    std::uint64_t fused_decode_agents = 0;
+    std::uint64_t kv_token_reads_saved = 0;  // planned/coalescable shared-prefix KV-token reads across seq_cp groups
+};
+
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
 struct PrefixCheckpointCounters {
     std::uint64_t checkpoints_planned = 0;
@@ -1126,6 +1144,7 @@ public:
     void SetKvTelemetry(std::shared_ptr<KvTelemetry> kv);
     void SetGraphEvalSink(GraphEvalSink sink);
     [[nodiscard]] PrefixCoalescerStats GetPrefixCoalescerStats() const noexcept;
+    [[nodiscard]] SharedPrefixDecodeStats GetSharedPrefixDecodeStats() const noexcept;
     [[nodiscard]] std::shared_ptr<DecodeAwareAuxGate> GetAuxGate() const noexcept;
     [[nodiscard]] std::string GetAuxExecutionDomain() const;
     [[nodiscard]] PrefixCheckpointCounters GetPrefixCheckpointStats() const noexcept;

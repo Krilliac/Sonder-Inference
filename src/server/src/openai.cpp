@@ -1074,6 +1074,28 @@ std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view 
     return job;
 }
 
+bool has_raw_fim_tags_in_completion_prompt(std::string_view prompt) noexcept {
+    const auto has = [&](std::string_view needle) noexcept {
+        return prompt.find(needle) != std::string_view::npos;
+    };
+    if (has("<|file_sep|>")) {
+        return true;
+    }
+    if (has("<|fim_prefix|>") && (has("<|fim_middle|>") || has("<|fim_suffix|>"))) {
+        return true;
+    }
+    if (has("<fim_prefix>") && (has("<fim_middle>") || has("<fim_suffix>"))) {
+        return true;
+    }
+    // DeepSeek-Coder fullwidth FIM markers (<｜fim▁begin｜> ... <｜fim▁hole｜> ... <｜fim▁end｜>).
+    if (has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "begin\xEF\xBD\x9C>") &&
+        (has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "hole\xEF\xBD\x9C>") ||
+         has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "end\xEF\xBD\x9C>"))) {
+        return true;
+    }
+    return false;
+}
+
 std::variant<CompletionJob, ApiError> parse_infill_request(std::string_view body_text) {
     auto parsed = json::parse(body_text, json::ParseLimits{128, 65536});
     if (!parsed.ok()) {

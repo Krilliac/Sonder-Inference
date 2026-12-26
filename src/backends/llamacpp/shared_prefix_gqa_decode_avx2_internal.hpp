@@ -1,0 +1,74 @@
+// Minimal zero-STL/zero-UCRT internal header shared between `shared_prefix_gqa_decode.hpp`
+// and the `/arch:AVX2`-compiled `shared_prefix_gqa_decode_avx2.cpp` translation unit.
+//
+// CRITICAL: Keep this header strictly limited to `<cstddef>` and `<cstdint>` so compiling
+// `shared_prefix_gqa_decode_avx2.cpp` with `/arch:AVX2` never pulls in `<cwchar>` / `<string>`
+// (`_Avx2WmemEnabledWeakValue = 1`) or VEX-encoded `<cmath>` / `<bit>` weak COMDATs that
+// the linker could select globally for non-AVX2 translation units.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace sonder::backends::llamacpp {
+
+// 34-byte symmetric INT8 block over 32 contiguous head-dimension channels
+// (`1.0625 B/elem` vs `2.0000 B/elem` BF16 = `1.8824x` bandwidth reduction).
+struct alignas(2) SharedKvBlockQ8_0 {
+    std::uint16_t d_bf16 = 0;
+    std::int8_t qs[32]{};
+};
+static_assert(sizeof(SharedKvBlockQ8_0) == 34, "SharedKvBlockQ8_0 must be tightly packed at 34 bytes");
+
+namespace detail {
+
+void Avx2SweepFp32TileQuery8(const float* q_base8, const float* k_tile_fp32, const float* v_tile_fp32,
+                             std::size_t tlen, std::size_t dim, float scale, float* m_acc8, float* l_acc8,
+                             float* o_base8, float* scratch_q_t, float* scratch_sc_w) noexcept;
+
+void Avx2UnpackBf16ToFp32(const std::uint16_t* src_bf16, float* dst_fp32, std::size_t count) noexcept;
+
+void Avx2UnpackQ8_0ToFp32(const SharedKvBlockQ8_0* src_blocks, float* dst_fp32, std::size_t num_blocks) noexcept;
+
+void Avx2ExpSubMaxAndSum(const float* scores, float max_val, std::size_t len, float* weights_out,
+                         float* sum_out) noexcept;
+
+void Avx2DotFp32Batch4x2(const float* q0, const float* q1, const float* q2, const float* q3,
+                         const float* k0_fp32, const float* k1_fp32, std::size_t dim, float scale,
+                         float* out_t0_4, float* out_t1_4) noexcept;
+
+void Avx2DotFp32Batch4(const float* q0, const float* q1, const float* q2, const float* q3,
+                       const float* k_fp32, std::size_t dim, float scale, float* out4) noexcept;
+
+void Avx2AxpyFp32Batch4x2(const float* w_t0_4, const float* w_t1_4, const float* v0_fp32,
+                          const float* v1_fp32, std::size_t dim, float* o0, float* o1, float* o2,
+                          float* o3) noexcept;
+
+void Avx2AxpyFp32Batch4(float w0, float w1, float w2, float w3, const float* v_fp32, std::size_t dim,
+                        float* o0, float* o1, float* o2, float* o3) noexcept;
+
+void Avx2DotBf16Batch4(const float* q0, const float* q1, const float* q2, const float* q3,
+                       const std::uint16_t* k_bf16, std::size_t dim, float scale, float* out4) noexcept;
+
+float Avx2DotBf16Single(const float* q, const std::uint16_t* k_bf16, std::size_t dim, float scale) noexcept;
+
+void Avx2AxpyBf16Batch4(float w0, float w1, float w2, float w3, const std::uint16_t* v_bf16,
+                        std::size_t dim, float* o0, float* o1, float* o2, float* o3) noexcept;
+
+void Avx2AxpyBf16Single(float w, const std::uint16_t* v_bf16, std::size_t dim, float* o) noexcept;
+
+void Avx2DotQ8_0Batch4(const float* q0, const float* q1, const float* q2, const float* q3,
+                       const SharedKvBlockQ8_0* k_blocks, std::size_t num_blocks, float scale,
+                       float* out4) noexcept;
+
+float Avx2DotQ8_0Single(const float* q, const SharedKvBlockQ8_0* k_blocks, std::size_t num_blocks,
+                        float scale) noexcept;
+
+void Avx2AxpyQ8_0Batch4(float w0, float w1, float w2, float w3, const SharedKvBlockQ8_0* v_blocks,
+                        std::size_t num_blocks, float* o0, float* o1, float* o2, float* o3) noexcept;
+
+void Avx2AxpyQ8_0Single(float w, const SharedKvBlockQ8_0* v_blocks, std::size_t num_blocks,
+                        float* o) noexcept;
+
+}  // namespace detail
+}  // namespace sonder::backends::llamacpp

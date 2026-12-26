@@ -1006,11 +1006,11 @@ ranges are 400 `invalid_sampling` naming the field.
 
 Additional OpenAI-compatible and utility endpoints served alongside `/v1/chat/completions`:
 - `POST /v1/responses`: OpenAI Responses API with stateful `previous_response_id` chaining, `tools`, `text.format`, and SSE events (see [below](#post-v1responses)).
-- `POST /v1/completions`: raw prompt text completions (`prompt`, `suffix`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters). `suffix` turns the request into fill-in-the-middle (see [below](#post-infill-and-suffix-fill-in-the-middle)).
-- `POST /infill`: llama.cpp-compatible fill-in-the-middle for editor plugins (see [below](#post-infill-and-suffix-fill-in-the-middle)).
+- `POST /v1/completions`: raw prompt text completions (`prompt` as a string, `suffix`, `max_tokens`, `echo`, `logprobs`, `stream`, `stream_options.include_usage`, `grammar`, sampling parameters). `prompt` is tokenized with control-token parsing off (`parse_special=false`, and integer token-ID arrays are rejected with HTTP 400); pass `suffix` or call `POST /infill` (`/v1/infill`) for fill-in-the-middle rather than embedding raw `<|fim_*|>` tags in `prompt` (see [below](#post-infill-and-suffix-fill-in-the-middle)).
+- `POST /infill` (alias `POST /v1/infill`): llama.cpp-compatible fill-in-the-middle (`input_prefix`, `input_suffix`, `input_extra` repo context) for editor plugins and FIM evaluators (see [below](#post-infill-and-suffix-fill-in-the-middle)).
 - `POST /v1/embeddings`: dense vector embeddings (`model`, `input` as a string, string array, token array or array of token arrays, `encoding_format` `float` or `base64`, optional `dimensions`; see [below](#post-v1embeddings)). Returns 501 `not_implemented` on backends without embedding support.
 - `POST /v1/rerank` (aliases `POST /rerank`, `POST /v1/reranking`): cross-encoder document reranking (`model`, `query`, `documents` or TEI `texts` as strings or Jina/Cohere `{"text": "..."}` objects, optional `top_n` and `return_documents`; see [below](#post-v1rerank)). Returns 501 `not_implemented` on backends without reranking support.
-- `POST /v1/tokenize` and `POST /v1/detokenize`: model vocabulary tokenization (`content` or `text`) and detokenization (`tokens` integer array). Returns 501 `not_implemented` on backends without tokenizer support.
+- `POST /v1/tokenize` and `POST /v1/detokenize`: model vocabulary tokenization (`content` or `text`, tokenized as user text with `parse_special=false`) and detokenization (`tokens` integer array). Returns 501 `not_implemented` on backends without tokenizer support.
 
 Non-streaming response:
 
@@ -1039,8 +1039,10 @@ Non-streaming response:
   for scheduled requests only.
 - `sonder.warnings` (array of strings) appears when the server changed or could
   not apply a request option, including an `override`-mode thinking pin,
-  `empty_content_at_length`, or a reasoning budget ignored by a backend that
-  does not support it.
+  `empty_content_at_length`, a reasoning budget ignored by a backend that
+  does not support it, or `raw_fim_tags_in_prompt` on `/v1/completions` (paired
+  with the `X-Sonder-Warning` response header) when raw `<|fim_*|>` tags are
+  passed inside a plain `prompt` string instead of `/v1/infill` or `suffix`.
 
 With `"stream": true` the response is `text/event-stream`: `data:` lines
 carrying `chat.completion.chunk` objects (the first with
@@ -1425,6 +1427,25 @@ name, a newline and the chunk text, then `<fim_sep>`, a file name and a newline 
 being edited (llama.cpp's layout; without a `<fim_sep>` token a plain-text divider is used). Generation
 stops on any end-of-generation token; llama.cpp counts `<fim_pad>`, `<fim_rep>` and `<fim_sep>` among
 them, besides the EOS and EOT tokens.
+
+**FIM serving contract (`/infill` vs `/v1/completions` `parse_special=false`):**
+- `POST /v1/completions` and `POST /v1/tokenize` intentionally tokenize caller strings with
+  control-token parsing disabled (`parse_special=false`) for prompt-injection hardening, and
+  `POST /v1/completions` accepts string `prompt` only (pre-tokenized integer token-ID arrays are
+  rejected with HTTP 400).
+- Consequently, concatenating raw FIM control strings such as
+  `"<|fim_prefix|>...<|fim_suffix|>...<|fim_middle|>"` (or `<|file_sep|>`) into a plain
+  `POST /v1/completions` `prompt` (without `suffix`) will **not** emit FIM special token IDs — the
+  markers are BPE-split into literal ASCII subwords.
+- Callers and evaluation harnesses must always invoke `POST /infill` (alias `POST /v1/infill`, using
+  `input_prefix`, `input_suffix`, and optional `input_extra` for `<|file_sep|>` multi-file context)
+  or pass `suffix` on `POST /v1/completions`.
+- When `POST /v1/completions` receives a plain string `prompt` (without `suffix`) containing literal
+  FIM prefix + middle/suffix markers (for example `<|fim_prefix|>` + `<|fim_middle|>`) or
+  `<|file_sep|>` repo-context separators, the server preserves 100% OpenAI `text_completion` JSON
+  schema compatibility while emitting an `X-Sonder-Warning` HTTP response header and a
+  `raw_fim_tags_in_prompt` entry in `sonder.warnings` directing callers to `POST /v1/infill`
+  (`input_extra` for multi-file context) or `suffix`.
 
 Availability: the model's vocabulary must expose the FIM prefix, suffix and middle tokens. Otherwise
 the request is refused with 400 `unsupported_parameter` ("model has no FIM tokens", param `suffix` or

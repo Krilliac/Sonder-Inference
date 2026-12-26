@@ -23,6 +23,7 @@
 
 #include "server/src/openai.hpp"
 #include "sonder/inference/backend_setup.hpp"
+#include "sonder/inference/server.hpp"
 #endif
 
 using namespace sonder::inference;
@@ -1768,4 +1769,55 @@ TEST_SUITE("llamaserver_backend") {
         auto mismatch_dim = generic_model.value()->embed(er, {});
         CHECK(mismatch_dim.status().code() == ErrorCode::invalid_argument);
     }
+
+#if defined(SONDER_HAS_SERVER)
+    TEST_CASE("attach mode auto-detects sonder-infer serve and routes completions to /v1/completions without 404s") {
+        server::ServerOptions srv_opts;
+        srv_opts.host = "127.0.0.1";
+        srv_opts.port = 0;
+        srv_opts.backend.backend = "mock";
+        srv_opts.models = {"mock:tiny"};
+        srv_opts.shutdown_grace = std::chrono::milliseconds(1000);
+        server::Server srv(std::move(srv_opts));
+        REQUIRE(srv.start().ok());
+
+        LlamaServerBackendOptions opts;
+        opts.base_url = srv.url();
+        opts.native_completion = true;  // default attach mode
+        auto backend = make_llamaserver_backend(opts);
+        auto probed = backend->probe();
+        REQUIRE_MESSAGE(probed.ok(), probed.status().to_string());
+        CHECK(probed.value() == "sonder-infer serve (OpenAI-compatible HTTP API)");
+        CHECK_FALSE(backend->runtime_status().has_value());
+
+        auto model = backend->load_model({"mock:tiny", "cpu:0"});
+        REQUIRE_MESSAGE(model.ok(), model.status().to_string());
+
+        GenerateRequest greq;
+        greq.prompt = "ping";
+        greq.sampling = SamplingConfig::greedy(6);
+        std::string gen_out;
+        auto gres = model.value()->generate(greq, {}, [&](const TokenChunk &c) {
+            gen_out += c.text;
+            return true;
+        });
+        REQUIRE_MESSAGE(gres.ok(), gres.status().to_string());
+        CHECK_FALSE(gen_out.empty());
+        CHECK(gres->completion_tokens > 0u);
+
+        ChatRequest creq;
+        creq.messages = {{"user", "ping"}};
+        creq.sampling = SamplingConfig::greedy(6);
+        std::string chat_out;
+        auto cres = model.value()->chat(creq, {}, [&](const TokenChunk &c) {
+            chat_out += c.text;
+            return true;
+        });
+        REQUIRE_MESSAGE(cres.ok(), cres.status().to_string());
+        CHECK_FALSE(chat_out.empty());
+
+        srv.stop();
+        srv.wait();
+    }
+#endif
 }

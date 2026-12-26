@@ -62,6 +62,7 @@ sonder_add_module_tests(llamacpp
     test_chat_token_track.cpp
     test_fim_prompt.cpp
     test_ggml_rdna4_ops.cpp
+    test_shared_prefix_gqa_decode.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)

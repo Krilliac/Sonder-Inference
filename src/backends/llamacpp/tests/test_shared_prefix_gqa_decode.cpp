@@ -1,0 +1,801 @@
+#include "shared_prefix_gqa_decode.hpp"
+#include "prefix_coalescer.hpp"
+
+#include <doctest/doctest.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <numeric>
+#include <random>
+#include <vector>
+
+namespace sonder::backends::llamacpp {
+namespace {
+
+[[nodiscard]] std::vector<std::uint16_t> MakeRandomBf16(std::size_t count, std::uint32_t seed, float stddev = 0.65F) {
+    std::mt19937 rng(seed);
+    std::normal_distribution<float> dist(0.0F, stddev);
+    std::vector<std::uint16_t> out(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        out[i] = Fp32ToBf16Rne(dist(rng));
+    }
+    return out;
+}
+
+[[nodiscard]] float MaxAbsDiff(std::span<const float> a, std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    float m = 0.0F;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        if (!std::isfinite(a[i]) || !std::isfinite(b[i])) {
+            return std::numeric_limits<float>::infinity();
+        }
+        m = std::max(m, std::fabs(a[i] - b[i]));
+    }
+    return m;
+}
+
+[[nodiscard]] double Rmse(std::span<const float> a, std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    if (a.empty()) return 0.0;
+    double acc = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = static_cast<double>(a[i]) - static_cast<double>(b[i]);
+        acc += d * d;
+    }
+    return std::sqrt(acc / static_cast<double>(a.size()));
+}
+
+[[nodiscard]] double CosineSimilarity(std::span<const float> a, std::span<const float> b) {
+    REQUIRE(a.size() == b.size());
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    if (na <= 0.0 || nb <= 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+[[nodiscard]] std::vector<Token> MakeTokenSeq(std::size_t shared_len, Token shared_base,
+                                              std::size_t suffix_len, Token suffix_base) {
+    std::vector<Token> v;
+    v.reserve(shared_len + suffix_len);
+    for (std::size_t i = 0; i < shared_len; ++i) {
+        v.push_back(static_cast<Token>(shared_base + static_cast<Token>(i)));
+    }
+    for (std::size_t i = 0; i < suffix_len; ++i) {
+        v.push_back(static_cast<Token>(suffix_base + static_cast<Token>(i)));
+    }
+    return v;
+}
+
+}  // namespace
+
+TEST_CASE("llamacpp shared-prefix gqa: BF16 online-softmax fusion exact parity across N=1 4 8 16 and AVX2 vs scalar") {
+    GqaDecodeThreadPool pool(4);
+
+    for (const std::size_t n_agents : {std::size_t{1}, std::size_t{4}, std::size_t{8}, std::size_t{16}}) {
+        SharedPrefixGqaGeometry geom;
+        geom.num_agents = n_agents;
+        geom.num_q_heads = 16;
+        geom.num_kv_heads = 4;
+        geom.head_dim = 128;
+        geom.shared_len = 384;
+        geom.tile_tokens = 128;
+
+        const auto q = MakeRandomBf16(n_agents * geom.num_q_heads * geom.head_dim,
+                                      static_cast<std::uint32_t>(100 + n_agents));
+        const auto k_sh = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * geom.head_dim, 201u);
+        const auto v_sh = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * geom.head_dim, 202u);
+
+        std::vector<std::size_t> suf_lens(n_agents, 64u);
+        std::vector<std::vector<std::uint16_t>> k_suf_vecs(n_agents);
+        std::vector<std::vector<std::uint16_t>> v_suf_vecs(n_agents);
+        std::vector<const std::uint16_t*> k_suf_ptrs(n_agents);
+        std::vector<const std::uint16_t*> v_suf_ptrs(n_agents);
+        for (std::size_t i = 0; i < n_agents; ++i) {
+            k_suf_vecs[i] = MakeRandomBf16(geom.num_kv_heads * suf_lens[i] * geom.head_dim,
+                                           static_cast<std::uint32_t>(300 + i * 2));
+            v_suf_vecs[i] = MakeRandomBf16(geom.num_kv_heads * suf_lens[i] * geom.head_dim,
+                                           static_cast<std::uint32_t>(301 + i * 2));
+            k_suf_ptrs[i] = k_suf_vecs[i].data();
+            v_suf_ptrs[i] = v_suf_vecs[i].data();
+        }
+
+        const std::size_t out_elems = n_agents * geom.num_q_heads * geom.head_dim;
+        std::vector<std::uint16_t> out_base_bf16(out_elems);
+        std::vector<float> out_base_fp32(out_elems);
+        std::vector<std::uint16_t> out_fused_avx2_bf16(out_elems);
+        std::vector<float> out_fused_avx2_fp32(out_elems);
+        std::vector<std::uint16_t> out_fused_scalar_bf16(out_elems);
+        std::vector<float> out_fused_scalar_fp32(out_elems);
+
+        REQUIRE(ExecuteUncoalescedGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), k_suf_ptrs, v_suf_ptrs,
+                                                suf_lens, out_base_bf16.data(), out_base_fp32.data(), /*pool=*/nullptr,
+                                                /*allow_avx2=*/false));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), k_suf_ptrs, v_suf_ptrs,
+                                                 suf_lens, out_fused_scalar_bf16.data(), out_fused_scalar_fp32.data(),
+                                                 /*pool=*/nullptr, /*allow_avx2=*/false));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), k_suf_ptrs, v_suf_ptrs,
+                                                 suf_lens, out_fused_avx2_bf16.data(), out_fused_avx2_fp32.data(),
+                                                 &pool, /*allow_avx2=*/true));
+
+        CHECK(MaxAbsDiff(out_base_fp32, out_fused_scalar_fp32) < 1e-6F);
+        CHECK(MaxAbsDiff(out_base_fp32, out_fused_avx2_fp32) < 1e-5F);
+        CHECK(out_base_bf16 == out_fused_scalar_bf16);
+
+        const std::size_t bytes_base = ComputeUncoalescedKvBytesBf16(geom, suf_lens);
+        const std::size_t bytes_fused = ComputeFusedKvBytesBf16(geom, suf_lens);
+        if (n_agents == 1u) {
+            CHECK(bytes_base == bytes_fused);
+        } else {
+            CHECK(bytes_fused < bytes_base);
+        }
+    }
+}
+
+TEST_CASE("llamacpp shared-prefix gqa: adversarial boundaries shared_len=0 suffix_len=0 unaligned tiles and GQA ratios") {
+    // 1. Fail-closed invalid inputs
+    {
+        SharedPrefixGqaGeometry bad;
+        bad.num_agents = 2;
+        bad.num_q_heads = 7;   // not divisible by 4
+        bad.num_kv_heads = 4;
+        bad.head_dim = 128;
+        bad.shared_len = 64;
+        std::vector<std::uint16_t> dummy(2 * 7 * 128, 0);
+        std::vector<const std::uint16_t*> null_ptrs(2, nullptr);
+        std::vector<std::size_t> zero_suf(2, 0u);
+        CHECK_FALSE(ExecuteSharedPrefixGqaDecodeBf16(bad, dummy.data(), dummy.data(), dummy.data(), null_ptrs,
+                                                     null_ptrs, zero_suf, dummy.data()));
+
+        bad.num_q_heads = 8;
+        bad.shared_len = 0;  // 0 shared AND 0 suffix -> invalid empty attention span
+        CHECK_FALSE(ExecuteSharedPrefixGqaDecodeBf16(bad, dummy.data(), nullptr, nullptr, null_ptrs, null_ptrs,
+                                                     zero_suf, dummy.data()));
+    }
+
+    // 2. Pure suffix (`shared_len == 0`) & pure shared (`suffix_len == 0`) & mixed heterogeneous suffixes + unaligned dim
+    struct BoundaryCase {
+        std::size_t n_agents;
+        std::size_t h_q;
+        std::size_t h_kv;
+        std::size_t dim;
+        std::size_t shared_len;
+        std::size_t tile_tokens;
+        std::vector<std::size_t> suf_lens;
+    };
+
+    const std::vector<BoundaryCase> cases = {
+        {3, 8, 4, 44, 0, 32, {1, 37, 129}},              // shared_len=0, M=6, unaligned dim=44 (AVX2 tail)
+        {5, 4, 4, 64, 257, 64, {0, 0, 0, 0, 0}},         // MHA (G=1, M=5), suffix_len=0, tile boundary 256+1
+        {4, 16, 1, 128, 513, 128, {0, 1, 63, 259}},      // MQA (G=16), mixed zero/odd/multi-tile suffixes
+        {3, 6, 2, 96, 17, 16, {19, 0, 41}},              // G=3, M=9 (4+4+1 query tail), small prime lengths
+    };
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        SharedPrefixGqaGeometry geom{tc.n_agents, tc.h_q, tc.h_kv, tc.dim, tc.shared_len, tc.tile_tokens};
+        const auto q = MakeRandomBf16(tc.n_agents * tc.h_q * tc.dim, static_cast<std::uint32_t>(500 + ci));
+        const auto k_sh = MakeRandomBf16(std::max<std::size_t>(1u, tc.h_kv * tc.shared_len * tc.dim),
+                                         static_cast<std::uint32_t>(600 + ci));
+        const auto v_sh = MakeRandomBf16(std::max<std::size_t>(1u, tc.h_kv * tc.shared_len * tc.dim),
+                                         static_cast<std::uint32_t>(700 + ci));
+
+        std::vector<std::vector<std::uint16_t>> ks(tc.n_agents);
+        std::vector<std::vector<std::uint16_t>> vs(tc.n_agents);
+        std::vector<const std::uint16_t*> kp(tc.n_agents, nullptr);
+        std::vector<const std::uint16_t*> vp(tc.n_agents, nullptr);
+        for (std::size_t i = 0; i < tc.n_agents; ++i) {
+            if (tc.suf_lens[i] > 0u) {
+                ks[i] = MakeRandomBf16(tc.h_kv * tc.suf_lens[i] * tc.dim,
+                                       static_cast<std::uint32_t>(800 + ci * 16 + i));
+                vs[i] = MakeRandomBf16(tc.h_kv * tc.suf_lens[i] * tc.dim,
+                                       static_cast<std::uint32_t>(900 + ci * 16 + i));
+                kp[i] = ks[i].data();
+                vp[i] = vs[i].data();
+            }
+        }
+
+        const std::size_t out_n = tc.n_agents * tc.h_q * tc.dim;
+        std::vector<float> ref_f(out_n, 0.0F);
+        std::vector<float> fus_f(out_n, 0.0F);
+        REQUIRE(ExecuteUncoalescedGqaDecodeBf16(geom, q.data(), tc.shared_len > 0u ? k_sh.data() : nullptr,
+                                                tc.shared_len > 0u ? v_sh.data() : nullptr, kp, vp, tc.suf_lens,
+                                                /*out_bf16=*/nullptr, ref_f.data()));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), tc.shared_len > 0u ? k_sh.data() : nullptr,
+                                                 tc.shared_len > 0u ? v_sh.data() : nullptr, kp, vp, tc.suf_lens,
+                                                 /*out_bf16=*/nullptr, fus_f.data()));
+        CHECK(MaxAbsDiff(ref_f, fus_f) < 1e-5F);
+    }
+}
+
+TEST_CASE("llamacpp shared-prefix gqa: FWHT-32 orthogonality and KVarN-Q8_0 outlier suppression vs plain Q8_0") {
+    // 1. Verify normalized FWHT-32 involution (H * H = I) and inner-product invariance
+    {
+        std::mt19937 rng(424242);
+        std::normal_distribution<float> dist(0.0F, 2.5F);
+        std::vector<float> x(128);
+        std::vector<float> y(128);
+        for (std::size_t i = 0; i < 128; ++i) {
+            x[i] = dist(rng);
+            y[i] = dist(rng);
+        }
+        double dot_orig = 0.0;
+        for (std::size_t i = 0; i < 128; ++i) dot_orig += static_cast<double>(x[i]) * static_cast<double>(y[i]);
+
+        std::vector<float> hx = x;
+        std::vector<float> hy = y;
+        ApplyNormalizedFwht32InPlace(hx.data(), 128);
+        ApplyNormalizedFwht32InPlace(hy.data(), 128);
+
+        double dot_rot = 0.0;
+        for (std::size_t i = 0; i < 128; ++i) dot_rot += static_cast<double>(hx[i]) * static_cast<double>(hy[i]);
+        CHECK(std::fabs(dot_orig - dot_rot) < 1e-4);
+
+        ApplyNormalizedFwht32InPlace(hx.data(), 128);
+        CHECK(MaxAbsDiff(x, hx) < 1e-5F);
+    }
+
+    // 2. Realistic RoPE / attention-sink channel outliers: verify KVarN-Q8_0 crushes quantization error vs plain Q8_0
+    SharedPrefixGqaGeometry geom;
+    geom.num_agents = 8;
+    geom.num_q_heads = 16;
+    geom.num_kv_heads = 4;
+    geom.head_dim = 128;
+    geom.shared_len = 512;
+    geom.tile_tokens = 128;
+
+    auto q = MakeRandomBf16(geom.num_agents * geom.num_q_heads * geom.head_dim, 1101u, 0.5F);
+    auto k_sh = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * geom.head_dim, 1102u, 0.35F);
+    auto v_sh = MakeRandomBf16(geom.num_kv_heads * geom.shared_len * geom.head_dim, 1103u, 0.35F);
+
+    // Inject strong massive-activation outlier channels (channels 0 and 64 at +-16.0)
+    for (std::size_t h = 0; h < geom.num_kv_heads; ++h) {
+        for (std::size_t t = 0; t < geom.shared_len; ++t) {
+            const float sign = ((t + h) % 2u == 0u) ? 1.0F : -1.0F;
+            k_sh[(h * geom.shared_len + t) * geom.head_dim + 0u] = Fp32ToBf16Rne(16.0F * sign);
+            k_sh[(h * geom.shared_len + t) * geom.head_dim + 64u] = Fp32ToBf16Rne(-14.0F * sign);
+            v_sh[(h * geom.shared_len + t) * geom.head_dim + 3u] = Fp32ToBf16Rne(15.0F * sign);
+            v_sh[(h * geom.shared_len + t) * geom.head_dim + 97u] = Fp32ToBf16Rne(-12.5F * sign);
+        }
+    }
+
+    std::vector<std::size_t> suf_lens(geom.num_agents, 32u);
+    std::vector<std::vector<std::uint16_t>> ks(geom.num_agents);
+    std::vector<std::vector<std::uint16_t>> vs(geom.num_agents);
+    std::vector<const std::uint16_t*> kp(geom.num_agents);
+    std::vector<const std::uint16_t*> vp(geom.num_agents);
+    for (std::size_t i = 0; i < geom.num_agents; ++i) {
+        ks[i] = MakeRandomBf16(geom.num_kv_heads * suf_lens[i] * geom.head_dim, static_cast<std::uint32_t>(1200 + i));
+        vs[i] = MakeRandomBf16(geom.num_kv_heads * suf_lens[i] * geom.head_dim, static_cast<std::uint32_t>(1300 + i));
+        kp[i] = ks[i].data();
+        vp[i] = vs[i].data();
+    }
+
+    const std::size_t num_blocks = geom.num_kv_heads * geom.shared_len * (geom.head_dim / 32u);
+    std::vector<SharedKvBlockQ8_0> k_q8_plain(num_blocks);
+    std::vector<SharedKvBlockQ8_0> v_q8_plain(num_blocks);
+    std::vector<SharedKvBlockQ8_0> k_q8_kvarn(num_blocks);
+    std::vector<SharedKvBlockQ8_0> v_q8_kvarn(num_blocks);
+
+    QuantizeSharedKvBf16ToQ8_0(k_sh.data(), geom.num_kv_heads, geom.shared_len, geom.head_dim, k_q8_plain.data(),
+                               /*apply_hadamard32=*/false);
+    QuantizeSharedKvBf16ToQ8_0(v_sh.data(), geom.num_kv_heads, geom.shared_len, geom.head_dim, v_q8_plain.data(),
+                               /*apply_hadamard32=*/false);
+    QuantizeSharedKvBf16ToQ8_0(k_sh.data(), geom.num_kv_heads, geom.shared_len, geom.head_dim, k_q8_kvarn.data(),
+                               /*apply_hadamard32=*/true);
+    QuantizeSharedKvBf16ToQ8_0(v_sh.data(), geom.num_kv_heads, geom.shared_len, geom.head_dim, v_q8_kvarn.data(),
+                               /*apply_hadamard32=*/true);
+
+    const std::size_t out_n = geom.num_agents * geom.num_q_heads * geom.head_dim;
+    std::vector<float> out_bf16_ref(out_n);
+    std::vector<float> out_q8_plain(out_n);
+    std::vector<float> out_q8_kvarn_avx2(out_n);
+    std::vector<float> out_q8_kvarn_scalar(out_n);
+
+    REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), kp, vp, suf_lens,
+                                             nullptr, out_bf16_ref.data()));
+    REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_plain.data(), v_q8_plain.data(), kp, vp, suf_lens,
+                                             nullptr, out_q8_plain.data(), /*hadamard32_rotated=*/false));
+    REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_kvarn.data(), v_q8_kvarn.data(), kp, vp, suf_lens,
+                                             nullptr, out_q8_kvarn_avx2.data(), /*hadamard32_rotated=*/true,
+                                             /*pool=*/nullptr, /*allow_avx2=*/true));
+    REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_kvarn.data(), v_q8_kvarn.data(), kp, vp, suf_lens,
+                                             nullptr, out_q8_kvarn_scalar.data(), /*hadamard32_rotated=*/true,
+                                             /*pool=*/nullptr, /*allow_avx2=*/false));
+
+    CHECK(MaxAbsDiff(out_q8_kvarn_avx2, out_q8_kvarn_scalar) < 1e-5F);
+
+    const double rmse_plain = Rmse(out_bf16_ref, out_q8_plain);
+    const double rmse_kvarn = Rmse(out_bf16_ref, out_q8_kvarn_avx2);
+    const double cos_kvarn = CosineSimilarity(out_bf16_ref, out_q8_kvarn_avx2);
+
+    CHECK(rmse_kvarn * 2.5 < rmse_plain);
+    CHECK(cos_kvarn > 0.9998);
+}
+
+TEST_CASE("llamacpp shared-prefix gqa: SharedPrefixDecodePlanner pairs with PrefixCoalescer and backend telemetry") {
+    PrefixCoalescerConfig pre_cfg;
+    pre_cfg.enabled = true;
+    pre_cfg.architecture = sonder::inference::ModelArchitecture::attention_only;
+    pre_cfg.min_coalesce_prefix_tokens = 64;
+    pre_cfg.max_followers_per_producer = 8;
+    PrefixCoalescer pre(pre_cfg);
+
+    SharedPrefixDecodePlannerConfig dec_cfg;
+    dec_cfg.enabled = true;
+    dec_cfg.architecture = sonder::inference::ModelArchitecture::attention_only;
+    dec_cfg.min_shared_prefix_tokens = 64;
+    SharedPrefixDecodePlanner dec(dec_cfg);
+
+    // 4 agents in family A sharing 512-token ctx_pack + 2 agents in family B sharing 256-token prompt + 1 independent
+    const auto p0 = MakeTokenSeq(512, 1000, 32, 9000);
+    const auto p1 = MakeTokenSeq(512, 1000, 48, 9100);
+    const auto p2 = MakeTokenSeq(512, 1000, 16, 9200);
+    const auto p3 = MakeTokenSeq(512, 1000, 64, 9300);
+    const auto b0 = MakeTokenSeq(256, 5000, 20, 9400);
+    const auto b1 = MakeTokenSeq(256, 5000, 24, 9500);
+    const auto solo = MakeTokenSeq(32, 8000, 40, 9600);
+
+    // Cold admission through PrefixCoalescer -> producer publishes -> followers clone and transition to decode
+    CHECK(pre.OnAdmit(0, p0, 0, 0).role == CoalesceRole::kIndependent);
+    CHECK(pre.OnAdmit(2, p1, 0, 1).role == CoalesceRole::kHeldFollower);
+    CHECK(pre.OnAdmit(5, p2, 0, 2).role == CoalesceRole::kHeldFollower);
+    CHECK(pre.OnAdmit(7, p3, 0, 3).role == CoalesceRole::kHeldFollower);
+    const auto rel = pre.OnProducerProgress(0, p0.size());
+    CHECK(rel.size() == 3u);
+
+    // Interleaved decode items + 1 concurrent prefill item (slot 11)
+    std::vector<PlannedBatchItem> items = {
+        PlannedBatchItem{0, 0, false, 0, 1, static_cast<std::int64_t>(p0.size()), true},
+        PlannedBatchItem{1, 1, false, 0, 1, static_cast<std::int64_t>(b0.size()), true},
+        PlannedBatchItem{2, 2, false, 0, 1, static_cast<std::int64_t>(p1.size()), true},
+        PlannedBatchItem{3, 3, false, 0, 1, static_cast<std::int64_t>(solo.size()), true},
+        PlannedBatchItem{4, 4, false, 0, 1, static_cast<std::int64_t>(b1.size()), true},
+        PlannedBatchItem{5, 5, false, 0, 1, static_cast<std::int64_t>(p2.size()), true},
+        PlannedBatchItem{7, 7, false, 0, 1, static_cast<std::int64_t>(p3.size()), true},
+        PlannedBatchItem{11, 11, true, 0, 128, 0, false},
+    };
+    const std::vector<DecodeSlotPrefixView> views = {
+        {0, p0, p0.size()},
+        {1, b0, b0.size()},
+        {2, p1, p1.size()},
+        {3, solo, solo.size()},
+        {4, b1, b1.size()},
+        {5, p2, p2.size()},
+        {7, p3, p3.size()},
+    };
+
+    const SharedPrefixDecodeStepPlan step = dec.PlanStep(views, items);
+    CHECK(step.fused_groups == 2u);
+    CHECK(step.fused_agents == 6u);
+    // Family A saves 3 * 512 = 1536 KV reads, Family B saves 1 * 256 = 256 KV reads -> 1792 total saved!
+    CHECK(step.kv_token_reads_saved == (3u * 512u + 1u * 256u));
+
+    // Verify Family A slots {0, 2, 5, 7} and Family B slots {1, 4} are packed contiguously, prefill slot 11 preserved at tail
+    REQUIRE(items.size() == 8u);
+    CHECK(items[0].slot_index == 0u);
+    CHECK(items[1].slot_index == 2u);
+    CHECK(items[2].slot_index == 5u);
+    CHECK(items[3].slot_index == 7u);
+    CHECK(items[4].slot_index == 1u);
+    CHECK(items[5].slot_index == 4u);
+    CHECK(items[6].slot_index == 3u);
+    CHECK(items[7].is_prefill);
+    CHECK(items[7].slot_index == 11u);
+
+    dec.CommitStep(step);
+    const SharedPrefixDecodeStats st = dec.stats();
+    CHECK(st.fused_decode_steps == 1u);
+    CHECK(st.fused_decode_groups == 2u);
+    CHECK(st.fused_decode_agents == 6u);
+    CHECK(st.kv_token_reads_saved == 1792u);
+
+    // Hybrid and recurrent models without checkpoint bypass cleanly
+    SharedPrefixDecodePlannerConfig hyb_cfg = dec_cfg;
+    hyb_cfg.architecture = sonder::inference::ModelArchitecture::hybrid;
+    hyb_cfg.has_valid_checkpoint = false;
+    SharedPrefixDecodePlanner hyb_dec(hyb_cfg);
+    CHECK_FALSE(hyb_dec.IsEnabled());
+    CHECK(hyb_dec.PlanStep(views, items).fused_groups == 0u);
+
+    // Backend zero-init check
+    LlamaCppBackend be;
+    const SharedPrefixDecodeStats init_be = be.GetSharedPrefixDecodeStats();
+    CHECK(init_be.fused_decode_steps == 0u);
+    CHECK(init_be.fused_decode_groups == 0u);
+    CHECK(init_be.fused_decode_agents == 0u);
+    CHECK(init_be.kv_token_reads_saved == 0u);
+
+    // Physical unified-KV lineage enforcement: disjoint cold cells with identical tokens must NOT claim savings,
+    // while `llama_memory_seq_cp`-linked siblings cap `shared_prefix_len` to `physical_shared_kv_len`.
+    {
+        std::vector<PlannedBatchItem> phys_items = {
+            PlannedBatchItem{0, 0, false, 0, 1, static_cast<std::int64_t>(p0.size()), true},
+            PlannedBatchItem{2, 2, false, 0, 1, static_cast<std::int64_t>(p1.size()), true},
+            PlannedBatchItem{5, 5, false, 0, 1, static_cast<std::int64_t>(p2.size()), true},
+        };
+        const std::vector<DecodeSlotPrefixView> disjoint_views = {
+            {0, p0, p0.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/0u, 0u},
+            {2, p1, p1.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/0u, 0u},
+            {5, p2, p2.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/99u, 512u},
+        };
+        const auto disjoint_plan = dec.PlanStep(disjoint_views, phys_items);
+        CHECK(disjoint_plan.fused_groups == 0u);
+        CHECK(disjoint_plan.kv_token_reads_saved == 0u);
+
+        const std::vector<DecodeSlotPrefixView> linked_views = {
+            {0, p0, p0.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/7u, 384u},
+            {2, p1, p1.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/7u, 384u},
+            {5, p2, p2.size(), /*require_physical_kv_sharing=*/true, /*physical_kv_lineage=*/8u, 512u},
+        };
+        const auto linked_plan = dec.PlanStep(linked_views, phys_items);
+        CHECK(linked_plan.fused_groups == 1u);
+        CHECK(linked_plan.fused_agents == 2u);
+        CHECK(linked_plan.kv_token_reads_saved == 384u);
+    }
+}
+
+TEST_CASE("llamacpp shared-prefix gqa: extreme >110 logit jump FP32 underflow NaN -inf overflow and threadpool safety") {
+    // 1. Sharp >110.0F prefix-to-suffix logit jump (`exp(m_old - m_new) == 0.0F` in FP32) vs FP64 textbook softmax!
+    // Exercises 8-query AVX2 microkernel (`M = 12 = 8 + 4`), 4-query AVX2 (`G = 4`), 1-query tail, and scalar!
+    {
+        SharedPrefixGqaGeometry geom;
+        geom.num_agents = 3;
+        geom.num_q_heads = 5;   // G = 5 -> M = 15 (8-query AVX2 + 4-query AVX2 + 3 single-query tails)
+        geom.num_kv_heads = 1;
+        geom.head_dim = 64;
+        geom.shared_len = 48;   // 3 tiles of 16 tokens
+        geom.tile_tokens = 16;
+
+        // Query components all +4.0F (`scale = 1/8`).
+        // Prefix keys: tile 0 at -1.5F (score = 64 * 4 * -1.5 / 8 = -48.0F, V = +77.0F),
+        //              tile 1..2 at -2.0F (score = -64.0F, V = +99.0F).
+        // Suffix key:  +2.5F (score = 64 * 4 * +2.5 / 8 = +80.0F -> jump = +128.0F > 88.73F, V = -3.25F).
+        // Textbook FP64 softmax puts `exp(-128) ~ 2.6e-56` on prefix -> exact output MUST be `-3.25F`
+        // (whereas skipping `o_acc` zeroing on `a == 0.0F` corrupts output to `+77.0F - 3.25F = +73.75F`!).
+        std::vector<std::uint16_t> q(geom.num_agents * geom.num_q_heads * geom.head_dim, Fp32ToBf16Rne(4.0F));
+        std::vector<std::uint16_t> k_sh(geom.shared_len * geom.head_dim);
+        std::vector<std::uint16_t> v_sh(geom.shared_len * geom.head_dim);
+        for (std::size_t t = 0; t < geom.shared_len; ++t) {
+            const float kv = (t < 16u) ? -1.5F : -2.0F;
+            const float vv = (t < 16u) ? 77.0F : 99.0F;
+            for (std::size_t d = 0; d < geom.head_dim; ++d) {
+                k_sh[t * geom.head_dim + d] = Fp32ToBf16Rne(kv);
+                v_sh[t * geom.head_dim + d] = Fp32ToBf16Rne(vv);
+            }
+        }
+
+        std::vector<std::size_t> suf_lens(geom.num_agents, 4u);
+        std::vector<std::uint16_t> k_suf_one(4u * geom.head_dim, Fp32ToBf16Rne(-2.0F));
+        std::vector<std::uint16_t> v_suf_one(4u * geom.head_dim, Fp32ToBf16Rne(55.0F));
+        // Token 2 of suffix has the +80.0F dominant peak with V = -3.25F
+        for (std::size_t d = 0; d < geom.head_dim; ++d) {
+            k_suf_one[2u * geom.head_dim + d] = Fp32ToBf16Rne(2.5F);
+            v_suf_one[2u * geom.head_dim + d] = Fp32ToBf16Rne(-3.25F);
+        }
+        std::vector<const std::uint16_t*> kp(geom.num_agents, k_suf_one.data());
+        std::vector<const std::uint16_t*> vp(geom.num_agents, v_suf_one.data());
+
+        // Compute textbook FP64 softmax reference across full 52 tokens
+        const double scale64 = 1.0 / std::sqrt(static_cast<double>(geom.head_dim));
+        std::vector<double> scores64(geom.shared_len + 4u);
+        for (std::size_t t = 0; t < geom.shared_len; ++t) {
+            double s = 0.0;
+            for (std::size_t d = 0; d < geom.head_dim; ++d) {
+                s += 4.0 * static_cast<double>(Bf16ToFp32(k_sh[t * geom.head_dim + d]));
+            }
+            scores64[t] = s * scale64;
+        }
+        for (std::size_t t = 0; t < 4u; ++t) {
+            double s = 0.0;
+            for (std::size_t d = 0; d < geom.head_dim; ++d) {
+                s += 4.0 * static_cast<double>(Bf16ToFp32(k_suf_one[t * geom.head_dim + d]));
+            }
+            scores64[geom.shared_len + t] = s * scale64;
+        }
+        const double max64 = *std::max_element(scores64.begin(), scores64.end());
+        double sum64 = 0.0;
+        double out_d0_64 = 0.0;
+        for (std::size_t t = 0; t < scores64.size(); ++t) {
+            const double w = std::exp(scores64[t] - max64);
+            sum64 += w;
+            const double vv = (t < geom.shared_len)
+                                  ? static_cast<double>(Bf16ToFp32(v_sh[t * geom.head_dim]))
+                                  : static_cast<double>(Bf16ToFp32(v_suf_one[(t - geom.shared_len) * geom.head_dim]));
+            out_d0_64 += w * vv;
+        }
+        const float expected_val = static_cast<float>(out_d0_64 / sum64);
+        CHECK(std::fabs(expected_val - (-3.25F)) < 1e-6F);
+
+        const std::size_t out_n = geom.num_agents * geom.num_q_heads * geom.head_dim;
+        std::vector<float> out_avx2(out_n, 0.0F);
+        std::vector<float> out_scalar(out_n, 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), kp, vp, suf_lens,
+                                                 nullptr, out_avx2.data(), nullptr, /*allow_avx2=*/true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), kp, vp, suf_lens,
+                                                 nullptr, out_scalar.data(), nullptr, /*allow_avx2=*/false));
+        for (std::size_t i = 0; i < out_n; ++i) {
+            CHECK(std::fabs(out_avx2[i] - expected_val) < 1e-5F);
+            CHECK(std::fabs(out_scalar[i] - expected_val) < 1e-5F);
+        }
+
+        // Verify Q8_0 shared prefix under the same >110 logit jump as well
+        std::vector<SharedKvBlockQ8_0> k_q8(geom.shared_len * (geom.head_dim / 32u));
+        std::vector<SharedKvBlockQ8_0> v_q8(geom.shared_len * (geom.head_dim / 32u));
+        QuantizeSharedKvBf16ToQ8_0(k_sh.data(), 1u, geom.shared_len, geom.head_dim, k_q8.data(), false);
+        QuantizeSharedKvBf16ToQ8_0(v_sh.data(), 1u, geom.shared_len, geom.head_dim, v_q8.data(), false);
+        std::vector<float> out_q8_avx2(out_n, 0.0F);
+        std::vector<float> out_q8_scalar(out_n, 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.data(), v_q8.data(), kp, vp, suf_lens,
+                                                 nullptr, out_q8_avx2.data(), false, nullptr, /*allow_avx2=*/true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.data(), v_q8.data(), kp, vp, suf_lens,
+                                                 nullptr, out_q8_scalar.data(), false, nullptr, /*allow_avx2=*/false));
+        for (std::size_t i = 0; i < out_n; ++i) {
+            CHECK(std::fabs(out_q8_avx2[i] - expected_val) < 1e-5F);
+            CHECK(std::fabs(out_q8_scalar[i] - expected_val) < 1e-5F);
+        }
+    }
+
+    // 2. NaN propagation parity between AVX2 (`allow_avx2=true`) and Scalar (`allow_avx2=false`) + Q8_0 NaN safety
+    {
+        SharedPrefixGqaGeometry geom{2u, 8u, 1u, 32u, 20u, 16u};  // M = 16 -> exercises 8-query AVX2 microkernel
+        auto q = MakeRandomBf16(2u * 8u * 32u, 9101u);
+        auto k_sh = MakeRandomBf16(20u * 32u, 9102u);
+        auto v_sh = MakeRandomBf16(20u * 32u, 9103u);
+        // Inject NaN into token 1 of shared K (followed by finite tokens 2..19 so sticky NaN max is exercised!)
+        k_sh[1u * 32u + 0u] = Fp32ToBf16Rne(std::numeric_limits<float>::quiet_NaN());
+
+        std::vector<std::size_t> zero_suf(2u, 0u);
+        std::vector<const std::uint16_t*> null_p(2u, nullptr);
+        std::vector<float> out_avx2(2u * 8u * 32u, 0.0F);
+        std::vector<float> out_scalar(2u * 8u * 32u, 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), null_p, null_p, zero_suf,
+                                                 nullptr, out_avx2.data(), nullptr, /*allow_avx2=*/true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), null_p, null_p, zero_suf,
+                                                 nullptr, out_scalar.data(), nullptr, /*allow_avx2=*/false));
+        for (std::size_t i = 0; i < out_avx2.size(); ++i) {
+            CHECK(std::isnan(out_avx2[i]));
+            CHECK(std::isnan(out_scalar[i]));
+        }
+
+        // QuantizeSharedKvBf16ToQ8_0 with NaN/Inf must not invoke UB and must propagate NaN cleanly
+        std::vector<SharedKvBlockQ8_0> k_q8(20u);
+        std::vector<SharedKvBlockQ8_0> v_q8(20u);
+        QuantizeSharedKvBf16ToQ8_0(k_sh.data(), 1u, 20u, 32u, k_q8.data(), /*apply_hadamard32=*/true);
+        QuantizeSharedKvBf16ToQ8_0(v_sh.data(), 1u, 20u, 32u, v_q8.data(), /*apply_hadamard32=*/true);
+        std::fill(out_avx2.begin(), out_avx2.end(), 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.data(), v_q8.data(), null_p, null_p, zero_suf,
+                                                 nullptr, out_avx2.data(), true, nullptr, /*allow_avx2=*/true));
+        CHECK(std::isnan(out_avx2[0]));
+    }
+
+    // 3. Checked `size_t` overflow fails closed (`false` / `0u`) and `GqaDecodeThreadPool` drains throwing tasks
+    {
+        SharedPrefixGqaGeometry huge;
+        huge.num_agents = 4;
+        huge.num_q_heads = 16;
+        huge.num_kv_heads = 4;
+        huge.head_dim = 128;
+        huge.shared_len = std::numeric_limits<std::size_t>::max() / 64u;
+        std::uint16_t dummy = 0;
+        std::vector<const std::uint16_t*> null_p(4u, nullptr);
+        std::vector<std::size_t> s_lens(4u, 0u);
+        CHECK_FALSE(ExecuteSharedPrefixGqaDecodeBf16(huge, &dummy, &dummy, &dummy, null_p, null_p, s_lens, &dummy));
+        CHECK(ComputeUncoalescedKvBytesBf16(huge, s_lens) == 0u);
+
+        GqaDecodeThreadPool pool(3);
+        CHECK_THROWS(pool.ParallelFor(8u, [](std::size_t idx) {
+            if (idx == 2u) throw std::runtime_error("test worker throw");
+        }));
+        // Pool remains healthy after draining a throwing ParallelFor
+        std::atomic<std::size_t> sum{0};
+        pool.ParallelFor(8u, [&](std::size_t idx) { sum.fetch_add(idx + 1u, std::memory_order_relaxed); });
+        CHECK(sum.load() == 36u);
+    }
+}
+
+TEST_CASE("llamacpp shared-prefix gqa: 20-layer Orrery 3x1 multi-agent decode benchmark BF16 Q8_0 and KVarN-Q8_0") {
+    constexpr std::size_t kLayers = 20;
+    constexpr std::size_t kHq = 16;
+    constexpr std::size_t kHkv = 2;
+    constexpr std::size_t kDim = 128;
+    constexpr std::size_t kSharedLen = 4096;
+    constexpr std::size_t kSuffixLen = 64;
+
+    const char* env_iters = std::getenv("SONDER_BENCH_ITERS");
+    const int iters = (env_iters != nullptr && std::atoi(env_iters) > 0) ? std::atoi(env_iters) : 3;
+    const bool print_bench = (std::getenv("SONDER_PRINT_GQA_BENCH") != nullptr);
+
+    GqaDecodeThreadPool pool(4);
+
+    std::vector<std::vector<std::uint16_t>> k_sh(kLayers);
+    std::vector<std::vector<std::uint16_t>> v_sh(kLayers);
+    std::vector<std::vector<SharedKvBlockQ8_0>> k_q8_kvarn(kLayers);
+    std::vector<std::vector<SharedKvBlockQ8_0>> v_q8_kvarn(kLayers);
+    const std::size_t blocks_per_layer = kHkv * kSharedLen * (kDim / 32u);
+
+    for (std::size_t l = 0; l < kLayers; ++l) {
+        k_sh[l] = MakeRandomBf16(kHkv * kSharedLen * kDim, static_cast<std::uint32_t>(2000 + l * 2));
+        v_sh[l] = MakeRandomBf16(kHkv * kSharedLen * kDim, static_cast<std::uint32_t>(2001 + l * 2));
+        k_q8_kvarn[l].resize(blocks_per_layer);
+        v_q8_kvarn[l].resize(blocks_per_layer);
+        QuantizeSharedKvBf16ToQ8_0(k_sh[l].data(), kHkv, kSharedLen, kDim, k_q8_kvarn[l].data(),
+                                   /*apply_hadamard32=*/true);
+        QuantizeSharedKvBf16ToQ8_0(v_sh[l].data(), kHkv, kSharedLen, kDim, v_q8_kvarn[l].data(),
+                                   /*apply_hadamard32=*/true);
+    }
+
+    // For real DRAM-bandwidth uncoalesced simulation (`print_bench`), allocate a flat `144 MiB` ring
+    // of 36 distinct single-layer KV slices (`36 * 4 MiB = 144 MiB` > 96 MiB 3D V-Cache L3) indexed
+    // sequentially across `(layer, agent)` so uncoalesced per-sequence KV reads experience genuine
+    // L3 misses into DDR5 without allocating 2 GiB of host RAM.
+    const std::size_t num_ring_slices = print_bench ? 36u : 1u;
+    std::vector<std::vector<std::uint16_t>> k_ring(num_ring_slices);
+    std::vector<std::vector<std::uint16_t>> v_ring(num_ring_slices);
+    for (std::size_t r = 0; r < num_ring_slices; ++r) {
+        k_ring[r] = k_sh[r % kLayers];
+        v_ring[r] = v_sh[r % kLayers];
+    }
+
+    if (print_bench) {
+        std::printf(
+            "[CPP-GQA-BENCH-CFG] layers=%zu H_q=%zu H_kv=%zu D=%zu prefix=%zu suffix=%zu iters=%d avx2=%d\n",
+            kLayers, kHq, kHkv, kDim, kSharedLen, kSuffixLen, iters, HasSharedPrefixAvx2FmaSupport() ? 1 : 0);
+        std::fflush(stdout);
+    }
+
+    for (const std::size_t n_agents : {std::size_t{1}, std::size_t{4}, std::size_t{8}, std::size_t{16}}) {
+        SharedPrefixGqaGeometry geom{n_agents, kHq, kHkv, kDim, kSharedLen, /*tile_tokens=*/256};
+        SharedPrefixGqaGeometry single_geom{1u, kHq, kHkv, kDim, kSharedLen, /*tile_tokens=*/256};
+        std::vector<std::size_t> suf_lens(n_agents, kSuffixLen);
+        std::vector<std::size_t> one_suf(1u, kSuffixLen);
+
+        std::vector<std::vector<std::uint16_t>> qs(kLayers);
+        std::vector<std::vector<std::vector<std::uint16_t>>> ks(kLayers, std::vector<std::vector<std::uint16_t>>(n_agents));
+        std::vector<std::vector<std::vector<std::uint16_t>>> vs(kLayers, std::vector<std::vector<std::uint16_t>>(n_agents));
+        std::vector<std::vector<const std::uint16_t*>> kp(kLayers, std::vector<const std::uint16_t*>(n_agents));
+        std::vector<std::vector<const std::uint16_t*>> vp(kLayers, std::vector<const std::uint16_t*>(n_agents));
+
+        for (std::size_t l = 0; l < kLayers; ++l) {
+            qs[l] = MakeRandomBf16(n_agents * kHq * kDim, static_cast<std::uint32_t>(3000 + n_agents * 64 + l));
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                ks[l][a] = MakeRandomBf16(kHkv * kSuffixLen * kDim,
+                                          static_cast<std::uint32_t>(4000 + l * 32 + a));
+                vs[l][a] = MakeRandomBf16(kHkv * kSuffixLen * kDim,
+                                          static_cast<std::uint32_t>(5000 + l * 32 + a));
+                kp[l][a] = ks[l][a].data();
+                vp[l][a] = vs[l][a].data();
+            }
+        }
+
+        const std::size_t out_n = n_agents * kHq * kDim;
+        std::vector<std::uint16_t> out_b_base(out_n);
+        std::vector<std::uint16_t> out_b_fused(out_n);
+        std::vector<std::uint16_t> out_b_kvarn(out_n);
+        std::vector<float> out_f_base(out_n);
+        std::vector<float> out_f_fused(out_n);
+        std::vector<float> out_f_kvarn(out_n);
+
+        // Layer-0 exactness & KVarN quality verification
+        REQUIRE(ExecuteUncoalescedGqaDecodeBf16(geom, qs[0].data(), k_sh[0].data(), v_sh[0].data(), kp[0], vp[0],
+                                                suf_lens, out_b_base.data(), out_f_base.data(), &pool));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, qs[0].data(), k_sh[0].data(), v_sh[0].data(), kp[0], vp[0],
+                                                 suf_lens, out_b_fused.data(), out_f_fused.data(), &pool));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, qs[0].data(), k_q8_kvarn[0].data(), v_q8_kvarn[0].data(), kp[0],
+                                                 vp[0], suf_lens, out_b_kvarn.data(), out_f_kvarn.data(),
+                                                 /*hadamard32_rotated=*/true, &pool));
+
+        const float bf16_diff = MaxAbsDiff(out_f_base, out_f_fused);
+        const double kvarn_cos = CosineSimilarity(out_f_base, out_f_kvarn);
+        CHECK(bf16_diff < 1e-5F);
+        CHECK(kvarn_cos > 0.9999);
+
+        // Warmup
+        for (std::size_t l = 0; l < kLayers; ++l) {
+            (void)ExecuteUncoalescedGqaDecodeBf16(geom, qs[l].data(), k_sh[l].data(), v_sh[l].data(), kp[l], vp[l],
+                                                  suf_lens, out_b_base.data(), nullptr, &pool);
+            (void)ExecuteSharedPrefixGqaDecodeBf16(geom, qs[l].data(), k_sh[l].data(), v_sh[l].data(), kp[l], vp[l],
+                                                   suf_lens, out_b_fused.data(), nullptr, &pool);
+            (void)ExecuteSharedPrefixGqaDecodeQ8_0(geom, qs[l].data(), k_q8_kvarn[l].data(), v_q8_kvarn[l].data(),
+                                                   kp[l], vp[l], suf_lens, out_b_kvarn.data(), nullptr,
+                                                   /*hadamard32_rotated=*/true, &pool);
+        }
+
+        auto measure_median_ms = [&](auto&& step_fn) -> double {
+            std::vector<double> samples;
+            samples.reserve(static_cast<std::size_t>(iters));
+            for (int it = 0; it < iters; ++it) {
+                const auto t0 = std::chrono::steady_clock::now();
+                step_fn();
+                const auto t1 = std::chrono::steady_clock::now();
+                samples.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+            }
+            std::sort(samples.begin(), samples.end());
+            return samples[samples.size() / 2u];
+        };
+
+        // 1. Distinct-slot DRAM-ring uncoalesced BF16 baseline (disjoint per-slot KV allocations > 96 MiB L3).
+        const double ms_base_dram = measure_median_ms([&]() {
+            std::size_t ring_cursor = 0;
+            for (std::size_t l = 0; l < kLayers; ++l) {
+                for (std::size_t a = 0; a < n_agents; ++a) {
+                    const std::size_t rep = (ring_cursor++) % num_ring_slices;
+                    const std::uint16_t* k_one = kp[l][a];
+                    const std::uint16_t* v_one = vp[l][a];
+                    (void)ExecuteUncoalescedGqaDecodeBf16(
+                        single_geom, qs[l].data() + a * kHq * kDim, k_ring[rep].data(),
+                        v_ring[rep].data(), std::span<const std::uint16_t* const>(&k_one, 1u),
+                        std::span<const std::uint16_t* const>(&v_one, 1u), one_suf,
+                        out_b_base.data() + a * kHq * kDim, nullptr, &pool);
+                }
+            }
+        });
+        // 2. Cache-warm shared-pointer (`kv_unified` + `llama_memory_seq_cp`) uncoalesced BF16 baseline:
+        //    per-sequence KV sweeps reading the same physical per-layer shared KV buffer `k_sh[l]`/`v_sh[l]`
+        //    (80 MiB across 20 layers, L3-resident on 96 MiB 3D V-Cache).
+        const double ms_base_seqcp = measure_median_ms([&]() {
+            for (std::size_t l = 0; l < kLayers; ++l) {
+                for (std::size_t a = 0; a < n_agents; ++a) {
+                    const std::uint16_t* k_one = kp[l][a];
+                    const std::uint16_t* v_one = vp[l][a];
+                    (void)ExecuteUncoalescedGqaDecodeBf16(
+                        single_geom, qs[l].data() + a * kHq * kDim, k_sh[l].data(),
+                        v_sh[l].data(), std::span<const std::uint16_t* const>(&k_one, 1u),
+                        std::span<const std::uint16_t* const>(&v_one, 1u), one_suf,
+                        out_b_base.data() + a * kHq * kDim, nullptr, &pool);
+                }
+            }
+        });
+        const double ms_fused_bf16 = measure_median_ms([&]() {
+            for (std::size_t l = 0; l < kLayers; ++l) {
+                (void)ExecuteSharedPrefixGqaDecodeBf16(geom, qs[l].data(), k_sh[l].data(), v_sh[l].data(), kp[l],
+                                                       vp[l], suf_lens, out_b_fused.data(), nullptr, &pool);
+            }
+        });
+        const double ms_fused_kvarn = measure_median_ms([&]() {
+            for (std::size_t l = 0; l < kLayers; ++l) {
+                (void)ExecuteSharedPrefixGqaDecodeQ8_0(geom, qs[l].data(), k_q8_kvarn[l].data(), v_q8_kvarn[l].data(),
+                                                       kp[l], vp[l], suf_lens, out_b_kvarn.data(), nullptr,
+                                                       /*hadamard32_rotated=*/true, &pool);
+            }
+        });
+
+        const double mib_base =
+            static_cast<double>(kLayers * ComputeUncoalescedKvBytesBf16(geom, suf_lens)) / (1024.0 * 1024.0);
+        const double mib_bf16 =
+            static_cast<double>(kLayers * ComputeFusedKvBytesBf16(geom, suf_lens)) / (1024.0 * 1024.0);
+        const double mib_q8 =
+            static_cast<double>(kLayers * ComputeFusedKvBytesQ8_0(geom, suf_lens)) / (1024.0 * 1024.0);
+
+        if (print_bench) {
+            std::printf(
+                "[CPP-GQA-BENCH] N=%2zu | avx2=%d | base_dram=%.3f ms (%.1f tok/s, %.2f MiB) "
+                "| base_seqcp=%.3f ms (%.1f tok/s, %.2f MiB L3-shared) "
+                "| fused_bf16=%.3f ms (%.2fx dram, %.2fx seqcp, %.1f tok/s, %.2f MiB [%.2fx less], diff=%.2e) "
+                "| fused_kvarn_q8=%.3f ms (%.2fx dram, %.2fx seqcp, %.1f tok/s, %.2f MiB [%.2fx less], cos=%.6f)\n",
+                n_agents, HasSharedPrefixAvx2FmaSupport() ? 1 : 0,
+                ms_base_dram, static_cast<double>(n_agents) * 1000.0 / ms_base_dram, mib_base,
+                ms_base_seqcp, static_cast<double>(n_agents) * 1000.0 / ms_base_seqcp, mib_base,
+                ms_fused_bf16, ms_base_dram / ms_fused_bf16, ms_base_seqcp / ms_fused_bf16,
+                static_cast<double>(n_agents) * 1000.0 / ms_fused_bf16,
+                mib_bf16, mib_base / mib_bf16, bf16_diff,
+                ms_fused_kvarn, ms_base_dram / ms_fused_kvarn, ms_base_seqcp / ms_fused_kvarn,
+                static_cast<double>(n_agents) * 1000.0 / ms_fused_kvarn,
+                mib_q8, mib_base / mib_q8, kvarn_cos);
+            std::fflush(stdout);
+        }
+    }
+}
+
+}  // namespace sonder::backends::llamacpp

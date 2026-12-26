@@ -1,0 +1,1519 @@
+#include "shared_prefix_gqa_decode.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <unordered_map>
+
+// Test GCC/Clang (including `clang-cl`, which defines both `__clang__` and `_MSC_VER`) BEFORE `_MSC_VER`
+// so `clang-cl` uses `<cpuid.h>` + inline `xgetbv` instead of requiring `-mxsave` for `_xgetbv(0)`.
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <cpuid.h>
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+#include <intrin.h>
+#endif
+
+namespace sonder::backends::llamacpp {
+
+namespace {
+
+[[nodiscard]] bool CheckedMul(std::size_t a, std::size_t b, std::size_t* out) noexcept {
+    if (a == 0u || b == 0u) {
+        *out = 0u;
+        return true;
+    }
+    if (a > (std::numeric_limits<std::size_t>::max() / b)) {
+        return false;
+    }
+    *out = a * b;
+    return true;
+}
+
+[[nodiscard]] bool CheckedAdd(std::size_t a, std::size_t b, std::size_t* out) noexcept {
+    if (a > (std::numeric_limits<std::size_t>::max() - b)) {
+        return false;
+    }
+    *out = a + b;
+    return true;
+}
+
+[[nodiscard]] bool CheckedMul3(std::size_t a, std::size_t b, std::size_t c, std::size_t* out) noexcept {
+    std::size_t ab = 0u;
+    return CheckedMul(a, b, &ab) && CheckedMul(ab, c, out);
+}
+
+[[nodiscard]] inline bool IsNegInfFp32(float x) noexcept {
+    return std::bit_cast<std::uint32_t>(x) == 0xFF800000u;
+}
+
+[[nodiscard]] inline float MaxPreservingNan(float a, float b) noexcept {
+    if (std::isnan(a)) return a;
+    if (std::isnan(b)) return b;
+    return (a > b) ? a : b;
+}
+
+// Rescales an existing `o_acc` row of length `dim` when merging prior online-softmax maximum `m_prev`
+// into updated maximum `m_new` (`m_new = MaxPreservingNan(m_prev, m_tile)`).
+// Returns `a_old` (the factor multiplying `l_prev`).
+//
+// CRITICAL: When `m_prev != -inf` (prior tokens exist) and `std::exp(m_prev - m_new)` underflows FP32
+// to `0.0F` (`m_new - m_prev > 88.73F`), `o_acc` MUST be zeroed (`std::memset`), never skipped!
+[[nodiscard]] inline float RescalePriorOnlineSoftmaxRow(float m_prev, float m_new, float* o_row,
+                                                        std::size_t dim) noexcept {
+    if (IsNegInfFp32(m_prev)) {
+        // First non-empty tile: `o_row` and `l_acc` are already 0.0F.
+        return 0.0F;
+    }
+    if (std::isnan(m_prev) || std::isnan(m_new)) {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        for (std::size_t d = 0; d < dim; ++d) {
+            o_row[d] = qnan;
+        }
+        return qnan;
+    }
+    if (!std::isfinite(m_prev)) {
+        // `m_prev == +inf`
+        const float diff = m_prev - m_new;
+        if (std::isnan(diff)) {
+            const float qnan = std::numeric_limits<float>::quiet_NaN();
+            for (std::size_t d = 0; d < dim; ++d) {
+                o_row[d] = qnan;
+            }
+            return qnan;
+        }
+        return 1.0F;
+    }
+    const float a = std::exp(m_prev - m_new);
+    if (a == 0.0F) {
+        std::memset(o_row, 0, dim * sizeof(float));
+    } else if (a != 1.0F) {
+        for (std::size_t d = 0; d < dim; ++d) {
+            o_row[d] *= a;
+        }
+    }
+    return a;
+}
+
+[[nodiscard]] bool DetectAvx2FmaOnce() noexcept {
+#if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (!__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    const bool osxsave = (ecx & (1u << 27u)) != 0u;
+    const bool avx = (ecx & (1u << 28u)) != 0u;
+    const bool fma = (ecx & (1u << 12u)) != 0u;
+    if (!osxsave || !avx || !fma) {
+        return false;
+    }
+    unsigned int xcr0_lo = 0, xcr0_hi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+    if ((xcr0_lo & 0x6u) != 0x6u) {
+        return false;
+    }
+    if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+        return false;
+    }
+    return (ebx & (1u << 5u)) != 0u;
+#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 0);
+    if (info[0] < 7) {
+        return false;
+    }
+    __cpuid(info, 1);
+    const bool osxsave = (info[2] & (1 << 27)) != 0;
+    const bool avx = (info[2] & (1 << 28)) != 0;
+    const bool fma = (info[2] & (1 << 12)) != 0;
+    if (!osxsave || !avx || !fma) {
+        return false;
+    }
+    const unsigned long long xcr0 = _xgetbv(0);
+    if ((xcr0 & 0x6ULL) != 0x6ULL) {
+        return false;  // OS has not enabled XMM + YMM context saving
+    }
+    __cpuidex(info, 7, 0);
+    const bool avx2 = (info[1] & (1 << 5)) != 0;
+    return avx2;
+#else
+    return false;
+#endif
+}
+
+// Scalar reference helpers (used on non-AVX2 hosts and when `allow_avx2 == false` in parity tests).
+void ScalarDotBf16Batch4(const float* q0, const float* q1, const float* q2, const float* q3,
+                         const std::uint16_t* k_bf16, std::size_t dim, float scale, float* out4) noexcept {
+    float s0 = 0.0F;
+    float s1 = 0.0F;
+    float s2 = 0.0F;
+    float s3 = 0.0F;
+    for (std::size_t d = 0; d < dim; ++d) {
+        const float kv = Bf16ToFp32(k_bf16[d]);
+        s0 += q0[d] * kv;
+        s1 += q1[d] * kv;
+        s2 += q2[d] * kv;
+        s3 += q3[d] * kv;
+    }
+    out4[0] = s0 * scale;
+    out4[1] = s1 * scale;
+    out4[2] = s2 * scale;
+    out4[3] = s3 * scale;
+}
+
+float ScalarDotBf16Single(const float* q, const std::uint16_t* k_bf16, std::size_t dim, float scale) noexcept {
+    float s = 0.0F;
+    for (std::size_t d = 0; d < dim; ++d) {
+        s += q[d] * Bf16ToFp32(k_bf16[d]);
+    }
+    return s * scale;
+}
+
+void ScalarAxpyBf16Batch4(float w0, float w1, float w2, float w3, const std::uint16_t* v_bf16,
+                          std::size_t dim, float* o0, float* o1, float* o2, float* o3) noexcept {
+    for (std::size_t d = 0; d < dim; ++d) {
+        const float vv = Bf16ToFp32(v_bf16[d]);
+        o0[d] += w0 * vv;
+        o1[d] += w1 * vv;
+        o2[d] += w2 * vv;
+        o3[d] += w3 * vv;
+    }
+}
+
+void ScalarAxpyBf16Single(float w, const std::uint16_t* v_bf16, std::size_t dim, float* o) noexcept {
+    for (std::size_t d = 0; d < dim; ++d) {
+        o[d] += w * Bf16ToFp32(v_bf16[d]);
+    }
+}
+
+void ScalarDotQ8_0Batch4(const float* q0, const float* q1, const float* q2, const float* q3,
+                         const SharedKvBlockQ8_0* k_blocks, std::size_t num_blocks, float scale,
+                         float* out4) noexcept {
+    float s0 = 0.0F;
+    float s1 = 0.0F;
+    float s2 = 0.0F;
+    float s3 = 0.0F;
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float d = Bf16ToFp32(k_blocks[b].d_bf16);
+        const std::size_t base = b * 32u;
+        float b0 = 0.0F;
+        float b1 = 0.0F;
+        float b2 = 0.0F;
+        float b3 = 0.0F;
+        for (std::size_t j = 0; j < 32u; ++j) {
+            const float kv = static_cast<float>(k_blocks[b].qs[j]);
+            b0 += q0[base + j] * kv;
+            b1 += q1[base + j] * kv;
+            b2 += q2[base + j] * kv;
+            b3 += q3[base + j] * kv;
+        }
+        s0 += d * b0;
+        s1 += d * b1;
+        s2 += d * b2;
+        s3 += d * b3;
+    }
+    out4[0] = s0 * scale;
+    out4[1] = s1 * scale;
+    out4[2] = s2 * scale;
+    out4[3] = s3 * scale;
+}
+
+float ScalarDotQ8_0Single(const float* q, const SharedKvBlockQ8_0* k_blocks, std::size_t num_blocks,
+                          float scale) noexcept {
+    float s = 0.0F;
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float d = Bf16ToFp32(k_blocks[b].d_bf16);
+        const std::size_t base = b * 32u;
+        float bsum = 0.0F;
+        for (std::size_t j = 0; j < 32u; ++j) {
+            bsum += q[base + j] * static_cast<float>(k_blocks[b].qs[j]);
+        }
+        s += d * bsum;
+    }
+    return s * scale;
+}
+
+void ScalarAxpyQ8_0Batch4(float w0, float w1, float w2, float w3, const SharedKvBlockQ8_0* v_blocks,
+                          std::size_t num_blocks, float* o0, float* o1, float* o2, float* o3) noexcept {
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float d = Bf16ToFp32(v_blocks[b].d_bf16);
+        const float wd0 = w0 * d;
+        const float wd1 = w1 * d;
+        const float wd2 = w2 * d;
+        const float wd3 = w3 * d;
+        const std::size_t base = b * 32u;
+        for (std::size_t j = 0; j < 32u; ++j) {
+            const float vv = static_cast<float>(v_blocks[b].qs[j]);
+            o0[base + j] += wd0 * vv;
+            o1[base + j] += wd1 * vv;
+            o2[base + j] += wd2 * vv;
+            o3[base + j] += wd3 * vv;
+        }
+    }
+}
+
+void ScalarAxpyQ8_0Single(float w, const SharedKvBlockQ8_0* v_blocks, std::size_t num_blocks,
+                          float* o) noexcept {
+    for (std::size_t b = 0; b < num_blocks; ++b) {
+        const float wd = w * Bf16ToFp32(v_blocks[b].d_bf16);
+        const std::size_t base = b * 32u;
+        for (std::size_t j = 0; j < 32u; ++j) {
+            o[base + j] += wd * static_cast<float>(v_blocks[b].qs[j]);
+        }
+    }
+}
+
+[[nodiscard]] bool ValidateGeometryCommon(const SharedPrefixGqaGeometry& geom,
+                                          std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                          std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                          std::span<const std::size_t> suffix_lens,
+                                          const std::uint16_t* q_agents_bf16,
+                                          const std::uint16_t* out_bf16,
+                                          const float* out_fp32) noexcept {
+    if (geom.num_agents == 0u || geom.num_q_heads == 0u || geom.num_kv_heads == 0u || geom.head_dim == 0u) {
+        return false;
+    }
+    if ((geom.num_q_heads % geom.num_kv_heads) != 0u) {
+        return false;
+    }
+    if (q_agents_bf16 == nullptr || (out_bf16 == nullptr && out_fp32 == nullptr)) {
+        return false;
+    }
+    if (suffix_lens.size() != geom.num_agents || k_suffix_per_agent.size() != geom.num_agents ||
+        v_suffix_per_agent.size() != geom.num_agents) {
+        return false;
+    }
+    std::size_t q_elems = 0u;
+    std::size_t sh_elems = 0u;
+    std::size_t m_total = 0u;
+    std::size_t packed_elems = 0u;
+    std::size_t tile_elems = 0u;
+    const std::size_t groups = geom.num_q_heads / geom.num_kv_heads;
+    const std::size_t eff_tile = std::max<std::size_t>(16u, geom.tile_tokens);
+    if (!CheckedMul3(geom.num_agents, geom.num_q_heads, geom.head_dim, &q_elems) ||
+        !CheckedMul3(geom.num_kv_heads, geom.shared_len, geom.head_dim, &sh_elems) ||
+        !CheckedMul(geom.num_agents, groups, &m_total) ||
+        !CheckedMul(m_total, geom.head_dim, &packed_elems) ||
+        !CheckedMul(eff_tile, geom.head_dim, &tile_elems) ||
+        !CheckedMul(std::max<std::size_t>(m_total, 12u), eff_tile, &tile_elems)) {
+        return false;
+    }
+    for (std::size_t i = 0; i < geom.num_agents; ++i) {
+        std::size_t suf_elems = 0u;
+        if (!CheckedMul3(geom.num_kv_heads, suffix_lens[i], geom.head_dim, &suf_elems)) {
+            return false;
+        }
+        if (suffix_lens[i] > 0u && (k_suffix_per_agent[i] == nullptr || v_suffix_per_agent[i] == nullptr)) {
+            return false;
+        }
+        if (geom.shared_len == 0u && suffix_lens[i] == 0u) {
+            return false;  // Every query must attend to at least 1 token
+        }
+    }
+    return true;
+}
+
+// High-throughput L2-unpacked FP32 tile sweep used when `use_avx2 && num_queries >= 8`.
+void SweepUnpackedFp32TileAvx2(const float* q_fp32,       // [M, D]
+                               std::size_t num_queries,   // M >= 8
+                               const float* k_tile_fp32,  // [tlen, D]
+                               const float* v_tile_fp32,  // [tlen, D]
+                               std::size_t tlen,
+                               std::size_t dim,
+                               float scale,
+                               float* m_acc,              // [M]
+                               float* l_acc,              // [M]
+                               float* o_acc,              // [M, D]
+                               std::vector<float>& score_mat,
+                               std::vector<float>& weight_mat) {
+    score_mat.resize(std::max<std::size_t>(num_queries * tlen, 8u * tlen));
+    weight_mat.resize(std::max<std::size_t>(4u * tlen, 8u * dim));
+
+    // Pass 1a: 8-query-packed Zero-HorizontalSum / Register-Resident O_T AVX2 GEMM microkernel.
+    std::size_t m = 0;
+    for (; m + 8u <= num_queries; m += 8u) {
+        detail::Avx2SweepFp32TileQuery8(q_fp32 + m * dim, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                        m_acc + m, l_acc + m, o_acc + m * dim,
+                                        weight_mat.data(), score_mat.data());
+    }
+
+    // Pass 1b: 4-query remainder block (`(num_queries % 8) >= 4`)
+    for (; m + 4u <= num_queries; m += 4u) {
+        const float* q0 = q_fp32 + (m + 0u) * dim;
+        const float* q1 = q_fp32 + (m + 1u) * dim;
+        const float* q2 = q_fp32 + (m + 2u) * dim;
+        const float* q3 = q_fp32 + (m + 3u) * dim;
+        float* sc0 = score_mat.data() + (m + 0u) * tlen;
+        float* sc1 = score_mat.data() + (m + 1u) * tlen;
+        float* sc2 = score_mat.data() + (m + 2u) * tlen;
+        float* sc3 = score_mat.data() + (m + 3u) * tlen;
+
+        float mt0 = -std::numeric_limits<float>::infinity();
+        float mt1 = -std::numeric_limits<float>::infinity();
+        float mt2 = -std::numeric_limits<float>::infinity();
+        float mt3 = -std::numeric_limits<float>::infinity();
+
+        std::size_t t = 0;
+        for (; t + 2u <= tlen; t += 2u) {
+            float s_t0[4];
+            float s_t1[4];
+            detail::Avx2DotFp32Batch4x2(q0, q1, q2, q3, k_tile_fp32 + t * dim, k_tile_fp32 + (t + 1u) * dim, dim,
+                                        scale, s_t0, s_t1);
+            sc0[t] = s_t0[0]; sc0[t + 1u] = s_t1[0];
+            sc1[t] = s_t0[1]; sc1[t + 1u] = s_t1[1];
+            sc2[t] = s_t0[2]; sc2[t + 1u] = s_t1[2];
+            sc3[t] = s_t0[3]; sc3[t + 1u] = s_t1[3];
+            mt0 = MaxPreservingNan(MaxPreservingNan(mt0, s_t0[0]), s_t1[0]);
+            mt1 = MaxPreservingNan(MaxPreservingNan(mt1, s_t0[1]), s_t1[1]);
+            mt2 = MaxPreservingNan(MaxPreservingNan(mt2, s_t0[2]), s_t1[2]);
+            mt3 = MaxPreservingNan(MaxPreservingNan(mt3, s_t0[3]), s_t1[3]);
+        }
+        for (; t < tlen; ++t) {
+            float s4[4];
+            detail::Avx2DotFp32Batch4(q0, q1, q2, q3, k_tile_fp32 + t * dim, dim, scale, s4);
+            sc0[t] = s4[0]; sc1[t] = s4[1]; sc2[t] = s4[2]; sc3[t] = s4[3];
+            mt0 = MaxPreservingNan(mt0, s4[0]);
+            mt1 = MaxPreservingNan(mt1, s4[1]);
+            mt2 = MaxPreservingNan(mt2, s4[2]);
+            mt3 = MaxPreservingNan(mt3, s4[3]);
+        }
+
+        const float mn0 = MaxPreservingNan(m_acc[m + 0u], mt0);
+        const float mn1 = MaxPreservingNan(m_acc[m + 1u], mt1);
+        const float mn2 = MaxPreservingNan(m_acc[m + 2u], mt2);
+        const float mn3 = MaxPreservingNan(m_acc[m + 3u], mt3);
+
+        float* o0 = o_acc + (m + 0u) * dim;
+        float* o1 = o_acc + (m + 1u) * dim;
+        float* o2 = o_acc + (m + 2u) * dim;
+        float* o3 = o_acc + (m + 3u) * dim;
+        const float a0 = RescalePriorOnlineSoftmaxRow(m_acc[m + 0u], mn0, o0, dim);
+        const float a1 = RescalePriorOnlineSoftmaxRow(m_acc[m + 1u], mn1, o1, dim);
+        const float a2 = RescalePriorOnlineSoftmaxRow(m_acc[m + 2u], mn2, o2, dim);
+        const float a3 = RescalePriorOnlineSoftmaxRow(m_acc[m + 3u], mn3, o3, dim);
+
+        float* w0_row = weight_mat.data() + 0u * tlen;
+        float* w1_row = weight_mat.data() + 1u * tlen;
+        float* w2_row = weight_mat.data() + 2u * tlen;
+        float* w3_row = weight_mat.data() + 3u * tlen;
+        float lsum0 = 0.0F, lsum1 = 0.0F, lsum2 = 0.0F, lsum3 = 0.0F;
+        detail::Avx2ExpSubMaxAndSum(sc0, mn0, tlen, w0_row, &lsum0);
+        detail::Avx2ExpSubMaxAndSum(sc1, mn1, tlen, w1_row, &lsum1);
+        detail::Avx2ExpSubMaxAndSum(sc2, mn2, tlen, w2_row, &lsum2);
+        detail::Avx2ExpSubMaxAndSum(sc3, mn3, tlen, w3_row, &lsum3);
+
+        t = 0;
+        for (; t + 2u <= tlen; t += 2u) {
+            const float wt0[4] = {w0_row[t], w1_row[t], w2_row[t], w3_row[t]};
+            const float wt1[4] = {w0_row[t + 1u], w1_row[t + 1u], w2_row[t + 1u], w3_row[t + 1u]};
+            detail::Avx2AxpyFp32Batch4x2(wt0, wt1, v_tile_fp32 + t * dim, v_tile_fp32 + (t + 1u) * dim, dim,
+                                         o0, o1, o2, o3);
+        }
+        for (; t < tlen; ++t) {
+            detail::Avx2AxpyFp32Batch4(w0_row[t], w1_row[t], w2_row[t], w3_row[t], v_tile_fp32 + t * dim, dim,
+                                       o0, o1, o2, o3);
+        }
+
+        l_acc[m + 0u] = a0 * l_acc[m + 0u] + lsum0;
+        l_acc[m + 1u] = a1 * l_acc[m + 1u] + lsum1;
+        l_acc[m + 2u] = a2 * l_acc[m + 2u] + lsum2;
+        l_acc[m + 3u] = a3 * l_acc[m + 3u] + lsum3;
+        m_acc[m + 0u] = mn0;
+        m_acc[m + 1u] = mn1;
+        m_acc[m + 2u] = mn2;
+        m_acc[m + 3u] = mn3;
+    }
+
+    for (; m < num_queries; ++m) {
+        const float* q = q_fp32 + m * dim;
+        float* sc = score_mat.data() + m * tlen;
+        float mt = -std::numeric_limits<float>::infinity();
+        for (std::size_t t = 0; t < tlen; ++t) {
+            float s = 0.0F;
+            const float* kt = k_tile_fp32 + t * dim;
+            for (std::size_t d = 0; d < dim; ++d) s += q[d] * kt[d];
+            s *= scale;
+            sc[t] = s;
+            mt = MaxPreservingNan(mt, s);
+        }
+        const float mn = MaxPreservingNan(m_acc[m], mt);
+        float* o = o_acc + m * dim;
+        const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
+        float lsum = 0.0F;
+        detail::Avx2ExpSubMaxAndSum(sc, mn, tlen, weight_mat.data(), &lsum);
+        for (std::size_t t = 0; t < tlen; ++t) {
+            const float w = weight_mat[t];
+            const float* vt = v_tile_fp32 + t * dim;
+            for (std::size_t d = 0; d < dim; ++d) o[d] += w * vt[d];
+        }
+        l_acc[m] = a * l_acc[m] + lsum;
+        m_acc[m] = mn;
+    }
+}
+
+// Sweeps `[0, span_len)` BF16 K/V in L2 tiles of `tile_tokens` for `M` queries sharing a KV head,
+// updating `(m_acc, l_acc, o_acc)` in place via exact FP32 online softmax.
+void SweepBf16SpanOnlineSoftmax(const float* q_fp32,       // [M, D]
+                                std::size_t num_queries,   // M
+                                const std::uint16_t* k_h,  // [span_len, D]
+                                const std::uint16_t* v_h,  // [span_len, D]
+                                std::size_t span_len,
+                                std::size_t dim,
+                                std::size_t tile_tokens,
+                                float scale,
+                                bool use_avx2,
+                                float* m_acc,              // [M]
+                                float* l_acc,              // [M]
+                                float* o_acc,              // [M, D]
+                                std::vector<float>& score_buf) {
+    if (span_len == 0u) {
+        return;
+    }
+    const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
+    const std::size_t max_tlen = std::min(tile, span_len);
+    if (use_avx2 && num_queries >= 8u) {
+        std::vector<float> k_tile_fp32(max_tlen * dim);
+        std::vector<float> v_tile_fp32(max_tlen * dim);
+        std::vector<float> weight_buf;
+        for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
+            const std::size_t tlen = std::min(tile, span_len - t0);
+            detail::Avx2UnpackBf16ToFp32(k_h + t0 * dim, k_tile_fp32.data(), tlen * dim);
+            detail::Avx2UnpackBf16ToFp32(v_h + t0 * dim, v_tile_fp32.data(), tlen * dim);
+            SweepUnpackedFp32TileAvx2(q_fp32, num_queries, k_tile_fp32.data(), v_tile_fp32.data(), tlen, dim, scale,
+                                      m_acc, l_acc, o_acc, score_buf, weight_buf);
+        }
+        return;
+    }
+    // Pre-allocate `[4*max_tlen interleaved | 4*max_tlen sc_t | 4*max_tlen wt_t]` once (zero inner-loop allocations!).
+    score_buf.resize((use_avx2 ? 12u : 4u) * max_tlen);
+
+    for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
+        const std::size_t tlen = std::min(tile, span_len - t0);
+        const std::uint16_t* kt_base = k_h + t0 * dim;
+        const std::uint16_t* vt_base = v_h + t0 * dim;
+
+        std::size_t m = 0;
+        for (; m + 4u <= num_queries; m += 4u) {
+            const float* q0 = q_fp32 + (m + 0u) * dim;
+            const float* q1 = q_fp32 + (m + 1u) * dim;
+            const float* q2 = q_fp32 + (m + 2u) * dim;
+            const float* q3 = q_fp32 + (m + 3u) * dim;
+
+            float mt0 = -std::numeric_limits<float>::infinity();
+            float mt1 = -std::numeric_limits<float>::infinity();
+            float mt2 = -std::numeric_limits<float>::infinity();
+            float mt3 = -std::numeric_limits<float>::infinity();
+
+            for (std::size_t t = 0; t < tlen; ++t) {
+                float s4[4];
+                if (use_avx2) {
+                    detail::Avx2DotBf16Batch4(q0, q1, q2, q3, kt_base + t * dim, dim, scale, s4);
+                } else {
+                    ScalarDotBf16Batch4(q0, q1, q2, q3, kt_base + t * dim, dim, scale, s4);
+                }
+                score_buf[t * 4u + 0u] = s4[0];
+                score_buf[t * 4u + 1u] = s4[1];
+                score_buf[t * 4u + 2u] = s4[2];
+                score_buf[t * 4u + 3u] = s4[3];
+                mt0 = MaxPreservingNan(mt0, s4[0]);
+                mt1 = MaxPreservingNan(mt1, s4[1]);
+                mt2 = MaxPreservingNan(mt2, s4[2]);
+                mt3 = MaxPreservingNan(mt3, s4[3]);
+            }
+
+            const float mn0 = MaxPreservingNan(m_acc[m + 0u], mt0);
+            const float mn1 = MaxPreservingNan(m_acc[m + 1u], mt1);
+            const float mn2 = MaxPreservingNan(m_acc[m + 2u], mt2);
+            const float mn3 = MaxPreservingNan(m_acc[m + 3u], mt3);
+
+            float* o0 = o_acc + (m + 0u) * dim;
+            float* o1 = o_acc + (m + 1u) * dim;
+            float* o2 = o_acc + (m + 2u) * dim;
+            float* o3 = o_acc + (m + 3u) * dim;
+            const float a0 = RescalePriorOnlineSoftmaxRow(m_acc[m + 0u], mn0, o0, dim);
+            const float a1 = RescalePriorOnlineSoftmaxRow(m_acc[m + 1u], mn1, o1, dim);
+            const float a2 = RescalePriorOnlineSoftmaxRow(m_acc[m + 2u], mn2, o2, dim);
+            const float a3 = RescalePriorOnlineSoftmaxRow(m_acc[m + 3u], mn3, o3, dim);
+
+            float lsum0 = 0.0F;
+            float lsum1 = 0.0F;
+            float lsum2 = 0.0F;
+            float lsum3 = 0.0F;
+            if (use_avx2) {
+                float* sc_t = score_buf.data() + 4u * max_tlen;
+                float* wt_t = score_buf.data() + 8u * max_tlen;
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    sc_t[0u * tlen + t] = score_buf[t * 4u + 0u];
+                    sc_t[1u * tlen + t] = score_buf[t * 4u + 1u];
+                    sc_t[2u * tlen + t] = score_buf[t * 4u + 2u];
+                    sc_t[3u * tlen + t] = score_buf[t * 4u + 3u];
+                }
+                detail::Avx2ExpSubMaxAndSum(sc_t + 0u * tlen, mn0, tlen, wt_t + 0u * tlen, &lsum0);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 1u * tlen, mn1, tlen, wt_t + 1u * tlen, &lsum1);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 2u * tlen, mn2, tlen, wt_t + 2u * tlen, &lsum2);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 3u * tlen, mn3, tlen, wt_t + 3u * tlen, &lsum3);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    detail::Avx2AxpyBf16Batch4(wt_t[0u * tlen + t], wt_t[1u * tlen + t], wt_t[2u * tlen + t],
+                                               wt_t[3u * tlen + t], vt_base + t * dim, dim, o0, o1, o2, o3);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w0 = std::exp(score_buf[t * 4u + 0u] - mn0);
+                    const float w1 = std::exp(score_buf[t * 4u + 1u] - mn1);
+                    const float w2 = std::exp(score_buf[t * 4u + 2u] - mn2);
+                    const float w3 = std::exp(score_buf[t * 4u + 3u] - mn3);
+                    lsum0 += w0;
+                    lsum1 += w1;
+                    lsum2 += w2;
+                    lsum3 += w3;
+                    ScalarAxpyBf16Batch4(w0, w1, w2, w3, vt_base + t * dim, dim, o0, o1, o2, o3);
+                }
+            }
+
+            l_acc[m + 0u] = a0 * l_acc[m + 0u] + lsum0;
+            l_acc[m + 1u] = a1 * l_acc[m + 1u] + lsum1;
+            l_acc[m + 2u] = a2 * l_acc[m + 2u] + lsum2;
+            l_acc[m + 3u] = a3 * l_acc[m + 3u] + lsum3;
+            m_acc[m + 0u] = mn0;
+            m_acc[m + 1u] = mn1;
+            m_acc[m + 2u] = mn2;
+            m_acc[m + 3u] = mn3;
+        }
+
+        // Tail queries (`num_queries % 4 != 0`)
+        for (; m < num_queries; ++m) {
+            const float* q = q_fp32 + m * dim;
+            float mt = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const float s = use_avx2 ? detail::Avx2DotBf16Single(q, kt_base + t * dim, dim, scale)
+                                         : ScalarDotBf16Single(q, kt_base + t * dim, dim, scale);
+                score_buf[t] = s;
+                mt = MaxPreservingNan(mt, s);
+            }
+            const float mn = MaxPreservingNan(m_acc[m], mt);
+            float* o = o_acc + m * dim;
+            const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
+            float lsum = 0.0F;
+            if (use_avx2) {
+                float* wt = score_buf.data() + 4u * max_tlen;
+                detail::Avx2ExpSubMaxAndSum(score_buf.data(), mn, tlen, wt, &lsum);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    detail::Avx2AxpyBf16Single(wt[t], vt_base + t * dim, dim, o);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w = std::exp(score_buf[t] - mn);
+                    lsum += w;
+                    ScalarAxpyBf16Single(w, vt_base + t * dim, dim, o);
+                }
+            }
+            l_acc[m] = a * l_acc[m] + lsum;
+            m_acc[m] = mn;
+        }
+    }
+}
+
+void SweepQ8_0SpanOnlineSoftmax(const float* q_fp32,                // [M, D]
+                                std::size_t num_queries,            // M
+                                const SharedKvBlockQ8_0* k_h,       // [span_len, D / 32]
+                                const SharedKvBlockQ8_0* v_h,       // [span_len, D / 32]
+                                std::size_t span_len,
+                                std::size_t dim,
+                                std::size_t tile_tokens,
+                                float scale,
+                                bool use_avx2,
+                                float* m_acc,                       // [M]
+                                float* l_acc,                       // [M]
+                                float* o_acc,                       // [M, D]
+                                std::vector<float>& score_buf) {
+    if (span_len == 0u) {
+        return;
+    }
+    const std::size_t blocks_per_tok = dim / 32u;
+    const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
+    const std::size_t max_tlen = std::min(tile, span_len);
+    if (use_avx2 && num_queries >= 8u) {
+        std::vector<float> k_tile_fp32(max_tlen * dim);
+        std::vector<float> v_tile_fp32(max_tlen * dim);
+        std::vector<float> weight_buf;
+        for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
+            const std::size_t tlen = std::min(tile, span_len - t0);
+            detail::Avx2UnpackQ8_0ToFp32(k_h + t0 * blocks_per_tok, k_tile_fp32.data(), tlen * blocks_per_tok);
+            detail::Avx2UnpackQ8_0ToFp32(v_h + t0 * blocks_per_tok, v_tile_fp32.data(), tlen * blocks_per_tok);
+            SweepUnpackedFp32TileAvx2(q_fp32, num_queries, k_tile_fp32.data(), v_tile_fp32.data(), tlen, dim, scale,
+                                      m_acc, l_acc, o_acc, score_buf, weight_buf);
+        }
+        return;
+    }
+    score_buf.resize((use_avx2 ? 12u : 4u) * max_tlen);
+
+    for (std::size_t t0 = 0; t0 < span_len; t0 += tile) {
+        const std::size_t tlen = std::min(tile, span_len - t0);
+        const SharedKvBlockQ8_0* kt_base = k_h + t0 * blocks_per_tok;
+        const SharedKvBlockQ8_0* vt_base = v_h + t0 * blocks_per_tok;
+
+        std::size_t m = 0;
+        for (; m + 4u <= num_queries; m += 4u) {
+            const float* q0 = q_fp32 + (m + 0u) * dim;
+            const float* q1 = q_fp32 + (m + 1u) * dim;
+            const float* q2 = q_fp32 + (m + 2u) * dim;
+            const float* q3 = q_fp32 + (m + 3u) * dim;
+
+            float mt0 = -std::numeric_limits<float>::infinity();
+            float mt1 = -std::numeric_limits<float>::infinity();
+            float mt2 = -std::numeric_limits<float>::infinity();
+            float mt3 = -std::numeric_limits<float>::infinity();
+
+            for (std::size_t t = 0; t < tlen; ++t) {
+                float s4[4];
+                if (use_avx2) {
+                    detail::Avx2DotQ8_0Batch4(q0, q1, q2, q3, kt_base + t * blocks_per_tok, blocks_per_tok, scale, s4);
+                } else {
+                    ScalarDotQ8_0Batch4(q0, q1, q2, q3, kt_base + t * blocks_per_tok, blocks_per_tok, scale, s4);
+                }
+                score_buf[t * 4u + 0u] = s4[0];
+                score_buf[t * 4u + 1u] = s4[1];
+                score_buf[t * 4u + 2u] = s4[2];
+                score_buf[t * 4u + 3u] = s4[3];
+                mt0 = MaxPreservingNan(mt0, s4[0]);
+                mt1 = MaxPreservingNan(mt1, s4[1]);
+                mt2 = MaxPreservingNan(mt2, s4[2]);
+                mt3 = MaxPreservingNan(mt3, s4[3]);
+            }
+
+            const float mn0 = MaxPreservingNan(m_acc[m + 0u], mt0);
+            const float mn1 = MaxPreservingNan(m_acc[m + 1u], mt1);
+            const float mn2 = MaxPreservingNan(m_acc[m + 2u], mt2);
+            const float mn3 = MaxPreservingNan(m_acc[m + 3u], mt3);
+
+            float* o0 = o_acc + (m + 0u) * dim;
+            float* o1 = o_acc + (m + 1u) * dim;
+            float* o2 = o_acc + (m + 2u) * dim;
+            float* o3 = o_acc + (m + 3u) * dim;
+            const float a0 = RescalePriorOnlineSoftmaxRow(m_acc[m + 0u], mn0, o0, dim);
+            const float a1 = RescalePriorOnlineSoftmaxRow(m_acc[m + 1u], mn1, o1, dim);
+            const float a2 = RescalePriorOnlineSoftmaxRow(m_acc[m + 2u], mn2, o2, dim);
+            const float a3 = RescalePriorOnlineSoftmaxRow(m_acc[m + 3u], mn3, o3, dim);
+
+            float lsum0 = 0.0F;
+            float lsum1 = 0.0F;
+            float lsum2 = 0.0F;
+            float lsum3 = 0.0F;
+            if (use_avx2) {
+                float* sc_t = score_buf.data() + 4u * max_tlen;
+                float* wt_t = score_buf.data() + 8u * max_tlen;
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    sc_t[0u * tlen + t] = score_buf[t * 4u + 0u];
+                    sc_t[1u * tlen + t] = score_buf[t * 4u + 1u];
+                    sc_t[2u * tlen + t] = score_buf[t * 4u + 2u];
+                    sc_t[3u * tlen + t] = score_buf[t * 4u + 3u];
+                }
+                detail::Avx2ExpSubMaxAndSum(sc_t + 0u * tlen, mn0, tlen, wt_t + 0u * tlen, &lsum0);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 1u * tlen, mn1, tlen, wt_t + 1u * tlen, &lsum1);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 2u * tlen, mn2, tlen, wt_t + 2u * tlen, &lsum2);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 3u * tlen, mn3, tlen, wt_t + 3u * tlen, &lsum3);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    detail::Avx2AxpyQ8_0Batch4(wt_t[0u * tlen + t], wt_t[1u * tlen + t], wt_t[2u * tlen + t],
+                                               wt_t[3u * tlen + t], vt_base + t * blocks_per_tok, blocks_per_tok,
+                                               o0, o1, o2, o3);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w0 = std::exp(score_buf[t * 4u + 0u] - mn0);
+                    const float w1 = std::exp(score_buf[t * 4u + 1u] - mn1);
+                    const float w2 = std::exp(score_buf[t * 4u + 2u] - mn2);
+                    const float w3 = std::exp(score_buf[t * 4u + 3u] - mn3);
+                    lsum0 += w0;
+                    lsum1 += w1;
+                    lsum2 += w2;
+                    lsum3 += w3;
+                    ScalarAxpyQ8_0Batch4(w0, w1, w2, w3, vt_base + t * blocks_per_tok, blocks_per_tok,
+                                         o0, o1, o2, o3);
+                }
+            }
+
+            l_acc[m + 0u] = a0 * l_acc[m + 0u] + lsum0;
+            l_acc[m + 1u] = a1 * l_acc[m + 1u] + lsum1;
+            l_acc[m + 2u] = a2 * l_acc[m + 2u] + lsum2;
+            l_acc[m + 3u] = a3 * l_acc[m + 3u] + lsum3;
+            m_acc[m + 0u] = mn0;
+            m_acc[m + 1u] = mn1;
+            m_acc[m + 2u] = mn2;
+            m_acc[m + 3u] = mn3;
+        }
+
+        for (; m < num_queries; ++m) {
+            const float* q = q_fp32 + m * dim;
+            float mt = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const float s = use_avx2 ? detail::Avx2DotQ8_0Single(q, kt_base + t * blocks_per_tok,
+                                                                     blocks_per_tok, scale)
+                                         : ScalarDotQ8_0Single(q, kt_base + t * blocks_per_tok,
+                                                               blocks_per_tok, scale);
+                score_buf[t] = s;
+                mt = MaxPreservingNan(mt, s);
+            }
+            const float mn = MaxPreservingNan(m_acc[m], mt);
+            float* o = o_acc + m * dim;
+            const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
+            float lsum = 0.0F;
+            if (use_avx2) {
+                float* wt = score_buf.data() + 4u * max_tlen;
+                detail::Avx2ExpSubMaxAndSum(score_buf.data(), mn, tlen, wt, &lsum);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    detail::Avx2AxpyQ8_0Single(wt[t], vt_base + t * blocks_per_tok, blocks_per_tok, o);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w = std::exp(score_buf[t] - mn);
+                    lsum += w;
+                    ScalarAxpyQ8_0Single(w, vt_base + t * blocks_per_tok, blocks_per_tok, o);
+                }
+            }
+            l_acc[m] = a * l_acc[m] + lsum;
+            m_acc[m] = mn;
+        }
+    }
+}
+
+void RunAcrossKvHeads(std::size_t num_kv_heads, GqaDecodeThreadPool* pool,
+                      const std::function<void(std::size_t)>& fn) {
+    if (pool != nullptr && pool->num_threads() > 1u && num_kv_heads > 1u) {
+        pool->ParallelFor(num_kv_heads, fn);
+    } else {
+        for (std::size_t h_kv = 0; h_kv < num_kv_heads; ++h_kv) {
+            fn(h_kv);
+        }
+    }
+}
+
+}  // namespace
+
+bool HasSharedPrefixAvx2FmaSupport() noexcept {
+    static const bool supported = DetectAvx2FmaOnce();
+    return supported;
+}
+
+void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim) noexcept {
+    if (data == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    constexpr float kInvSqrt32 = 0.17677669529663689F;  // 1.0f / sqrt(32.0f)
+    for (std::size_t base = 0; base + 32u <= head_dim; base += 32u) {
+        float* x = data + base;
+        for (std::size_t len = 1u; len < 32u; len <<= 1u) {
+            const std::size_t step = len << 1u;
+            for (std::size_t i = 0; i < 32u; i += step) {
+                for (std::size_t j = 0; j < len; ++j) {
+                    const float u = x[i + j];
+                    const float v = x[i + j + len];
+                    x[i + j] = u + v;
+                    x[i + j + len] = u - v;
+                }
+            }
+        }
+        for (std::size_t j = 0; j < 32u; ++j) {
+            x[j] *= kInvSqrt32;
+        }
+    }
+}
+
+void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
+                                std::size_t num_kv_heads,
+                                std::size_t shared_len,
+                                std::size_t head_dim,
+                                SharedKvBlockQ8_0* dst_blocks,
+                                bool apply_hadamard32) noexcept {
+    if (src_bf16 == nullptr || dst_blocks == nullptr || head_dim == 0u || (head_dim % 32u) != 0u) {
+        return;
+    }
+    std::size_t total_vecs = 0u;
+    std::size_t total_elems = 0u;
+    std::size_t total_blocks = 0u;
+    const std::size_t blocks_per_vec = head_dim / 32u;
+    if (!CheckedMul(num_kv_heads, shared_len, &total_vecs) ||
+        !CheckedMul(total_vecs, head_dim, &total_elems) ||
+        !CheckedMul(total_vecs, blocks_per_vec, &total_blocks)) {
+        return;
+    }
+
+    try {
+        std::vector<float> tmp(head_dim);
+        for (std::size_t v = 0; v < total_vecs; ++v) {
+            const std::uint16_t* src = src_bf16 + v * head_dim;
+            for (std::size_t d = 0; d < head_dim; ++d) {
+                tmp[d] = Bf16ToFp32(src[d]);
+            }
+            if (apply_hadamard32) {
+                ApplyNormalizedFwht32InPlace(tmp.data(), head_dim);
+            }
+            SharedKvBlockQ8_0* dst = dst_blocks + v * blocks_per_vec;
+            for (std::size_t b = 0; b < blocks_per_vec; ++b) {
+                const float* seg = tmp.data() + b * 32u;
+                float amax = 0.0F;
+                bool any_nonfinite = false;
+                for (std::size_t j = 0; j < 32u; ++j) {
+                    const float val = seg[j];
+                    if (!std::isfinite(val)) {
+                        any_nonfinite = true;
+                        break;
+                    }
+                    amax = std::max(amax, std::fabs(val));
+                }
+                if (any_nonfinite || !std::isfinite(amax)) {
+                    // Fail-safe NaN poisoning without C++ [conv.fpint] UB; dequantizes `NaN * 0 = NaN`.
+                    dst[b].d_bf16 = Fp32ToBf16Rne(std::numeric_limits<float>::quiet_NaN());
+                    std::memset(dst[b].qs, 0, sizeof(dst[b].qs));
+                    continue;
+                }
+                const float scale_raw = amax / 127.0F;
+                const std::uint16_t scale_bf16 = Fp32ToBf16Rne(scale_raw);
+                const float scale_eff = Bf16ToFp32(scale_bf16);
+                const float inv_scale = (scale_eff > 0.0F && std::isfinite(scale_eff)) ? (1.0F / scale_eff) : 0.0F;
+                dst[b].d_bf16 = scale_bf16;
+                for (std::size_t j = 0; j < 32u; ++j) {
+                    float scaled = seg[j] * inv_scale;
+                    if (!std::isfinite(scaled)) {
+                        scaled = (seg[j] >= 0.0F) ? 127.0F : -127.0F;
+                    } else {
+                        scaled = std::clamp(scaled, -127.0F, 127.0F);
+                    }
+                    const int q = static_cast<int>(std::nearbyint(scaled));
+                    dst[b].qs[j] = static_cast<std::int8_t>(std::clamp(q, -127, 127));
+                }
+            }
+        }
+    } catch (...) {
+        return;
+    }
+}
+
+GqaDecodeThreadPool::GqaDecodeThreadPool(std::size_t num_threads) {
+    const std::size_t extra = num_threads > 1u ? (num_threads - 1u) : 0u;
+    workers_.reserve(extra);
+    for (std::size_t i = 0; i < extra; ++i) {
+        workers_.emplace_back([this, i]() { WorkerLoop(i); });
+    }
+}
+
+GqaDecodeThreadPool::~GqaDecodeThreadPool() {
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        stop_ = true;
+        ++generation_;
+    }
+    cv_start_.notify_all();
+    for (auto& t : workers_) {
+        if (t.joinable()) {
+            t.join();
+        }
+    }
+}
+
+void GqaDecodeThreadPool::ParallelFor(std::size_t num_tasks, const std::function<void(std::size_t)>& fn) {
+    if (num_tasks == 0u) {
+        return;
+    }
+    if (workers_.empty() || num_tasks == 1u) {
+        for (std::size_t i = 0; i < num_tasks; ++i) {
+            fn(i);
+        }
+        return;
+    }
+
+    // Serialize concurrent `ParallelFor` callers so `current_fn_` / `generation_` are never clobbered.
+    std::lock_guard<std::mutex> dispatch_lock(dispatch_mu_);
+    {
+        std::lock_guard<std::mutex> err_lk(err_mu_);
+        first_exception_ = nullptr;
+    }
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        current_fn_ = &fn;
+        num_tasks_ = num_tasks;
+        next_task_.store(0u, std::memory_order_relaxed);
+        active_workers_ = workers_.size();
+        ++generation_;
+    }
+    cv_start_.notify_all();
+
+    while (true) {
+        const std::size_t idx = next_task_.fetch_add(1u, std::memory_order_relaxed);
+        if (idx >= num_tasks) {
+            break;
+        }
+        try {
+            fn(idx);
+        } catch (...) {
+            next_task_.store(num_tasks, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> err_lk(err_mu_);
+            if (!first_exception_) {
+                first_exception_ = std::current_exception();
+            }
+            break;
+        }
+    }
+
+    // Always drain all worker threads before `fn` goes out of scope on stack unwind.
+    {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [this]() { return active_workers_ == 0u; });
+        current_fn_ = nullptr;
+    }
+
+    std::exception_ptr rethrow_ex;
+    {
+        std::lock_guard<std::mutex> err_lk(err_mu_);
+        rethrow_ex = first_exception_;
+        first_exception_ = nullptr;
+    }
+    if (rethrow_ex) {
+        std::rethrow_exception(rethrow_ex);
+    }
+}
+
+void GqaDecodeThreadPool::WorkerLoop(std::size_t /*worker_id*/) {
+    std::uint64_t seen_gen = 0;
+    while (true) {
+        const std::function<void(std::size_t)>* fn = nullptr;
+        std::size_t limit = 0;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_start_.wait(lk, [this, seen_gen]() { return stop_ || generation_ != seen_gen; });
+            if (stop_) {
+                return;
+            }
+            seen_gen = generation_;
+            fn = current_fn_;
+            limit = num_tasks_;
+        }
+
+        while (true) {
+            const std::size_t idx = next_task_.fetch_add(1u, std::memory_order_relaxed);
+            if (idx >= limit) {
+                break;
+            }
+            try {
+                (*fn)(idx);
+            } catch (...) {
+                next_task_.store(limit, std::memory_order_relaxed);
+                std::lock_guard<std::mutex> err_lk(err_mu_);
+                if (!first_exception_) {
+                    first_exception_ = std::current_exception();
+                }
+                break;
+            }
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (--active_workers_ == 0u) {
+                cv_done_.notify_one();
+            }
+        }
+    }
+}
+
+std::size_t ComputeUncoalescedKvBytesBf16(const SharedPrefixGqaGeometry& geom,
+                                          std::span<const std::size_t> suffix_lens) noexcept {
+    std::size_t total_tok = 0u;
+    for (std::size_t i = 0; i < geom.num_agents && i < suffix_lens.size(); ++i) {
+        std::size_t seq_tok = 0u;
+        if (!CheckedAdd(geom.shared_len, suffix_lens[i], &seq_tok) ||
+            !CheckedAdd(total_tok, seq_tok, &total_tok)) {
+            return 0u;
+        }
+    }
+    std::size_t bytes_per_tok = 0u;
+    std::size_t out = 0u;
+    if (!CheckedMul3(2u * sizeof(std::uint16_t), geom.num_kv_heads, geom.head_dim, &bytes_per_tok) ||
+        !CheckedMul(bytes_per_tok, total_tok, &out)) {
+        return 0u;
+    }
+    return out;
+}
+
+std::size_t ComputeFusedKvBytesBf16(const SharedPrefixGqaGeometry& geom,
+                                    std::span<const std::size_t> suffix_lens) noexcept {
+    std::size_t suf_tok = 0u;
+    for (std::size_t i = 0; i < geom.num_agents && i < suffix_lens.size(); ++i) {
+        if (!CheckedAdd(suf_tok, suffix_lens[i], &suf_tok)) {
+            return 0u;
+        }
+    }
+    std::size_t fused_tok = 0u;
+    std::size_t bytes_per_tok = 0u;
+    std::size_t out = 0u;
+    if (!CheckedAdd(geom.shared_len, suf_tok, &fused_tok) ||
+        !CheckedMul3(2u * sizeof(std::uint16_t), geom.num_kv_heads, geom.head_dim, &bytes_per_tok) ||
+        !CheckedMul(bytes_per_tok, fused_tok, &out)) {
+        return 0u;
+    }
+    return out;
+}
+
+std::size_t ComputeFusedKvBytesQ8_0(const SharedPrefixGqaGeometry& geom,
+                                    std::span<const std::size_t> suffix_lens) noexcept {
+    std::size_t suf_tok = 0u;
+    for (std::size_t i = 0; i < geom.num_agents && i < suffix_lens.size(); ++i) {
+        if (!CheckedAdd(suf_tok, suffix_lens[i], &suf_tok)) {
+            return 0u;
+        }
+    }
+    const std::size_t blocks_per_tok = geom.head_dim / 32u;
+    std::size_t shared_blocks = 0u;
+    std::size_t shared_bytes = 0u;
+    std::size_t suffix_elems = 0u;
+    std::size_t suffix_bytes = 0u;
+    std::size_t out = 0u;
+    if (!CheckedMul3(geom.num_kv_heads, geom.shared_len, blocks_per_tok, &shared_blocks) ||
+        !CheckedMul(2u * sizeof(SharedKvBlockQ8_0), shared_blocks, &shared_bytes) ||
+        !CheckedMul3(geom.num_kv_heads, suf_tok, geom.head_dim, &suffix_elems) ||
+        !CheckedMul(2u * sizeof(std::uint16_t), suffix_elems, &suffix_bytes) ||
+        !CheckedAdd(shared_bytes, suffix_bytes, &out)) {
+        return 0u;
+    }
+    return out;
+}
+
+bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
+                                     const std::uint16_t* q_agents_bf16,
+                                     const std::uint16_t* k_shared_bf16,
+                                     const std::uint16_t* v_shared_bf16,
+                                     std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                     std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                     std::span<const std::size_t> suffix_lens,
+                                     std::uint16_t* out_bf16,
+                                     float* out_fp32,
+                                     GqaDecodeThreadPool* pool,
+                                     bool allow_avx2) noexcept {
+    if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
+                                out_fp32)) {
+        return false;
+    }
+    if (geom.shared_len > 0u && (k_shared_bf16 == nullptr || v_shared_bf16 == nullptr)) {
+        return false;
+    }
+
+    try {
+        const std::size_t n_agents = geom.num_agents;
+        const std::size_t h_q = geom.num_q_heads;
+        const std::size_t h_kv = geom.num_kv_heads;
+        const std::size_t groups = h_q / h_kv;
+        const std::size_t dim = geom.head_dim;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
+        const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+
+        RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            std::vector<float> q_buf(groups * dim);
+            std::vector<float> m_acc(groups);
+            std::vector<float> l_acc(groups);
+            std::vector<float> o_acc(groups * dim);
+            std::vector<float> score_buf;
+
+            const std::uint16_t* k_sh_h =
+                (geom.shared_len > 0u) ? (k_shared_bf16 + kv_idx * geom.shared_len * dim) : nullptr;
+            const std::uint16_t* v_sh_h =
+                (geom.shared_len > 0u) ? (v_shared_bf16 + kv_idx * geom.shared_len * dim) : nullptr;
+
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                const std::size_t q_base_head = kv_idx * groups;
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
+                    float* q_dst = q_buf.data() + g * dim;
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                    }
+                    m_acc[g] = -std::numeric_limits<float>::infinity();
+                    l_acc[g] = 0.0F;
+                }
+                std::fill(o_acc.begin(), o_acc.end(), 0.0F);
+
+                if (geom.shared_len > 0u) {
+                    SweepBf16SpanOnlineSoftmax(q_buf.data(), groups, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
+                                               o_acc.data(), score_buf);
+                }
+
+                const std::size_t slen = suffix_lens[ag];
+                if (slen > 0u) {
+                    const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    SweepBf16SpanOnlineSoftmax(q_buf.data(), groups, k_suf_h, v_suf_h, slen, dim, geom.tile_tokens,
+                                               scale, use_avx2, m_acc.data(), l_acc.data(), o_acc.data(), score_buf);
+                }
+
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const float inv_l = 1.0F / l_acc[g];
+                    const float* o_src = o_acc.data() + g * dim;
+                    const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
+                    if (out_fp32 != nullptr) {
+                        float* dst_f = out_fp32 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_f[d] = o_src[d] * inv_l;
+                        }
+                    }
+                    if (out_bf16 != nullptr) {
+                        std::uint16_t* dst_b = out_bf16 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        }
+                    }
+                }
+            }
+        });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const std::uint16_t* k_shared_bf16,
+                                      const std::uint16_t* v_shared_bf16,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32,
+                                      GqaDecodeThreadPool* pool,
+                                      bool allow_avx2) noexcept {
+    if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
+                                out_fp32)) {
+        return false;
+    }
+    if (geom.shared_len > 0u && (k_shared_bf16 == nullptr || v_shared_bf16 == nullptr)) {
+        return false;
+    }
+
+    try {
+        const std::size_t n_agents = geom.num_agents;
+        const std::size_t h_q = geom.num_q_heads;
+        const std::size_t h_kv = geom.num_kv_heads;
+        const std::size_t groups = h_q / h_kv;
+        const std::size_t m_total = n_agents * groups;
+        const std::size_t dim = geom.head_dim;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
+        const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+
+        RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            const std::size_t q_base_head = kv_idx * groups;
+            std::vector<float> q_packed(m_total * dim);
+            std::vector<float> m_acc(m_total, -std::numeric_limits<float>::infinity());
+            std::vector<float> l_acc(m_total, 0.0F);
+            std::vector<float> o_acc(m_total * dim, 0.0F);
+            std::vector<float> score_buf;
+
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
+                    float* q_dst = q_packed.data() + (ag * groups + g) * dim;
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                    }
+                }
+            }
+
+            // Stage 1: Single L2-tiled shared-prefix KV sweep across ALL `N * G` queries simultaneously.
+            if (geom.shared_len > 0u) {
+                const std::uint16_t* k_sh_h = k_shared_bf16 + kv_idx * geom.shared_len * dim;
+                const std::uint16_t* v_sh_h = v_shared_bf16 + kv_idx * geom.shared_len * dim;
+                SweepBf16SpanOnlineSoftmax(q_packed.data(), m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                           geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
+                                           o_acc.data(), score_buf);
+            }
+
+            // Stage 2: Per-agent divergent suffix sweep merged seamlessly into `(m_acc, l_acc, o_acc)`.
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                const std::size_t slen = suffix_lens[ag];
+                const std::size_t ag_off = ag * groups;
+                if (slen > 0u) {
+                    const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    SweepBf16SpanOnlineSoftmax(q_packed.data() + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc.data() + ag_off,
+                                               l_acc.data() + ag_off, o_acc.data() + ag_off * dim, score_buf);
+                }
+
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const float inv_l = 1.0F / l_acc[ag_off + g];
+                    const float* o_src = o_acc.data() + (ag_off + g) * dim;
+                    const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
+                    if (out_fp32 != nullptr) {
+                        float* dst_f = out_fp32 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_f[d] = o_src[d] * inv_l;
+                        }
+                    }
+                    if (out_bf16 != nullptr) {
+                        std::uint16_t* dst_b = out_bf16 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        }
+                    }
+                }
+            }
+        });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const SharedKvBlockQ8_0* k_shared_q8,
+                                      const SharedKvBlockQ8_0* v_shared_q8,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32,
+                                      bool hadamard32_rotated,
+                                      GqaDecodeThreadPool* pool,
+                                      bool allow_avx2) noexcept {
+    if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
+                                out_fp32)) {
+        return false;
+    }
+    if ((geom.head_dim % 32u) != 0u) {
+        return false;
+    }
+    if (geom.shared_len > 0u && (k_shared_q8 == nullptr || v_shared_q8 == nullptr)) {
+        return false;
+    }
+
+    try {
+        const std::size_t n_agents = geom.num_agents;
+        const std::size_t h_q = geom.num_q_heads;
+        const std::size_t h_kv = geom.num_kv_heads;
+        const std::size_t groups = h_q / h_kv;
+        const std::size_t m_total = n_agents * groups;
+        const std::size_t dim = geom.head_dim;
+        const std::size_t blocks_per_tok = dim / 32u;
+        const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
+        const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+
+        RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
+            const std::size_t q_base_head = kv_idx * groups;
+            std::vector<float> q_unrot(m_total * dim);
+            std::vector<float> q_scan;
+            std::vector<float> m_acc(m_total, -std::numeric_limits<float>::infinity());
+            std::vector<float> l_acc(m_total, 0.0F);
+            std::vector<float> o_acc(m_total * dim, 0.0F);
+            std::vector<float> score_buf;
+
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const std::uint16_t* q_src = q_agents_bf16 + (ag * h_q + q_base_head + g) * dim;
+                    float* q_dst = q_unrot.data() + (ag * groups + g) * dim;
+                    for (std::size_t d = 0; d < dim; ++d) {
+                        q_dst[d] = Bf16ToFp32(q_src[d]);
+                    }
+                }
+            }
+
+            // Stage 1: Single L2-tiled `Q8_0` / `KVarN-Q8_0` shared-prefix sweep across all `N * G` queries.
+            if (geom.shared_len > 0u) {
+                const float* q_for_shared = q_unrot.data();
+                if (hadamard32_rotated) {
+                    q_scan = q_unrot;
+                    for (std::size_t m = 0; m < m_total; ++m) {
+                        ApplyNormalizedFwht32InPlace(q_scan.data() + m * dim, dim);
+                    }
+                    q_for_shared = q_scan.data();
+                }
+
+                const SharedKvBlockQ8_0* k_sh_h = k_shared_q8 + kv_idx * geom.shared_len * blocks_per_tok;
+                const SharedKvBlockQ8_0* v_sh_h = v_shared_q8 + kv_idx * geom.shared_len * blocks_per_tok;
+                SweepQ8_0SpanOnlineSoftmax(q_for_shared, m_total, k_sh_h, v_sh_h, geom.shared_len, dim,
+                                           geom.tile_tokens, scale, use_avx2, m_acc.data(), l_acc.data(),
+                                           o_acc.data(), score_buf);
+
+                if (hadamard32_rotated) {
+                    for (std::size_t m = 0; m < m_total; ++m) {
+                        ApplyNormalizedFwht32InPlace(o_acc.data() + m * dim, dim);
+                    }
+                }
+            }
+
+            // Stage 2: Unrotated BF16 per-agent divergent suffix merged via exact online softmax `(m, l, o)`.
+            for (std::size_t ag = 0; ag < n_agents; ++ag) {
+                const std::size_t slen = suffix_lens[ag];
+                const std::size_t ag_off = ag * groups;
+                if (slen > 0u) {
+                    const std::uint16_t* k_suf_h = k_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    const std::uint16_t* v_suf_h = v_suffix_per_agent[ag] + kv_idx * slen * dim;
+                    SweepBf16SpanOnlineSoftmax(q_unrot.data() + ag_off * dim, groups, k_suf_h, v_suf_h, slen, dim,
+                                               geom.tile_tokens, scale, use_avx2, m_acc.data() + ag_off,
+                                               l_acc.data() + ag_off, o_acc.data() + ag_off * dim, score_buf);
+                }
+
+                for (std::size_t g = 0; g < groups; ++g) {
+                    const float inv_l = 1.0F / l_acc[ag_off + g];
+                    const float* o_src = o_acc.data() + (ag_off + g) * dim;
+                    const std::size_t out_offset = (ag * h_q + q_base_head + g) * dim;
+                    if (out_fp32 != nullptr) {
+                        float* dst_f = out_fp32 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_f[d] = o_src[d] * inv_l;
+                        }
+                    }
+                    if (out_bf16 != nullptr) {
+                        std::uint16_t* dst_b = out_bf16 + out_offset;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            dst_b[d] = Fp32ToBf16Rne(o_src[d] * inv_l);
+                        }
+                    }
+                }
+            }
+        });
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+SharedPrefixDecodeStepPlan SharedPrefixDecodePlanner::PlanStep(
+    std::span<const DecodeSlotPrefixView> decode_views,
+    std::vector<PlannedBatchItem>& planned_items) const {
+    SharedPrefixDecodeStepPlan out;
+    if (!IsEnabled() || decode_views.size() < 2u) {
+        return out;
+    }
+
+    const std::size_t n = decode_views.size();
+    std::vector<bool> assigned(n, false);
+    std::unordered_map<std::size_t, std::size_t> slot_to_group;
+    slot_to_group.reserve(n);
+
+    auto effective_shareable_len = [&](const DecodeSlotPrefixView& v) noexcept -> std::size_t {
+        std::size_t len = std::min(v.committed_tokens.size(), v.kv_pos);
+        if (v.require_physical_kv_sharing) {
+            if (v.physical_kv_lineage == 0u) {
+                return 0u;
+            }
+            len = std::min(len, v.physical_shared_kv_len);
+        }
+        return len;
+    };
+
+    for (std::size_t i = 0; i < n; ++i) {
+        if (assigned[i]) {
+            continue;
+        }
+        const auto& vi = decode_views[i];
+        const std::size_t eff_len_i = effective_shareable_len(vi);
+        const bool eligible_i =
+            !(config_.swa_window_tokens > 0u && vi.kv_pos > config_.swa_window_tokens) &&
+            (eff_len_i >= config_.min_shared_prefix_tokens);
+
+        std::vector<std::size_t> members;
+        members.push_back(i);
+        std::size_t group_shared = eligible_i ? eff_len_i : 0u;
+
+        if (eligible_i) {
+            for (std::size_t j = i + 1u; j < n; ++j) {
+                if (assigned[j]) {
+                    continue;
+                }
+                const auto& vj = decode_views[j];
+                if (config_.swa_window_tokens > 0u && vj.kv_pos > config_.swa_window_tokens) {
+                    continue;
+                }
+                if ((vi.require_physical_kv_sharing || vj.require_physical_kv_sharing) &&
+                    (vi.physical_kv_lineage == 0u || vi.physical_kv_lineage != vj.physical_kv_lineage)) {
+                    continue;
+                }
+                const std::size_t eff_len_j = effective_shareable_len(vj);
+                if (eff_len_j < config_.min_shared_prefix_tokens) {
+                    continue;
+                }
+                const std::size_t lcp = LongestCommonPrefix(
+                    vi.committed_tokens.first(group_shared),
+                    vj.committed_tokens.first(eff_len_j));
+                if (lcp >= config_.min_shared_prefix_tokens) {
+                    group_shared = lcp;
+                    members.push_back(j);
+                }
+            }
+        }
+
+        for (const std::size_t idx : members) {
+            assigned[idx] = true;
+        }
+
+        SharedPrefixDecodeGroup grp;
+        grp.shared_prefix_len = (members.size() >= 2u) ? group_shared : 0u;
+        grp.slot_indices.reserve(members.size());
+        grp.suffix_lens.reserve(members.size());
+
+        std::uint64_t uncoalesced = 0;
+        std::uint64_t suffix_sum = 0;
+        for (const std::size_t idx : members) {
+            const auto& vm = decode_views[idx];
+            grp.slot_indices.push_back(vm.slot_index);
+            const std::size_t total_kv = vm.kv_pos;
+            const std::size_t suf = (total_kv > grp.shared_prefix_len) ? (total_kv - grp.shared_prefix_len) : 0u;
+            grp.suffix_lens.push_back(suf);
+            uncoalesced += total_kv;
+            suffix_sum += suf;
+        }
+
+        grp.kv_token_reads_uncoalesced = uncoalesced;
+        if (members.size() >= 2u) {
+            grp.kv_token_reads_fused = grp.shared_prefix_len + suffix_sum;
+            grp.kv_token_reads_saved =
+                (uncoalesced > grp.kv_token_reads_fused) ? (uncoalesced - grp.kv_token_reads_fused) : 0u;
+            ++out.fused_groups;
+            out.fused_agents += members.size();
+        } else {
+            grp.kv_token_reads_fused = uncoalesced;
+            grp.kv_token_reads_saved = 0u;
+        }
+
+        out.kv_token_reads_uncoalesced += grp.kv_token_reads_uncoalesced;
+        out.kv_token_reads_fused += grp.kv_token_reads_fused;
+        out.kv_token_reads_saved += grp.kv_token_reads_saved;
+
+        const std::size_t group_id = out.groups.size();
+        for (const std::size_t s_idx : grp.slot_indices) {
+            slot_to_group[s_idx] = group_id;
+        }
+        out.groups.push_back(std::move(grp));
+    }
+
+    // Contiguously pack sibling decode items by group while keeping prefill items untouched.
+    if (out.fused_groups > 0u && planned_items.size() >= 2u) {
+        std::vector<PlannedBatchItem> decode_items;
+        std::vector<PlannedBatchItem> prefill_items;
+        decode_items.reserve(planned_items.size());
+        prefill_items.reserve(planned_items.size());
+
+        for (const PlannedBatchItem& item : planned_items) {
+            if (item.is_prefill) {
+                prefill_items.push_back(item);
+            } else {
+                decode_items.push_back(item);
+            }
+        }
+
+        std::stable_sort(decode_items.begin(), decode_items.end(),
+                         [&](const PlannedBatchItem& a, const PlannedBatchItem& b) {
+                             const auto ita = slot_to_group.find(a.slot_index);
+                             const auto itb = slot_to_group.find(b.slot_index);
+                             const std::size_t ga = (ita != slot_to_group.end()) ? ita->second : out.groups.size();
+                             const std::size_t gb = (itb != slot_to_group.end()) ? itb->second : out.groups.size();
+                             return ga < gb;
+                         });
+
+        planned_items.clear();
+        planned_items.insert(planned_items.end(), decode_items.begin(), decode_items.end());
+        planned_items.insert(planned_items.end(), prefill_items.begin(), prefill_items.end());
+    }
+
+    return out;
+}
+
+}  // namespace sonder::backends::llamacpp

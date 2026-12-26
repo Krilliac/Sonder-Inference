@@ -667,7 +667,14 @@ add_library(sonder_backend_llamacpp STATIC
     slot_store.cpp
     spec_controller.cpp
     request_guards.cpp
+    shared_prefix_gqa_decode.cpp
+    shared_prefix_gqa_decode_avx2.cpp
 )
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
+   AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
+   AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM64|aarch64|arm64")
+    set_source_files_properties(shared_prefix_gqa_decode_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+endif()
 add_library(sonder::backend_llamacpp ALIAS sonder_backend_llamacpp)
 target_include_directories(sonder_backend_llamacpp
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"

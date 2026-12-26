@@ -1064,6 +1064,9 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
         {"api_version", kApiVersion},  {"request_id", r.request_id},
         {"session_id", session->id()}, {"backend", backend},
         {"synthetic", ex.synthetic},   {"token_counts_from_backend", r.stats.token_counts_from_backend}};
+    if (!job.infill && !job.fim.has_value() && has_raw_fim_tags_in_completion_prompt(job.prompt)) {
+        meta.set("warnings", json::Array{std::string(kRawFimPromptWarningCode)});
+    }
     session->close();
     if (job.infill) {
         if (!job.stream) {

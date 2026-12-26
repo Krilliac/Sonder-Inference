@@ -969,6 +969,13 @@ int cmd_bench(const Args& a, const cli::EnvDefaults& env) {
     }
     setup.model = load_model("bench", *setup.engine, setup.choice, rc);
     if (!setup.model) return rc;
+    if (!quiet && setup.choice.backend == "llamaserver") {
+        if (auto b = setup.engine->find_backend("llamaserver")) {
+            if (const auto probed = b->probe(); probed.ok() && probed.value().rfind("sonder-infer serve", 0) == 0) {
+                err() << "[bench] detected sonder-infer serve endpoint; using OpenAI-compatible /v1/completions\n";
+            }
+        }
+    }
     opts.sampling = setup.sampling;
     opts.run_id = setup.meta.run_id;
     opts.agent_id = setup.meta.agent_id;

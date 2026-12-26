@@ -201,6 +201,9 @@ int main(int argc, char** argv) {
             }
             return kExitBackend;
         }
+        if (backend_name == "llamaserver" && version.value().rfind("sonder-infer serve", 0) == 0) {
+            std::cerr << "[sonder-bench] detected sonder-infer serve endpoint; using OpenAI-compatible /v1/completions\n";
+        }
     }
     if (list_models) {
         auto models = backend->list_models();

@@ -1,0 +1,263 @@
+// L2-Tiled Shared-Prefix Multi-Agent GQA KV-Read Decode Fusion (`blood.cpp` / `Hydragen`)
+// + Block-Scaled `Q8_0` & Orthogonal Walsh-Hadamard `KVarN-Q8_0` Shared-Prefix Tile Scans.
+//
+// Pairs with `prefix_coalescer.hpp` (which coalesces cold multi-agent prefill via
+// `llama_memory_seq_cp`):
+//   1. `SharedPrefixDecodePlanner` clusters active `attention_only` decoding slots
+//      sharing a common committed token prefix `>= min_shared_prefix_tokens` (and matching
+//      physical unified-KV cell lineage when `require_physical_kv_sharing=true`) into
+//      contiguous shared-prefix decode groups for cache-warm `llama_batch` ordering, tracks
+//      planned/coalescable shared-prefix KV-token reads (`kv_token_reads_saved`), and exposes
+//      lock-free stats via `LlamaCppBackend::GetSharedPrefixDecodeStats()`. Note that `llama_decode`
+//      still runs upstream `ggml` per-sequence attention until custom-op kernel wiring.
+//   2. `ExecuteSharedPrefixGqaDecodeBf16` / `ExecuteSharedPrefixGqaDecodeQ8_0` are
+//      standalone CPU L2-tiled GQA attention kernels that read each `[0, shared_len)` KV tile
+//      ONCE across all `N * (H_q / H_kv)` agent queries simultaneously, accumulate exact FP32
+//      online-softmax `(m, l, o)` state, and fuse each agent's private `[shared_len, shared_len + suffix_len_i)`
+//      divergent suffix via exact log-sum-exp rescaling.
+//   3. `QuantizeSharedKvBf16ToQ8_0(..., /*apply_hadamard32=*/true)` implements `KVarN`
+//      orthogonal 32-point Fast Walsh-Hadamard pre-rotation on shared-prefix K & V:
+//      queries rotate once before the tile scan and shared-prefix outputs inverse-rotate
+//      once after the tile scan (zero per-token FWHT inside the hot KV loop!), smoothing
+//      channel outliers while cutting shared-KV memory bandwidth an extra `1.88x`.
+#pragma once
+
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <functional>
+#include <limits>
+#include <mutex>
+#include <span>
+#include <thread>
+#include <vector>
+
+#include "batch_scheduler.hpp"
+#include "shared_prefix_gqa_decode_avx2_internal.hpp"
+#include "sonder/backends/llamacpp/llamacpp_backend.h"
+#include "sonder/inference/model_architecture.hpp"
+
+namespace sonder::backends::llamacpp {
+
+// ---- Low-level IEEE BF16 & Block-32 Q8_0 / FWHT-32 Helpers ----
+
+[[nodiscard]] inline float Bf16ToFp32(std::uint16_t b) noexcept {
+    return std::bit_cast<float>(static_cast<std::uint32_t>(b) << 16u);
+}
+
+[[nodiscard]] inline std::uint16_t Fp32ToBf16Rne(float f) noexcept {
+    std::uint32_t u = std::bit_cast<std::uint32_t>(f);
+    if ((u & 0x7F800000u) == 0x7F800000u && (u & 0x007FFFFFu) != 0u) {
+        return static_cast<std::uint16_t>((u >> 16u) | 0x0040u);  // quiet NaN
+    }
+    u += 0x7FFFu + ((u >> 16u) & 1u);
+    return static_cast<std::uint16_t>(u >> 16u);
+}
+
+// In-place normalized orthogonal 32-point Fast Walsh-Hadamard Transform:
+//   y = (1 / sqrt(32)) * H_32 * x, satisfying H^T = H and H * H = I_32.
+// No-op if `data == nullptr`, `head_dim == 0`, or `head_dim % 32 != 0`.
+void ApplyNormalizedFwht32InPlace(float* data, std::size_t head_dim) noexcept;
+
+// Quantizes BF16 shared-prefix KV `[num_kv_heads, shared_len, head_dim]`
+// (`head_dim` must be a multiple of 32) into `SharedKvBlockQ8_0` tiles.
+// When `apply_hadamard32` is true, applies orthogonal 32-point FWHT prior to Q8_0
+// quantization (`KVarN` outlier smoothing). Safe against NaN/Inf and size_t overflow.
+void QuantizeSharedKvBf16ToQ8_0(const std::uint16_t* src_bf16,
+                                std::size_t num_kv_heads,
+                                std::size_t shared_len,
+                                std::size_t head_dim,
+                                SharedKvBlockQ8_0* dst_blocks,
+                                bool apply_hadamard32 = false) noexcept;
+
+// Reports whether runtime CPU + OS context support AVX2 + FMA (`OSXSAVE` + YMM XCR0 + AVX2 + FMA).
+[[nodiscard]] bool HasSharedPrefixAvx2FmaSupport() noexcept;
+
+// ---- Reusable Lightweight Worker Pool for Multi-Head GQA Execution ----
+
+class GqaDecodeThreadPool {
+public:
+    explicit GqaDecodeThreadPool(std::size_t num_threads = 1);
+    ~GqaDecodeThreadPool();
+
+    GqaDecodeThreadPool(const GqaDecodeThreadPool&) = delete;
+    GqaDecodeThreadPool& operator=(const GqaDecodeThreadPool&) = delete;
+
+    [[nodiscard]] std::size_t num_threads() const noexcept { return workers_.size() + 1u; }
+
+    // Executes `fn(task_idx)` for `task_idx` in `[0, num_tasks)`. Thread-safe across concurrent callers
+    // and drains active workers cleanly even if `fn` throws.
+    void ParallelFor(std::size_t num_tasks, const std::function<void(std::size_t)>& fn);
+
+private:
+    void WorkerLoop(std::size_t worker_id);
+
+    std::mutex dispatch_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_start_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    const std::function<void(std::size_t)>* current_fn_ = nullptr;
+    std::size_t num_tasks_ = 0;
+    std::atomic<std::size_t> next_task_{0};
+    std::size_t active_workers_ = 0;
+    std::uint64_t generation_ = 0;
+    std::mutex err_mu_;
+    std::exception_ptr first_exception_{};
+    bool stop_ = false;
+};
+
+// ---- GQA Geometry & Kernel Entrypoints ----
+
+struct SharedPrefixGqaGeometry {
+    std::size_t num_agents = 0;     // N >= 1
+    std::size_t num_q_heads = 0;    // H_q >= 1, divisible by H_kv
+    std::size_t num_kv_heads = 0;   // H_kv >= 1
+    std::size_t head_dim = 0;       // D >= 1 (multiple of 32 required for Q8_0 / KVarN)
+    std::size_t shared_len = 0;     // S_pre >= 0
+    std::size_t tile_tokens = 256;  // L2 tile size (default 256 tokens = 128 KiB BF16 K+V @ 4 KV x 128D)
+};
+
+// Computes exact KV cache bytes read across one layer for telemetry/benchmark verification (0 on overflow).
+[[nodiscard]] std::size_t ComputeUncoalescedKvBytesBf16(const SharedPrefixGqaGeometry& geom,
+                                                        std::span<const std::size_t> suffix_lens) noexcept;
+
+[[nodiscard]] std::size_t ComputeFusedKvBytesBf16(const SharedPrefixGqaGeometry& geom,
+                                                  std::span<const std::size_t> suffix_lens) noexcept;
+
+[[nodiscard]] std::size_t ComputeFusedKvBytesQ8_0(const SharedPrefixGqaGeometry& geom,
+                                                  std::span<const std::size_t> suffix_lens) noexcept;
+
+// Baseline uncoalesced tiled Flash-Decode: each agent sweeps `[0, shared_len)` + `[0, suffix_len_i)`
+// independently (`N` redundant reads of `k_shared_bf16` / `v_shared_bf16`).
+bool ExecuteUncoalescedGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
+                                     const std::uint16_t* q_agents_bf16,
+                                     const std::uint16_t* k_shared_bf16,
+                                     const std::uint16_t* v_shared_bf16,
+                                     std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                     std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                     std::span<const std::size_t> suffix_lens,
+                                     std::uint16_t* out_bf16,
+                                     float* out_fp32 = nullptr,
+                                     GqaDecodeThreadPool* pool = nullptr,
+                                     bool allow_avx2 = true) noexcept;
+
+// Standalone CPU L2-tiled single-read shared-prefix multi-agent BF16 GQA decode (`blood.cpp` / `Hydragen`).
+// Reads each `[t0, t1)` tile of `k_shared_bf16` / `v_shared_bf16` ONCE across all `N * (H_q / H_kv)`
+// queries simultaneously, then merges per-agent BF16 divergent suffixes via exact online softmax `(m, l, o)`.
+bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const std::uint16_t* k_shared_bf16,
+                                      const std::uint16_t* v_shared_bf16,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32 = nullptr,
+                                      GqaDecodeThreadPool* pool = nullptr,
+                                      bool allow_avx2 = true) noexcept;
+
+// Standalone CPU L2-tiled single-read shared-prefix multi-agent `Q8_0` / `KVarN-Q8_0` GQA decode.
+bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
+                                      const std::uint16_t* q_agents_bf16,
+                                      const SharedKvBlockQ8_0* k_shared_q8,
+                                      const SharedKvBlockQ8_0* v_shared_q8,
+                                      std::span<const std::uint16_t* const> k_suffix_per_agent,
+                                      std::span<const std::uint16_t* const> v_suffix_per_agent,
+                                      std::span<const std::size_t> suffix_lens,
+                                      std::uint16_t* out_bf16,
+                                      float* out_fp32 = nullptr,
+                                      bool hadamard32_rotated = false,
+                                      GqaDecodeThreadPool* pool = nullptr,
+                                      bool allow_avx2 = true) noexcept;
+
+// ---- Continuous-Batching Decode Shared-Prefix Coalescer (pairs with `PrefixCoalescer`) ----
+
+struct SharedPrefixDecodePlannerConfig {
+    bool enabled = true;
+    sonder::inference::ModelArchitecture architecture =
+        sonder::inference::ModelArchitecture::attention_only;
+    bool has_valid_checkpoint = false;
+    std::size_t min_shared_prefix_tokens = kDefaultMinCoalescePrefixTokens;
+    std::size_t swa_window_tokens = 0;  // 0 = full global causal attention; >0 = bypass if kv_pos > swa_window
+};
+
+struct DecodeSlotPrefixView {
+    std::size_t slot_index = 0;
+    std::span<const Token> committed_tokens;
+    std::size_t kv_pos = 0;
+    // When `require_physical_kv_sharing` is true (live `LlamaCppBackend`), slots only coalesce
+    // when they share a non-zero `physical_kv_lineage` established by `llama_memory_seq_cp`,
+    // capped to `physical_shared_kv_len` (preventing false telemetry on disjoint KV cells).
+    bool require_physical_kv_sharing = false;
+    std::uint64_t physical_kv_lineage = 0;
+    std::size_t physical_shared_kv_len = 0;
+};
+
+struct SharedPrefixDecodeGroup {
+    std::vector<std::size_t> slot_indices;
+    std::size_t shared_prefix_len = 0;
+    std::vector<std::size_t> suffix_lens;
+    std::uint64_t kv_token_reads_uncoalesced = 0;
+    std::uint64_t kv_token_reads_fused = 0;
+    std::uint64_t kv_token_reads_saved = 0;
+};
+
+struct SharedPrefixDecodeStepPlan {
+    std::vector<SharedPrefixDecodeGroup> groups;
+    std::uint64_t fused_groups = 0;
+    std::uint64_t fused_agents = 0;
+    std::uint64_t kv_token_reads_uncoalesced = 0;
+    std::uint64_t kv_token_reads_fused = 0;
+    std::uint64_t kv_token_reads_saved = 0;
+};
+
+class SharedPrefixDecodePlanner {
+public:
+    explicit SharedPrefixDecodePlanner(SharedPrefixDecodePlannerConfig cfg = {}) noexcept : config_(cfg) {}
+
+    void Configure(SharedPrefixDecodePlannerConfig cfg) noexcept {
+        config_ = cfg;
+        stats_ = {};
+    }
+
+    void Reset() noexcept { stats_ = {}; }
+
+    [[nodiscard]] const SharedPrefixDecodePlannerConfig& config() const noexcept { return config_; }
+    [[nodiscard]] SharedPrefixDecodeStats stats() const noexcept { return stats_; }
+
+    [[nodiscard]] bool IsEnabled() const noexcept {
+        const bool arch_ok =
+            (config_.architecture == sonder::inference::ModelArchitecture::attention_only) ||
+            config_.has_valid_checkpoint;
+        return config_.enabled && arch_ok && config_.min_shared_prefix_tokens > 0u;
+    }
+
+    // Clusters active `kDecode` slots sharing `>= min_shared_prefix_tokens` into disjoint groups
+    // and reorders `planned_items` so sibling decode items pack contiguously for L2-resident
+    // shared-prefix execution (leaving prefill items and inter-group arrival order preserved).
+    [[nodiscard]] SharedPrefixDecodeStepPlan PlanStep(std::span<const DecodeSlotPrefixView> decode_views,
+                                                      std::vector<PlannedBatchItem>& planned_items) const;
+
+    // Commits telemetry after a successful decode step (`rc == 0`).
+    void CommitStep(const SharedPrefixDecodeStepPlan& step_plan) noexcept {
+        if (step_plan.fused_groups == 0u || step_plan.kv_token_reads_saved == 0u) {
+            return;
+        }
+        ++stats_.fused_decode_steps;
+        stats_.fused_decode_groups += step_plan.fused_groups;
+        stats_.fused_decode_agents += step_plan.fused_agents;
+        stats_.kv_token_reads_saved += step_plan.kv_token_reads_saved;
+    }
+
+private:
+    SharedPrefixDecodePlannerConfig config_{};
+    SharedPrefixDecodeStats stats_{};
+};
+
+}  // namespace sonder::backends::llamacpp

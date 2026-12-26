@@ -169,6 +169,19 @@ std::variant<ScoreJob, ApiError> parse_score_request(std::string_view body);
 // POST /v1/completions. `suffix` (a string) turns the request into fill-in-the-middle: the job's
 // `fim` carries prompt as the prefix. An empty `prompt` is accepted only with a non-empty suffix.
 std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view body);
+
+// Detects literal FIM / repo-context special-token markers (e.g. <|fim_prefix|> +
+// <|fim_middle|>/<|fim_suffix|>, <fim_prefix> + <fim_middle>/<fim_suffix>, or <|file_sep|>) in a
+// plain /v1/completions string prompt where control-token parsing is disabled (parse_special=false),
+// so the server can emit an additive X-Sonder-Warning header and sonder.warnings hint pointing to
+// POST /v1/infill or `suffix`.
+inline constexpr const char* kRawFimPromptWarningHeader =
+    "raw FIM tags in /v1/completions prompt are tokenized as literal text (parse_special=false) - "
+    "use POST /v1/infill (or /infill) or pass suffix on /v1/completions";
+inline constexpr const char* kRawFimPromptWarningCode =
+    "raw_fim_tags_in_prompt: /v1/completions tokenizes prompt with parse_special=false; "
+    "use POST /v1/infill (or /infill) or pass suffix on /v1/completions";
+bool has_raw_fim_tags_in_completion_prompt(std::string_view prompt) noexcept;
 // POST /infill (llama.cpp shape): input_prefix and input_suffix (required strings), prompt
 // (optional string, appended to the prefix), input_extra (optional array of {text, filename?}),
 // n_predict (-1 or 1..limit) / max_tokens, stream, model, sampling fields and scheduling hints.
