@@ -313,6 +313,56 @@ TEST_CASE("wave15b part1: K1 predispatch parity, threading, prefetch hints, and 
     }
     CHECK(Cosine(ypd_d.data(), ysc_d.data(), kDim) >= 0.9999);
 
+    // Independent FP32 reference check for shared-expert-0's exact contribution inside
+    // EvaluateRoutedMoeLayerWithPredispatch (closes Wave-15B verifier note from d913a670).
+    {
+        std::vector<float> y_zero_shared(kDim, 0.0F);
+        REQUIRE_MESSAGE(EvaluateRoutedMoeLayerWithPredispatch(layer, *router, x.data(), gamma.data(), 1e-5F, 2,
+                                                              0.0F, ws_ref, y_zero_shared.data(), nullptr, &team2, 2, &err, true),
+                        err);
+        // Compute pure FP32 RMSNorm(x) * gamma and pure FP32 shared expert 0: down * (SiLU(gate * xn) * (up * xn)) * 0.75.
+        double energy = 0.0;
+        for (int i = 0; i < kDim; ++i) {
+            const double xi = static_cast<double>(x[static_cast<std::size_t>(i)]);
+            energy += xi * xi;
+        }
+        const double inv_rms = 1.0 / std::sqrt(energy / static_cast<double>(kDim) + 1e-5);
+        std::vector<double> xn(kDim);
+        for (int i = 0; i < kDim; ++i) {
+            xn[static_cast<std::size_t>(i)] =
+                static_cast<double>(x[static_cast<std::size_t>(i)]) * inv_rms *
+                static_cast<double>(gamma[static_cast<std::size_t>(i)]);
+        }
+        std::vector<double> h_fp32(kFfn, 0.0);
+        for (int r = 0; r < kFfn; ++r) {
+            double g = 0.0, u = 0.0;
+            const std::size_t row_off = static_cast<std::size_t>(r) * kDim;
+            for (int c = 0; c < kDim; ++c) {
+                g += static_cast<double>(g_ptrs[0][row_off + c]) * xn[static_cast<std::size_t>(c)];
+                u += static_cast<double>(u_ptrs[0][row_off + c]) * xn[static_cast<std::size_t>(c)];
+            }
+            const double silu_g = g / (1.0 + std::exp(-g));
+            h_fp32[static_cast<std::size_t>(r)] = silu_g * u;
+        }
+        std::vector<double> shared_fp32(kDim, 0.0);
+        std::vector<double> shared_delta(kDim, 0.0);
+        double max_abs_delta = 0.0;
+        for (int r = 0; r < kDim; ++r) {
+            double acc = 0.0;
+            const std::size_t row_off = static_cast<std::size_t>(r) * kFfn;
+            for (int c = 0; c < kFfn; ++c) {
+                acc += static_cast<double>(d_ptrs[0][row_off + c]) * h_fp32[static_cast<std::size_t>(c)];
+            }
+            shared_fp32[static_cast<std::size_t>(r)] = 0.75 * acc;
+            shared_delta[static_cast<std::size_t>(r)] =
+                static_cast<double>(y_pd[static_cast<std::size_t>(r)]) -
+                static_cast<double>(y_zero_shared[static_cast<std::size_t>(r)]);
+            max_abs_delta = std::max(max_abs_delta, std::abs(shared_delta[static_cast<std::size_t>(r)]));
+        }
+        CHECK(max_abs_delta > 1e-4);
+        CHECK(Cosine(shared_delta.data(), shared_fp32.data(), kDim) >= 0.99);
+    }
+
     // Invalid argument checks.
     CHECK_FALSE(EvaluateRoutedMoeLayerWithPredispatch(layer, *router, x.data(), gamma.data(), -1.0F, 2, 1.0F, ws_pd, y_pd.data()));
     CHECK_FALSE(EvaluateRoutedMoeLayerWithPredispatch(layer, *router, x.data(), gamma.data(), 1e-5F, 3, 1.0F, ws_pd, y_pd.data()));

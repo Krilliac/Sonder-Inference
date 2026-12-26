@@ -1,0 +1,132 @@
+#include "routed_cpu_moe.hpp"
+#include "routed_moe_geometry.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+
+namespace sonder::backends::llamacpp::cpu_moe {
+using namespace predispatch;
+using Clock = std::chrono::steady_clock;
+
+bool Prepare(Layer& dst, const RoutedMoeLayerPacked& bank, std::span<const float> rows,
+             std::span<const float> gamma, float eps, float shared_weight) {
+    dst.bank = nullptr;
+    if (bank.dim != width || bank.num_experts < 4 || bank.num_experts > 17 ||
+        !moe_detail::Packed(bank) || !std::isfinite(eps) || eps < 0 ||
+        !std::isfinite(shared_weight) || gamma.size() != width ||
+        rows.size() != static_cast<std::size_t>(bank.num_experts - 1) * width) return false;
+    const RoutedMoePair* first[16]{};
+    for (int e = 1; e < bank.num_experts; ++e)
+        first[e - 1] = bank.experts[e].gate_up.data();
+    if (!predispatch::Prepare(dst.router, rows.data(), bank.num_experts - 1, first)) return false;
+    dst.bank = &bank;
+    dst.rows = rows.data();
+    dst.gamma = gamma.data();
+    dst.epsilon = eps;
+    dst.shared_weight = shared_weight;
+    return true;
+}
+
+template<class F>
+static void Parallel(RoutedMoeTeam& team, int threads, const F& fn) {
+    if (threads == 1) fn(0, 1);
+    else team.Run(threads, [&fn](int t, int n) { fn(t, n); });
+}
+
+bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
+              RoutedMoeTeam& team, Path path, Phase* profile) {
+    const int nt = team.num_threads();
+    if (!x || !y || !l.bank || !l.rows || !l.gamma || !std::isfinite(l.shared_weight) ||
+        m < 1 || m > 8 ||
+        (nt != 1 && nt != 2 && nt != 4) || !HasRoutedMoeAvx2Support() ||
+        l.bank->dim != width || l.router.experts < 3 || l.router.experts > 16 ||
+        l.bank->num_experts != l.router.experts + 1 || !moe_detail::Packed(*l.bank)) return false;
+    const auto& bank = *l.bank;
+    for (int e = 0; e < l.router.experts; ++e)
+        if (l.router.first[e] != bank.experts[e + 1].gate_up.data()) return false;
+    const int h_blocks = bank.ffn_dim / 32;
+    const auto tokens = static_cast<std::size_t>(m);
+    std::size_t pair_count, down_count;
+    if (!moe_detail::Product(3 * tokens, h_blocks, pair_count) ||
+        !moe_detail::Product(tokens, width / 8, down_count)) return false;
+    s.q.Ensure(tokens, 3, width, bank.ffn_dim);
+    const Hint hint = path == Path::T1 ? Hint::T1 : path == Path::T0 ? Hint::T0 : Hint::None;
+    const int active = std::min(m, nt);
+    bool ok[8]{};
+    const auto start = profile ? Clock::now() : Clock::time_point{};
+    // Whole tokens per lane, no nested team.Run. M=1 never enters the barrier.
+    Parallel(team, active, [&](int t, int n) {
+        for (int i = t; i < m; i += n) {
+            auto* dst = s.q.x_q8.data() + i * blocks;
+            const auto* row = x + i * width;
+            ok[i] = path == Path::Separate
+                ? Separate(l.rows, l.router.experts, row, l.gamma, l.epsilon, 2, dst, s.routes[i])
+                : Fused(l.router, row, l.gamma, l.epsilon, 2, dst, s.routes[i], nullptr, hint);
+        }
+    });
+    for (int i = 0; i < m; ++i) if (!ok[i]) return false;
+    const auto routed = profile ? Clock::now() : Clock::time_point{};
+    // Run winning experts before shared in the pair phase. Slots remain
+    // [shared, winner 0, winner 1] for deterministic down accumulation.
+    const auto pair = bank.down_had32 ? sonder_routed_moe_pair_had32_avx2 : sonder_routed_moe_pair_avx2;
+    Parallel(team, nt, [&](int tid, int n) {
+        for (std::size_t j = tid; j < pair_count; j += n) {
+            const auto job = j / h_blocks;
+            const auto tile = j % h_blocks;
+            const auto tok = job / 3;
+            const auto slot = (job + 1) % 3;
+            const auto id = slot == 0 ? 0 : s.routes[tok].ids[slot - 1] + 1;
+            pair(bank.experts[id].gate_up.data() + tile * 4 * blocks,
+                 s.q.x_q8.data() + tok * blocks, blocks,
+                 s.q.h_q8.data() + (tok * 3 + slot) * h_blocks + tile);
+        }
+    });
+    const auto packed = profile ? Clock::now() : Clock::time_point{};
+    Parallel(team, nt, [&](int tid, int n) {
+        for (std::size_t j = tid; j < down_count; j += n) {
+            const auto tok = j / (width / 8);
+            const auto panel = j % (width / 8);
+            const auto& r = s.routes[tok];
+            for (int k = 0; k < 3; ++k) {
+                const int id = k ? 1 + r.ids[k - 1] : 0;
+                const float weight = k ? r.weights[k - 1] : l.shared_weight;
+                sonder_routed_moe_down_avx2(bank.experts[id].down.data() + panel * h_blocks,
+                    s.q.h_q8.data() + (tok * 3 + k) * h_blocks, h_blocks, y + j * 8, weight, k != 0);
+            }
+        }
+    });
+    if (profile) {
+        using Us = std::chrono::duration<double, std::micro>;
+        *profile = {Us(routed - start).count(), Us(packed - routed).count(),
+                    Us(Clock::now() - packed).count(), active};
+    }
+    return true;
+}
+
+bool Run(std::span<const Layer> layers, int n_cpu_moe, int m, std::span<float> state,
+         Scratch& s, RoutedMoeTeam& team, Path path, std::span<Phase> profiles) {
+    if (m < 1 || m > 8 || n_cpu_moe < 0 ||
+        static_cast<std::size_t>(n_cpu_moe) > layers.size() ||
+        (!profiles.empty() && profiles.size() < static_cast<std::size_t>(n_cpu_moe)) ||
+        state.size() != static_cast<std::size_t>(m * width)) return false;
+    if (!n_cpu_moe) return true;
+    auto ranges_overlap = [](const float* a, std::size_t na, const float* b, std::size_t nb) noexcept {
+        if (!a || !b || na == 0u || nb == 0u) return false;
+        const auto ab = reinterpret_cast<std::uintptr_t>(a);
+        const auto ae = ab + na * sizeof(float);
+        const auto bb = reinterpret_cast<std::uintptr_t>(b);
+        const auto be = bb + nb * sizeof(float);
+        return ab < be && bb < ae;
+    };
+    if (ranges_overlap(state.data(), state.size(), s.delta.data(), s.delta.size())) return false;
+    s.delta.resize(state.size());
+    if (ranges_overlap(state.data(), state.size(), s.delta.data(), s.delta.size())) return false;
+    for (int i = 0; i < n_cpu_moe; ++i) {
+        if (!Evaluate(layers[i], m, state.data(), s.delta.data(), s, team, path,
+                      profiles.empty() ? nullptr : &profiles[i])) return false;
+        for (std::size_t j = 0; j < state.size(); ++j) state[j] += s.delta[j];
+    }
+    return true;
+}
+} // namespace sonder::backends::llamacpp::cpu_moe

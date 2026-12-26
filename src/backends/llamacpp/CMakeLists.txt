@@ -677,6 +677,7 @@ add_library(sonder_backend_llamacpp STATIC
     routed_moe_swiglu_avx2.cpp
     routed_predispatch.cpp
     routed_predispatch_avx2.cpp
+    routed_cpu_moe.cpp
 )
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
    AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
@@ -721,6 +722,9 @@ target_compile_definitions(sonder_backend_llamacpp
     PUBLIC  ${SONDER_LLAMACPP_FEATURE_DEFS}
     PRIVATE SONDER_LLAMACPP_TAG_STRING="${SONDER_LLAMACPP_RESOLVED_TAG}"
 )
+if("SONDER_LLAMACPP_HAS_KV_UNIFIED=1" IN_LIST SONDER_LLAMACPP_FEATURE_DEFS)
+    target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_CPLM_TREE2_PROTOTYPE=1)
+endif()
 if(_sonder_llamacpp_cuda_prio_hook)
     target_compile_definitions(sonder_backend_llamacpp PUBLIC SONDER_LLAMACPP_CUDA_PRIO_HOOK=1)
 endif()

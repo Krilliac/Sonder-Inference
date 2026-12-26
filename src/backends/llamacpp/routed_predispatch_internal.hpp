@@ -11,6 +11,8 @@ inline constexpr int shard_blocks = blocks / shards;
 static_assert(sizeof(RoutedMoeQ8) == 36 && offsetof(RoutedMoeQ8, code) == 4);
 static_assert(sizeof(RoutedMoePair) == 288);
 
+enum class Hint { None, T1, T0 };
+
 struct alignas(64) Router {
     // [channel pair][expert group][4 experts][2 channels]. Zero padded.
     float packed[16 * width];
@@ -48,8 +50,8 @@ extern const Constants constants;
 void Accumulate(const Router& router, int shard, const float* x, const float* gamma,
                 RoutedMoeQ8* dst, Partial& partial) noexcept;
 bool Finish(const Router& router, const Partial* partial, float eps, int k,
-            RoutedMoeQ8* dst, Route& route) noexcept;
-void Rank(const Router& router, int k, Route& route) noexcept;
+            RoutedMoeQ8* dst, Route& route, Hint mode) noexcept;
+void Rank(const Router& router, int k, Route& route, Hint mode) noexcept;
 float Normalize(const float* x, const float* gamma, float eps, float* y) noexcept;
 float Dot(const float* row, const float* y) noexcept;
 }  // namespace detail

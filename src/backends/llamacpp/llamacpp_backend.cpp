@@ -33,6 +33,9 @@
 
 #include "batch_scheduler.hpp"
 #include "cplm_sidecar.hpp"
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+#include "cplm_tree_driver.hpp"
+#endif
 #include "sonder/backends/llamacpp/chat_format.h"
 #include "sonder/inference/coopmat_canary.hpp"
 #include "device_health.hpp"
@@ -1236,6 +1239,10 @@ struct LlamaCppBackend::Impl {
     float cplm_final_logit_softcap = 0.0F;
     std::vector<CplmSession> cplm_sessions;
     CplmWorkspace cplm_ws;
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    CplmScoreResult cplm_last_score{};
+    bool cplm_tree_reserved = false;
+#endif
     std::vector<float> cplm_lp_scratch;
     static constexpr std::size_t kNoCplmSlot = std::numeric_limits<std::size_t>::max();
     std::string last_cplm_error;
@@ -2040,6 +2047,10 @@ struct LlamaCppBackend::Impl {
         cplm_final_logit_softcap = 0.0F;
         cplm_sessions.clear();
         cplm_ws = CplmWorkspace{};
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        cplm_last_score = {};
+        cplm_tree_reserved = false;
+#endif
         cplm_lp_scratch.clear();
         last_cplm_error.clear();
         slot_swa_guards.clear();
@@ -2821,7 +2832,7 @@ struct LlamaCppBackend::Impl {
                     return false;
                 }
                 if (!cplm_sessions[slot_idx].Append(*cplm_head, h, prompt_slice[static_cast<std::size_t>(j)],
-                                                    nullptr, nullptr, err_out)) {
+                                                    cplm_ws.q_sym.data(), cplm_ws.q_ind.data(), err_out, &cplm_ws)) {
                     return false;
                 }
             }
@@ -2877,6 +2888,9 @@ struct LlamaCppBackend::Impl {
             if (!ok) {
                 return nullptr;
             }
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+            cplm_last_score = cplm_res;
+#endif
             if (out_logprob != nullptr) {
                 out_logprob->has_cplm_copy_gate = true;
                 out_logprob->cplm_copy_gate = cplm_res.copy_gate;
@@ -4659,6 +4673,25 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                 impl_->cplm_head = std::move(loaded);
                 cp.embeddings = true;
                 cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+                // Lease 1 is private to GenerateSingleLocked. It is never a public slot.
+                // Note: MakeContextParams leaves cp.offload_kqv/op_offload=true as upstream defaults;
+                // gate on CPU-only (!llama_supports_gpu_offload && n_gpu_layers == 0) and clear both
+                // offload flags when reserving the TREE2 scratch sequence.
+                impl_->cplm_tree_reserved = !llama_supports_gpu_offload() && options.n_gpu_layers == 0 &&
+                    cp.n_seq_max == 1 &&
+                    cp.kv_unified && cp.type_k == GGML_TYPE_Q8_0 && cp.type_v == GGML_TYPE_Q8_0 &&
+                    cp.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED &&
+                    impl_->cplm_head->config().use_induction &&
+                    impl_->cplm_head->config().bos_token_id >= 0;
+                if (impl_->cplm_tree_reserved) {
+                    cp.n_seq_max = 2;
+                    cp.offload_kqv = false;
+#if defined(SONDER_LLAMACPP_HAS_OP_OFFLOAD)
+                    cp.op_offload = false;
+#endif
+                }
+#endif
 #if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
                 cp.n_outputs_max = cp.n_batch;
                 cp.n_outputs_max_per_seq = cp.n_batch;
@@ -4747,7 +4780,11 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 
         // Pre-allocate reusable decode batch sized to the context's n_batch.
         const auto cap = static_cast<int32_t>(std::max<uint32_t>(1, llama_n_batch(impl_->ctx)));
-        impl_->batch = llama_compat::BatchInit(cap, /*embd=*/0, /*n_seq_max=*/1);
+        int32_t decode_batch_width = 1;
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        if (impl_->cplm_tree_reserved) decode_batch_width = 2;
+#endif
+        impl_->batch = llama_compat::BatchInit(cap, /*embd=*/0, decode_batch_width);
         impl_->batch_cap = cap;
 #if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
         impl_->ctx_outputs_max =
@@ -4771,16 +4808,17 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->cplm_sessions.resize(n_slots);
         if (impl_->cplm_head != nullptr) {
             if (options.enable_cplm_q8_projections) {
-                const auto& ccfg = impl_->cplm_head->config();
-                if (ccfg.dim == 0u || ccfg.hidden_size == 0u ||
-                    (ccfg.dim % 8u) != 0u || (ccfg.hidden_size % 32u) != 0u) {
+                bool scale_rejected = false;
+                if (!impl_->cplm_head->SetUseQ8Projections(true, &scale_rejected) && !scale_rejected) {
                     impl_->Release();
                     return Status(ErrorCode::kInvalidArgument,
-                                  "enable_cplm_q8_projections requires CPLM dim divisible by 8 and hidden_size divisible by 32");
+                                  "CPLM Q8 packing requires compatible geometry and enough memory");
                 }
-                // If geometry is valid yet any block scale overflows binary16 or is nonfinite,
-                // SetUseQ8Projections disables Q2 and retains the safe FP32 fallback (matching Finalize).
-                (void)impl_->cplm_head->SetUseQ8Projections(true);
+                if (scale_rejected && impl_->cplm_head->use_q8_projections()) {
+                    impl_->Release();
+                    return Status(ErrorCode::kLoadFailed,
+                                  "CPLM FP32 fallback did not disable packed projections");
+                }
             }
             if (options.enable_cplm_q8_pointer_keys &&
                 (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
@@ -7608,6 +7646,26 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     const std::uint64_t verify_seed =
         request.sampling.seed == 0xFFFFFFFFU ? std::random_device{}() : static_cast<std::uint64_t>(request.sampling.seed);
     std::mt19937_64 verify_rng(verify_seed ^ 0x517CC1B727220A95ULL);
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    // Explicit per-request opt-in in a prototype build. Do not reinterpret kNone.
+    std::optional<tree_spec::TreeDriver> cplm_tree;
+    if (cplm_tree_reserved && cplm_head && slot_valid && slot_id == 0 && slot_idx == 0 &&
+        slots.size() == 1 && llama_n_seq_max(ctx) >= 2 && !has_media && !request.on_safe_point &&
+        !request.no_cache_retain && !result.state_restored && !restored_from_l2 &&
+        architecture == sonder::inference::ModelArchitecture::attention_only &&
+        !swa_compact_active && swa_window == 0 && !stage_prof && !target_gpu_sampled &&
+        !grammar_sampler && request.sampling.temperature == 0.0F &&
+        request.sampling.repeat_penalty == 1.0F && request.sampling.presence_penalty == 0.0F &&
+        request.sampling.frequency_penalty == 0.0F && request.sampling.logit_bias.empty() &&
+        !request.sampling.compute_logprobs && request.sampling.telemetry_top_k == 0 &&
+        request.spec_override == SpeculativeType::kAuto && req_draft_max > 0 &&
+        pos >= 1 && pos < n_ctx && n_ctx <= 65536 && mem != nullptr) {
+        cplm_tree.emplace(static_cast<std::size_t>(n_ctx));
+        slots[slot_idx].tokens.reserve(static_cast<std::size_t>(n_ctx));
+        cplm_sessions[slot_idx].Reserve(static_cast<std::size_t>(n_ctx));
+        cplm_ws.EnsureDocLen(static_cast<std::size_t>(n_ctx));
+    }
+#endif
 
     while (true) {
         if (cancelled()) return finish(StopReason::kCancelled);
@@ -7756,6 +7814,117 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             draft_tokens.clear();
             step_used_suffix = false;
         }
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        if (cplm_tree && max_k > 0 && cplm_sessions[slot_idx].size() == static_cast<std::size_t>(pos) &&
+            slots[slot_idx].tokens.size() == static_cast<std::size_t>(pos)) {
+            auto& session = cplm_sessions[slot_idx];
+            const int depth = static_cast<int>(std::min<int64_t>({max_k, req_draft_max, tree_spec::K}));
+            const int rows = static_cast<int>(std::min<int64_t>(
+                {n_batch, n_ubatch, ctx_outputs_max, ctx_outputs_max_per_seq, n_ctx - pos, tree_spec::MaxRows}));
+            const tree_spec::Capacity capacity{rows, 2, 2, static_cast<int>(n_ctx), true};
+            const tree_spec::Stops stop{cplm_head->config().bos_token_id, LLAMA_TOKEN_NULL};
+            tree_spec::Plan plan{};
+            BatchClear(batch);
+            // Unavailable or empty plans take the original one-row route, before Stage.
+            if (cplm_tree->Prepare(batch, capacity, slot_id, 1, cur_tok, session, cplm_ws,
+                                   cplm_last_score, cplm_lp_scratch, stop, depth + 1, false, plan) &&
+                plan.count > 1 && tree_spec::LlamaMemory{mem}.prefix(1, 0) &&
+                tree_spec::LlamaMemory{mem}.prefix(slot_id, plan.base) &&
+                (!plan.branched() || cplm_tree->ReservePromotion(
+                    llama_state_seq_get_size(ctx, slot_id), session.size(), 16u * 1024u * 1024u))) {
+                Status tree_error;
+                int32_t tree_rc = 0;
+                std::array<TokenLogprobInfo, tree_spec::K + 1> info{};
+                int decisions = 0;
+                auto decode = [&] {
+                    tree_rc = DecodeMainContext(batch, GraphEvalKind::kDecode, &tree_error);
+                    llama_synchronize(ctx);
+                    RecordContextAlreadySyncedForAuxGate(&step_gpu_guard, &step_aux_guard);
+                    return tree_rc == 0 && !cancelled();
+                };
+                auto verify_row = [&](const tree_spec::Row& row, std::span<const tree_spec::Proposal> kids,
+                                      bool need, tree_spec::Draw& draw) {
+                    if (!need || cancelled() || decisions >= static_cast<int>(info.size())) return false;
+                    // SampleTokenAt already appends the CPLM row. Never call CplmStep a second time.
+                    const Token tok = sample_target(row.batch_index, &info[static_cast<std::size_t>(decisions++)],
+                                                    row.token);
+                    if (tok == LLAMA_TOKEN_NULL) return false;
+                    draw.token = tok;
+                    draw.accepted = !llama_vocab_is_eog(vocab, tok) &&
+                        std::any_of(kids.begin(), kids.end(), [tok](const auto& x) { return x.token == tok; });
+                    return true;
+                };
+                // cur_tok is already emitted. Always draw one next token even at the deepest leaf.
+                const auto path = cplm_tree->Verify(plan, tree_spec::LlamaMemory{mem}, session,
+                                                    depth + 2, decode, verify_row);
+                step_prio_guard.reset();
+                step_gpu_guard.Release();
+                step_aux_guard.Release();
+                if (!path.ok || decisions != path.consumed || path.pending == LLAMA_TOKEN_NULL ||
+                    !cplm_tree->CompactWinner(ctx, plan, path)) {
+                    if (plan.is_poisoned()) {
+                        // Single-public-slot context, no peer leases. Discard all state.
+                        llama_memory_clear(mem, true);
+                        ClearHostPrefixCaches();
+                        ResetAllSlots();
+                        invalidate_slot();
+                    } else if (tree_rc != 0) {
+                        if (!RecoverOrInvalidateAfterDecodeFailure(owner.load(std::memory_order_acquire), tree_rc,
+                                [&] { return plan.phase == tree_spec::Phase::aborted; },
+                                [&] { ClearHostPrefixCaches(); })) invalidate_slot();
+                    } else if (plan.phase != tree_spec::Phase::aborted) {
+                        invalidate_slot();
+                    }
+                    if (tree_rc == 2 || cancelled()) return finish(StopReason::kCancelled);
+                    if (tree_rc == 1) return finish(StopReason::kContextFull);
+                    result.status = tree_error.ok() ? Status::Error(ErrorCode::kDecodeFailed, "CPLM TREE2 failed")
+                                                    : std::move(tree_error);
+                    return finish(StopReason::kError);
+                }
+                result.effective_spec_method = "cplm-tree2";
+                result.draft_identity = "cplm:pointer";
+                result.effective_draft_limit = std::min(req_draft_max, tree_spec::K);
+                result.spec_fallback_reason.clear();
+                result.draft_tokens += plan.count - 1;
+                auto commit = [&](Token tok) {
+                    slots[slot_idx].tokens.push_back(tok);
+                    ++pos;
+                    AdvanceSwaSlot(slot_idx, mem, slot_id, static_cast<std::uint64_t>(pos));
+                };
+                auto trim_unpublished = [&] {
+                    if (static_cast<std::size_t>(pos) == session.size()) return;
+                    if (!llama_memory_seq_rm(mem, slot_id, static_cast<llama_pos>(pos), -1) ||
+                        !tree_spec::LlamaMemory{mem}.prefix(slot_id, static_cast<int>(pos))) {
+                        invalidate_slot();
+                    } else {
+                        session.Truncate(static_cast<std::size_t>(pos));
+                    }
+                };
+                commit(cur_tok);
+                for (int i = 0; i < path.consumed; ++i) {
+                    const bool bonus = i + 1 == path.consumed;
+                    const Token token = bonus ? path.pending :
+                        plan.rows[static_cast<std::size_t>(path.path[static_cast<std::size_t>(i + 1)])].token;
+                    if (llama_vocab_is_eog(vocab, token)) return finish(StopReason::kEndOfGeneration);
+                    if (cancelled()) { trim_unpublished(); return finish(StopReason::kCancelled); }
+                    bool keep = true;
+                    if (auto status = emit_token(token, std::move(info[static_cast<std::size_t>(i)]), keep);
+                        !status.ok()) {
+                        trim_unpublished();
+                        result.status = std::move(status);
+                        return finish(StopReason::kError);
+                    }
+                    if (!bonus) { commit(token); ++result.draft_accepted_tokens; }
+                    else cur_tok = token;
+                    if (!keep || cancelled()) { trim_unpublished(); return finish(StopReason::kCancelled); }
+                }
+                Emit(TelemetryKind::kTokenDecoded, path.consumed, MsSince(step_start));
+                if (result.generated_tokens >= request.max_new_tokens) return finish(StopReason::kMaxTokens);
+                if (pos >= n_ctx) return finish(StopReason::kContextFull);
+                continue;
+            }
+        }
+#endif
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
         if (!draft_tokens.empty() && architecture == sonder::inference::ModelArchitecture::hybrid &&
             draft_tokens.size() > static_cast<std::size_t>(rs_cap)) {
@@ -9844,10 +10013,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
 
             [[maybe_unused]] bool have_spec_ckpt = false;
-        if (cplm_head != nullptr) {
-            draft_tokens.clear();
-            step_used_suffix = false;
-        }
+            if (cplm_head != nullptr) {
+                draft_tokens.clear();
+                step_used_suffix = false;
+            }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
             if (!draft_tokens.empty() && architecture == sonder::inference::ModelArchitecture::hybrid &&
                 draft_tokens.size() > static_cast<std::size_t>(rs_cap)) {

@@ -38,6 +38,14 @@ static_assert(sizeof(CplmQ8ProjTile8) == 288, "CplmQ8ProjTile8 must be 288 bytes
 
 // External read-only constants defined in baseline TU (`cplm_sidecar.cpp`) so the
 // isolated `/arch:AVX2` TU emits 0 new COMDATs.
+struct CplmExpConstants {
+    float poly[6];
+    float log2e, min_log2, max_log2, denorm_floor, clamp, neg_inf, neg_zero;
+    std::uint32_t qnan_bits;
+    int bias;
+};
+extern const CplmExpConstants g_cplm_exp;
+
 struct alignas(32) CplmQ8ProjConstants {
     float q_min;
     float q_one;

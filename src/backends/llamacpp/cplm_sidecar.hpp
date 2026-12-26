@@ -272,6 +272,8 @@ struct CplmScoreResult {
     float dirichlet_lam_bi = 0.0F;
     float lse_base = 0.0F;
     std::size_t touched_vocab = 0;
+    float lse_ind_all = 0.0F;
+    float lse_sym_all = 0.0F;
 };
 
 // Reusable scratch buffers for zero-allocation steady-state `CplmHead::Score`.
@@ -384,9 +386,10 @@ public:
     [[nodiscard]] std::span<const CplmPointerBlockQ8_0> k_ind_q8() const noexcept { return k_ind_q8_; }
 
     // Appends one position using `head`. Optionally writes projected+RoPE'd `q_sym`/`q_ind`.
+    // When `projection_ws` is provided, its preallocated Q8 projection scratch is reused.
     bool Append(const CplmHead& head, const float* h_normed, std::int32_t token_id,
                 float* out_q_sym = nullptr, float* out_q_ind = nullptr,
-                std::string* err_out = nullptr);
+                std::string* err_out = nullptr, CplmWorkspace* projection_ws = nullptr);
 
 private:
     friend class CplmHead;
@@ -438,8 +441,10 @@ public:
     [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
     // Wave-15B lane10 Q2 fused Q8_0 4-projection toggle (`[q_sym; k_sym; q_ind; k_ind]`).
     // Init-time configuration mutator: must not race concurrent session readers.
-    // Returns false when `enabled == true` and `dim % 8 != 0 || hidden_size % 32 != 0`.
-    bool SetUseQ8Projections(bool enabled) noexcept;
+    // Returns false and disables Q8 on invalid shape, allocation failure, nonfinite weights,
+    // or a block scale above FP16's finite maximum of 65504.
+    // When `scale_rejected` is non-null, it is set true for the recoverable FP16 range failure.
+    bool SetUseQ8Projections(bool enabled, bool* scale_rejected = nullptr) noexcept;
     [[nodiscard]] bool use_q8_projections() const noexcept { return use_q8_projections_; }
     [[nodiscard]] std::size_t q8_projection_bytes() const noexcept {
         return q8_proj_tiles_.size() * sizeof(CplmQ8ProjTile8);

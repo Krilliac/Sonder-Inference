@@ -51,7 +51,7 @@ static bool Valid(int e, int k, float eps, const float* x, const float* gamma,
 // normalized result fits. Recompute in normalized space, using the same
 // packed weights. No allocation or second read on the ordinary path.
 static void Wide(const Router& router, const float* x, const float* gamma,
-                 float eps, int k, RoutedMoeQ8* dst, Route& route) {
+                 float eps, int k, RoutedMoeQ8* dst, Route& route, Hint mode) {
     float y[width];
     route = {};
     route.inv_rms = detail::Normalize(x, gamma, eps, y);
@@ -65,11 +65,11 @@ static void Wide(const Router& router, const float* x, const float* gamma,
         }
         route.logits[e] = std::abs(v) <= detail::constants.max_float ? static_cast<float>(v) : 0.0F;
     }
-    detail::Rank(router, k, route);
+    detail::Rank(router, k, route, mode);
 }
 
 bool Fused(const Router& router, const float* x, const float* gamma,
-           float eps, int k, RoutedMoeQ8* dst, Route& route, RoutedMoeTeam* team) {
+           float eps, int k, RoutedMoeQ8* dst, Route& route, RoutedMoeTeam* team, Hint mode) {
     if (!Valid(router.experts, k, eps, x, gamma, dst, team)) return false;
     detail::Partial part[shards];
     const auto shards_job = [&](int tid, int nt) {
@@ -84,8 +84,8 @@ bool Fused(const Router& router, const float* x, const float* gamma,
     } else {
         shards_job(0, 1);
     }
-    if (!detail::Finish(router, part, eps, k, dst, route))
-        Wide(router, x, gamma, eps, k, dst, route);
+    if (!detail::Finish(router, part, eps, k, dst, route, mode))
+        Wide(router, x, gamma, eps, k, dst, route, mode);
     return true;
 }
 

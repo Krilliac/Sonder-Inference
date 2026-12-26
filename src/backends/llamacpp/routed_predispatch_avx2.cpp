@@ -192,18 +192,24 @@ LEAF __m128 relative(__m128 gap) noexcept {
     return _mm_mul_ps(v, _mm_blendv_ps(one, _mm_set1_ps(lut.tiny), low));
 }
 
-LEAF void hint(const RoutedMoePair* base) noexcept {
+LEAF void hint(const RoutedMoePair* base, Hint mode) noexcept {
+    if (mode == Hint::None) return;
     // First K-block in each of the four 8-row panels of hidden tile 0.
     // At +0 both scales, at +64 gate and up stripe data.
     for (int p = 0; p < 4; ++p) {
         const char* line = reinterpret_cast<const char*>(base + p * blocks);
-        _mm_prefetch(line, _MM_HINT_T1);
-        _mm_prefetch(line + 64, _MM_HINT_T1);
+        if (mode == Hint::T0) {
+            _mm_prefetch(line, _MM_HINT_T0);
+            _mm_prefetch(line + 64, _MM_HINT_T0);
+        } else {
+            _mm_prefetch(line, _MM_HINT_T1);
+            _mm_prefetch(line + 64, _MM_HINT_T1);
+        }
     }
 }
 
 bool Finish(const Router& router, const Partial* part, float eps, int k,
-            RoutedMoeQ8* dst, Route& route) noexcept {
+            RoutedMoeQ8* dst, Route& route, Hint mode) noexcept {
     if (router.extreme_weights || part[0].energy < 0.0 || part[1].energy < 0.0 ||
         part[2].energy < 0.0 || part[3].energy < 0.0) return false;
     const double sum = (part[0].energy + part[1].energy) + (part[2].energy + part[3].energy);
@@ -213,7 +219,7 @@ bool Finish(const Router& router, const Partial* part, float eps, int k,
     __m256 lo = reduce(part, 0, inv), hi = reduce(part, 8, inv);
     _mm256_storeu_ps(route.logits, lo);
     _mm256_storeu_ps(route.logits + 8, hi);
-    Rank(router, k, route);
+    Rank(router, k, route, mode);
     // No second read of x, gamma, codes or router. Each d is written once.
     const double factor = static_cast<double>(inv) * constants.inv_qmax;
     for (int s = 0; s < shards; ++s) {
@@ -226,7 +232,7 @@ bool Finish(const Router& router, const Partial* part, float eps, int k,
     return true;
 }
 
-void Rank(const Router& router, int k, Route& route) noexcept {
+void Rank(const Router& router, int k, Route& route, Hint mode) noexcept {
     __m256 lo = _mm256_loadu_ps(route.logits), hi = _mm256_loadu_ps(route.logits + 8);
     const __m256i i0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(constants.index));
     const __m256i i1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(constants.index + 8));
@@ -237,14 +243,14 @@ void Rank(const Router& router, int k, Route& route) noexcept {
     __m128 best, next;
     const int first = winner(lo, hi, best);
     route.ids[0] = first;
-    if (router.first[first]) hint(router.first[first]);
+    if (router.first[first]) hint(router.first[first], mode);
     if (k == 2) {
         const __m256i id = _mm256_set1_epi32(first);
         lo = _mm256_blendv_ps(lo, neg, _mm256_castsi256_ps(_mm256_cmpeq_epi32(i0, id)));
         hi = _mm256_blendv_ps(hi, neg, _mm256_castsi256_ps(_mm256_cmpeq_epi32(i1, id)));
         const int second = winner(lo, hi, next);
         route.ids[1] = second;
-        if (router.first[second]) hint(router.first[second]);
+        if (router.first[second]) hint(router.first[second], mode);
         const __m128 r = relative(_mm_sub_ps(best, next));
         const __m128 one = _mm_set1_ps(g_routed_moe_constants.one);
         const __m128 w = _mm_div_ps(_mm_unpacklo_ps(one, r), _mm_add_ps(one, r));
@@ -302,8 +308,8 @@ float Dot(const float* row, const float* y) noexcept {
 #undef LEAF
 #else
 void Accumulate(const Router&, int, const float*, const float*, RoutedMoeQ8*, Partial&) noexcept {}
-bool Finish(const Router&, const Partial*, float, int, RoutedMoeQ8*, Route&) noexcept { return false; }
-void Rank(const Router&, int, Route&) noexcept {}
+bool Finish(const Router&, const Partial*, float, int, RoutedMoeQ8*, Route&, Hint) noexcept { return false; }
+void Rank(const Router&, int, Route&, Hint) noexcept {}
 float Normalize(const float*, const float*, float, float*) noexcept { return 0.0F; }
 float Dot(const float*, const float*) noexcept { return 0.0F; }
 #endif

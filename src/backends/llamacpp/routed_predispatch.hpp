@@ -17,9 +17,10 @@ namespace sonder::backends::llamacpp::predispatch {
 // exact ties. Unused ID = -1, unused logit/weight = 0. Epsilon finite >= 0.
 // Use a dedicated team (1/2/4 threads), or nullptr to run on the caller.
 // Returns false on bad arguments or unavailable AVX2/FMA/F16C support.
+// Default `mode = Hint::None` (unhinted K1, fastest end-to-end per Wave-17 lane03).
 [[nodiscard]] bool Fused(const Router& router, const float* x, const float* gamma,
                          float eps, int k, RoutedMoeQ8* dst, Route& route,
-                         RoutedMoeTeam* team = nullptr);
+                         RoutedMoeTeam* team = nullptr, Hint mode = Hint::None);
 
 // Reference pipeline K0. Rows use the original row-major layout.
 [[nodiscard]] bool Separate(const float* rows, int experts, const float* x,

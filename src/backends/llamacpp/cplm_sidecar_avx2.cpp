@@ -43,7 +43,7 @@ namespace {
 }
 
 [[nodiscard]] inline float NegInfCplm() noexcept {
-    return BitsToFloatCplm(0xFF800000u);
+    return g_cplm_exp.neg_inf;
 }
 
 #if SONDER_CPLM_HAS_AVX2
@@ -61,35 +61,35 @@ SONDER_CPLM_AVX2_TARGET inline float HSum256(__m256 v) noexcept {
 
 // Fast 8-lane Remez `exp2(f)` (`< 1.06 ULP`, Wave-13 Lane 07 `math07.hpp`, degree-5 quotient fit on [-0.5, 0.5]).
 SONDER_CPLM_AVX2_TARGET inline __m256 Avx2CplmExp2Normal8(__m256 x) noexcept {
-    const __m256 one = _mm256_set1_ps(1.0F);
+    const __m256 one = _mm256_set1_ps(g_cplm_q8_proj_constants.q_one);
     const __m256 n = _mm256_round_ps(x, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
     const __m256 f = _mm256_sub_ps(x, n);
     const __m256 f2 = _mm256_mul_ps(f, f);
-    const __m256 p0 = _mm256_fmadd_ps(f, _mm256_set1_ps(0x1.ebfbep-3F), _mm256_set1_ps(0x1.62e430p-1F));
-    const __m256 p1 = _mm256_fmadd_ps(f, _mm256_set1_ps(0x1.3b29e4p-7F), _mm256_set1_ps(0x1.c6af6cp-5F));
-    const __m256 p2 = _mm256_fmadd_ps(f, _mm256_set1_ps(0x1.446c82p-13F), _mm256_set1_ps(0x1.5f0896p-10F));
+    const __m256 p0 = _mm256_fmadd_ps(f, _mm256_set1_ps(g_cplm_exp.poly[0]), _mm256_set1_ps(g_cplm_exp.poly[1]));
+    const __m256 p1 = _mm256_fmadd_ps(f, _mm256_set1_ps(g_cplm_exp.poly[2]), _mm256_set1_ps(g_cplm_exp.poly[3]));
+    const __m256 p2 = _mm256_fmadd_ps(f, _mm256_set1_ps(g_cplm_exp.poly[4]), _mm256_set1_ps(g_cplm_exp.poly[5]));
     const __m256 poly = _mm256_fmadd_ps(f2, _mm256_fmadd_ps(f2, p2, p1), p0);
     const __m256 p = _mm256_fmadd_ps(f, poly, one);
-    const __m256i scale = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(127)), 23);
+    const __m256i scale = _mm256_slli_epi32(_mm256_add_epi32(_mm256_cvttps_epi32(n), _mm256_set1_epi32(g_cplm_exp.bias)), 23);
     return _mm256_mul_ps(p, _mm256_castsi256_ps(scale));
 }
 
 // Fast 8-lane Remez exp(x) for non-positive softmax deltas (`d <= 0`, clamped at `-126/log2(e)`).
 // Matches Wave-13 Lane 07 `ex(d)` with gradual underflow support for extreme negative deltas.
 SONDER_CPLM_AVX2_TARGET inline __m256 Avx2CplmExpPs(__m256 x) noexcept {
-    const __m256 v_log2e = _mm256_set1_ps(1.4426950408889634F);
+    const __m256 v_log2e = _mm256_set1_ps(g_cplm_exp.log2e);
     const __m256 lx = _mm256_mul_ps(x, v_log2e);
-    const __m256 in = _mm256_and_ps(_mm256_cmp_ps(lx, _mm256_set1_ps(-126.0F), _CMP_GE_OQ),
-                                    _mm256_cmp_ps(lx, _mm256_set1_ps(127.0F), _CMP_LE_OQ));
+    const __m256 in = _mm256_and_ps(_mm256_cmp_ps(lx, _mm256_set1_ps(g_cplm_exp.min_log2), _CMP_GE_OQ),
+                                    _mm256_cmp_ps(lx, _mm256_set1_ps(g_cplm_q8_proj_constants.q_max), _CMP_LE_OQ));
     if (_mm256_movemask_ps(in) == 255) {
         return Avx2CplmExp2Normal8(lx);
     }
-    const __m256 clamped = _mm256_max_ps(_mm256_set1_ps(-150.0F), _mm256_min_ps(lx, _mm256_set1_ps(127.0F)));
-    const __m256 low = _mm256_cmp_ps(clamped, _mm256_set1_ps(-126.0F), _CMP_LT_OQ);
-    const __m256 a = _mm256_blendv_ps(clamped, _mm256_add_ps(clamped, _mm256_set1_ps(126.0F)), low);
+    const __m256 clamped = _mm256_max_ps(_mm256_set1_ps(g_cplm_exp.denorm_floor), _mm256_min_ps(lx, _mm256_set1_ps(g_cplm_q8_proj_constants.q_max)));
+    const __m256 low = _mm256_cmp_ps(clamped, _mm256_set1_ps(g_cplm_exp.min_log2), _CMP_LT_OQ);
+    const __m256 a = _mm256_blendv_ps(clamped, _mm256_add_ps(clamped, _mm256_set1_ps(g_cplm_exp.max_log2)), low);
     __m256 y = Avx2CplmExp2Normal8(a);
-    y = _mm256_blendv_ps(y, _mm256_mul_ps(y, _mm256_set1_ps(0x1p-126F)), low);
-    y = _mm256_blendv_ps(y, _mm256_setzero_ps(), _mm256_cmp_ps(lx, _mm256_set1_ps(-150.0F), _CMP_LE_OQ));
+    y = _mm256_blendv_ps(y, _mm256_mul_ps(y, _mm256_set1_ps(g_cplm_q8_proj_constants.q_min)), low);
+    y = _mm256_blendv_ps(y, _mm256_setzero_ps(), _mm256_cmp_ps(lx, _mm256_set1_ps(g_cplm_exp.denorm_floor), _CMP_LE_OQ));
     return y;
 }
 
@@ -279,7 +279,7 @@ SONDER_CPLM_AVX2_TARGET CplmVocabStatsRaw Avx2CplmVocabStats(const float* logits
 
 #if SONDER_CPLM_HAS_AVX2
     const __m256 v_top1 = _mm256_set1_ps(top1);
-    const __m256 v_clamp = _mm256_set1_ps(-120.0F);
+    const __m256 v_clamp = _mm256_set1_ps(g_cplm_exp.clamp);
     const __m256 v_zero = _mm256_setzero_ps();
     __m256 v_s = _mm256_setzero_ps();
     __m256 v_t = _mm256_setzero_ps();
@@ -302,7 +302,7 @@ SONDER_CPLM_AVX2_TARGET CplmVocabStatsRaw Avx2CplmVocabStats(const float* logits
         const float z = logits[v];
         if (!IsFiniteCplm(z)) continue;
         float d = z - top1;
-        if (d < -120.0F) d = -120.0F;
+        if (d < g_cplm_exp.clamp) d = g_cplm_exp.clamp;
         __m256 ev = Avx2CplmExpPs(_mm256_set1_ps(d));
         const float e = _mm_cvtss_f32(_mm256_castps256_ps128(ev));
         s += e;
@@ -331,7 +331,7 @@ SONDER_CPLM_AVX2_TARGET CplmVocabStatsRaw Avx2CplmVocabStats(const float* logits
             const float z = logits[vu];
             if (!IsFiniteCplm(z)) continue;
             float d = z - unseen_max;
-            if (d < -120.0F) d = -120.0F;
+            if (d < g_cplm_exp.clamp) d = g_cplm_exp.clamp;
             __m256 ev = Avx2CplmExpPs(_mm256_set1_ps(d));
             s_unseen += _mm_cvtss_f32(_mm256_castps256_ps128(ev));
         }
@@ -368,7 +368,7 @@ SONDER_CPLM_AVX2_TARGET CplmVocabStatsRaw Avx2CplmVocabStats(const float* logits
         const float z = logits[v];
         if (!IsFiniteCplm(z)) continue;
         float d = z - top1;
-        if (d < -120.0F) d = -120.0F;
+        if (d < g_cplm_exp.clamp) d = g_cplm_exp.clamp;
         float e = scalar_exp(d);
         s += e;
         t -= d * e;
@@ -432,7 +432,7 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmApplySupportTilt(float* lp, std::size_t voc
                                                       float delta, float log_z) noexcept {
 #if SONDER_CPLM_HAS_AVX2
     const __m256 v_delta = _mm256_set1_ps(delta);
-    const __m256 v_neg_lz = _mm256_set1_ps(-log_z);
+    const __m256 v_lz = _mm256_set1_ps(log_z);
     const __m256i v_cur = _mm256_set1_epi32(static_cast<int>(cur_gen));
     std::size_t v = 0;
     for (; v + 8 <= vocab_size; v += 8) {
@@ -440,7 +440,7 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmApplySupportTilt(float* lp, std::size_t voc
         const __m256i g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(seen_gen + v));
         const __m256 is_seen = _mm256_castsi256_ps(_mm256_cmpeq_epi32(g, v_cur));
         const __m256 add_d = _mm256_andnot_ps(is_seen, v_delta);
-        _mm256_storeu_ps(lp + v, _mm256_add_ps(_mm256_add_ps(cur, add_d), v_neg_lz));
+        _mm256_storeu_ps(lp + v, _mm256_sub_ps(_mm256_add_ps(cur, add_d), v_lz));
     }
     for (; v < vocab_size; ++v) {
         const float add_d = (seen_gen[v] == cur_gen) ? 0.0F : delta;
@@ -548,15 +548,15 @@ namespace {
 
 SONDER_CPLM_AVX2_TARGET inline __m256 CplmSafeReciprocal(float d) noexcept {
     const __m256 scale = _mm256_set1_ps(d);
-    const __m256 abs_scale = _mm256_andnot_ps(_mm256_set1_ps(-0.0F), scale);
-    const __m256 tiny = _mm256_cmp_ps(abs_scale, _mm256_set1_ps(1.17549435e-38F), _CMP_LT_OQ);
-    const __m256 denom = _mm256_blendv_ps(scale, _mm256_set1_ps(1.0F), tiny);
-    return _mm256_andnot_ps(tiny, _mm256_div_ps(_mm256_set1_ps(1.0F), denom));
+    const __m256 abs_scale = _mm256_andnot_ps(_mm256_set1_ps(g_cplm_exp.neg_zero), scale);
+    const __m256 tiny = _mm256_cmp_ps(abs_scale, _mm256_set1_ps(g_cplm_q8_proj_constants.q_min), _CMP_LT_OQ);
+    const __m256 denom = _mm256_blendv_ps(scale, _mm256_set1_ps(g_cplm_q8_proj_constants.q_one), tiny);
+    return _mm256_andnot_ps(tiny, _mm256_div_ps(_mm256_set1_ps(g_cplm_q8_proj_constants.q_one), denom));
 }
 
 SONDER_CPLM_AVX2_TARGET inline __m256i CplmQuant8Codes(__m256 x, __m256 inv) noexcept {
-    const __m256 r = _mm256_min_ps(_mm256_set1_ps(127.0F),
-                                   _mm256_max_ps(_mm256_set1_ps(-127.0F), _mm256_mul_ps(x, inv)));
+    const __m256 r = _mm256_min_ps(_mm256_set1_ps(g_cplm_q8_proj_constants.q_max),
+                                   _mm256_max_ps(_mm256_set1_ps(g_cplm_q8_proj_constants.q_neg_max), _mm256_mul_ps(x, inv)));
     return _mm256_cvttps_epi32(_mm256_round_ps(r, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
 }
 
@@ -564,7 +564,7 @@ SONDER_CPLM_AVX2_TARGET inline int CplmInt8Dot32(__m256i a, __m256i b) noexcept 
     // VPSIGNB computes |a| (unsigned uint8 in [0, 127]) and sign(a) * b (signed int8 in [-127, 127]).
     // Max pair sum magnitude is 2 * 127^2 = 32258 < 32767 (strictly overflow-free in int16/int32).
     const __m256i pairs = _mm256_maddubs_epi16(_mm256_sign_epi8(a, a), _mm256_sign_epi8(b, a));
-    const __m256i quads = _mm256_madd_epi16(pairs, _mm256_set1_epi16(1));
+    const __m256i quads = _mm256_madd_epi16(pairs, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_cplm_q8_proj_constants.q_ones)));
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(quads), _mm256_extracti128_si256(quads, 1));
     s = _mm_add_epi32(s, _mm_shuffle_epi32(s, 0x4E));
     return _mm_cvtsi128_si32(_mm_add_epi32(s, _mm_shuffle_epi32(s, 0xB1)));
@@ -580,8 +580,8 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmPackQ8_0(const float* src, std::size_t num_
         return;
     }
 #if SONDER_CPLM_HAS_AVX2
-    const __m256i abs_mask = _mm256_set1_epi32(0x7FFFFFFF);
-    const __m256i order = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i abs_mask = _mm256_set1_epi32(g_cplm_q8_proj_constants.abs_mask);
+    const __m256i order = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_cplm_q8_proj_constants.q_perm));
     for (std::size_t b = 0; b < num_blocks32; ++b) {
         const float* x = src + b * 32u;
         const __m256 v0 = _mm256_loadu_ps(x + 0u);
@@ -601,11 +601,11 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmPackQ8_0(const float* src, std::size_t num_
         const __m128i m32 = _mm_max_epi32(m64, _mm_shuffle_epi32(m64, 0xB1));
         const std::uint32_t max_bits = static_cast<std::uint32_t>(_mm_cvtsi128_si32(m32));
         if (max_bits >= 0x7F800000u) {
-            dst[b].d = BitsToFloatCplm(0x7FC00000u);
+            dst[b].d = BitsToFloatCplm(g_cplm_exp.qnan_bits);
             std::memset(dst[b].qs, 0, sizeof(dst[b].qs));
             continue;
         }
-        const float d = BitsToFloatCplm(max_bits) / 127.0F;
+        const float d = BitsToFloatCplm(max_bits) / g_cplm_q8_proj_constants.q_max;
         const __m256 inv = CplmSafeReciprocal(d);
         const __m256i ab = _mm256_packs_epi32(CplmQuant8Codes(v0, inv), CplmQuant8Codes(v1, inv));
         const __m256i ce = _mm256_packs_epi32(CplmQuant8Codes(v2, inv), CplmQuant8Codes(v3, inv));
@@ -700,7 +700,7 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmPointerDotsQ8_0(const CplmPointerBlockQ8_0*
         const __m256i q1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q_blocks[1].qs));
         const __m256i q0_abs = _mm256_sign_epi8(q0, q0);
         const __m256i q1_abs = _mm256_sign_epi8(q1, q1);
-        const __m256i ones = _mm256_set1_epi16(1);
+        const __m256i ones = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(g_cplm_q8_proj_constants.q_ones));
         const float qd0 = q_blocks[0].d * scale;
         const float qd1 = q_blocks[1].d * scale;
         const __m128 v_qd0 = _mm_set1_ps(qd0);
@@ -779,16 +779,16 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmExpSubMaxSum(const float* scores, std::size
     }
     if (max_val != max_val) {
         float qnan = 0.0F;
-        const std::uint32_t qnan_bits = 0x7FC00000u;
+        const std::uint32_t qnan_bits = g_cplm_exp.qnan_bits;
         std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
         *sum_out = static_cast<double>(qnan);
         return;
     }
 #if SONDER_CPLM_HAS_AVX2
     const __m256 vmax = _mm256_set1_ps(max_val);
-    const __m256 v_log2e = _mm256_set1_ps(1.4426950408889634F);
-    const __m256 v_floor = _mm256_set1_ps(-126.0F);
-    const __m256 v_ceil = _mm256_set1_ps(126.0F);
+    const __m256 v_log2e = _mm256_set1_ps(g_cplm_exp.log2e);
+    const __m256 v_floor = _mm256_set1_ps(g_cplm_exp.min_log2);
+    const __m256 v_ceil = _mm256_set1_ps(g_cplm_exp.max_log2);
     __m256 nan_acc = _mm256_setzero_ps();
     double total = 0.0;
     std::size_t i = 0u;
@@ -824,14 +824,14 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmExpSubMaxSum(const float* scores, std::size
             const float x = scores[j];
             if (x != x) {
                 float qnan = 0.0F;
-                const std::uint32_t qnan_bits = 0x7FC00000u;
+                const std::uint32_t qnan_bits = g_cplm_exp.qnan_bits;
                 std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
                 *sum_out = static_cast<double>(qnan);
                 return;
             }
-            float d = (x - max_val) * 1.4426950408889634F;
-            if (d >= -126.0F) {
-                if (d > 126.0F) d = 126.0F;
+            float d = (x - max_val) * g_cplm_exp.log2e;
+            if (d >= g_cplm_exp.min_log2) {
+                if (d > g_cplm_exp.max_log2) d = g_cplm_exp.max_log2;
                 chunk += static_cast<double>(_mm_cvtss_f32(_mm256_castps256_ps128(Avx2CplmExp2Normal8(_mm256_set1_ps(d)))));
             }
         }
@@ -839,7 +839,7 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmExpSubMaxSum(const float* scores, std::size
     }
     if (_mm256_movemask_ps(nan_acc) != 0) {
         float qnan = 0.0F;
-        const std::uint32_t qnan_bits = 0x7FC00000u;
+        const std::uint32_t qnan_bits = g_cplm_exp.qnan_bits;
         std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
         *sum_out = static_cast<double>(qnan);
         return;
@@ -881,7 +881,7 @@ SONDER_CPLM_AVX2_TARGET double Avx2CplmPointerLseAndSub(const float* scores, std
     }
     if (saw_nan || mx != mx) {
         float qnan = 0.0F;
-        const std::uint32_t qnan_bits = 0x7FC00000u;
+        const std::uint32_t qnan_bits = g_cplm_exp.qnan_bits;
         std::memcpy(&qnan, &qnan_bits, sizeof(qnan));
         *max_out = qnan;
         if (exp_out != nullptr) {
@@ -902,9 +902,9 @@ SONDER_CPLM_AVX2_TARGET double Avx2CplmPointerLseAndSub(const float* scores, std
         return sum;
     }
     const __m256 vmax = _mm256_set1_ps(mx);
-    const __m256 v_log2e = _mm256_set1_ps(1.4426950408889634F);
-    const __m256 v_floor = _mm256_set1_ps(-126.0F);
-    const __m256 v_ceil = _mm256_set1_ps(126.0F);
+    const __m256 v_log2e = _mm256_set1_ps(g_cplm_exp.log2e);
+    const __m256 v_floor = _mm256_set1_ps(g_cplm_exp.min_log2);
+    const __m256 v_ceil = _mm256_set1_ps(g_cplm_exp.max_log2);
     double total = 0.0;
     std::size_t i = 0u;
     for (; i < n; i += 512u) {
@@ -936,10 +936,10 @@ SONDER_CPLM_AVX2_TARGET double Avx2CplmPointerLseAndSub(const float* scores, std
         }
         double chunk = static_cast<double>(HSum256(_mm256_add_ps(s0, s1)));
         for (; k < end; ++k) {
-            float d = (scores[k] - mx) * 1.4426950408889634F;
+            float d = (scores[k] - mx) * g_cplm_exp.log2e;
             float e = 0.0F;
-            if (d >= -126.0F) {
-                if (d > 126.0F) d = 126.0F;
+            if (d >= g_cplm_exp.min_log2) {
+                if (d > g_cplm_exp.max_log2) d = g_cplm_exp.max_log2;
                 e = _mm_cvtss_f32(_mm256_castps256_ps128(Avx2CplmExp2Normal8(_mm256_set1_ps(d))));
             }
             exp_out[k] = e;

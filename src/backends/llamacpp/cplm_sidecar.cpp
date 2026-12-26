@@ -37,6 +37,13 @@ const sonder::backends::llamacpp::CplmQ8ProjConstants g_cplm_q8_proj_constants =
 
 namespace sonder::backends::llamacpp {
 
+const CplmExpConstants g_cplm_exp{
+    {0x1.ebfbep-3F, 0x1.62e430p-1F, 0x1.3b29e4p-7F,
+     0x1.c6af6cp-5F, 0x1.446c82p-13F, 0x1.5f0896p-10F},
+    1.4426950408889634F, -126.0F, 126.0F, -150.0F, -120.0F,
+    -std::numeric_limits<float>::infinity(), -0.0F, 0x7FC00000u, 127
+};
+
 namespace {
 
 [[nodiscard]] bool DetectCplmAvx2FmaOnce() noexcept {
@@ -1424,7 +1431,8 @@ void CplmSession::Reserve(std::size_t capacity) {
 }
 
 bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32_t token_id,
-                         float* out_q_sym, float* out_q_ind, std::string* err_out) {
+                         float* out_q_sym, float* out_q_ind, std::string* err_out,
+                         CplmWorkspace* projection_ws) {
     const auto& cfg = head.config();
     if (h_normed == nullptr) {
         if (err_out != nullptr) *err_out = "CplmSession::Append received null hidden state";
@@ -1478,11 +1486,27 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
         q_sym_dst = tmp_q.data();
     }
 
+    CplmQ8ProjInputBlock* q8_in_ptr = q8_proj_in_.data();
+    std::size_t q8_in_cap = q8_proj_in_.size();
+    float* q8_out_ptr = q8_proj_out_.data();
+    std::size_t q8_out_cap = q8_proj_out_.size();
     if (head.use_q8_projections()) {
         const std::size_t blocks = head.config().hidden_size / 32u;
         const std::size_t rows = (use_induction_ ? 4u : 2u) * dim_;
-        if (blocks > 128u && q8_proj_in_.size() < blocks) q8_proj_in_.resize(blocks);
-        if (rows > 512u && q8_proj_out_.size() < rows) q8_proj_out_.resize(rows);
+        if (projection_ws != nullptr) {
+            projection_ws->EnsureQ8Proj(head.config().hidden_size, dim_, use_induction_);
+            q8_in_ptr = projection_ws->q8_proj_in.data();
+            q8_in_cap = projection_ws->q8_proj_in.size();
+            q8_out_ptr = projection_ws->q8_proj_out.data();
+            q8_out_cap = projection_ws->q8_proj_out.size();
+        } else {
+            if (blocks > 128u && q8_proj_in_.size() < blocks) q8_proj_in_.resize(blocks);
+            if (rows > 512u && q8_proj_out_.size() < rows) q8_proj_out_.resize(rows);
+            q8_in_ptr = q8_proj_in_.data();
+            q8_in_cap = q8_proj_in_.size();
+            q8_out_ptr = q8_proj_out_.data();
+            q8_out_cap = q8_proj_out_.size();
+        }
     }
     if (use_q8_pointer_keys_) {
         alignas(32) float stack_ks[128];
@@ -1512,8 +1536,7 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
         head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, ks_dst,
                           use_induction_ ? q_ind_dst : nullptr,
                           use_induction_ ? ki_dst : nullptr,
-                          q8_proj_in_.data(), q8_proj_in_.size(),
-                          q8_proj_out_.data(), q8_proj_out_.size());
+                          q8_in_ptr, q8_in_cap, q8_out_ptr, q8_out_cap);
         QuantizeCplmKeyFp32ToQ8_0(ks_dst, blocks_per_key_, k_sym_q8_.data() + idx * blocks_per_key_);
         if (use_induction_) {
             QuantizeCplmKeyFp32ToQ8_0(ki_dst, blocks_per_key_, k_ind_q8_.data() + idx * blocks_per_key_);
@@ -1534,8 +1557,7 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
     head.ProjectAllQK(h_normed, doc_pos, q_sym_dst, k_sym_.data() + idx * dim_,
                       use_induction_ ? q_ind_dst : nullptr,
                       use_induction_ ? (k_ind_.data() + idx * dim_) : nullptr,
-                      q8_proj_in_.data(), q8_proj_in_.size(),
-                      q8_proj_out_.data(), q8_proj_out_.size());
+                      q8_in_ptr, q8_in_cap, q8_out_ptr, q8_out_cap);
     return true;
 }
 
@@ -3345,13 +3367,11 @@ bool CplmHead::Finalize(std::string& err_out) {
     }
 
     if (cfg_.use_q8_projections) {
-        if (cfg_.dim == 0u || cfg_.hidden_size == 0u || (cfg_.dim % 8u) != 0u || (cfg_.hidden_size % 32u) != 0u) {
+        bool scale_rejected = false;
+        if (!SetUseQ8Projections(true, &scale_rejected) && !scale_rejected) {
             err_out = "CplmHead failed to enable Q8_0 fused projections (requires dim % 8 == 0 and hidden_size % 32 == 0)";
             return false;
         }
-        // If any block scale overflows binary16 or is nonfinite, SetUseQ8Projections disables Q2
-        // and retains the FP32 projection fallback rather than failing model load.
-        (void)SetUseQ8Projections(true);
     } else {
         use_q8_projections_ = false;
         q8_proj_tiles_.clear();
@@ -3362,17 +3382,41 @@ bool CplmHead::Finalize(std::string& err_out) {
     return true;
 }
 
-bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
-    if (!enabled) {
+bool CplmHead::SetUseQ8Projections(bool enabled, bool* scale_rejected) noexcept {
+    if (scale_rejected != nullptr) *scale_rejected = false;
+    auto disable = [&]() noexcept {
         use_q8_projections_ = false;
         cfg_.use_q8_projections = false;
         std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
+        return false;
+    };
+    if (!enabled) {
+        (void)disable();
         return true;
     }
     const std::size_t dc = cfg_.dim;
     const std::size_t d = cfg_.hidden_size;
     if (dc == 0u || d == 0u || (dc % 8u) != 0u || (d % 32u) != 0u) {
-        return false;
+        return disable();
+    }
+    // Preflight FP16 block scales on raw FP32 weights before allocating packed storage.
+    constexpr float kMaxF16Finite = 65504.0F;
+    for (const auto* matrix : {&w_.q_sym_proj, &w_.k_sym_proj, &w_.q_ind_proj, &w_.k_ind_proj}) {
+        if (!cfg_.use_induction && (matrix == &w_.q_ind_proj || matrix == &w_.k_ind_proj)) continue;
+        if (matrix->size() != dc * d) return disable();
+        for (std::size_t begin = 0u; begin < matrix->size(); begin += 32u) {
+            float peak = 0.0F;
+            for (std::size_t k = 0u; k < 32u; ++k) {
+                const float value = (*matrix)[begin + k];
+                if (!std::isfinite(value)) return disable();
+                peak = std::max(peak, std::abs(value));
+            }
+            const float scale = peak / 127.0F;
+            if (!(scale <= kMaxF16Finite)) {
+                if (scale_rejected != nullptr) *scale_rejected = true;
+                return disable();
+            }
+        }
     }
     const std::size_t n_mats = cfg_.use_induction ? 4u : 2u;
     const std::size_t rows = n_mats * dc;
@@ -3385,28 +3429,6 @@ bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
         if (cfg_.use_induction) {
             std::memcpy(stacked.data() + 2u * mat_elems, w_.q_ind_proj.data(), mat_elems * sizeof(float));
             std::memcpy(stacked.data() + 3u * mat_elems, w_.k_ind_proj.data(), mat_elems * sizeof(float));
-        }
-        // Validate every Q8_0 block scale is finite and <= max finite IEEE binary16 (65504.0F)
-        // so packing can never emit 0x7C00 (Inf -> NaN).
-        constexpr float kMaxF16Finite = 65504.0F;
-        for (std::size_t r = 0u; r < rows; ++r) {
-            for (std::size_t j = 0u; j < d; j += 32u) {
-                const float* x = stacked.data() + d * r + j;
-                std::int32_t max_bits = 0;
-                for (std::size_t k = 0u; k < 32u; ++k) {
-                    const std::int32_t ab =
-                        static_cast<std::int32_t>(std::bit_cast<std::uint32_t>(x[k]) & 0x7FFFFFFFu);
-                    if (ab > max_bits) max_bits = ab;
-                }
-                const float peak = std::bit_cast<float>(static_cast<std::uint32_t>(max_bits));
-                const float scale = peak / 127.0F;
-                if (!std::isfinite(scale) || scale > kMaxF16Finite) {
-                    use_q8_projections_ = false;
-                    cfg_.use_q8_projections = false;
-                    std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
-                    return false;
-                }
-            }
         }
         std::vector<CplmQ8ProjTile8> packed(tiles_count);
         if (UseCplmAvx2() && HasCplmAvx2FmaF16cSupport()) {
@@ -3475,10 +3497,8 @@ bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
         for (const CplmQ8ProjTile8& t : packed) {
             for (std::uint16_t hs : t.scales) {
                 if ((hs & 0x7C00u) == 0x7C00u) {
-                    use_q8_projections_ = false;
-                    cfg_.use_q8_projections = false;
-                    std::vector<CplmQ8ProjTile8>{}.swap(q8_proj_tiles_);
-                    return false;
+                    if (scale_rejected != nullptr) *scale_rejected = true;
+                    return disable();
                 }
             }
         }
@@ -3487,7 +3507,7 @@ bool CplmHead::SetUseQ8Projections(bool enabled) noexcept {
         cfg_.use_q8_projections = true;
         return true;
     } catch (...) {
-        return false;
+        return disable();
     }
 }
 
@@ -3707,7 +3727,7 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
     if (commit_to_session) {
         const std::size_t prev_len = session.size();
         if (!session.Append(*this, h_normed, current_token_id, ws.q_sym.data(),
-                            cfg_.use_induction ? ws.q_ind.data() : nullptr, err_out)) {
+                            cfg_.use_induction ? ws.q_ind.data() : nullptr, err_out, &ws)) {
             return false;
         }
         const std::size_t doc_start = session.current_doc_start();
@@ -4804,6 +4824,8 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     out_result.log_w_lm0 = log_w_lm0;
     out_result.log_w_sym = log_w_sym;
     out_result.log_w_ind = log_w_ind;
+    out_result.lse_ind_all = lse_ind_all;
+    out_result.lse_sym_all = lse_sym_all;
     out_result.log_w_gen = log_w_gen;
     out_result.log_z = log_z;
     out_result.support_tilt_delta = support_tilt_delta;
