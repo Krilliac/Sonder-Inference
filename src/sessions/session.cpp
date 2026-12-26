@@ -3226,7 +3226,11 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         } else {
             ExecutionResumeState exec_resume;
             if (exact_resume != nullptr) {
-                exec_resume.token_position = exact_resume->handle.token_position;
+                exec_resume.token_position = !exact_resume->backend_state_blob.empty()
+                                                 ? exact_resume->backend_state_token_position
+                                                 : (exact_resume->backend_state_token_position > 0
+                                                        ? exact_resume->backend_state_token_position
+                                                        : exact_resume->handle.token_position);
                 exec_resume.generated_tokens = exact_resume->delivered_completion_tokens;
                 exec_resume.backend_step_index = exact_resume->backend_step_index;
                 exec_resume.generated_token_ids = exact_resume->generated_tokens;
@@ -3355,10 +3359,16 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 captured_continuation.backend_state_blob = suspended_state.backend_state_blob;
                 captured_continuation.backend_step_index =
                     suspended_state.backend_step_index > 0 ? suspended_state.backend_step_index : total_gen;
-                const std::uint64_t tok_pos = suspended_state.token_position > 0
+                const bool has_explicit_kv_pos = suspended_state.token_position > 0;
+                const std::uint64_t tok_pos = has_explicit_kv_pos
                                                   ? suspended_state.token_position
                                                   : (static_cast<std::uint64_t>(tracked_prompt_tokens.size()) + total_gen);
-                captured_continuation.backend_state_token_position = tok_pos;
+                if (!suspended_state.backend_state_blob.empty() && !has_explicit_kv_pos) {
+                    captured_continuation.backend_state_blob.clear();
+                    captured_continuation.backend_state_token_position = 0;
+                } else {
+                    captured_continuation.backend_state_token_position = tok_pos;
+                }
                 captured_continuation.handle.token_position = tok_pos;
                 captured_continuation.handle.delivered_chunks = captured_continuation.delivered_chunks;
                 captured_continuation.handle.delivered_completion_tokens = total_gen;

@@ -1288,4 +1288,185 @@ TEST_CASE("llamacpp shared-prefix gqa: 20-layer Orrery 3x1 16Q-4KV equal-dispatc
     }
 }
 
+TEST_CASE("shared_prefix_gqa_custom4d: ggml_custom_4d hook parity, lineage gating, and N=1,4,8 benchmark") {
+    const bool print_bench = (std::getenv("SONDER_PRINT_GQA_BENCH") != nullptr);
+    constexpr std::size_t kHq = 16;
+    constexpr std::size_t kHkv = 4;
+    constexpr std::size_t kDim = 64;
+    const std::size_t kSharedLen = print_bench ? 1024u : 64u;
+    const std::size_t kSuffixLen = print_bench ? 32u : 8u;
+    const std::size_t kLayers = print_bench ? 8u : 1u;
+
+    std::mt19937 rng(20261226);
+    std::normal_distribution<float> nd(0.0F, 0.35F);
+    auto make_bf16 = [&](std::size_t n) {
+        std::vector<std::uint16_t> out(n);
+        for (auto& x : out) x = Fp32ToBf16Rne(nd(rng));
+        return out;
+    };
+
+    const std::vector<std::size_t> agent_counts =
+        print_bench ? std::vector<std::size_t>{1u, 4u, 8u} : std::vector<std::size_t>{1u, 4u};
+    GqaDecodeThreadPool pool(print_bench ? 4u : 1u);
+
+    for (std::size_t n_agents : agent_counts) {
+        SharedPrefixGqaGeometry geom;
+        geom.num_agents = n_agents;
+        geom.num_q_heads = kHq;
+        geom.num_kv_heads = kHkv;
+        geom.head_dim = kDim;
+        geom.shared_len = kSharedLen;
+        geom.tile_tokens = 256u;
+
+        std::vector<std::vector<std::uint16_t>> qs(kLayers), k_sh(kLayers), v_sh(kLayers);
+        std::vector<std::vector<std::vector<std::uint16_t>>> k_suf(kLayers), v_suf(kLayers);
+        std::vector<std::vector<const std::uint16_t*>> kp(kLayers), vp(kLayers);
+        std::vector<std::size_t> suf_lens(n_agents, kSuffixLen);
+        std::vector<std::vector<std::uint16_t>> out_base(kLayers), out_hook(kLayers);
+        std::vector<std::vector<float>> out_base_f32(kLayers), out_hook_f32(kLayers);
+
+        for (std::size_t l = 0; l < kLayers; ++l) {
+            qs[l] = make_bf16(n_agents * kHq * kDim);
+            k_sh[l] = make_bf16(kHkv * kSharedLen * kDim);
+            v_sh[l] = make_bf16(kHkv * kSharedLen * kDim);
+            k_suf[l].resize(n_agents);
+            v_suf[l].resize(n_agents);
+            kp[l].resize(n_agents);
+            vp[l].resize(n_agents);
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                k_suf[l][a] = make_bf16(kHkv * kSuffixLen * kDim);
+                v_suf[l][a] = make_bf16(kHkv * kSuffixLen * kDim);
+                kp[l][a] = k_suf[l][a].data();
+                vp[l][a] = v_suf[l][a].data();
+            }
+            out_base[l].assign(n_agents * kHq * kDim, 0u);
+            out_hook[l].assign(n_agents * kHq * kDim, 0u);
+            out_base_f32[l].assign(n_agents * kHq * kDim, 0.0F);
+            out_hook_f32[l].assign(n_agents * kHq * kDim, 0.0F);
+        }
+
+        // Build verified seq_cp lineage table for all N agents.
+        SlotSharedKvLineageTable lineage;
+        lineage.Resize(n_agents);
+        std::vector<std::size_t> slot_ids(n_agents);
+        for (std::size_t a = 0; a < n_agents; ++a) slot_ids[a] = a;
+        if (n_agents >= 2u) {
+            for (std::size_t a = 1; a < n_agents; ++a) {
+                lineage.LinkClone(0u, a, kSharedLen);
+            }
+        }
+
+        // 1. Hook disabled -> executed_saved_kv_bytes MUST stay 0 (honesty rule).
+        {
+            const auto off_res = ExecuteSharedPrefixGqaCustom4dGraph(
+                geom, qs[0].data(), k_sh[0].data(), v_sh[0].data(),
+                kp[0], vp[0], suf_lens, out_base[0].data(), out_base_f32[0].data(),
+                n_agents >= 2u ? &lineage : nullptr,
+                n_agents >= 2u ? std::span<const std::size_t>(slot_ids) : std::span<const std::size_t>{},
+                /*enable_hook=*/false, /*allow_avx2=*/true, &pool);
+            REQUIRE(off_res.ok);
+            CHECK_FALSE(off_res.hook_executed);
+            CHECK(off_res.executed_saved_kv_bytes == 0u);
+            if (n_agents >= 2u) {
+                CHECK(off_res.planned_saved_kv_bytes > 0u);
+            } else {
+                CHECK(off_res.planned_saved_kv_bytes == 0u);
+            }
+        }
+
+        // 2. Unverified / disjoint lineage -> hook fails closed (executed_saved_kv_bytes == 0).
+        if (n_agents >= 2u) {
+            SlotSharedKvLineageTable empty_lineage;
+            empty_lineage.Resize(n_agents);
+            const auto bad_res = ExecuteSharedPrefixGqaCustom4dGraph(
+                geom, qs[0].data(), k_sh[0].data(), v_sh[0].data(),
+                kp[0], vp[0], suf_lens, out_hook[0].data(), out_hook_f32[0].data(),
+                &empty_lineage, slot_ids,
+                /*enable_hook=*/true, /*allow_avx2=*/true, &pool);
+            REQUIRE(bad_res.ok);
+            CHECK_FALSE(bad_res.hook_executed);
+            CHECK(bad_res.planned_saved_kv_bytes == 0u);
+            CHECK(bad_res.executed_saved_kv_bytes == 0u);
+        }
+
+        // 3. Verified seq_cp lineage with hook enabled -> real ggml_custom_4d execution!
+        const auto on_res = ExecuteSharedPrefixGqaCustom4dGraph(
+            geom, qs[0].data(), k_sh[0].data(), v_sh[0].data(),
+            kp[0], vp[0], suf_lens, out_hook[0].data(), out_hook_f32[0].data(),
+            n_agents >= 2u ? &lineage : nullptr,
+            n_agents >= 2u ? std::span<const std::size_t>(slot_ids) : std::span<const std::size_t>{},
+            /*enable_hook=*/true, /*allow_avx2=*/true, &pool);
+        REQUIRE(on_res.ok);
+        CHECK(on_res.hook_executed);
+        CHECK(on_res.executed_saved_kv_bytes == on_res.planned_saved_kv_bytes);
+        if (n_agents >= 2u) {
+            CHECK(on_res.executed_saved_kv_bytes > 0u);
+        }
+
+        // Exact cosine similarity and max_abs_err vs uncoalesced BF16 baseline.
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        float max_abs_err = 0.0F;
+        for (std::size_t i = 0; i < out_base_f32[0].size(); ++i) {
+            const double a = static_cast<double>(out_base_f32[0][i]);
+            const double b = static_cast<double>(out_hook_f32[0][i]);
+            dot += a * b;
+            na += a * a;
+            nb += b * b;
+            max_abs_err = std::max(max_abs_err, std::abs(out_base_f32[0][i] - out_hook_f32[0][i]));
+        }
+        const double cos_sim = (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+        CHECK(cos_sim > 0.99999);
+        CHECK(max_abs_err <= 2.0e-2F);
+
+        if (print_bench) {
+            const int iters = 15;
+            auto bench_median_ms = [&](auto&& fn) {
+                fn();
+                std::vector<double> ts;
+                ts.reserve(iters);
+                for (int it = 0; it < iters; ++it) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    fn();
+                    const auto t1 = std::chrono::steady_clock::now();
+                    ts.push_back(std::chrono::duration<double, std::milli>(t1 - t0).count());
+                }
+                std::sort(ts.begin(), ts.end());
+                return ts[ts.size() / 2u];
+            };
+            const double ms_base = bench_median_ms([&]() {
+                for (std::size_t l = 0; l < kLayers; ++l) {
+                    REQUIRE(ExecuteSharedPrefixGqaCustom4dGraph(
+                        geom, qs[l].data(), k_sh[l].data(), v_sh[l].data(),
+                        kp[l], vp[l], suf_lens, out_base[l].data(), nullptr,
+                        n_agents >= 2u ? &lineage : nullptr,
+                        n_agents >= 2u ? std::span<const std::size_t>(slot_ids) : std::span<const std::size_t>{},
+                        /*enable_hook=*/false, /*allow_avx2=*/true, &pool).ok);
+                }
+            });
+            const double ms_hook = bench_median_ms([&]() {
+                for (std::size_t l = 0; l < kLayers; ++l) {
+                    REQUIRE(ExecuteSharedPrefixGqaCustom4dGraph(
+                        geom, qs[l].data(), k_sh[l].data(), v_sh[l].data(),
+                        kp[l], vp[l], suf_lens, out_hook[l].data(), nullptr,
+                        n_agents >= 2u ? &lineage : nullptr,
+                        n_agents >= 2u ? std::span<const std::size_t>(slot_ids) : std::span<const std::size_t>{},
+                        /*enable_hook=*/true, /*allow_avx2=*/true, &pool).ok);
+                }
+            });
+            std::printf(
+                "[AB13-CUSTOM4D-BENCH] N=%zu L=%zu S=%zu suf=%zu | base_ms=%.3f hook_ms=%.3f speedup=%.2fx "
+                "| base_tok_s=%.1f hook_tok_s=%.1f | planned_saved_bytes=%llu executed_saved_bytes=%llu "
+                "| cos_sim=%.7f max_abs_err=%.2e\n",
+                n_agents, kLayers, kSharedLen, kSuffixLen,
+                ms_base, ms_hook, ms_base / ms_hook,
+                static_cast<double>(n_agents) * 1000.0 / ms_base,
+                static_cast<double>(n_agents) * 1000.0 / ms_hook,
+                static_cast<unsigned long long>(on_res.planned_saved_kv_bytes * kLayers),
+                static_cast<unsigned long long>(on_res.executed_saved_kv_bytes * kLayers),
+                cos_sim, max_abs_err);
+            std::fflush(stdout);
+        }
+    }
+}
+
 }  // namespace sonder::backends::llamacpp

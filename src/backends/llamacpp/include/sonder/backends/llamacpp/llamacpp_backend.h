@@ -225,6 +225,10 @@ struct LoadOptions {
     // (when n_slots > 1 and prefix_cache is enabled). Explicitly bypassed on
     // hybrid/recurrent models without a valid checkpoint.
     bool prefix_coalesce = true;
+    // Opt-in CPU `ggml_custom_4d` shared-prefix GQA execution hook (default off).
+    // While `llama_decode` runs upstream per-sequence attention, `executed_saved_kv_bytes`
+    // stays 0 (never conflated with `planned_saved_kv_bytes`).
+    bool enable_shared_prefix_gqa_cpu_hook = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
     std::uint32_t max_coalesce_wait_ms = kDefaultMaxCoalesceWaitMs;

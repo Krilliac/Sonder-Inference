@@ -55,4 +55,9 @@ void Avx2CplmAddCenteredPrior(const float* src_logits, std::size_t vocab_size, f
 void Avx2CplmApplySupportTilt(float* lp, std::size_t vocab_size, const std::uint32_t* seen_gen,
                               std::uint32_t cur_gen, float delta, float log_z) noexcept;
 
+// Adds a constant scalar strictly to unseen (novel) entries (`seen_gen[v] != cur_gen`):
+//   if (seen_gen[v] != cur_gen) lp[v] += add_unseen;
+void Avx2CplmAddToUnseen(float* lp, std::size_t vocab_size, const std::uint32_t* seen_gen,
+                          std::uint32_t cur_gen, float add_unseen) noexcept;
+
 }  // namespace sonder::backends::llamacpp::detail

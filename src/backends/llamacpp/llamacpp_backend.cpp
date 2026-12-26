@@ -14,6 +14,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <exception>
 #include <limits>
@@ -708,6 +709,143 @@ bool TryApplySampler(llama_sampler* sampler, llama_token_data_array* cur_p) noex
     }
 }
 
+// Computes exact FP32 mean row `mean_v W[v, :]` for `CPLM` `use_pmi_prior` centering
+// directly from GGUF (`output.weight`, falling back to tied `token_embd.weight`) using
+// streaming file reads (zero mmap). Supports F32, BF16, and F16 tensors; fails closed on
+// quantized or missing tensors so serving never drops output centering silently.
+bool LoadGgufLmHeadMeanFp32(const std::filesystem::path& gguf_path,
+                            std::size_t expected_embd,
+                            std::size_t expected_vocab,
+                            std::vector<float>& out_mean,
+                            std::string& err_out) {
+    out_mean.clear();
+    err_out.clear();
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    gguf_init_params params{/*no_alloc=*/true, nullptr};
+    const std::u8string u8 = gguf_path.u8string();
+    const std::string path_str(u8.begin(), u8.end());
+    std::unique_ptr<gguf_context, GgufDeleter> gctx(gguf_init_from_file(path_str.c_str(), params));
+    if (!gctx) {
+        err_out = "failed to parse GGUF header for CPLM PMI output centering";
+        return false;
+    }
+    int64_t tid = gguf_find_tensor(gctx.get(), "output.weight");
+    const char* tname = "output.weight";
+    if (tid < 0) {
+        tid = gguf_find_tensor(gctx.get(), "token_embd.weight");
+        tname = "token_embd.weight";
+    }
+    if (tid < 0) {
+        err_out = "GGUF missing output.weight and token_embd.weight for CPLM PMI output centering";
+        return false;
+    }
+    const ggml_type ttype = gguf_get_tensor_type(gctx.get(), tid);
+    if (ttype != GGML_TYPE_F32 && ttype != GGML_TYPE_F16 && ttype != GGML_TYPE_BF16) {
+        err_out = std::string("CPLM PMI output centering requires F32/F16/BF16 '") + tname +
+                  "', got unsupported quantized type '" + SafeGgmlTypeName(ttype) + "'";
+        return false;
+    }
+    const std::size_t n_bytes = gguf_get_tensor_size(gctx.get(), tid);
+    const std::size_t elem_sz = (ttype == GGML_TYPE_F32) ? 4u : 2u;
+    if (expected_embd == 0u || expected_vocab == 0u ||
+        expected_embd > (std::numeric_limits<std::size_t>::max() / expected_vocab) ||
+        (expected_embd * expected_vocab) > (std::numeric_limits<std::size_t>::max() / elem_sz) ||
+        n_bytes != expected_embd * expected_vocab * elem_sz) {
+        err_out = std::string("CPLM PMI tensor '") + tname + "' size mismatch";
+        return false;
+    }
+    const std::size_t data_off = gguf_get_data_offset(gctx.get());
+    const std::size_t tens_off = gguf_get_tensor_offset(gctx.get(), tid);
+    if (tens_off > std::numeric_limits<std::size_t>::max() - data_off) {
+        err_out = "GGUF tensor offset overflow for CPLM PMI output centering";
+        return false;
+    }
+    const std::size_t start_off = data_off + tens_off;
+    if (start_off > static_cast<std::size_t>(std::numeric_limits<std::streamoff>::max()) ||
+        n_bytes > std::numeric_limits<std::size_t>::max() - start_off) {
+        err_out = "GGUF tensor offset exceeds signed streamoff/size bounds for CPLM PMI centering";
+        return false;
+    }
+    std::error_code fsz_ec;
+    const std::uint64_t file_size = std::filesystem::file_size(gguf_path, fsz_ec);
+    if (fsz_ec || static_cast<std::uint64_t>(start_off) + static_cast<std::uint64_t>(n_bytes) > file_size) {
+        err_out = "GGUF lm_head tensor extends beyond file size for CPLM PMI centering";
+        return false;
+    }
+    std::ifstream ifs(gguf_path, std::ios::binary);
+    if (!ifs.is_open()) {
+        err_out = "failed to open GGUF for CPLM PMI output centering";
+        return false;
+    }
+    ifs.seekg(static_cast<std::streamoff>(start_off), std::ios::beg);
+    if (!ifs.good()) {
+        err_out = "failed to seek to GGUF lm_head tensor for CPLM PMI output centering";
+        return false;
+    }
+    std::vector<double> acc(expected_embd, 0.0);
+    std::vector<std::uint8_t> row_buf(expected_embd * elem_sz);
+    for (std::size_t v = 0; v < expected_vocab; ++v) {
+        if (!ifs.read(reinterpret_cast<char*>(row_buf.data()), static_cast<std::streamsize>(row_buf.size()))) {
+            err_out = "truncated GGUF lm_head read for CPLM PMI output centering";
+            return false;
+        }
+        if (ttype == GGML_TYPE_F32) {
+            for (std::size_t d = 0; d < expected_embd; ++d) {
+                float f = 0.0F;
+                std::memcpy(&f, row_buf.data() + d * 4u, 4u);
+                if (!std::isfinite(f)) {
+                    err_out = "non-finite value in GGUF lm_head tensor for CPLM PMI centering";
+                    return false;
+                }
+                acc[d] += static_cast<double>(f);
+            }
+        } else if (ttype == GGML_TYPE_BF16) {
+            for (std::size_t d = 0; d < expected_embd; ++d) {
+                std::uint16_t b = 0;
+                std::memcpy(&b, row_buf.data() + d * 2u, 2u);
+                const float f = Bf16ToFp32(b);
+                if (!std::isfinite(f)) {
+                    err_out = "non-finite BF16 value in GGUF lm_head tensor for CPLM PMI centering";
+                    return false;
+                }
+                acc[d] += static_cast<double>(f);
+            }
+        } else {
+            for (std::size_t d = 0; d < expected_embd; ++d) {
+                ggml_fp16_t h = 0;
+                std::memcpy(&h, row_buf.data() + d * 2u, 2u);
+                const float f = ggml_fp16_to_fp32(h);
+                if (!std::isfinite(f)) {
+                    err_out = "non-finite F16 value in GGUF lm_head tensor for CPLM PMI centering";
+                    return false;
+                }
+                acc[d] += static_cast<double>(f);
+            }
+        }
+    }
+    const double inv_v = 1.0 / static_cast<double>(expected_vocab);
+    out_mean.resize(expected_embd);
+    for (std::size_t d = 0; d < expected_embd; ++d) {
+        out_mean[d] = static_cast<float>(acc[d] * inv_v);
+    }
+    return true;
+}
+
+bool IsCplmSupportedArch(const llama_model* model, std::string& arch_out) {
+    arch_out.clear();
+    if (model == nullptr) return false;
+    char buf[128]{};
+    const int32_t rc = llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf));
+    if (rc < 0) return false;
+    arch_out = buf;
+    // Verified post-output_norm hidden-state capture (`res->t_embd` in `src/models/qwen3.cpp:213`).
+    return arch_out == "qwen3";
+}
+
 llama_token TrySampleToken(llama_sampler* sampler, llama_context* ctx, int32_t idx) noexcept {
     try {
         return llama_sampler_sample(sampler, ctx, idx);
@@ -1091,6 +1229,15 @@ struct LlamaCppBackend::Impl {
     std::vector<PrefixSlotMeta> slots;
     std::vector<std::uint8_t> slot_busy;
     std::vector<bool> slot_mtp_synced;
+    // Optional live CPLM copy-pointer sidecar state (null when absent).
+    std::unique_ptr<CplmHead> cplm_head;
+    std::vector<float> cplm_lm_w_mean;
+    float cplm_final_logit_softcap = 0.0F;
+    std::vector<CplmSession> cplm_sessions;
+    CplmWorkspace cplm_ws;
+    std::vector<float> cplm_lp_scratch;
+    static constexpr std::size_t kNoCplmSlot = std::numeric_limits<std::size_t>::max();
+    std::string last_cplm_error;
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
     // Persistent per-slot GPU backend samplers kept attached across requests so
     // matching sampling configs reuse the live sampler via llama_sampler_reset()
@@ -1575,6 +1722,7 @@ struct LlamaCppBackend::Impl {
             if (i < slot_mtp_synced.size()) slot_mtp_synced[i] = false;
             if (i < slot_swa_guards.size()) slot_swa_guards[i].Reset();
             if (i < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[i] = -1;
+            if (i < cplm_sessions.size()) cplm_sessions[i].Reset();
         }
         for (auto& ckpts : slot_checkpoints) {
             ckpts.clear();
@@ -1697,7 +1845,8 @@ struct LlamaCppBackend::Impl {
         active_sampler_out = nullptr;
         gpu_sampled_out = false;
 
-        const bool want_gpu = IsRequestEligibleForCachedGpuSampler(sp, effective_spec_verification_mode);
+        const bool want_gpu = (cplm_head == nullptr) &&
+                              IsRequestEligibleForCachedGpuSampler(sp, effective_spec_verification_mode);
         if (want_gpu && slot_idx < slot_backend_samplers.size()) {
             const CachedSlotSamplerKey key = CachedSlotSamplerKey::From(sp, n_vocab, n_ctx);
             auto& entry = slot_backend_samplers[slot_idx];
@@ -1858,6 +2007,13 @@ struct LlamaCppBackend::Impl {
         slots.clear();
         slot_busy.clear();
         slot_mtp_synced.clear();
+        cplm_head.reset();
+        cplm_lm_w_mean.clear();
+        cplm_final_logit_softcap = 0.0F;
+        cplm_sessions.clear();
+        cplm_ws = CplmWorkspace{};
+        cplm_lp_scratch.clear();
+        last_cplm_error.clear();
         slot_swa_guards.clear();
         swa_window = 0;
         swa_retained_slack = 0;
@@ -2564,6 +2720,8 @@ struct LlamaCppBackend::Impl {
         if (full.top_logprobs.size() > caller_k) {
             full.top_logprobs.resize(caller_k);
         }
+        full.has_cplm_copy_gate = out.has_cplm_copy_gate;
+        full.cplm_copy_gate = out.cplm_copy_gate;
         out = std::move(full);
     }
 
@@ -2599,14 +2757,103 @@ struct LlamaCppBackend::Impl {
     // fast grammar-based rejection sampling when a GBNF grammar is active, and
     // optionally computes exact log-softmax logprob + top-K from raw logits
     // and/or post-sampling telemetry probabilities.
+    bool SyncCplmPrefillChunk(std::size_t slot_idx, int32_t batch_start, int32_t count,
+                              std::span<const Token> prompt_slice, std::string* err_out = nullptr) noexcept {
+        if (cplm_head == nullptr) return true;
+        if (slot_idx >= cplm_sessions.size() || static_cast<std::size_t>(count) != prompt_slice.size()) {
+            if (err_out != nullptr) *err_out = "CPLM prefill sync slot/count mismatch";
+            return false;
+        }
+        try {
+            for (int32_t j = 0; j < count; ++j) {
+                const float* h = llama_get_embeddings_ith(ctx, batch_start + j);
+                if (h == nullptr) {
+                    if (err_out != nullptr) *err_out = "CPLM prefill hidden state missing (llama_get_embeddings_ith)";
+                    return false;
+                }
+                if (!cplm_sessions[slot_idx].Append(*cplm_head, h, prompt_slice[static_cast<std::size_t>(j)],
+                                                    nullptr, nullptr, err_out)) {
+                    return false;
+                }
+            }
+            return true;
+        } catch (const std::exception& ex) {
+            if (err_out != nullptr) *err_out = ex.what();
+            return false;
+        } catch (...) {
+            if (err_out != nullptr) *err_out = "unexpected exception during CPLM prefill sync";
+            return false;
+        }
+    }
+
+    const float* ResolveLogitsOrCplmAt(int32_t batch_idx, int32_t n_vocab,
+                                       std::size_t cplm_slot_idx,
+                                       std::optional<Token> cplm_append_tok,
+                                       TokenLogprobInfo* out_logprob) noexcept {
+        const float* base_logits = llama_get_logits_ith(ctx, batch_idx);
+        if (cplm_head == nullptr) {
+            return base_logits;
+        }
+        last_cplm_error.clear();
+        if (base_logits == nullptr) {
+            last_cplm_error = "CPLM base logits missing";
+            return nullptr;
+        }
+        if (cplm_slot_idx >= cplm_sessions.size()) {
+            last_cplm_error = "CPLM invalid slot index";
+            return nullptr;
+        }
+        const float* h = llama_get_embeddings_ith(ctx, batch_idx);
+        if (h == nullptr) {
+            last_cplm_error = "CPLM hidden state missing (llama_get_embeddings_ith)";
+            return nullptr;
+        }
+        try {
+            const std::size_t v = static_cast<std::size_t>(n_vocab);
+            if (cplm_lp_scratch.size() != v) {
+                cplm_lp_scratch.resize(v);
+            }
+            const float* lm_mean_ptr = cplm_head->config().use_pmi_prior ? cplm_lm_w_mean.data() : nullptr;
+            CplmScoreResult cplm_res{};
+            bool ok = false;
+            if (cplm_append_tok.has_value()) {
+                ok = cplm_head->Score(cplm_sessions[cplm_slot_idx], cplm_ws, h, *cplm_append_tok,
+                                      base_logits, lm_mean_ptr, cplm_final_logit_softcap,
+                                      cplm_lp_scratch.data(), cplm_res, /*commit_to_session=*/true, &last_cplm_error);
+            } else {
+                ok = cplm_head->ScoreLast(cplm_sessions[cplm_slot_idx], cplm_ws, h,
+                                          base_logits, lm_mean_ptr, cplm_final_logit_softcap,
+                                          cplm_lp_scratch.data(), cplm_res, &last_cplm_error);
+            }
+            if (!ok) {
+                return nullptr;
+            }
+            if (out_logprob != nullptr) {
+                out_logprob->has_cplm_copy_gate = true;
+                out_logprob->cplm_copy_gate = cplm_res.copy_gate;
+            }
+            return cplm_lp_scratch.data();
+        } catch (const std::exception& ex) {
+            last_cplm_error = ex.what();
+            return nullptr;
+        } catch (...) {
+            last_cplm_error = "unexpected exception during CPLM scoring";
+            return nullptr;
+        }
+    }
+
     Token SampleTokenAt(int32_t batch_idx, const SamplingParams& sp, llama_sampler* sampler,
                         llama_sampler* grammar_sampler, bool gpu_sampled, int32_t n_vocab,
-                        TokenLogprobInfo* out_logprob, bool want_telemetry_candidates = true) {
+                        TokenLogprobInfo* out_logprob, bool want_telemetry_candidates = true,
+                        std::size_t cplm_slot_idx = kNoCplmSlot,
+                        std::optional<Token> cplm_append_tok = std::nullopt) {
         if (out_logprob != nullptr) *out_logprob = {};
+        const bool cplm_active = (cplm_head != nullptr);
         const bool want_telemetry = !sp.compute_logprobs && sp.telemetry_top_k > 0 && out_logprob != nullptr;
         Token tok = LLAMA_TOKEN_NULL;
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
-        if (gpu_sampled && !sp.compute_logprobs && sp.telemetry_top_k <= 0 && grammar_sampler == nullptr) {
+        if (!cplm_active && gpu_sampled && !sp.compute_logprobs && sp.telemetry_top_k <= 0 &&
+            grammar_sampler == nullptr) {
             tok = llama_get_sampled_token_ith(ctx, batch_idx);
             if (tok != LLAMA_TOKEN_NULL) {
                 if (!TryAcceptSampler(sampler, tok)) return LLAMA_TOKEN_NULL;
@@ -2616,6 +2863,49 @@ struct LlamaCppBackend::Impl {
 #else
         (void)gpu_sampled;
 #endif
+        if (cplm_active) {
+            const float* logits = ResolveLogitsOrCplmAt(batch_idx, n_vocab, cplm_slot_idx, cplm_append_tok, out_logprob);
+            if (logits == nullptr) {
+                return LLAMA_TOKEN_NULL;
+            }
+            auto& cand = grammar_candidates;
+            cand.resize(static_cast<std::size_t>(n_vocab));
+            for (int32_t v = 0; v < n_vocab; ++v) {
+                cand[static_cast<std::size_t>(v)] = llama_token_data{v, logits[v], 0.0F};
+            }
+            llama_token_data_array cur_p{cand.data(), cand.size(), -1, false};
+            if (grammar_sampler == nullptr) {
+                if (!TryApplySampler(sampler, &cur_p)) return LLAMA_TOKEN_NULL;
+                if (cur_p.selected < 0 || static_cast<std::size_t>(cur_p.selected) >= cur_p.size) {
+                    return LLAMA_TOKEN_NULL;
+                }
+                tok = cur_p.data[cur_p.selected].id;
+                if (!TryAcceptSampler(sampler, tok)) return LLAMA_TOKEN_NULL;
+                if (sp.compute_logprobs && out_logprob != nullptr) {
+                    PopulateTelemetryFromPreSampling(logits, n_vocab, tok, sp, *out_logprob, want_telemetry_candidates);
+                } else if (want_telemetry) {
+                    PopulateTelemetryFromCandidates(cur_p, /*has_probs=*/sp.temperature > 0.0F, tok,
+                                                    sp.telemetry_top_k, *out_logprob, want_telemetry_candidates);
+                }
+                return tok;
+            }
+            if (!TryApplyGrammar(grammar_sampler, &cur_p)) return LLAMA_TOKEN_NULL;
+            if (!TryApplySampler(sampler, &cur_p)) return LLAMA_TOKEN_NULL;
+            if (cur_p.selected < 0 || static_cast<std::size_t>(cur_p.selected) >= cur_p.size ||
+                !std::isfinite(cur_p.data[cur_p.selected].logit)) {
+                return LLAMA_TOKEN_NULL;
+            }
+            tok = cur_p.data[cur_p.selected].id;
+            if (!TryAcceptGrammar(grammar_sampler, tok)) return LLAMA_TOKEN_NULL;
+            if (!TryAcceptSampler(sampler, tok)) return LLAMA_TOKEN_NULL;
+            if (sp.compute_logprobs && out_logprob != nullptr) {
+                PopulateTelemetryFromPreSampling(logits, n_vocab, tok, sp, *out_logprob, want_telemetry_candidates);
+            } else if (want_telemetry) {
+                PopulateTelemetryFromCandidates(cur_p, /*has_probs=*/sp.temperature > 0.0F, tok,
+                                                sp.telemetry_top_k, *out_logprob, want_telemetry_candidates);
+            }
+            return tok;
+        }
         if (grammar_sampler == nullptr) {
             if (want_telemetry) {
                 if (const float* logits = llama_get_logits_ith(ctx, batch_idx); logits != nullptr) {
@@ -2733,12 +3023,18 @@ struct LlamaCppBackend::Impl {
                                          llama_sampler* grammar_sampler, int32_t n_vocab,
                                          std::vector<double>& out_probs,
                                          SampledProbInfo* out_greedy_telemetry = nullptr,
-                                         bool want_telemetry_candidates = false) {
+                                         bool want_telemetry_candidates = false,
+                                         std::size_t cplm_slot_idx = kNoCplmSlot,
+                                         std::optional<Token> cplm_append_tok = std::nullopt,
+                                         TokenLogprobInfo* out_cplm_lp = nullptr) {
         if (out_greedy_telemetry != nullptr) *out_greedy_telemetry = {};
         if (ctx == nullptr || sampler == nullptr || n_vocab <= 0) {
             return false;
         }
-        const float* logits = llama_get_logits_ith(ctx, batch_idx);
+        const float* logits =
+            (cplm_head != nullptr)
+                ? ResolveLogitsOrCplmAt(batch_idx, n_vocab, cplm_slot_idx, cplm_append_tok, out_cplm_lp)
+                : llama_get_logits_ith(ctx, batch_idx);
         if (logits == nullptr) {
             return false;
         }
@@ -2833,7 +3129,9 @@ struct LlamaCppBackend::Impl {
                                 int32_t n_vocab, std::mt19937_64& verify_rng, std::vector<Token>& accepted_tokens,
                                 std::vector<TokenLogprobInfo>& accepted_lps, std::size_t& n_accepted,
                                 GenerateResult& result, std::uint64_t telemetry_token_ordinal = 0,
-                                std::uint32_t telemetry_candidates_emitted = 0) {
+                                std::uint32_t telemetry_candidates_emitted = 0,
+                                std::size_t cplm_slot_idx = kNoCplmSlot,
+                                std::optional<Token> cplm_base_tok = std::nullopt) {
         const std::size_t k = draft_tokens.size();
         accepted_tokens.clear();
         accepted_lps.clear();
@@ -2841,6 +3139,18 @@ struct LlamaCppBackend::Impl {
         if (!proposal_dists.empty() && proposal_dists.size() != k) {
             return false;
         }
+        const std::size_t saved_cplm_len =
+            (cplm_head != nullptr && cplm_slot_idx < cplm_sessions.size()) ? cplm_sessions[cplm_slot_idx].size() : 0u;
+        auto cplm_tok_for_pos = [&](std::size_t pos) -> std::optional<Token> {
+            if (cplm_head == nullptr) return std::nullopt;
+            if (pos == 0u) return cplm_base_tok;
+            return (pos - 1u < draft_tokens.size()) ? std::optional<Token>(draft_tokens[pos - 1u]) : std::nullopt;
+        };
+        auto finish_cplm_truncate = [&]() {
+            if (cplm_head != nullptr && cplm_slot_idx < cplm_sessions.size()) {
+                cplm_sessions[cplm_slot_idx].Truncate(saved_cplm_len);
+            }
+        };
 
         const SpeculativeVerificationMode step_mode = sonder::inference::resolve_speculative_verification_mode(
             requested_spec_verification_mode, !proposal_dists.empty() && k > 0u);
@@ -2856,6 +3166,7 @@ struct LlamaCppBackend::Impl {
             // between get_target_dist(pos) and on_commit(pos)), avoiding a full-vocab copy.
             const std::vector<double>* last_target_p = nullptr;
             SampledProbInfo last_greedy_prob{};
+            TokenLogprobInfo last_cplm_lp{};
             const sonder::inference::SpeculativeSequenceResult seq = spec_verifier.verify_sequence_lazy(
                 draft_tokens, /*has_proposal_dists=*/true,
                 [&](std::size_t pos, std::vector<double>& out_p) -> bool {
@@ -2867,9 +3178,11 @@ struct LlamaCppBackend::Impl {
                     }
                     const bool want_cands = ShouldCollectTelemetryCandidates(sp, proj_ordinal, proj_emitted);
                     const bool capture_greedy_tel = !sp.compute_logprobs && sp.telemetry_top_k > 0 && sp.temperature <= 0.0F;
+                    last_cplm_lp = {};
                     const bool ok = ExtractPostProcessorTargetProbs(
                         static_cast<int32_t>(pos), sp, sampler, grammar_sampler, n_vocab, out_p,
-                        capture_greedy_tel ? &last_greedy_prob : nullptr, want_cands);
+                        capture_greedy_tel ? &last_greedy_prob : nullptr, want_cands,
+                        cplm_slot_idx, cplm_tok_for_pos(pos), cplm_head != nullptr ? &last_cplm_lp : nullptr);
                     if (ok && !sp.compute_logprobs && sp.telemetry_top_k > 0) {
                         last_target_pos = pos;
                         last_target_p = &out_p;
@@ -2893,9 +3206,16 @@ struct LlamaCppBackend::Impl {
                     }
                     const bool want_cands = ShouldCollectTelemetryCandidates(sp, proj_ordinal, proj_emitted);
                     TokenLogprobInfo lp;
+                    if (last_cplm_lp.has_cplm_copy_gate) {
+                        lp.has_cplm_copy_gate = true;
+                        lp.cplm_copy_gate = last_cplm_lp.cplm_copy_gate;
+                    }
                     if (sp.compute_logprobs) {
-                        if (const float* logits = llama_get_logits_ith(ctx, static_cast<int32_t>(pos));
-                            logits != nullptr) {
+                        const float* logits =
+                            (cplm_head != nullptr && cplm_lp_scratch.size() == static_cast<std::size_t>(n_vocab))
+                                ? cplm_lp_scratch.data()
+                                : llama_get_logits_ith(ctx, static_cast<int32_t>(pos));
+                        if (logits != nullptr) {
                             PopulateTelemetryFromPreSampling(logits, n_vocab, committed_tok, sp, lp, want_cands);
                         }
                     } else if (sp.telemetry_top_k > 0 && pos == last_target_pos) {
@@ -2914,6 +3234,7 @@ struct LlamaCppBackend::Impl {
                     accepted_lps.push_back(std::move(lp));
                 },
                 verify_rng);
+            finish_cplm_truncate();
             if (!seq.ok || grammar_accept_failed) {
                 return false;
             }
@@ -2929,14 +3250,16 @@ struct LlamaCppBackend::Impl {
         // Default reference path: exact target-sample matching (preserves GPU
         // backend sampling and fast 1-token grammar rejection with zero extra
         // distribution-extraction overhead).
-        const bool collect_lp = sp.compute_logprobs || sp.telemetry_top_k > 0;
+        const bool collect_lp = (cplm_head != nullptr) || sp.compute_logprobs || sp.telemetry_top_k > 0;
         const auto verify_start = Clock::now();
         for (std::size_t j = 0; j < k; ++j) {
             const bool want_cands = ShouldCollectTelemetryCandidates(sp, proj_ordinal, proj_emitted);
             TokenLogprobInfo lp;
             const Token sampled = SampleTokenAt(static_cast<int32_t>(j), sp, sampler, grammar_sampler, gpu_sampled,
-                                                n_vocab, collect_lp ? &lp : nullptr, want_cands);
+                                                n_vocab, collect_lp ? &lp : nullptr, want_cands,
+                                                cplm_slot_idx, cplm_tok_for_pos(j));
             if (sampled == LLAMA_TOKEN_NULL) {
+                finish_cplm_truncate();
                 return false;
             }
             if (lp.sampled_prob.valid) {
@@ -2956,14 +3279,17 @@ struct LlamaCppBackend::Impl {
             const bool want_cands = ShouldCollectTelemetryCandidates(sp, proj_ordinal, proj_emitted);
             TokenLogprobInfo bonus_lp;
             const Token bonus = SampleTokenAt(static_cast<int32_t>(k), sp, sampler, grammar_sampler, gpu_sampled,
-                                              n_vocab, collect_lp ? &bonus_lp : nullptr, want_cands);
+                                              n_vocab, collect_lp ? &bonus_lp : nullptr, want_cands,
+                                              cplm_slot_idx, cplm_tok_for_pos(k));
             if (bonus == LLAMA_TOKEN_NULL) {
+                finish_cplm_truncate();
                 return false;
             }
             accepted_tokens.push_back(bonus);
             accepted_lps.push_back(std::move(bonus_lp));
             sampled_bonus = true;
         }
+        finish_cplm_truncate();
         const double verify_us =
             std::chrono::duration<double, std::micro>(Clock::now() - verify_start).count();
         const double safe_us = (std::isfinite(verify_us) && verify_us > 0.0) ? verify_us : 0.0;
@@ -4187,12 +4513,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             }
         }
         llama_context_params cp = MakeContextParams(impl_->options, swa_qualified);
-        // Optional CPLM sidecar discovery & strict fail-closed validation.
-        // Missing sidecar is a clean no-op; corrupt/incompatible present sidecar fails closed with
-        // its exact validation error, and valid present sidecars also fail closed (never silently
-        // serving unmodified base logits while paying `cp.embeddings = true` overhead) until full
-        // continuous-batching per-token hidden-state capture (`llama_set_embeddings_nextn`) is wired
-        // across all prefill, decode, and speculative serving paths.
+        // Optional CPLM sidecar discovery, strict fail-closed validation, and live serving setup.
         {
             std::string sidecar_err;
             const auto sidecar_path = CplmHead::DiscoverSidecarPath(fs_path, &sidecar_err);
@@ -4201,6 +4522,23 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                 return Status::Error(ErrorCode::kLoadFailed, "CPLM sidecar error: " + sidecar_err);
             }
             if (sidecar_path.has_value()) {
+                std::string model_arch;
+                if (!IsCplmSupportedArch(model, model_arch) ||
+                    impl_->architecture != sonder::inference::ModelArchitecture::attention_only ||
+                    (llama_model_has_encoder(model) && !llama_model_has_decoder(model))) {
+                    impl_->Release();
+                    return Status::Error(
+                        ErrorCode::kLoadFailed,
+                        "CPLM sidecar rejected: unsupported model architecture '" + model_arch +
+                            "' (live hidden-state capture currently verified for causal qwen3 only)");
+                }
+                const std::optional<PoolingType> declared_pooling = QueryModelDefaultPooling(model);
+                if (declared_pooling.has_value() && *declared_pooling != PoolingType::kNone) {
+                    impl_->Release();
+                    return Status::Error(
+                        ErrorCode::kLoadFailed,
+                        "CPLM sidecar rejected: pooled/embedding/reranker models are unsupported");
+                }
                 auto loaded = std::make_unique<CplmHead>();
                 const std::int32_t n_embd_i = llama_model_n_embd(model);
                 const std::int32_t n_vocab_i = llama_vocab_n_tokens(impl_->vocab);
@@ -4217,12 +4555,39 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                     return Status::Error(ErrorCode::kLoadFailed,
                                          "CPLM sidecar rejected: " + sidecar_err);
                 }
-                impl_->Release();
-                return Status::Error(
-                    ErrorCode::kLoadFailed,
-                    "CPLM sidecar validated ('" + sidecar_path->string() +
-                        "'), but live serving execution is not yet wired across continuous-batching "
-                        "prefill/decode/speculative paths; failing closed instead of serving unmodified logits");
+                if (loaded->config().use_pmi_prior) {
+                    if (!LoadGgufLmHeadMeanFp32(fs_path,
+                                                static_cast<std::size_t>(n_embd_i),
+                                                static_cast<std::size_t>(n_vocab_i),
+                                                impl_->cplm_lm_w_mean, sidecar_err)) {
+                        impl_->Release();
+                        return Status::Error(ErrorCode::kLoadFailed,
+                                             "CPLM sidecar rejected: " + sidecar_err);
+                    }
+                }
+                impl_->cplm_final_logit_softcap = 0.0F;
+                char sc_buf[64]{};
+                if (llama_model_meta_val_str(model, (model_arch + ".final_logit_softcapping").c_str(),
+                                             sc_buf, sizeof(sc_buf)) > 0) {
+                    char* sc_end = nullptr;
+                    const float sc_val = static_cast<float>(std::strtod(sc_buf, &sc_end));
+                    if (sc_end != sc_buf && std::isfinite(sc_val) && sc_val > 0.0F) {
+                        impl_->cplm_final_logit_softcap = sc_val;
+                    }
+                }
+                impl_->cplm_head = std::move(loaded);
+                cp.embeddings = true;
+                cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
+#if defined(SONDER_LLAMACPP_HAS_N_OUTPUTS_MAX)
+                cp.n_outputs_max = cp.n_batch;
+                cp.n_outputs_max_per_seq = cp.n_batch;
+#endif
+                const std::string line = "cplm_sidecar: active ('" + sidecar_path->string() +
+                                         "' arch=" + model_arch +
+                                         " dim=" + std::to_string(impl_->cplm_head->config().dim) +
+                                         " lex=" + (impl_->cplm_head->config().use_novel_lexical_mem ? "1" : "0") +
+                                         ")\n";
+                RouteLog(LogLevel::kInfo, line.c_str());
             }
         }
         cp.abort_callback = &Impl::AbortCallback;
@@ -4319,6 +4684,16 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->slots.resize(n_slots);
         impl_->slot_busy.assign(n_slots, 0u);
         impl_->slot_mtp_synced.assign(n_slots, false);
+        impl_->cplm_sessions.resize(n_slots);
+        if (impl_->cplm_head != nullptr) {
+            const std::size_t n_vocab_sz = static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)));
+            impl_->cplm_ws.EnsureVocab(n_vocab_sz);
+            impl_->cplm_ws.EnsureDim(impl_->cplm_head->config().dim);
+            impl_->cplm_lp_scratch.resize(n_vocab_sz);
+            for (std::uint32_t i = 0; i < n_slots; ++i) {
+                impl_->cplm_sessions[i].Init(impl_->cplm_head.get());
+            }
+        }
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
         impl_->slot_backend_samplers.resize(n_slots);
 #endif
@@ -4392,6 +4767,12 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->shared_prefix_decode_planner.Configure(decode_coalesce_cfg);
         impl_->shared_kv_lineage.Resize(n_slots);
         impl_->SyncSharedPrefixDecodeStats();
+        if (options.enable_shared_prefix_gqa_cpu_hook) {
+            RouteLog(LogLevel::kInfo,
+                     "shared_prefix_gqa_cpu_hook: enabled (ggml_custom_4d standalone executor active; "
+                     "llama_decode still runs upstream ggml attention, so executed_saved_kv_bytes stays 0 "
+                     "until a seq_cp-aware llama-graph.cpp patch is installed)\n");
+        }
 
 #if defined(SONDER_LLAMACPP_HAS_MTMD)
         if (!options.mmproj_path.empty()) {
@@ -6039,6 +6420,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     bool sampler_built_upfront = false;
 #if defined(SONDER_LLAMACPP_HAS_SET_SAMPLER)
     const bool defer_slot_sampler =
+        (cplm_head == nullptr) &&
         IsRequestEligibleForCachedGpuSampler(request.sampling, effective_spec_verification_mode);
 #else
     const bool defer_slot_sampler = false;
@@ -6088,6 +6470,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     const bool has_capture = !has_media && request.capture_at_tokens > 0 &&
                              request.capture_at_tokens <= request.prompt.size();
 
+    if (cplm_head != nullptr && has_restore) {
+        return fail(ErrorCode::kInvalidArgument,
+                    "state restore is not yet supported with an active CPLM sidecar");
+    }
     if (has_media) {
         llama_memory_seq_rm(mem, 0, -1, -1);
         shared_kv_lineage.ClearSlot(0);
@@ -6098,6 +6484,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             slots[0].last_used = ++slot_clock;
             if (!slot_mtp_synced.empty()) slot_mtp_synced[0] = false;
         }
+        if (!cplm_sessions.empty()) cplm_sessions[0].Reset();
     } else if (has_restore) {
         llama_memory_clear(mem, true);
         ResetAllSlots();
@@ -6149,6 +6536,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         const std::size_t prev_slot_len = slots[slot_idx].tokens.size();
 #endif
         lcp = std::min(lcp, kv_len);
+        if (cplm_head != nullptr &&
+            (slot_idx >= cplm_sessions.size() || cplm_sessions[slot_idx].size() < lcp)) {
+            lcp = 0;
+        }
         if (stage_prof) {
             add_stage_ms(result.stage_timings.cache_lookup_ms, MsSince(lookup_start));
         }
@@ -6164,7 +6555,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         // `kMinL2RestoreGainTokens` (avoids unnecessary LRU touches / stats churn).
         std::size_t l2_lcp = 0;
         bool l2_wiped = false;
-        if (!request.no_cache_retain && radix_cache.enabled() && request.prompt.size() > 1 &&
+        if (!request.no_cache_retain && cplm_head == nullptr && radix_cache.enabled() && request.prompt.size() > 1 &&
             request.prompt.size() - 1 > lcp && (request.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
             if (TryRestoreSlotFromL2(slot_idx, slot_id, request.prompt, request.session_key, lcp, l2_lcp,
@@ -6195,16 +6586,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                 ResetSwaSlot(slot_idx);
                 ClearSlotCheckpoints(slot_idx, /*spill_to_host=*/true);
                 if (slot_idx < slot_mtp_synced.size()) slot_mtp_synced[slot_idx] = true;
-#if defined(SONDER_LLAMACPP_HAS_MTP)
-                if (ctx_dft != nullptr) {
-                    if (!mtp_mem_shared) {
-                        llama_memory_seq_rm(llama_get_memory(ctx_dft), slot_id, -1, -1);
-                    }
-                    std::fill(mtp_pending_h[slot_idx].begin(), mtp_pending_h[slot_idx].end(), 0.0F);
-                    if (slot_idx < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[slot_idx] = -1;
-                    mtp_deferred[slot_idx].Clear();
-                }
-#endif
+                if (slot_idx < cplm_sessions.size()) cplm_sessions[slot_idx].Reset();
             } else {
                 bool restored_pending_h = false;
                 if (lcp < kv_len) {
@@ -6222,13 +6604,21 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
                             restored_from_ckpt = true;
                         }
 #endif
+                        if (restored_from_ckpt && cplm_head != nullptr &&
+                            (slot_idx >= cplm_sessions.size() || cplm_sessions[slot_idx].size() < lcp)) {
+                            restored_from_ckpt = false;
+                        }
                         if (!restored_from_ckpt) {
                             llama_memory_seq_rm(mem, slot_id, -1, -1);
                             ResetSwaSlot(slot_idx);
                             ClearSlotCheckpoints(slot_idx, /*spill_to_host=*/true);
                             lcp = 0;
+                            if (slot_idx < cplm_sessions.size()) cplm_sessions[slot_idx].Reset();
                         }
                     }
+                }
+                if (lcp > 0 && slot_idx < cplm_sessions.size()) {
+                    cplm_sessions[slot_idx].Truncate(lcp);
                 }
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (ctx_dft != nullptr) {
@@ -6377,7 +6767,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     bool use_ngram_short =
         !use_mtp && !use_suffix && (req_spec == SpeculativeType::kNgram) && req_draft_max > 0 && !has_media;
     bool use_ngram = use_ngram_mod || use_ngram_short;
-    if (architecture == sonder::inference::ModelArchitecture::recurrent) {
+    if (architecture == sonder::inference::ModelArchitecture::recurrent || cplm_head != nullptr) {
         use_mtp = false;
         use_hybrid_suffix = false;
         use_suffix = false;
@@ -6494,7 +6884,8 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         clear_local_gpu_sampler = (target_gpu_sampled && sampler != nullptr);
     } else {
         DetachSlotBackendSampler(slot_idx, slot_id);
-        if (!grammar_sampler && !request.sampling.compute_logprobs && request.sampling.telemetry_top_k <= 0 &&
+        if (cplm_head == nullptr && !grammar_sampler && !request.sampling.compute_logprobs &&
+            request.sampling.telemetry_top_k <= 0 &&
             effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
             target_gpu_sampled = TrySetSampler(ctx, slot_id, sampler.get());
             clear_local_gpu_sampler = target_gpu_sampled;
@@ -6515,12 +6906,14 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     std::uint64_t telemetry_token_ordinal = 0;
     std::uint32_t telemetry_candidates_emitted = 0;
 
-    auto sample_target = [&](int32_t idx, TokenLogprobInfo* out_lp = nullptr) -> Token {
+    auto sample_target = [&](int32_t idx, TokenLogprobInfo* out_lp = nullptr,
+                             std::optional<Token> cplm_append_tok = std::nullopt) -> Token {
         const Clock::time_point t_samp = stage_prof ? Clock::now() : Clock::time_point{};
         const bool want_cands = ShouldCollectTelemetryCandidates(request.sampling, telemetry_token_ordinal,
                                                                  telemetry_candidates_emitted);
         const Token tok = SampleTokenAt(idx, request.sampling, active_sampler, grammar_sampler.get(),
-                                        target_gpu_sampled, n_vocab, out_lp, want_cands);
+                                        target_gpu_sampled, n_vocab, out_lp, want_cands,
+                                        slot_idx, cplm_append_tok);
         if (stage_prof) {
             add_stage_ms(result.stage_timings.sampling_ms, MsSince(t_samp));
         }
@@ -6539,6 +6932,9 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             slots[slot_idx].cache_scope.clear();
             if (!slots[slot_idx].active) slots[slot_idx].owner_tag.clear();
             slots[slot_idx].last_used = 0;
+        }
+        if (slot_idx < cplm_sessions.size()) {
+            cplm_sessions[slot_idx].Reset();
         }
         if (slot_idx < slot_mtp_synced.size()) {
             slot_mtp_synced[slot_idx] = false;
@@ -6692,8 +7088,9 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             BatchClear(batch);
             for (int32_t j = 0; j < n; ++j) {
                 const bool is_last_prompt_tok = (off + j + 1 == n_prompt);
+                const bool want_logits = (cplm_head != nullptr) || is_last_prompt_tok;
                 BatchAdd(batch, request.prompt[static_cast<std::size_t>(off + j)],
-                         static_cast<llama_pos>(cur_pos + j), slot_id, is_last_prompt_tok);
+                         static_cast<llama_pos>(cur_pos + j), slot_id, want_logits);
             }
             DecodeAwareAuxGate::AuxSliceScope prefill_slice_guard;
             if (gate_active) {
@@ -6771,6 +7168,16 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             if (slot_idx < slots.size()) {
                 auto& stoks = slots[slot_idx].tokens;
                 stoks.insert(stoks.end(), request.prompt.begin() + off, request.prompt.begin() + step_end);
+            }
+            if (cplm_head != nullptr && slot_valid) {
+                std::string cplm_err;
+                if (!SyncCplmPrefillChunk(
+                        slot_idx, 0, n,
+                        std::span<const Token>(request.prompt.data() + off, static_cast<std::size_t>(n)),
+                        &cplm_err)) {
+                    invalidate_slot();
+                    return fail(ErrorCode::kDecodeFailed, "CPLM prefill sync failed: " + cplm_err);
+                }
             }
             result.prompt_tokens += n;
             cur_pos += n;
@@ -6930,10 +7337,14 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     // Sample first generated token from the prefill's final logits.
     const auto first_tok_start = Clock::now();
     TokenLogprobInfo first_lp;
-    const bool collect_token_probs = request.sampling.compute_logprobs || request.sampling.telemetry_top_k > 0;
-    Token cur_tok = sample_target(-1, collect_token_probs ? &first_lp : nullptr);
+    const bool collect_token_probs =
+        (cplm_head != nullptr) || request.sampling.compute_logprobs || request.sampling.telemetry_top_k > 0;
+    Token cur_tok = sample_target(-1, collect_token_probs ? &first_lp : nullptr, std::nullopt);
     if (cur_tok == LLAMA_TOKEN_NULL) {
-        result.status = Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
+        const std::string msg = last_cplm_error.empty()
+                                    ? "sampler produced no valid token (grammar deadlock)"
+                                    : ("CPLM sampling failed: " + last_cplm_error);
+        result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
         return finish(StopReason::kError);
     }
     if (llama_vocab_is_eog(vocab, cur_tok)) return finish(StopReason::kEndOfGeneration);
@@ -6967,10 +7378,11 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (slot_idx < slots.size()) {
             result.suspended_tokens = slots[slot_idx].tokens;
         }
+        // S3: record evaluated KV rows separately from logical tokens including un-evaluated `pending_tok`.
+        result.suspended_token_position = result.suspended_tokens.size();
         if (pending_tok != LLAMA_TOKEN_NULL) {
             result.suspended_tokens.push_back(pending_tok);
         }
-        result.suspended_token_position = result.suspended_tokens.size();
         if (dec.action == SuspendAction::kYieldSpill) {
             const std::size_t state_sz = llama_state_seq_get_size(ctx, slot_id);
             const std::size_t cap = std::min(dec.max_spill_bytes, kMaxSequenceStateBytes);
@@ -7159,6 +7571,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
 
         [[maybe_unused]] bool have_spec_ckpt = false;
+        if (cplm_head != nullptr) {
+            draft_tokens.clear();
+            step_used_suffix = false;
+        }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
         if (!draft_tokens.empty() && architecture == sonder::inference::ModelArchitecture::hybrid &&
             draft_tokens.size() > static_cast<std::size_t>(rs_cap)) {
@@ -7200,7 +7616,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         Token next_tok_presampled = LLAMA_TOKEN_NULL;
         TokenLogprobInfo step_lp_presampled;
         if (sample_sync_single) {
-            next_tok_presampled = sample_target(0, collect_token_probs ? &step_lp_presampled : nullptr);
+            next_tok_presampled = sample_target(0, collect_token_probs ? &step_lp_presampled : nullptr, cur_tok);
             RecordContextAlreadySyncedForAuxGate(&step_gpu_guard, &step_aux_guard);
         } else {
 #if defined(SONDER_LLAMACPP_HAS_MTP)
@@ -7274,10 +7690,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             TokenLogprobInfo step_lp;
             const Token next_tok = sample_sync_single
                                        ? (step_lp = std::move(step_lp_presampled), next_tok_presampled)
-                                       : sample_target(0, collect_token_probs ? &step_lp : nullptr);
+                                       : sample_target(0, collect_token_probs ? &step_lp : nullptr, cur_tok);
             if (next_tok == LLAMA_TOKEN_NULL) {
-                result.status =
-                    Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
+                const std::string msg = last_cplm_error.empty()
+                                            ? "sampler produced no valid token (grammar deadlock)"
+                                            : ("CPLM sampling failed: " + last_cplm_error);
+                result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
                 return finish(StopReason::kError);
             }
             if (llama_vocab_is_eog(vocab, next_tok)) return finish(StopReason::kEndOfGeneration);
@@ -7321,7 +7739,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         const bool sample_deadlock = !VerifySpeculativeBatch(
             draft_tokens, no_proposal_dists, request.sampling, active_sampler, grammar_sampler.get(),
             target_gpu_sampled, n_vocab, verify_rng, accepted_tokens, accepted_lps, n_accepted, result,
-            telemetry_token_ordinal, telemetry_candidates_emitted);
+            telemetry_token_ordinal, telemetry_candidates_emitted, slot_idx, step_base_tok);
         if (stage_prof) {
             add_stage_ms(result.stage_timings.sampling_ms, MsSince(spec_samp_start));
         }
@@ -7658,6 +8076,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 producer != nullptr && producer->slot_valid && producer->task != nullptr &&
                 producer->task->req->cache_scope == follower->task->req->cache_scope &&
                 act.clone_prefix_len < follower->task->req->prompt.size() &&
+                (cplm_head == nullptr ||
+                 (producer->slot_idx < cplm_sessions.size() &&
+                  follower->slot_idx < cplm_sessions.size() &&
+                  cplm_sessions[producer->slot_idx].size() >= act.clone_prefix_len)) &&
                 CanCloneSwaSource(producer->slot_idx, mem, producer->slot_id,
                                   static_cast<std::uint64_t>(act.clone_prefix_len));
             bool cloned_ok = false;
@@ -7671,46 +8093,67 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                                         static_cast<llama_pos>(act.clone_prefix_len));
                     if (llama_memory_seq_pos_max(mem, follower->slot_id) + 1 ==
                         static_cast<int64_t>(act.clone_prefix_len)) {
-                        cloned_ok = true;
-                        link_shared_kv_clone(producer->slot_idx, follower->slot_idx, act.clone_prefix_len);
-                        SyncClonedSwaSlot(follower->slot_idx, producer->slot_idx, mem, follower->slot_id,
-                                          static_cast<std::uint64_t>(act.clone_prefix_len));
-                        const auto& fprompt = follower->task->req->prompt;
-                        slots[follower->slot_idx].tokens.assign(
-                            fprompt.begin(),
-                            fprompt.begin() + static_cast<std::ptrdiff_t>(act.clone_prefix_len));
-                        slots[follower->slot_idx].last_used = ++slot_clock;
-                        follower->committed_tokens.assign(
-                            fprompt.begin(),
-                            fprompt.begin() + static_cast<std::ptrdiff_t>(act.clone_prefix_len));
-                        follower->prefill_offset = act.clone_prefix_len;
-                        follower->pos = static_cast<int64_t>(act.clone_prefix_len);
-                        follower->result.cached_tokens = static_cast<std::int32_t>(
-                            std::min<std::size_t>(act.clone_prefix_len, static_cast<std::size_t>(INT32_MAX)));
-                        follower->result.device_prefix_reused_tokens = follower->result.cached_tokens;
-                        follower->result.device_cross_slot_reused_tokens = follower->result.cached_tokens;
-                        if (follower->slot_idx < slot_mtp_synced.size()) {
-                            slot_mtp_synced[follower->slot_idx] = false;
-                        }
-                        if (follower->slot_idx < slot_mtp_pending_h_pos.size()) {
-                            slot_mtp_pending_h_pos[follower->slot_idx] = -1;
-                        }
+                        const bool cloned_cplm_ok =
+                            (cplm_head == nullptr) ||
+                            (producer->slot_idx < cplm_sessions.size() &&
+                             follower->slot_idx < cplm_sessions.size() &&
+                             cplm_sessions[follower->slot_idx].CloneFrom(
+                                 cplm_sessions[producer->slot_idx], act.clone_prefix_len));
+                        if (!cloned_cplm_ok) {
+                            llama_memory_seq_rm(mem, follower->slot_id, -1, -1);
+                            clear_slot_shared_kv(follower->slot_idx);
+                            slots[follower->slot_idx].tokens.clear();
+                            if (follower->slot_idx < cplm_sessions.size()) {
+                                cplm_sessions[follower->slot_idx].Reset();
+                            }
+                            follower->committed_tokens.clear();
+                            follower->prefill_offset = 0;
+                            follower->pos = 0;
+                        } else {
+                            cloned_ok = true;
+                            link_shared_kv_clone(producer->slot_idx, follower->slot_idx, act.clone_prefix_len);
+                            SyncClonedSwaSlot(follower->slot_idx, producer->slot_idx, mem, follower->slot_id,
+                                              static_cast<std::uint64_t>(act.clone_prefix_len));
+                            const auto& fprompt = follower->task->req->prompt;
+                            slots[follower->slot_idx].tokens.assign(
+                                fprompt.begin(),
+                                fprompt.begin() + static_cast<std::ptrdiff_t>(act.clone_prefix_len));
+                            slots[follower->slot_idx].last_used = ++slot_clock;
+                            follower->committed_tokens.assign(
+                                fprompt.begin(),
+                                fprompt.begin() + static_cast<std::ptrdiff_t>(act.clone_prefix_len));
+                            follower->prefill_offset = act.clone_prefix_len;
+                            follower->pos = static_cast<int64_t>(act.clone_prefix_len);
+                            follower->result.cached_tokens = static_cast<std::int32_t>(
+                                std::min<std::size_t>(act.clone_prefix_len, static_cast<std::size_t>(INT32_MAX)));
+                            follower->result.device_prefix_reused_tokens = follower->result.cached_tokens;
+                            follower->result.device_cross_slot_reused_tokens = follower->result.cached_tokens;
+                            if (follower->slot_idx < slot_mtp_synced.size()) {
+                                slot_mtp_synced[follower->slot_idx] = false;
+                            }
+                            if (follower->slot_idx < slot_mtp_pending_h_pos.size()) {
+                                slot_mtp_pending_h_pos[follower->slot_idx] = -1;
+                            }
 #if defined(SONDER_LLAMACPP_HAS_MTP)
-                        if (ctx_dft != nullptr && follower->slot_idx < mtp_pending_h.size()) {
-                            if (!mtp_mem_shared) {
-                                llama_memory_seq_rm(llama_get_memory(ctx_dft), follower->slot_id, -1, -1);
+                            if (ctx_dft != nullptr && follower->slot_idx < mtp_pending_h.size()) {
+                                if (!mtp_mem_shared) {
+                                    llama_memory_seq_rm(llama_get_memory(ctx_dft), follower->slot_id, -1, -1);
+                                }
+                                std::fill(mtp_pending_h[follower->slot_idx].begin(),
+                                          mtp_pending_h[follower->slot_idx].end(), 0.0F);
+                                if (follower->slot_idx < mtp_deferred.size()) {
+                                    mtp_deferred[follower->slot_idx].Clear();
+                                }
                             }
-                            std::fill(mtp_pending_h[follower->slot_idx].begin(),
-                                      mtp_pending_h[follower->slot_idx].end(), 0.0F);
-                            if (follower->slot_idx < mtp_deferred.size()) {
-                                mtp_deferred[follower->slot_idx].Clear();
-                            }
-                        }
 #endif
+                        }
                     } else {
                         llama_memory_seq_rm(mem, follower->slot_id, -1, -1);
                         clear_slot_shared_kv(follower->slot_idx);
                         slots[follower->slot_idx].tokens.clear();
+                        if (follower->slot_idx < cplm_sessions.size()) {
+                            cplm_sessions[follower->slot_idx].Reset();
+                        }
                         follower->committed_tokens.clear();
                         follower->prefill_offset = 0;
                         follower->pos = 0;
@@ -7879,6 +8322,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (!slots[s.slot_idx].active) slots[s.slot_idx].owner_tag.clear();
             slots[s.slot_idx].last_used = 0;
         }
+        if (s.slot_idx < cplm_sessions.size()) {
+            cplm_sessions[s.slot_idx].Reset();
+        }
         if (s.slot_idx < slot_mtp_synced.size()) {
             slot_mtp_synced[s.slot_idx] = false;
         }
@@ -8009,10 +8455,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.slot_idx < slots.size()) {
             s.result.suspended_tokens = slots[s.slot_idx].tokens;
         }
+        // S3: record evaluated KV rows separately from logical tokens including un-evaluated `s.cur_tok`.
+        s.result.suspended_token_position = s.result.suspended_tokens.size();
         if (s.phase == BatchSlotPhase::kDecode && s.cur_tok != LLAMA_TOKEN_NULL) {
             s.result.suspended_tokens.push_back(s.cur_tok);
         }
-        s.result.suspended_token_position = s.result.suspended_tokens.size();
         if (action == SuspendAction::kYieldSpill && s.slot_valid) {
             const std::size_t state_sz = llama_state_seq_get_size(ctx, s.slot_id);
             const std::size_t cap = std::min(max_spill_bytes, kMaxSequenceStateBytes);
@@ -8123,6 +8570,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const std::size_t prev_slot_len = slots[s->slot_idx].tokens.size();
 #endif
         lcp = std::min(lcp, kv_len);
+        if (cplm_head != nullptr &&
+            (s->slot_idx >= cplm_sessions.size() || cplm_sessions[s->slot_idx].size() < lcp)) {
+            lcp = 0;
+        }
 
         if (allow_l2_snapshot && !prev_no_cache && options.prefix_cache && radix_cache.enabled() &&
             slots[s->slot_idx].tokens.size() >= kMinL2SnapshotTokens && lcp < slots[s->slot_idx].tokens.size()) {
@@ -8166,12 +8617,25 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 ClearSlotCheckpoints(s->slot_idx);
                 llama_memory_seq_cp(mem, src_sid, s->slot_id, 0, static_cast<llama_pos>(best_src_lcp));
                 if (llama_memory_seq_pos_max(mem, s->slot_id) + 1 == static_cast<int64_t>(best_src_lcp)) {
-                    lcp = best_src_lcp;
-                    cloned_from_vram = true;
-                    link_shared_kv_clone(best_src_idx, s->slot_idx, lcp);
-                    SyncClonedSwaSlot(s->slot_idx, best_src_idx, mem, s->slot_id, static_cast<std::uint64_t>(lcp));
-                    slots[s->slot_idx].tokens.assign(req.prompt.begin(),
-                                                     req.prompt.begin() + static_cast<std::ptrdiff_t>(lcp));
+                    const bool cloned_cplm_ok =
+                        (cplm_head == nullptr) ||
+                        (best_src_idx < cplm_sessions.size() && s->slot_idx < cplm_sessions.size() &&
+                         cplm_sessions[best_src_idx].size() >= best_src_lcp &&
+                         cplm_sessions[s->slot_idx].CloneFrom(cplm_sessions[best_src_idx], best_src_lcp));
+                    if (cloned_cplm_ok) {
+                        lcp = best_src_lcp;
+                        cloned_from_vram = true;
+                        link_shared_kv_clone(best_src_idx, s->slot_idx, lcp);
+                        SyncClonedSwaSlot(s->slot_idx, best_src_idx, mem, s->slot_id, static_cast<std::uint64_t>(lcp));
+                        slots[s->slot_idx].tokens.assign(req.prompt.begin(),
+                                                         req.prompt.begin() + static_cast<std::ptrdiff_t>(lcp));
+                    } else {
+                        llama_memory_seq_rm(mem, s->slot_id, -1, -1);
+                        clear_slot_shared_kv(s->slot_idx);
+                        lcp = 0;
+                        slots[s->slot_idx].tokens.clear();
+                        if (s->slot_idx < cplm_sessions.size()) cplm_sessions[s->slot_idx].Reset();
+                    }
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                     if (ctx_dft != nullptr && s->slot_idx < mtp_pending_h.size()) {
                         mtp_deferred[s->slot_idx].Clear();
@@ -8221,7 +8685,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         bool physically_restored_from_l2 = false;
         std::size_t l2_lcp = 0;
         bool l2_wiped = false;
-        if (!restored_from_l2 && !req.no_cache_retain && options.prefix_cache && radix_cache.enabled() &&
+        if (!restored_from_l2 && !req.no_cache_retain && cplm_head == nullptr && options.prefix_cache && radix_cache.enabled() &&
             req.prompt.size() > 1 && req.prompt.size() - 1 > lcp &&
             (req.prompt.size() - 1 - lcp) >= kMinL2RestoreGainTokens) {
             const auto l2_start = Clock::now();
@@ -8257,6 +8721,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 ClearSlotCheckpoints(s->slot_idx, /*spill_to_host=*/!prev_no_cache);
                 if (s->slot_idx < slot_mtp_synced.size()) slot_mtp_synced[s->slot_idx] = true;
                 if (s->slot_idx < slot_mtp_pending_h_pos.size()) slot_mtp_pending_h_pos[s->slot_idx] = -1;
+                if (s->slot_idx < cplm_sessions.size()) cplm_sessions[s->slot_idx].Reset();
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (ctx_dft != nullptr) {
                     if (!mtp_mem_shared) {
@@ -8285,12 +8750,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             clear_slot_shared_kv(s->slot_idx);
                         }
 #endif
+                        if (restored_from_ckpt && cplm_head != nullptr &&
+                            (s->slot_idx >= cplm_sessions.size() || cplm_sessions[s->slot_idx].size() < lcp)) {
+                            restored_from_ckpt = false;
+                        }
                         if (!restored_from_ckpt) {
                             llama_memory_seq_rm(mem, s->slot_id, -1, -1);
                             ResetSwaSlot(s->slot_idx);
                             clear_slot_shared_kv(s->slot_idx);
                             ClearSlotCheckpoints(s->slot_idx, /*spill_to_host=*/true);
                             lcp = 0;
+                            if (s->slot_idx < cplm_sessions.size()) cplm_sessions[s->slot_idx].Reset();
                         }
                     }
                 }
@@ -8378,6 +8848,13 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
         slots[s->slot_idx].tokens.resize(lcp);
+        if (cplm_head != nullptr && s->slot_idx < cplm_sessions.size()) {
+            if (lcp == 0u) {
+                cplm_sessions[s->slot_idx].Reset();
+            } else {
+                cplm_sessions[s->slot_idx].Truncate(lcp);
+            }
+        }
         slots[s->slot_idx].session_key = req.session_key;
         slots[s->slot_idx].cache_scope = req.cache_scope;
         slots[s->slot_idx].last_used = ++slot_clock;
@@ -8410,7 +8887,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         slot_caps.hybrid_rs_cap = static_cast<std::int32_t>(rs_cap);
         slot_caps.can_hybrid_spec_ckpt = can_hybrid_spec_ckpt;
         SpecDecision slot_dec;
-        slot_dec.n_max = req_draft_max;
+        slot_dec.n_max = (cplm_head != nullptr) ? 0 : req_draft_max;
 #if defined(SONDER_LLAMACPP_HAS_MTP)
         const bool mtp_ok = (req_spec == SpeculativeType::kDraftMtp) && (ctx_dft != nullptr) &&
                             (!restored_from_l2 || l2_mtp_synced) &&
@@ -8541,6 +9018,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         ResetSwaSlot(victim);
         clear_slot_shared_kv(victim);
         slots[victim].tokens.clear();
+        if (victim < cplm_sessions.size()) cplm_sessions[victim].Reset();
         slots[victim].session_key.clear();
         slots[victim].cache_scope.clear();
         if (!slots[victim].active) slots[victim].owner_tag.clear();
@@ -8566,6 +9044,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         std::size_t slot_index = 0;
         Token tok = LLAMA_TOKEN_NULL;
         TokenLogprobInfo lp;
+        std::string error_msg;
         bool has_sample = false;
     };
     std::vector<BatchSlotPlanView> views;
@@ -8749,8 +9228,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 BatchClear(batch);
                 for (int32_t j = 0; j < n; ++j) {
                     const bool is_last = (off + j + 1 == n_prompt);
+                    const bool want_logits = (cplm_head != nullptr) || is_last;
                     BatchAdd(batch, req.prompt[static_cast<std::size_t>(off + j)],
-                             static_cast<llama_pos>(s.pos + j), s.slot_id, is_last);
+                             static_cast<llama_pos>(s.pos + j), s.slot_id, want_logits);
                 }
                 DecodeAwareAuxGate::DecodeStepScope fast_prefill_step_guard;
                 DecodeAwareAuxGate::AuxSliceScope fast_prefill_slice_guard;
@@ -8840,6 +9320,19 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     auto& stoks = slots[s.slot_idx].tokens;
                     stoks.insert(stoks.end(), req.prompt.begin() + off, req.prompt.begin() + step_end);
                 }
+                if (cplm_head != nullptr && s.slot_valid) {
+                    std::string cplm_err;
+                    if (!SyncCplmPrefillChunk(
+                            s.slot_idx, 0, n,
+                            std::span<const Token>(req.prompt.data() + off, static_cast<std::size_t>(n)),
+                            &cplm_err)) {
+                        invalidate_slot(s);
+                        s.result.status = Status::Error(ErrorCode::kDecodeFailed, "CPLM prefill sync failed: " + cplm_err);
+                        finish_slot(s, StopReason::kError);
+                        active.clear();
+                        continue;
+                    }
+                }
                 s.committed_tokens.insert(s.committed_tokens.end(), req.prompt.begin() + off,
                                           req.prompt.begin() + step_end);
                 s.result.prompt_tokens += n;
@@ -8876,11 +9369,15 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     const Token first_tok = SampleTokenAt(
                         batch.n_tokens - 1, req.sampling, s.active_sampler, s.grammar_sampler.get(),
                         s.target_gpu_sampled, n_vocab,
-                        (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &first_lp : nullptr,
-                        first_want_cands);
+                        (cplm_head != nullptr || req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0)
+                            ? &first_lp
+                            : nullptr,
+                        first_want_cands, s.slot_idx, std::nullopt);
                     if (first_tok == LLAMA_TOKEN_NULL) {
-                        s.result.status =
-                            Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
+                        const std::string msg = last_cplm_error.empty()
+                                                    ? "sampler produced no valid token (grammar deadlock)"
+                                                    : ("CPLM sampling failed: " + last_cplm_error);
+                        s.result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
                         finish_slot(s, StopReason::kError);
                         active.clear();
                         continue;
@@ -9138,6 +9635,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
 
             [[maybe_unused]] bool have_spec_ckpt = false;
+        if (cplm_head != nullptr) {
+            draft_tokens.clear();
+            step_used_suffix = false;
+        }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
             if (!draft_tokens.empty() && architecture == sonder::inference::ModelArchitecture::hybrid &&
                 draft_tokens.size() > static_cast<std::size_t>(rs_cap)) {
@@ -9183,8 +9684,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
                 fast_presampled_tok = SampleTokenAt(
                     0, req.sampling, s.active_sampler, s.grammar_sampler.get(), s.target_gpu_sampled, n_vocab,
-                    (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &fast_presampled_lp : nullptr,
-                    step_want_cands);
+                    (cplm_head != nullptr || req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0)
+                        ? &fast_presampled_lp
+                        : nullptr,
+                    step_want_cands, s.slot_idx, s.cur_tok);
                 if (slot_stage_prof) {
                     add_stage_ms(s.result.stage_timings.sampling_ms, MsSince(samp_start));
                 }
@@ -9284,15 +9787,19 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         req.sampling, s.telemetry_token_ordinal, s.telemetry_candidates_emitted);
                     next_tok = SampleTokenAt(
                         0, req.sampling, s.active_sampler, s.grammar_sampler.get(), s.target_gpu_sampled, n_vocab,
-                        (req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0) ? &step_lp : nullptr,
-                        step_want_cands);
+                        (cplm_head != nullptr || req.sampling.compute_logprobs || req.sampling.telemetry_top_k > 0)
+                            ? &step_lp
+                            : nullptr,
+                        step_want_cands, s.slot_idx, s.cur_tok);
                     if (slot_stage_prof) {
                         add_stage_ms(s.result.stage_timings.sampling_ms, MsSince(samp_start));
                     }
                 }
                 if (next_tok == LLAMA_TOKEN_NULL) {
-                    s.result.status =
-                        Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
+                    const std::string msg = last_cplm_error.empty()
+                                                ? "sampler produced no valid token (grammar deadlock)"
+                                                : ("CPLM sampling failed: " + last_cplm_error);
+                    s.result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
                     finish_slot(s, StopReason::kError);
                     active.clear();
                     continue;
@@ -10186,11 +10693,15 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 if (s == nullptr) continue;
                 if (item.is_prefill) {
                     const auto& prompt = s->task->req->prompt;
+                    s->batch_start_idx = batch.n_tokens;
                     for (int32_t j = 0; j < item.token_count; ++j) {
-                        const bool want_logits = item.request_logits && (j + 1 == item.token_count);
+                        const bool want_logits =
+                            (cplm_head != nullptr) || (item.request_logits && (j + 1 == item.token_count));
                         BatchAdd(batch, prompt[item.token_offset + static_cast<std::size_t>(j)],
                                  static_cast<llama_pos>(item.pos_start + j), s->slot_id, want_logits);
-                        if (want_logits) s->batch_logit_idx = batch.n_tokens - 1;
+                        if (item.request_logits && j + 1 == item.token_count) {
+                            s->batch_logit_idx = batch.n_tokens - 1;
+                        }
                     }
                 } else {
                     BatchAdd(batch, s->cur_tok, static_cast<llama_pos>(item.pos_start), s->slot_id, /*logits=*/true);
@@ -10303,6 +10814,25 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         outcomes.clear();
         bool batch_sampled_any = false;
         if (rc == 0) {
+            if (cplm_head != nullptr) {
+                for (const PlannedBatchItem& item : plan.items) {
+                    if (!item.is_prefill) continue;
+                    ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
+                    if (s == nullptr || s->task == nullptr || !s->slot_valid) continue;
+                    const auto& req = *s->task->req;
+                    std::string cplm_err;
+                    if (!SyncCplmPrefillChunk(
+                            s->slot_idx, s->batch_start_idx, item.token_count,
+                            std::span<const Token>(req.prompt.data() + item.token_offset,
+                                                   static_cast<std::size_t>(item.token_count)),
+                            &cplm_err)) {
+                        invalidate_slot(*s);
+                        s->result.status =
+                            Status::Error(ErrorCode::kDecodeFailed, "CPLM prefill sync failed: " + cplm_err);
+                        finish_slot(*s, StopReason::kError);
+                    }
+                }
+            }
             // Extract every slot's sampled token + optional logprobs while the
             // gate scope is still held so `llama_get_sampled_token_ith` /
             // `llama_get_logits_ith` performs the single `ctx->synchronize()`.
@@ -10316,10 +10846,18 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     const auto& slot_sp = s->task->req->sampling;
                     const bool slot_want_cands = ShouldCollectTelemetryCandidates(
                         slot_sp, s->telemetry_token_ordinal, s->telemetry_candidates_emitted);
-                    out.tok = SampleTokenAt(s->batch_logit_idx, slot_sp, s->active_sampler,
-                                            s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
-                                            (slot_sp.compute_logprobs || slot_sp.telemetry_top_k > 0) ? &out.lp : nullptr,
-                                            slot_want_cands);
+                    const bool is_decode_item = !item.is_prefill;
+                    out.tok = SampleTokenAt(
+                        s->batch_logit_idx, slot_sp, s->active_sampler,
+                        s->grammar_sampler.get(), s->target_gpu_sampled, n_vocab,
+                        (cplm_head != nullptr || slot_sp.compute_logprobs || slot_sp.telemetry_top_k > 0)
+                            ? &out.lp
+                            : nullptr,
+                        slot_want_cands, s->slot_idx,
+                        is_decode_item ? std::optional<Token>(s->cur_tok) : std::nullopt);
+                    if (out.tok == LLAMA_TOKEN_NULL && !last_cplm_error.empty()) {
+                        out.error_msg = "CPLM sampling failed: " + last_cplm_error;
+                    }
                 }
                 outcomes.push_back(std::move(out));
             }
@@ -10451,8 +10989,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         continue;
                     }
                     if (!outcomes[idx].has_sample || outcomes[idx].tok == LLAMA_TOKEN_NULL) {
-                        s->result.status = Status::Error(ErrorCode::kDecodeFailed,
-                                                         "sampler produced no valid token (grammar deadlock)");
+                        const std::string msg = outcomes[idx].error_msg.empty()
+                                                    ? "sampler produced no valid token (grammar deadlock)"
+                                                    : outcomes[idx].error_msg;
+                        s->result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
                         finish_slot(*s, StopReason::kError);
                         continue;
                     }
@@ -10495,8 +11035,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 AdvanceSwaSlot(s->slot_idx, mem, s->slot_id, static_cast<std::uint64_t>(s->pos));
 
                 if (!outcomes[idx].has_sample || outcomes[idx].tok == LLAMA_TOKEN_NULL) {
-                    s->result.status =
-                        Status::Error(ErrorCode::kDecodeFailed, "sampler produced no valid token (grammar deadlock)");
+                    const std::string msg = outcomes[idx].error_msg.empty()
+                                                ? "sampler produced no valid token (grammar deadlock)"
+                                                : outcomes[idx].error_msg;
+                    s->result.status = Status::Error(ErrorCode::kDecodeFailed, msg);
                     finish_slot(*s, StopReason::kError);
                     continue;
                 }

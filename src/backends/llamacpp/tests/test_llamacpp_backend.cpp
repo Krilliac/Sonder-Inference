@@ -1341,3 +1341,128 @@ TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix
 
     be.Unload();
 }
+
+TEST_CASE("S3: spilled execution state is preserved on first-token and partial-prefill resume") {
+    const std::string path = WriteTinyVariedLlamaGguf("s3_resume.gguf");
+    struct FileCleanup {
+        std::string p;
+        ~FileCleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{path};
+
+    LoadOptions opts;
+    opts.model_path = path;
+    opts.n_ctx = 64;
+    opts.n_batch = 4;
+    opts.n_ubatch = 4;
+    opts.n_gpu_layers = 0;
+    opts.n_slots = 1;
+    opts.prefix_cache = false;
+
+    LlamaCppBackend be;
+    REQUIRE_MESSAGE(be.Load(opts).ok(), "S3 fixture load failed");
+
+    const std::vector<Token> prompt = {1, 2, 3, 4, 5, 6, 1, 2, 3, 4};
+
+    // Un-suspended reference continuation (4 generated tokens).
+    std::vector<Token> ref_toks;
+    {
+        GenerateRequest req;
+        req.prompt = prompt;
+        req.max_new_tokens = 4;
+        req.sampling.temperature = 0.0F;
+        const GenerateResult r = be.Generate(req, [&](const TokenEvent& ev) {
+            ref_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r.status.ok(), r.status.message);
+        REQUIRE(ref_toks.size() == 4u);
+    }
+
+    // Case A: suspend immediately after the first sampled token (pending_tok not yet in KV).
+    {
+        std::vector<Token> out_toks;
+        GenerateRequest req1;
+        req1.prompt = prompt;
+        req1.max_new_tokens = 4;
+        req1.sampling.temperature = 0.0F;
+        bool did_suspend = false;
+        req1.on_safe_point = [&](const SafePointInfo& info) -> SafePointDecision {
+            if (!did_suspend && !info.in_prefill && info.generated_tokens == 1) {
+                did_suspend = true;
+                return SafePointDecision{SuspendAction::kYieldSpill, 16u << 20};
+            }
+            return SafePointDecision{SuspendAction::kContinue, 0u};
+        };
+        const GenerateResult r1 = be.Generate(req1, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE(r1.status.ok());
+        REQUIRE(r1.stop_reason == StopReason::kSuspended);
+        REQUIRE(!r1.suspended_state_blob.empty());
+        // S3 invariant: suspended_tokens includes pending tok (P+1), while suspended_token_position is KV rows (P).
+        CHECK(r1.suspended_tokens.size() == prompt.size() + 1u);
+        CHECK(r1.suspended_token_position == prompt.size());
+        CHECK(r1.suspended_token_position < r1.suspended_tokens.size());
+
+        GenerateRequest req2;
+        req2.prompt = r1.suspended_tokens;
+        req2.restore_state = r1.suspended_state_blob;
+        req2.restore_tokens = r1.suspended_token_position;
+        req2.max_new_tokens = 3;
+        req2.sampling.temperature = 0.0F;
+        const GenerateResult r2 = be.Generate(req2, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r2.status.ok(), r2.status.message);
+        CHECK(r2.state_restored);
+        CHECK(out_toks == ref_toks);
+    }
+
+    // Case B: suspend mid-prefill (`in_prefill == true`) and resume with no generated tokens yet.
+    {
+        std::vector<Token> out_toks;
+        GenerateRequest req1;
+        req1.prompt = prompt;
+        req1.max_new_tokens = 4;
+        req1.sampling.temperature = 0.0F;
+        bool did_suspend = false;
+        req1.on_safe_point = [&](const SafePointInfo& info) -> SafePointDecision {
+            if (!did_suspend && info.in_prefill && info.prefill_completed_tokens >= 4u) {
+                did_suspend = true;
+                return SafePointDecision{SuspendAction::kYieldSpill, 16u << 20};
+            }
+            return SafePointDecision{SuspendAction::kContinue, 0u};
+        };
+        const GenerateResult r1 = be.Generate(req1, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE(r1.status.ok());
+        REQUIRE(r1.stop_reason == StopReason::kSuspended);
+        REQUIRE(!r1.suspended_state_blob.empty());
+        CHECK(out_toks.empty());
+        CHECK(r1.suspended_token_position == 4u);
+        CHECK(r1.suspended_token_position < prompt.size());
+
+        GenerateRequest req2;
+        req2.prompt = prompt;
+        req2.restore_state = r1.suspended_state_blob;
+        req2.restore_tokens = r1.suspended_token_position;
+        req2.max_new_tokens = 4;
+        req2.sampling.temperature = 0.0F;
+        const GenerateResult r2 = be.Generate(req2, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r2.status.ok(), r2.status.message);
+        CHECK(r2.state_restored);
+        CHECK(out_toks == ref_toks);
+    }
+
+    be.Unload();
+}

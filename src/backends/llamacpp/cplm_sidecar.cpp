@@ -34,6 +34,22 @@ namespace {
     return x * e / (1.0F + e);
 }
 
+[[nodiscard]] inline float LogSigmoid(float x) noexcept {
+    if (x >= 0.0F) {
+        return -std::log1p(std::exp(-x));
+    }
+    return x - std::log1p(std::exp(x));
+}
+
+[[nodiscard]] inline float Sigmoid(float x) noexcept {
+    if (x >= 0.0F) {
+        const float e = std::exp(-x);
+        return 1.0F / (1.0F + e);
+    }
+    const float e = std::exp(x);
+    return e / (1.0F + e);
+}
+
 [[nodiscard]] inline float LogAddExp(float a, float b) noexcept {
     const float neg_inf = -std::numeric_limits<float>::infinity();
     if (a == neg_inf) return b;
@@ -113,6 +129,10 @@ inline void ApplySplitHalfRopeInPlace(float* x, std::size_t rope_dim, std::int32
     return v;
 }
 
+[[nodiscard]] inline std::int64_t ReadLeI64(const std::uint8_t* p) noexcept {
+    return std::bit_cast<std::int64_t>(ReadLeU64(p));
+}
+
 [[nodiscard]] inline std::uint16_t ReadLeU16(const std::uint8_t* p) noexcept {
     return static_cast<std::uint16_t>(static_cast<std::uint16_t>(p[0]) |
                                       (static_cast<std::uint16_t>(p[1]) << 8u));
@@ -123,6 +143,10 @@ inline void ApplySplitHalfRopeInPlace(float* x, std::size_t rope_dim, std::int32
            (static_cast<std::uint32_t>(p[1]) << 8u) |
            (static_cast<std::uint32_t>(p[2]) << 16u) |
            (static_cast<std::uint32_t>(p[3]) << 24u);
+}
+
+[[nodiscard]] inline std::int32_t ReadLeI32(const std::uint8_t* p) noexcept {
+    return std::bit_cast<std::int32_t>(ReadLeU32(p));
 }
 
 // ---- Strict minimal JSON parser for safetensors header ----
@@ -597,6 +621,54 @@ struct TensorEntry {
     return true;
 }
 
+[[nodiscard]] bool DecodeTensorToI64(const std::string& name, const TensorEntry& entry,
+                                     const std::uint8_t* payload,
+                                     std::vector<std::int64_t>& out, std::string& err) {
+    if (entry.dtype != "I64") {
+        err = "CPLM integer tensor '" + name + "' must have dtype I64, got '" + entry.dtype + "'";
+        return false;
+    }
+    if (entry.shape.size() != 1u) {
+        err = "CPLM integer tensor '" + name + "' must be 1-D";
+        return false;
+    }
+    const std::size_t n = static_cast<std::size_t>(entry.shape[0]);
+    out.resize(n);
+    const std::uint8_t* src = payload + entry.begin;
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = ReadLeI64(src + i * 8u);
+    }
+    return true;
+}
+
+[[nodiscard]] bool DecodeTensorToI32(const std::string& name, const TensorEntry& entry,
+                                     const std::uint8_t* payload,
+                                     const std::vector<std::uint64_t>& expected_shape,
+                                     std::vector<std::int32_t>& out, std::string& err) {
+    if (entry.dtype != "I32") {
+        err = "CPLM integer tensor '" + name + "' must have dtype I32, got '" + entry.dtype + "'";
+        return false;
+    }
+    if (entry.shape != expected_shape) {
+        err = "CPLM integer tensor '" + name + "' has unexpected shape";
+        return false;
+    }
+    std::uint64_t n_elems = 1u;
+    for (std::uint64_t dim : entry.shape) {
+        if (!CheckedMulSize(n_elems, dim, n_elems)) {
+            err = "CPLM integer tensor '" + name + "' element count overflow";
+            return false;
+        }
+    }
+    const std::size_t n = static_cast<std::size_t>(n_elems);
+    out.resize(n);
+    const std::uint8_t* src = payload + entry.begin;
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = ReadLeI32(src + i * 4u);
+    }
+    return true;
+}
+
 }  // namespace
 
 // ---- CplmWorkspace ----
@@ -919,7 +991,8 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             return false;
         }
         entry.dtype = dt_it->second.str_val;
-        if (entry.dtype == "F32") entry.elem_bytes = 4u;
+        if (entry.dtype == "F32" || entry.dtype == "I32") entry.elem_bytes = 4u;
+        else if (entry.dtype == "I64") entry.elem_bytes = 8u;
         else if (entry.dtype == "BF16" || entry.dtype == "F16") entry.elem_bytes = 2u;
         else {
             err_out = "CPLM safetensors tensor '" + k + "' has unsupported dtype '" + entry.dtype + "'";
@@ -997,9 +1070,13 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         !ParseBoolMeta(meta, "orrery_cplm_use_novel_lexical_mem", false, cfg.use_novel_lexical_mem, err_out)) {
         return false;
     }
-    if (cfg.use_novel_lexical_mem) {
-        err_out = "CPLM sidecar requires unsupported 'orrery_cplm_use_novel_lexical_mem=1'";
-        return false;
+    if (const auto it = meta.find("orrery_cplm_lexical_top_k"); it != meta.end()) {
+        std::uint64_t lex_k_u64 = 0u;
+        if (!ParseU64Strict(it->second, lex_k_u64) || lex_k_u64 == 0u || lex_k_u64 > 256u) {
+            err_out = "CPLM metadata 'orrery_cplm_lexical_top_k' must be an integer in [1, 256]";
+            return false;
+        }
+        cfg.lexical_top_k = static_cast<std::size_t>(lex_k_u64);
     }
     if (cfg.use_uncertainty_gate && !cfg.use_induction) {
         err_out = "CPLM metadata 'orrery_cplm_use_uncertainty_gate=1' requires 'orrery_cplm_use_induction=1'";
@@ -1007,6 +1084,10 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     }
     if (cfg.use_support_tilt && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
         err_out = "CPLM metadata 'orrery_cplm_use_support_tilt=1' requires induction and uncertainty gate";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
+        err_out = "CPLM metadata 'orrery_cplm_use_novel_lexical_mem=1' requires induction and uncertainty gate";
         return false;
     }
     if (cfg.use_induction) {
@@ -1135,6 +1216,49 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         }
     }
 
+    if (cfg.use_novel_lexical_mem) {
+        if (!require_tensor("cplm_head.novel_lex_gate_proj.weight", {1u, kCplmNovelLexGateFeatures}, w.novel_lex_gate_w) ||
+            !require_scalar("cplm_head.novel_lex_gate_proj.bias", true, w.novel_lex_gate_b)) {
+            return false;
+        }
+        auto require_i64 = [&](const std::string& name, std::vector<std::int64_t>& dst) -> bool {
+            const auto it = tensors.find(name);
+            if (it == tensors.end()) {
+                err_out = "CPLM sidecar missing required lexical tensor '" + name + "'";
+                return false;
+            }
+            consumed.insert(name);
+            return DecodeTensorToI64(name, it->second, payload, dst, err_out);
+        };
+        auto require_i32 = [&](const std::string& name, const std::vector<std::uint64_t>& shape,
+                               std::vector<std::int32_t>& dst) -> bool {
+            const auto it = tensors.find(name);
+            if (it == tensors.end()) {
+                err_out = "CPLM sidecar missing required lexical tensor '" + name + "'";
+                return false;
+            }
+            consumed.insert(name);
+            return DecodeTensorToI32(name, it->second, payload, shape, dst, err_out);
+        };
+        if (!require_i64("cplm_head.lex_uni_keys", w.lex_uni_keys) ||
+            !require_i64("cplm_head.lex_bi_keys", w.lex_bi_keys)) {
+            return false;
+        }
+        const std::uint64_t m_uni = static_cast<std::uint64_t>(w.lex_uni_keys.size());
+        const std::uint64_t m_bi = static_cast<std::uint64_t>(w.lex_bi_keys.size());
+        const std::uint64_t k_lex = static_cast<std::uint64_t>(cfg.lexical_top_k);
+        if (!require_i32("cplm_head.lex_uni_ids", {m_uni, k_lex}, w.lex_uni_ids) ||
+            !require_tensor("cplm_head.lex_uni_cnts", {m_uni, k_lex}, w.lex_uni_cnts) ||
+            !require_i32("cplm_head.lex_bi_ids", {m_bi, k_lex}, w.lex_bi_ids) ||
+            !require_tensor("cplm_head.lex_bi_cnts", {m_bi, k_lex}, w.lex_bi_cnts)) {
+            return false;
+        }
+        if (m_uni == 0u && m_bi == 0u) {
+            err_out = "CPLM sidecar has orrery_cplm_use_novel_lexical_mem=1 but both lex_uni_keys and lex_bi_keys are empty";
+            return false;
+        }
+    }
+
     // Check no unexpected extra tensors exist (fail closed on unimplemented features like bigram_log_pmi).
     for (const auto& [name, _] : tensors) {
         if (consumed.find(name) == consumed.end()) {
@@ -1153,16 +1277,20 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
         err_out = "CplmHead invalid config dimensions";
         return false;
     }
-    if (cfg.use_novel_lexical_mem) {
-        err_out = "CplmHead unsupported option: use_novel_lexical_mem";
-        return false;
-    }
     if (cfg.use_uncertainty_gate && !cfg.use_induction) {
         err_out = "CplmHead use_uncertainty_gate requires use_induction";
         return false;
     }
     if (cfg.use_support_tilt && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
         err_out = "CplmHead use_support_tilt requires use_uncertainty_gate and use_induction";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem && !(cfg.use_uncertainty_gate && cfg.use_induction)) {
+        err_out = "CplmHead use_novel_lexical_mem requires use_uncertainty_gate and use_induction";
+        return false;
+    }
+    if (cfg.use_novel_lexical_mem && (cfg.lexical_top_k == 0u || cfg.lexical_top_k > 256u)) {
+        err_out = "CplmHead lexical_top_k must be in [1, 256]";
         return false;
     }
     if (!std::isfinite(cfg.rope_theta) || cfg.rope_theta <= 0.0 ||
@@ -1259,6 +1387,52 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
         if (!check_all_finite(weights.support_tilt_w, "support_tilt_w") ||
             !std::isfinite(weights.support_tilt_b)) {
             if (err_out.empty()) err_out = "CplmHead non-finite support_tilt bias";
+            return false;
+        }
+    }
+    if (cfg.use_novel_lexical_mem) {
+        if (weights.novel_lex_gate_w.size() != kCplmNovelLexGateFeatures) {
+            err_out = "CplmHead novel_lex_gate_w shape mismatch";
+            return false;
+        }
+        if (!check_all_finite(weights.novel_lex_gate_w, "novel_lex_gate_w") ||
+            !std::isfinite(weights.novel_lex_gate_b)) {
+            if (err_out.empty()) err_out = "CplmHead non-finite novel_lex_gate_b";
+            return false;
+        }
+        const std::size_t k_lex = cfg.lexical_top_k;
+        auto validate_lex = [&](const char* label,
+                                const std::vector<std::int64_t>& keys,
+                                const std::vector<std::int32_t>& ids,
+                                const std::vector<float>& cnts) -> bool {
+            const std::size_t m = keys.size();
+            if (m > std::numeric_limits<std::size_t>::max() / k_lex ||
+                ids.size() != m * k_lex || cnts.size() != m * k_lex) {
+                err_out = std::string("CplmHead lexical ") + label + " table shape mismatch";
+                return false;
+            }
+            for (std::size_t i = 1; i < m; ++i) {
+                if (keys[i] <= keys[i - 1]) {
+                    err_out = std::string("CplmHead lexical ") + label + "_keys must be strictly sorted ascending";
+                    return false;
+                }
+            }
+            for (std::int32_t tid : ids) {
+                if (tid < 0 || static_cast<std::size_t>(tid) > v) {
+                    err_out = std::string("CplmHead lexical ") + label + "_ids out of [0, vocab_size] range";
+                    return false;
+                }
+            }
+            for (float c : cnts) {
+                if (!std::isfinite(c) || c < 0.0F) {
+                    err_out = std::string("CplmHead lexical ") + label + "_cnts must be finite and non-negative";
+                    return false;
+                }
+            }
+            return true;
+        };
+        if (!validate_lex("uni", weights.lex_uni_keys, weights.lex_uni_ids, weights.lex_uni_cnts) ||
+            !validate_lex("bi", weights.lex_bi_keys, weights.lex_bi_ids, weights.lex_bi_cnts)) {
             return false;
         }
     }
@@ -1490,10 +1664,11 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         eff_logits = ws.logits_buf.data();
     }
 
-    // 2. Mark active-doc seen tokens for `support_tilt` (O(doc_len), generation-stamped).
+    // 2. Mark active-doc seen tokens for `support_tilt` / `novel_lexical_mem` (O(doc_len), generation-stamped).
+    const bool need_support = cfg_.use_support_tilt || cfg_.use_novel_lexical_mem;
     const std::uint32_t* seen_ptr = nullptr;
     std::uint32_t cur_seen = 0u;
-    if (cfg_.use_support_tilt) {
+    if (need_support) {
         cur_seen = ws.NextSeenGen();
         for (std::size_t j = 0; j < doc_len; ++j) {
             const std::int32_t tid = tok_ptr[doc_start + j];
@@ -1719,32 +1894,164 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         out_log_probs[uid] = LogAddExp(out_log_probs[uid], ws.accum_val[uid]);
     }
 
-    // 8. Optional support-partitioned log-odds tilt (`modeling_orrery.py:6974-7045`).
+    const std::size_t sym_ind_touched = ws.touched_ids.size();
+
+    // 8. Optional support-partitioned log-odds tilt + disjoint exclusive novel-token lexical memory
+    //    (`modeling_orrery.py:6945-7072`).
     float log_z = 0.0F;
-    if (cfg_.use_support_tilt) {
+    float support_tilt_delta = 0.0F;
+    float novel_lex_alpha = 0.0F;
+    std::size_t lex_touched = 0u;
+    if (need_support) {
         const bool has_outside = (stats.has_unseen != 0) && (stats.unseen_sum_exp > 0.0F);
+        float lu = -std::numeric_limits<float>::infinity();
         float u_prob = 0.0F;
         if (has_outside) {
             const float lse_unseen = stats.unseen_max + std::log(stats.unseen_sum_exp);
             const float lb_outside = lse_unseen - lse_base;
-            const float lu = std::min(0.0F, log_w_gen + lb_outside);
-            u_prob = std::exp(lu);
+            const float raw_lu = log_w_gen + lb_outside;
+            if (std::isfinite(raw_lu)) {
+                lu = std::min(0.0F, raw_lu);
+                u_prob = std::exp(lu);
+            }
         }
         const float top1_seen =
             (ws.seen_gen[static_cast<std::size_t>(stats.top1_idx)] == cur_seen) ? 1.0F : 0.0F;
-        float tilt_dot = w_.support_tilt_b;
-        for (std::size_t i = 0; i < kCplmNumGateFeatures; ++i) {
-            tilt_dot += w_.support_tilt_w[i] * phi[i];
+
+        if (cfg_.use_support_tilt) {
+            float tilt_dot = w_.support_tilt_b;
+            for (std::size_t i = 0; i < kCplmNumGateFeatures; ++i) {
+                tilt_dot += w_.support_tilt_w[i] * phi[i];
+            }
+            tilt_dot += w_.support_tilt_w[10] * top1_seen;
+            tilt_dot += w_.support_tilt_w[11] * u_prob;
+            const float cand_delta = 2.0F * std::tanh(tilt_dot * 0.5F);
+            const float cand_arg = std::max(-1.0F + 1.0e-7F, u_prob * std::expm1(cand_delta));
+            const float cand_log_z = std::log1p(cand_arg);
+            if (std::isfinite(cand_delta) && std::isfinite(cand_log_z)) {
+                support_tilt_delta = cand_delta;
+                log_z = cand_log_z;
+            }
         }
-        tilt_dot += w_.support_tilt_w[10] * top1_seen;
-        tilt_dot += w_.support_tilt_w[11] * u_prob;
-        const float delta = 2.0F * std::tanh(tilt_dot * 0.5F);
-        const float arg = std::max(-1.0F + 1.0e-7F, u_prob * std::expm1(delta));
-        log_z = std::log1p(arg);
-        detail::Avx2CplmApplySupportTilt(out_log_probs, v, ws.seen_gen.data(), cur_seen, delta, log_z);
+
+        if (cfg_.use_novel_lexical_mem) {
+            const std::size_t k_lex = cfg_.lexical_top_k;
+            const std::size_t q_abs_in_doc = doc_len - 1u;
+            const std::int32_t q_tok = tok_ptr[doc_start + q_abs_in_doc];
+            const std::int32_t q_prev_tok = (dp_q >= 1) ? tok_ptr[doc_start + q_abs_in_doc - 1u] : -1;
+
+            auto lookup_table = [&](const std::vector<std::int64_t>& keys,
+                                    const std::vector<std::int32_t>& ids,
+                                    const std::vector<float>& cnts,
+                                    bool valid_q,
+                                    std::int64_t query,
+                                    const std::int32_t*& out_ids,
+                                    const float*& out_cnts,
+                                    float& out_unseen_sum) noexcept -> bool {
+                out_ids = nullptr;
+                out_cnts = nullptr;
+                out_unseen_sum = 0.0F;
+                if (!valid_q || keys.empty()) return false;
+                const auto it = std::lower_bound(keys.begin(), keys.end(), query);
+                if (it == keys.end() || *it != query) return false;
+                const std::size_t row = static_cast<std::size_t>(it - keys.begin());
+                out_ids = ids.data() + row * k_lex;
+                out_cnts = cnts.data() + row * k_lex;
+                double s = 0.0;
+                for (std::size_t k = 0; k < k_lex; ++k) {
+                    const std::int32_t cid = out_ids[k];
+                    if (cid >= 0 && static_cast<std::size_t>(cid) < v &&
+                        ws.seen_gen[static_cast<std::size_t>(cid)] != cur_seen) {
+                        s += static_cast<double>(out_cnts[k]);
+                    }
+                }
+                out_unseen_sum = static_cast<float>(s);
+                return std::isfinite(out_unseen_sum);
+            };
+
+            const std::int32_t* bi_ids_row = nullptr;
+            const float* bi_cnts_row = nullptr;
+            float bi_unseen_sum = 0.0F;
+            const bool bi_valid = (q_prev_tok >= 0) && (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
+            const std::int64_t bi_query = bi_valid
+                ? ((static_cast<std::int64_t>(q_prev_tok) << 32u) | static_cast<std::int64_t>(q_tok))
+                : 0;
+            (void)lookup_table(w_.lex_bi_keys, w_.lex_bi_ids, w_.lex_bi_cnts,
+                               bi_valid, bi_query, bi_ids_row, bi_cnts_row, bi_unseen_sum);
+
+            const std::int32_t* uni_ids_row = nullptr;
+            const float* uni_cnts_row = nullptr;
+            float uni_unseen_sum = 0.0F;
+            const bool uni_valid = (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
+            const std::int64_t uni_query = uni_valid ? static_cast<std::int64_t>(q_tok) : 0;
+            (void)lookup_table(w_.lex_uni_keys, w_.lex_uni_ids, w_.lex_uni_cnts,
+                               uni_valid, uni_query, uni_ids_row, uni_cnts_row, uni_unseen_sum);
+
+            const bool use2 = (bi_unseen_sum > 0.0F);
+            const std::int32_t* sel_ids = use2 ? bi_ids_row : uni_ids_row;
+            const float* sel_cnts = use2 ? bi_cnts_row : uni_cnts_row;
+            const float count_tot = use2 ? bi_unseen_sum : uni_unseen_sum;
+            const bool has_cand = std::isfinite(count_tot) && (count_tot > 0.0F) &&
+                                  has_outside && std::isfinite(lu) &&
+                                  (sel_ids != nullptr) && (sel_cnts != nullptr);
+
+            if (has_cand) {
+                const float inv_tot = 1.0F / std::max(count_tot, 1.0F);
+                const std::uint32_t lex_gen = ws.NextAccumGen();
+                float max_w_norm = 0.0F;
+                for (std::size_t k = 0; k < k_lex; ++k) {
+                    const std::int32_t cid = sel_ids[k];
+                    if (cid >= 0 && static_cast<std::size_t>(cid) < v &&
+                        ws.seen_gen[static_cast<std::size_t>(cid)] != cur_seen) {
+                        const float wn = sel_cnts[k] * inv_tot;
+                        if (std::isfinite(wn) && wn > 0.0F) {
+                            if (wn > max_w_norm) max_w_norm = wn;
+                            const std::size_t uid = static_cast<std::size_t>(cid);
+                            if (ws.accum_gen[uid] != lex_gen) {
+                                ws.accum_gen[uid] = lex_gen;
+                                ws.accum_val[uid] = wn;
+                                ws.touched_ids.push_back(cid);
+                            } else {
+                                ws.accum_val[uid] += wn;
+                            }
+                        }
+                    }
+                }
+                float lex_dot = w_.novel_lex_gate_b;
+                for (std::size_t i = 0; i < kCplmNumGateFeatures; ++i) {
+                    lex_dot += w_.novel_lex_gate_w[i] * phi[i];
+                }
+                lex_dot += w_.novel_lex_gate_w[10] * top1_seen;
+                lex_dot += w_.novel_lex_gate_w[11] * u_prob;
+                lex_dot += w_.novel_lex_gate_w[12] * (std::log1p(count_tot) / 8.0F);
+                lex_dot += w_.novel_lex_gate_w[13] * max_w_norm;
+                const float raw_b = lex_dot + kCplmNovelLexPriorBias;
+                const float log_keep = LogSigmoid(-raw_b);
+                const float log_mem_w = lu + LogSigmoid(raw_b);
+                const float cand_alpha = Sigmoid(raw_b);
+                if (std::isfinite(raw_b) && std::isfinite(log_keep) &&
+                    std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
+                    novel_lex_alpha = cand_alpha;
+                    detail::Avx2CplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, log_keep);
+                    lex_touched = ws.touched_ids.size();
+                    for (std::int32_t cid : ws.touched_ids) {
+                        const std::size_t uid = static_cast<std::size_t>(cid);
+                        const float r_prob = ws.accum_val[uid];
+                        if (std::isfinite(r_prob) && r_prob > 0.0F) {
+                            out_log_probs[uid] = LogAddExp(out_log_probs[uid], log_mem_w + std::log(r_prob));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cfg_.use_support_tilt) {
+            detail::Avx2CplmApplySupportTilt(out_log_probs, v, ws.seen_gen.data(), cur_seen,
+                                             support_tilt_delta, log_z);
+        }
     }
 
-    const float raw_gate = cfg_.use_support_tilt
+    const float raw_gate = need_support
                                ? ((1.0F - std::exp(log_w_gen)) * std::exp(-log_z))
                                : (1.0F - std::exp(log_w_gen));
     out_result.copy_gate = std::clamp(raw_gate, 0.0F, 1.0F);
@@ -1753,7 +2060,9 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     out_result.log_w_ind = log_w_ind;
     out_result.log_w_gen = log_w_gen;
     out_result.log_z = log_z;
-    out_result.touched_vocab = ws.touched_ids.size();
+    out_result.support_tilt_delta = support_tilt_delta;
+    out_result.novel_lex_alpha = novel_lex_alpha;
+    out_result.touched_vocab = sym_ind_touched + lex_touched;
     return true;
 }
 

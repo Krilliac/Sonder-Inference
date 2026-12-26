@@ -28,12 +28,15 @@ inline constexpr std::size_t kMaxCplmHeaderBytes = 16u * 1024u * 1024u;  // 16 M
 inline constexpr std::size_t kCplmNumGateFeatures = 10u;
 inline constexpr std::size_t kCplmGateHiddenDim = 16u;
 inline constexpr std::size_t kCplmSupportTiltFeatures = 12u;
+inline constexpr std::size_t kCplmNovelLexGateFeatures = 14u;
+inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
 
 struct CplmConfig {
     std::size_t dim = 64;             // `d_c` (`orrery_cplm_dim`)
     std::size_t hidden_size = 0;      // `D`
     std::size_t vocab_size = 0;       // `V`
     std::size_t ind_rope_dim = 0;     // `max(2, (dim / 2) & ~1)` when `use_induction`
+    std::size_t lexical_top_k = 32;   // `orrery_cplm_lexical_top_k`
     bool use_induction = false;
     bool use_pmi_prior = false;
     bool use_uncertainty_gate = false;
@@ -83,6 +86,16 @@ struct CplmWeights {
     // Optional support tilt (required iff `use_support_tilt`)
     std::vector<float> support_tilt_w;        // [12] (from [1, 12])
     float support_tilt_b = 0.0F;              // scalar (from [1])
+
+    // Optional disjoint exclusive novel-token lexical memory (required iff `use_novel_lexical_mem`)
+    std::vector<float> novel_lex_gate_w;      // [14] (from [1, 14])
+    float novel_lex_gate_b = 0.0F;            // scalar (from [1])
+    std::vector<std::int64_t> lex_uni_keys;   // [M_uni], strictly sorted ascending
+    std::vector<std::int32_t> lex_uni_ids;    // [M_uni * K_lex]
+    std::vector<float> lex_uni_cnts;          // [M_uni * K_lex]
+    std::vector<std::int64_t> lex_bi_keys;    // [M_bi], strictly sorted ascending
+    std::vector<std::int32_t> lex_bi_ids;     // [M_bi * K_lex]
+    std::vector<float> lex_bi_cnts;           // [M_bi * K_lex]
 };
 
 struct CplmScoreResult {
@@ -92,6 +105,8 @@ struct CplmScoreResult {
     float log_w_ind = 0.0F;
     float log_w_gen = 0.0F;
     float log_z = 0.0F;
+    float support_tilt_delta = 0.0F;
+    float novel_lex_alpha = 0.0F;
     float lse_base = 0.0F;
     std::size_t touched_vocab = 0;
 };

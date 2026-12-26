@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -340,11 +341,11 @@ TEST_CASE("llamacpp cplm sidecar: strict safetensors parser dtypes and fail-clos
     // Unsupported dtype rejected.
     {
         const std::string bad_dt =
-            "{\"cplm_head.copy_sym_bias\":{\"dtype\":\"I32\",\"shape\":[],\"data_offsets\":[0,4]}}";
+            "{\"cplm_head.copy_sym_bias\":{\"dtype\":\"F64\",\"shape\":[],\"data_offsets\":[0,8]}}";
         std::vector<std::uint8_t> buf;
         AppendLeU64(buf, bad_dt.size());
         buf.insert(buf.end(), bad_dt.begin(), bad_dt.end());
-        AppendLeU32(buf, 0u);
+        AppendLeU64(buf, 0u);
         CplmHead head;
         std::string err;
         CHECK_FALSE(CplmHead::LoadFromMemory(buf.data(), buf.size(), kD, kV, head, err));
@@ -405,6 +406,207 @@ TEST_CASE("llamacpp cplm sidecar: strict safetensors parser dtypes and fail-clos
         CHECK(err.empty());
         std::filesystem::remove_all(tmp_dir, ec);
     }
+}
+
+TEST_CASE("llamacpp cplm sidecar: exact FP32 parity against PyTorch P7 use_novel_lexical_mem=1 golden") {
+    // 1. Self-contained inline PyTorch P7 (`use_novel_lexical_mem=1`) golden so fresh checkouts ALWAYS verify parity.
+    {
+        constexpr std::size_t kD = 8, kV = 16, kDc = 4, kT = 8, kK = 4;
+        constexpr std::int32_t kBos = 1;
+        constexpr float kP7_q_sym_proj_weight[] = {-1.80121213e-01F, -8.74278024e-02F, -1.00160792e-01F, -1.45578668e-01F, -1.79735258e-01F, -3.46378118e-01F, -4.47543859e-02F, -7.03607142e-01F, -3.09693426e-01F, 1.04503796e-01F, -4.26173955e-01F, 6.50307298e-01F, 6.74101770e-01F, -3.41725647e-01F, 3.06087613e-01F, 6.38187170e-01F, 3.44987102e-02F, -2.59749919e-01F, 7.01371729e-02F, 1.11406535e-01F, -1.56171873e-01F, -3.34368199e-01F, 2.75333762e-01F, 3.18066478e-01F, -1.86284199e-01F, -5.28698325e-01F, 1.03250600e-01F, 8.15766007e-02F, 5.42066753e-01F, 9.53562781e-02F, -9.41739380e-02F, 5.09898841e-01F};
+        constexpr float kP7_k_sym_proj_weight[] = {1.87009946e-01F, -2.15991795e-01F, 4.76166487e-01F, 3.64343703e-01F, 1.35328174e-01F, -1.55085340e-01F, -9.72298801e-01F, -6.57270253e-02F, 1.02574758e-01F, 2.23603249e-02F, 2.63201147e-01F, -8.89811292e-02F, -1.68987736e-01F, -3.80475856e-02F, -2.21154362e-01F, -1.06937900e-01F, -1.28956765e-01F, 4.20409024e-01F, 4.19660121e-01F, -1.25845954e-01F, 4.41120416e-01F, 1.69397652e-01F, 5.37121519e-02F, -9.32522565e-02F, -5.05454898e-01F, -3.06886345e-01F, 6.05155490e-02F, 4.58636791e-01F, 3.35891485e-01F, -3.15765202e-01F, -4.84276086e-01F, -4.74596173e-01F};
+        constexpr float kP7_q_sym_norm_weight[] = {1.07240140e+00F, 1.04730034e+00F, 1.16176939e+00F, 1.07277572e+00F};
+        constexpr float kP7_k_sym_norm_weight[] = {1.04547358e+00F, 9.81369853e-01F, 1.10681236e+00F, 8.28888834e-01F};
+        constexpr float kP7_w_copy_sym[] = {1.93577960e-01F, -3.08772653e-01F, 9.28044245e-02F, -3.27645205e-02F, -3.23117435e-01F, 5.80475479e-02F, -4.25290674e-01F, 5.08021377e-02F};
+        constexpr float kP7_copy_sym_bias = -1.70000005e+00F;
+        constexpr float kP7_k_sym_sink[] = {-5.45680344e-01F, 1.85605466e-01F, -7.08751500e-01F, 1.99965432e-01F};
+        constexpr float kP7_sink_sym_bias = 1.00000000e+00F;
+        constexpr float kP7_q_ind_proj_weight[] = {8.81801397e-02F, 3.18596274e-01F, -5.84747978e-02F, -1.54133707e-01F, 1.81601703e-01F, 3.54004145e-01F, -9.31134224e-01F, -5.33710569e-02F, -3.37227315e-01F, 3.11827332e-01F, -4.88666058e-01F, -1.88421220e-01F, -4.04610097e-01F, -4.10091281e-01F, 4.34530556e-01F, -7.45781839e-01F, -8.76178667e-02F, 6.88072026e-01F, -9.52095032e-01F, -7.06674904e-02F, 5.77790976e-01F, -9.41825807e-02F, 4.16464388e-01F, -5.54679185e-02F, 9.26589310e-01F, -5.73595107e-01F, -1.56021640e-01F, 1.76980481e-01F, -2.60621637e-01F, 3.89579207e-01F, 4.35461432e-01F, 5.97528994e-01F};
+        constexpr float kP7_k_ind_proj_weight[] = {1.90821752e-01F, 5.45851827e-01F, 2.28147030e-01F, -3.91193986e-01F, 5.78052044e-01F, 4.62324291e-01F, -9.62573942e-03F, -2.74986774e-01F, -1.87167138e-01F, -2.75365919e-01F, 3.34756315e-01F, 3.31927538e-01F, -1.98644966e-01F, -9.65955183e-02F, 1.47306442e-01F, -6.19358346e-02F, 2.57391542e-01F, 1.51791096e-01F, -1.56412721e-01F, 5.91769993e-01F, 8.12591687e-02F, -6.92901552e-01F, -1.01536110e-01F, 1.94214970e-01F, 2.12701447e-02F, -1.15560628e-02F, 3.52513418e-02F, 2.64559567e-01F, 1.06531024e-01F, -7.15764165e-02F, -2.92020887e-01F, -1.50834411e-01F};
+        constexpr float kP7_q_ind_norm_weight[] = {8.63227367e-01F, 1.17955208e+00F, 1.04436517e+00F, 9.74399269e-01F};
+        constexpr float kP7_k_ind_norm_weight[] = {9.37297881e-01F, 9.00506616e-01F, 1.21624291e+00F, 1.15320611e+00F};
+        constexpr float kP7_w_copy_ind[] = {2.57173777e-01F, 2.18567654e-01F, -1.62069499e-01F, -1.13844745e-01F, 6.82670712e-01F, -6.08127005e-02F, -2.09520265e-01F, -1.56254143e-01F};
+        constexpr float kP7_copy_ind_bias = -1.39999998e+00F;
+        constexpr float kP7_k_ind_sink[] = {-1.88160375e-01F, 5.17614067e-01F, 2.58816272e-01F, -4.01371717e-01F};
+        constexpr float kP7_sink_ind_bias = 3.20000005e+00F;
+        constexpr float kP7_sink_ind_len_scale = 1.00000000e+00F;
+        constexpr float kP7_ssmax_ind = 3.49999994e-01F;
+        constexpr float kP7_sfx_weights[] = {3.20000005e+00F, 3.59999990e+00F, 4.00000000e+00F};
+        constexpr float kP7_raw_recency = -1.00000000e+00F;
+        constexpr float kP7_router_gate_prior[] = {1.54999995e+00F, 1.04999995e+00F, 1.14999998e+00F, 8.50000024e-01F, 7.50000000e-01F, 5.50000012e-01F, 8.00000012e-01F, -1.50000006e-01F, 8.99999976e-01F, -1.50000006e-01F, -5.00000000e-01F, 2.34999990e+00F, 5.00000000e-01F, 3.00000012e-01F, -2.20000005e+00F, -3.50000000e+00F, 8.50000024e-01F, 1.25000000e+00F, -4.00000006e-01F, 1.14999998e+00F};
+        constexpr float kP7_router_gate_fc1_weight[] = {-2.48525187e-01F, 3.12433869e-01F, -3.32673401e-01F, 3.02141160e-01F, -9.11575928e-02F, 2.25467995e-01F, -6.26364574e-02F, 2.91831523e-01F, -1.70392618e-01F, 1.02337770e-01F, 1.47187948e-01F, 2.56757110e-01F, -2.83439338e-01F, 2.66252942e-02F, -1.22747816e-01F, -3.07585895e-01F, -8.50684419e-02F, -1.82629451e-01F, -2.41942987e-01F, -1.92537680e-01F, -9.46607515e-02F, 2.94150651e-01F, 3.78564708e-02F, -1.58689812e-01F, -5.09039238e-02F, -4.80353802e-01F, -1.10588484e-01F, -1.25097618e-01F, 3.84802669e-02F, -3.12424544e-02F, -3.38338464e-01F, -1.09878853e-01F, -3.39051694e-01F, -2.70651072e-01F, 8.95272121e-02F, 2.96115488e-01F, -2.78447624e-02F, -3.90408516e-01F, 1.86690077e-01F, 1.81297868e-01F, -2.54450049e-02F, 9.37909558e-02F, -3.70823890e-01F, 3.32871199e-01F, 3.37951839e-01F, -7.45109469e-02F, -4.31144871e-02F, 1.83732390e-01F, -2.31420472e-01F, 8.33946690e-02F, 1.81926474e-01F, 1.03639357e-01F, -1.74477119e-02F, 2.03051209e-01F, -1.90879889e-02F, 6.17268346e-02F, -1.22265570e-01F, 2.00221613e-02F, 7.52943978e-02F, -3.80086377e-02F, -2.41096422e-01F, -5.08906059e-02F, -2.03511268e-01F, -8.08504671e-02F, 2.37920091e-01F, -8.46278213e-04F, 3.16176414e-02F, -6.84211254e-02F, 1.25619665e-01F, 8.82097799e-03F, -3.45719978e-02F, -6.13766909e-02F, 8.55544731e-02F, 5.39563298e-02F, 3.01140994e-01F, 9.21169594e-02F, -1.24583401e-01F, 6.29487634e-02F, 3.73281166e-02F, -2.96459317e-01F, -1.23373702e-01F, 1.34241834e-01F, -2.26334020e-01F, 2.67819405e-01F, -2.43092209e-01F, 1.14805698e-01F, -2.78440654e-01F, 2.44176149e-01F, 2.69025058e-01F, -4.41369921e-01F, -1.63233832e-01F, -2.09684893e-01F, 1.43799827e-01F, 6.18815422e-02F, -1.22432165e-01F, -8.36795848e-03F, -7.97171518e-02F, -2.76582781e-02F, 6.88320324e-02F, 3.40437070e-02F, -4.29080009e-01F, 8.14428553e-04F, 1.23295128e-01F, -1.63082525e-01F, -1.24003746e-01F, 7.21950158e-02F, 9.79552791e-02F, 5.34634404e-02F, 1.82362005e-01F, 4.70997766e-02F, 2.19469175e-01F, 3.87085170e-01F, 1.69179186e-01F, 3.06900271e-04F, 1.12930670e-01F, 4.90819998e-02F, -1.18703522e-01F, -4.45444509e-02F, -1.55873507e-01F, 2.12253213e-01F, -9.19050276e-02F, 1.55091554e-01F, -4.47097346e-02F, 6.23130612e-02F, -1.47717400e-02F, 9.68750119e-02F, -2.18519196e-01F, 7.72781223e-02F, 2.83993483e-02F, -1.10748127e-01F, -1.58519950e-02F, 1.96455251e-02F, -2.30802428e-02F, -7.18509629e-02F, 1.32773608e-01F, 1.29933180e-02F, 2.46286303e-01F, -5.19499891e-02F, 9.16559994e-02F, 1.18569456e-01F, 2.79733270e-01F, 6.26641929e-01F, -7.03899935e-03F, -3.18621635e-01F, 1.77684739e-01F, 3.17632973e-01F, -7.94051662e-02F, -2.93131381e-01F, 1.14715077e-01F, -6.35415241e-02F, -2.37493783e-01F, 4.16929200e-02F, -4.15293239e-02F, 6.06376529e-02F, -1.36790186e-01F, 6.90294132e-02F, -2.07204685e-01F, 1.72008917e-01F, -1.06491439e-01F, -6.00180328e-02F};
+        constexpr float kP7_router_gate_fc1_bias[] = {-1.37749523e-01F, 7.83837065e-02F, -4.70102541e-02F, -2.75909938e-02F, 2.57775873e-01F, -3.39894325e-01F, 4.03811745e-02F, 4.58069183e-02F, -1.34143695e-01F, -3.98232788e-01F, -2.24152654e-02F, 3.07801098e-01F, -3.67297590e-01F, -1.66845858e-01F, -8.20267573e-02F, 2.10414961e-01F};
+        constexpr float kP7_router_gate_fc2_weight[] = {-1.61914676e-01F, 2.64038648e-02F, -2.12793633e-01F, 2.83754289e-01F, -2.95465253e-03F, 1.14631662e-02F, -4.33947146e-01F, 1.43535540e-01F, -2.99320128e-02F, 1.95939347e-01F, -1.11731134e-01F, 2.25749657e-01F, -7.05983192e-02F, 2.61328965e-01F, -4.33471426e-02F, -1.98103592e-01F, -5.91466784e-01F, -2.89834470e-01F, 8.19627568e-02F, 4.74183470e-01F, -1.02831878e-01F, -1.65063247e-01F, 3.61965656e-01F, 3.26034009e-01F, -2.18645886e-01F, 1.12885825e-01F, 4.66523953e-02F, -6.88046739e-02F, -2.88330406e-01F, 9.35223326e-02F, 4.10872072e-01F, 5.29507175e-02F};
+        constexpr float kP7_unigram_log_prior[] = {-5.19466162e-01F, -2.20604017e-01F, -4.79332238e-01F, -8.45381379e-01F, -5.33743143e-01F, -2.40953818e-01F, 2.27985755e-01F, 2.45622829e-01F, -4.32634801e-01F, -6.61145568e-01F, -4.44949955e-01F, 6.01672471e-01F, 2.32321918e-01F, -4.65625226e-01F, -5.69210708e-01F, -8.79800618e-01F};
+        constexpr float kP7_prior_scale = 6.49999976e-01F;
+        constexpr float kP7_lm_delta_bias[] = {1.21523775e-01F, -2.25082427e-01F, -1.20053507e-01F, 1.61840200e-01F, -1.85779229e-01F, -8.05655941e-02F, 1.48449004e-01F, 3.58599871e-02F, -6.50677308e-02F, -8.22158679e-02F, -6.44998327e-02F, 1.89810321e-02F, -9.26062290e-04F, 2.44567201e-01F, 1.99888557e-01F, 3.61412093e-02F};
+        constexpr float kP7_support_tilt_proj_weight[] = {-4.53468353e-01F, 4.89197820e-01F, -9.38115865e-02F, -4.96086270e-01F, 4.32789892e-01F, -3.16728592e-01F, 2.07098842e-01F, 2.44866639e-01F, -6.75543308e-01F, 3.89936328e-01F, 1.08339019e-01F, 2.60875642e-01F};
+        constexpr float kP7_support_tilt_proj_bias = -9.18080211e-02F;
+        constexpr float kP7_novel_lex_gate_proj_weight[] = {8.51179846e-03F, 7.48567700e-01F, -2.90463120e-01F, 9.20763731e-01F, -2.59620905e-01F, 5.70440233e-01F, 6.60555840e-01F, 1.02516316e-01F, 3.53563130e-01F, 5.66628754e-01F, 3.64123285e-02F, -2.20972434e-01F, -2.49557737e-02F, 8.39011490e-01F};
+        constexpr float kP7_novel_lex_gate_proj_bias = 3.20000005e+00F;
+        constexpr float kP7_lex_uni_cnts[] = {5.00000000e+00F, 3.00000000e+00F, 2.00000000e+00F, 0.00000000e+00F, 4.00000000e+00F, 1.00000000e+00F, 0.00000000e+00F, 0.00000000e+00F, 6.00000000e+00F, 2.00000000e+00F, 1.50000000e+00F, 5.00000000e-01F, 3.00000000e+00F, 2.00000000e+00F, 1.00000000e+00F, 0.00000000e+00F, 2.00000000e+00F, 1.00000000e+00F, 4.00000000e+00F, 3.00000000e+00F};
+        constexpr float kP7_lex_bi_cnts[] = {4.00000000e+00F, 2.00000000e+00F, 1.00000000e+00F, 0.00000000e+00F, 7.00000000e+00F, 3.00000000e+00F, 0.00000000e+00F, 0.00000000e+00F, 5.00000000e+00F, 2.50000000e+00F, 1.50000000e+00F, 9.00000000e+00F};
+        constexpr std::int64_t kP7_lex_uni_keys[] = {1LL, 2LL, 3LL, 5LL, 7LL};
+        constexpr std::int64_t kP7_lex_bi_keys[] = {4294967299LL, 12884901893LL, 12884901895LL};
+        constexpr std::int32_t kP7_lex_uni_ids[] = {3, 8, 9, 16, 10, 11, 16, 16, 5, 12, 12, 13, 14, 6, 15, 16, 8, 9, 10, 11};
+        constexpr std::int32_t kP7_lex_bi_ids[] = {13, 14, 3, 16, 6, 15, 16, 16, 9, 10, 10, 1};
+        constexpr std::int32_t kP7_tokens[] = {1, 3, 5, 6, 1, 3, 7, 2};
+        constexpr float kP7_h[] = {1.07054114e+00F, -4.02223617e-01F, 2.20713452e-01F, -1.32267937e-01F, -2.50321895e-01F, -8.39198232e-02F, -3.62543702e-01F, -1.00830960e+00F, -5.18488586e-01F, -5.20405829e-01F, 3.81239384e-01F, -1.07352212e-01F, 6.84983134e-01F, -7.01715052e-02F, -3.86147827e-01F, 3.64211053e-01F, -1.15385675e+00F, -4.75646973e-01F, -1.60959452e-01F, -1.27401710e+00F, -1.25203319e-02F, -3.43883306e-01F, -7.06849337e-01F, 5.13576090e-01F, 4.14876193e-01F, -8.41306925e-01F, -1.84635788e-01F, 3.99665713e-01F, -7.03736186e-01F, 9.46886688e-02F, -2.52154499e-01F, -1.57772511e-01F, 4.99723941e-01F, 9.49600220e-01F, -1.99316531e-01F, -9.58699346e-01F, 4.54746485e-01F, -1.38483596e+00F, -5.32980300e-02F, 2.59047061e-01F, -7.95868397e-01F, 1.69373453e-02F, 3.52674514e-01F, -4.14522469e-01F, -5.55998683e-01F, 3.04069251e-01F, -1.87476024e-01F, 6.59322858e-01F, 2.32214883e-01F, -6.85732961e-01F, -5.29623687e-01F, -7.69584253e-02F, 2.22523913e-01F, 5.01822531e-01F, -7.54512727e-01F, -4.66482580e-01F, 1.09000742e+00F, 2.00297296e-01F, 7.90510118e-01F, 4.22332793e-01F, -1.25710225e+00F, 2.45475903e-01F, 1.14366688e-01F, -7.25306153e-01F};
+        constexpr float kP7_raw_logits[] = {6.18860960e-01F, 7.32662916e-01F, 6.65645719e-01F, 3.29443067e-01F, 1.32707089e-01F, -1.24177802e+00F, -2.02372223e-01F, 7.74100006e-01F, 2.49702930e-01F, 1.28495693e+00F, 1.43788844e-01F, -1.19730377e+00F, 9.63485658e-01F, 5.52049935e-01F, 7.96864554e-02F, -4.39822614e-01F, -7.48476863e-01F, 1.99375719e-01F, -4.86171156e-01F, 4.42448929e-02F, -3.16568375e-01F, 6.23280942e-01F, 1.51130810e-01F, 1.44477770e-01F, 6.54964268e-01F, -8.96218047e-02F, -2.98082113e-01F, 9.06047344e-01F, 2.70634219e-02F, 6.37798756e-02F, 9.97309685e-02F, 1.00157118e+00F, -1.08217704e+00F, -2.82057315e-01F, -1.00342476e+00F, -3.61647010e-01F, 2.30593815e-01F, -2.70603865e-01F, 1.05014861e+00F, -7.69302011e-01F, 1.09272170e+00F, -8.38534951e-01F, -1.17292953e+00F, 1.34699321e+00F, 2.77641654e-01F, -2.49552667e-01F, 3.91180336e-01F, 1.02660966e+00F, 7.08998978e-01F, 2.90137798e-01F, 1.08930266e+00F, -1.53657854e-01F, -6.28610969e-01F, -6.78293467e-01F, -2.98490793e-01F, 4.74630564e-01F, -4.70488280e-01F, 8.08166265e-01F, 3.87703121e-01F, -1.02848899e+00F, 5.37126303e-01F, 3.76337230e-01F, 4.46309686e-01F, -2.66155481e-01F, 2.07509696e-01F, -2.36442864e-01F, -6.22856796e-01F, -2.23207727e-01F, 1.19171822e+00F, 9.02907029e-02F, 7.56986856e-01F, -1.55705333e-01F, 9.81064558e-01F, -2.14830115e-01F, -7.64235079e-01F, 1.08753121e+00F, 4.50499952e-01F, -1.85492218e-01F, -1.69822767e-01F, 1.19993842e+00F, -7.51909137e-01F, -4.85256642e-01F, -3.20851564e-01F, -2.90769488e-01F, 1.13840684e-01F, -2.24323124e-01F, 4.32817966e-01F, -5.56535244e-01F, 5.84555566e-02F, -6.61027908e-01F, 8.78390148e-02F, 4.05510724e-01F, -5.89367211e-01F, 1.81687072e-01F, 2.92625397e-01F, -4.74126548e-01F, 6.34702146e-02F, 4.78010058e-01F, -2.80171722e-01F, 1.63876161e-01F, -4.54928204e-02F, -9.40537214e-01F, 2.11266384e-01F, 6.38917610e-02F, 5.70243299e-01F, 5.80506146e-01F, -8.85420293e-02F, -3.22168410e-01F, 7.01099098e-01F, -1.42594472e-01F, 9.58999693e-02F, 1.88427314e-01F, 8.25008690e-01F, 2.73933172e-01F, 1.41244960e+00F, 1.20807976e-01F, 1.75568953e-01F, -1.38483155e+00F, -5.68913043e-01F, 8.50115538e-01F, -7.86339581e-01F, 1.16529393e+00F, 1.10899556e+00F, -2.03043509e+00F, 9.45726037e-02F, 1.13820386e+00F, 1.95321262e-01F, -1.98004496e+00F};
+        constexpr float kP7_lm_w_mean[] = {1.31967038e-01F, -7.60561451e-02F, 6.72122687e-02F, 7.33056813e-02F, 8.03198889e-02F, -1.82864845e-01F, -1.59272462e-01F, 1.45058725e-02F};
+        constexpr float kP7_ref_lp[] = {-2.76275396e+00F, -3.17704582e+00F, -2.93145943e+00F, -2.07571840e+00F, -3.56549072e+00F, -4.64444876e+00F, -3.07121801e+00F, -2.19587088e+00F, -2.41123390e+00F, -2.07413244e+00F, -3.37541389e+00F, -3.95272112e+00F, -2.05191660e+00F, -2.67152476e+00F, -3.25589752e+00F, -4.14103699e+00F, -4.03709793e+00F, -3.31558681e+00F, -3.99028230e+00F, -3.20033717e+00F, -3.92177224e+00F, -2.68639636e+00F, -2.62472105e+00F, -2.73249936e+00F, -2.76380801e+00F, -3.67407393e+00F, -3.72429109e+00F, -1.75637650e+00F, -2.89534545e+00F, -1.88744211e+00F, -2.34754443e+00F, -2.60664964e+00F, -4.79341316e+00F, -3.76470041e+00F, -4.93015099e+00F, -2.26570368e+00F, -3.79722595e+00F, -2.32877541e+00F, -1.37831259e+00F, -4.06889439e+00F, -2.74866629e+00F, -4.84560251e+00F, -5.02175379e+00F, -1.73804629e+00F, -3.06738234e+00F, -3.80274916e+00F, -3.27402544e+00F, -2.22958779e+00F, -2.30268288e+00F, -3.45432281e+00F, -2.13786936e+00F, -3.51129198e+00F, -3.95687628e+00F, -3.73647976e+00F, -3.22522545e+00F, -2.12540722e+00F, -3.61232138e+00F, -2.49934673e+00F, -2.76156712e+00F, -3.41397381e+00F, -2.10834312e+00F, -2.47730446e+00F, -2.51934147e+00F, -3.59743738e+00F, -3.33698702e+00F, -3.78688049e+00F, -4.38284349e+00F, -2.02967596e+00F, -2.66936159e+00F, -3.47526264e+00F, -2.27474117e+00F, -3.28855801e+00F, -2.00405884e+00F, -2.77902985e+00F, -4.44632006e+00F, -1.83076847e+00F, -2.72778463e+00F, -3.57194901e+00F, -3.66828871e+00F, -2.66415834e+00F, -3.65370750e+00F, -4.04871273e+00F, -3.43814039e+00F, -3.83810377e+00F, -3.10454082e+00F, -3.14717770e+00F, -1.95621133e+00F, -3.04668951e+00F, -2.97349405e+00F, -3.85865736e+00F, -2.95154762e+00F, -1.87009025e+00F, -3.12495327e+00F, -1.83082664e+00F, -2.13174319e+00F, -3.69552469e+00F, -3.99294257e+00F, -2.30814433e+00F, -4.55207443e+00F, -3.18697286e+00F, -4.41848803e+00F, -5.01800585e+00F, -3.33237720e+00F, -8.33584309e-01F, -3.61632037e+00F, -2.23486590e+00F, -2.51326847e+00F, -3.75238347e+00F, -2.98910117e+00F, -4.04096699e+00F, -3.91448188e+00F, -4.18758488e+00F, -2.95600200e+00F, -1.86142385e+00F, -2.23715711e+00F, -2.16860318e+00F, -3.92202544e+00F, -5.18689871e+00F, -3.83715510e+00F, -2.39134693e+00F, -4.69750166e+00F, -2.91154790e+00F, -1.70101941e+00F, -3.31964517e+00F, -3.32022595e+00F, -2.48476672e+00F, -3.53965878e+00F, -6.08065605e+00F};
+        constexpr float kP7_ref_gate[] = {1.21964095e-02F, 3.80413420e-02F, 1.86788470e-01F, 5.40523715e-02F, 1.05041601e-02F, 1.02725038e-02F, 5.00183284e-01F, 3.16013068e-01F};
+
+        auto vf = [](const auto& arr) { return std::vector<float>(std::begin(arr), std::end(arr)); };
+        auto vi64 = [](const auto& arr) { return std::vector<std::int64_t>(std::begin(arr), std::end(arr)); };
+        auto vi32 = [](const auto& arr) { return std::vector<std::int32_t>(std::begin(arr), std::end(arr)); };
+        CplmConfig cfg{};
+        cfg.dim = kDc;
+        cfg.hidden_size = kD;
+        cfg.vocab_size = kV;
+        cfg.lexical_top_k = kK;
+        cfg.use_induction = true;
+        cfg.use_pmi_prior = true;
+        cfg.use_uncertainty_gate = true;
+        cfg.use_support_tilt = true;
+        cfg.use_novel_lexical_mem = true;
+        cfg.rope_theta = 10000.0;
+        cfg.rms_norm_eps = 1.0e-6F;
+        cfg.bos_token_id = kBos;
+
+        CplmWeights w{};
+        w.q_sym_proj = vf(kP7_q_sym_proj_weight);
+        w.k_sym_proj = vf(kP7_k_sym_proj_weight);
+        w.q_sym_norm = vf(kP7_q_sym_norm_weight);
+        w.k_sym_norm = vf(kP7_k_sym_norm_weight);
+        w.w_copy_sym = vf(kP7_w_copy_sym);
+        w.copy_sym_bias = kP7_copy_sym_bias;
+        w.k_sym_sink = vf(kP7_k_sym_sink);
+        w.sink_sym_bias = kP7_sink_sym_bias;
+        w.q_ind_proj = vf(kP7_q_ind_proj_weight);
+        w.k_ind_proj = vf(kP7_k_ind_proj_weight);
+        w.q_ind_norm = vf(kP7_q_ind_norm_weight);
+        w.k_ind_norm = vf(kP7_k_ind_norm_weight);
+        w.w_copy_ind = vf(kP7_w_copy_ind);
+        w.copy_ind_bias = kP7_copy_ind_bias;
+        w.k_ind_sink = vf(kP7_k_ind_sink);
+        w.sink_ind_bias = kP7_sink_ind_bias;
+        w.sink_ind_len_scale = kP7_sink_ind_len_scale;
+        w.ssmax_ind = kP7_ssmax_ind;
+        w.sfx_weights[0] = kP7_sfx_weights[0];
+        w.sfx_weights[1] = kP7_sfx_weights[1];
+        w.sfx_weights[2] = kP7_sfx_weights[2];
+        w.raw_recency = kP7_raw_recency;
+        w.router_gate_prior = vf(kP7_router_gate_prior);
+        w.router_gate_fc1_w = vf(kP7_router_gate_fc1_weight);
+        w.router_gate_fc1_b = vf(kP7_router_gate_fc1_bias);
+        w.router_gate_fc2_w = vf(kP7_router_gate_fc2_weight);
+        w.unigram_log_prior = vf(kP7_unigram_log_prior);
+        w.prior_scale = kP7_prior_scale;
+        w.lm_delta_bias = vf(kP7_lm_delta_bias);
+        w.support_tilt_w = vf(kP7_support_tilt_proj_weight);
+        w.support_tilt_b = kP7_support_tilt_proj_bias;
+        w.novel_lex_gate_w = vf(kP7_novel_lex_gate_proj_weight);
+        w.novel_lex_gate_b = kP7_novel_lex_gate_proj_bias;
+        w.lex_uni_keys = vi64(kP7_lex_uni_keys);
+        w.lex_uni_ids = vi32(kP7_lex_uni_ids);
+        w.lex_uni_cnts = vf(kP7_lex_uni_cnts);
+        w.lex_bi_keys = vi64(kP7_lex_bi_keys);
+        w.lex_bi_ids = vi32(kP7_lex_bi_ids);
+        w.lex_bi_cnts = vf(kP7_lex_bi_cnts);
+
+        CplmHead head;
+        std::string err;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err), err);
+        CplmSession session;
+        session.Init(&head);
+        CplmWorkspace ws;
+        std::vector<float> out_lp(kV);
+        float max_lp_err = 0.0F, max_gate_err = 0.0F, max_simplex_err = 0.0F, max_alpha = 0.0F;
+        for (std::size_t step = 0; step < kT; ++step) {
+            CplmScoreResult res{};
+            REQUIRE_MESSAGE(head.Score(session, ws, kP7_h + step * kD, kP7_tokens[step],
+                                       kP7_raw_logits + step * kV, kP7_lm_w_mean, 0.0F,
+                                       out_lp.data(), res, true, &err),
+                            err);
+            max_simplex_err = std::max(max_simplex_err, SimplexError(out_lp));
+            max_gate_err = std::max(max_gate_err, std::abs(res.copy_gate - kP7_ref_gate[step]));
+            max_alpha = std::max(max_alpha, res.novel_lex_alpha);
+            for (std::size_t v = 0; v < kV; ++v) {
+                max_lp_err = std::max(max_lp_err, std::abs(out_lp[v] - kP7_ref_lp[step * kV + v]));
+            }
+        }
+        std::cout << "[CPLM-P7-INLINE-PARITY] max_simplex_err=" << max_simplex_err
+                  << " max_lp_err=" << max_lp_err
+                  << " max_gate_err=" << max_gate_err
+                  << " max_novel_lex_alpha=" << max_alpha << "\n";
+        CHECK(max_simplex_err < 1.0e-5F);
+        CHECK(max_lp_err < 1.0e-5F);
+        CHECK(max_gate_err < 1.0e-5F);
+        CHECK(max_alpha > 0.01F);
+    }
+
+    // 2. Also verify the serialized safetensors round-trip when external golden files exist.
+    const std::filesystem::path golden_dir = SONDER_CPLM_GOLDEN_DIR;
+    const auto st_path = golden_dir / "p7_novel_lex.cplm.safetensors";
+    const auto bin_path = golden_dir / "p7_novel_lex.bin";
+    if (!std::filesystem::exists(st_path) || !std::filesystem::exists(bin_path)) {
+        return;
+    }
+
+    std::ifstream bf(bin_path, std::ios::binary);
+    REQUIRE(bf.is_open());
+    std::int32_t hdr[6]{};
+    REQUIRE(bf.read(reinterpret_cast<char*>(hdr), sizeof(hdr)).good());
+    const std::size_t kD = static_cast<std::size_t>(hdr[0]);
+    const std::size_t kV = static_cast<std::size_t>(hdr[1]);
+    const std::size_t kT = static_cast<std::size_t>(hdr[3]);
+
+    std::vector<std::int32_t> tokens(kT);
+    std::vector<float> h(kT * kD), raw_logits(kT * kV), lm_w_mean(kD), ref_lp(kT * kV), ref_gate(kT);
+    REQUIRE(bf.read(reinterpret_cast<char*>(tokens.data()), static_cast<std::streamsize>(tokens.size() * 4u)).good());
+    REQUIRE(bf.read(reinterpret_cast<char*>(h.data()), static_cast<std::streamsize>(h.size() * 4u)).good());
+    REQUIRE(bf.read(reinterpret_cast<char*>(raw_logits.data()), static_cast<std::streamsize>(raw_logits.size() * 4u)).good());
+    REQUIRE(bf.read(reinterpret_cast<char*>(lm_w_mean.data()), static_cast<std::streamsize>(lm_w_mean.size() * 4u)).good());
+    REQUIRE(bf.read(reinterpret_cast<char*>(ref_lp.data()), static_cast<std::streamsize>(ref_lp.size() * 4u)).good());
+    REQUIRE(bf.read(reinterpret_cast<char*>(ref_gate.data()), static_cast<std::streamsize>(ref_gate.size() * 4u)).good());
+
+    CplmHead head;
+    std::string err;
+    REQUIRE_MESSAGE(CplmHead::LoadFromSafetensors(st_path, kD, kV, head, err), err);
+    CHECK(head.config().use_novel_lexical_mem);
+    CHECK(head.config().use_support_tilt);
+    CHECK(head.config().lexical_top_k == static_cast<std::size_t>(hdr[5]));
+
+    CplmSession session;
+    session.Init(&head);
+    CplmWorkspace ws;
+    std::vector<float> out_lp(kV);
+    float max_lp_err = 0.0F;
+    float max_gate_err = 0.0F;
+    float max_simplex_err = 0.0F;
+    float max_alpha = 0.0F;
+    for (std::size_t step = 0; step < kT; ++step) {
+        CplmScoreResult res{};
+        REQUIRE_MESSAGE(head.Score(session, ws, h.data() + step * kD, tokens[step],
+                                   raw_logits.data() + step * kV, lm_w_mean.data(), 0.0F,
+                                   out_lp.data(), res, true, &err),
+                        err);
+        max_simplex_err = std::max(max_simplex_err, SimplexError(out_lp));
+        max_gate_err = std::max(max_gate_err, std::abs(res.copy_gate - ref_gate[step]));
+        max_alpha = std::max(max_alpha, res.novel_lex_alpha);
+        for (std::size_t v = 0; v < kV; ++v) {
+            max_lp_err = std::max(max_lp_err, std::abs(out_lp[v] - ref_lp[step * kV + v]));
+        }
+    }
+    std::cout << "[CPLM-P7-PARITY] max_simplex_err=" << max_simplex_err
+              << " max_lp_err=" << max_lp_err
+              << " max_gate_err=" << max_gate_err
+              << " max_novel_lex_alpha=" << max_alpha << "\n";
+    CHECK(max_simplex_err < 1.0e-5F);
+    CHECK(max_lp_err < 1.0e-5F);
+    CHECK(max_gate_err < 1.0e-5F);
+    CHECK(max_alpha > 0.01F);
 }
 
 TEST_CASE("llamacpp cplm sidecar: exact FP32 parity against PyTorch Orrery CPLMPointerHead fixtures") {
@@ -735,7 +937,7 @@ TEST_CASE("llamacpp cplm sidecar: doc isolation causality Truncate CloneFrom and
     }
 }
 
-TEST_CASE("llamacpp cplm sidecar: LlamaCppBackend Load fails closed on corrupt or valid sidecar") {
+TEST_CASE("llamacpp cplm sidecar: LlamaCppBackend Load fails closed on corrupt/unsupported and serves live CPLM on tiny qwen3") {
     constexpr std::int64_t kEmbd = 16;
     constexpr std::int64_t kFf = 32;
     constexpr std::int64_t kHead = 2;
@@ -743,21 +945,21 @@ TEST_CASE("llamacpp cplm sidecar: LlamaCppBackend Load fails closed on corrupt o
     constexpr std::int64_t kHeadDim = 8;
     constexpr std::int64_t kVocab = 8;
 
-    const auto tmp_dir = std::filesystem::temp_directory_path() / "sonder_cplm_load_failclosed";
+    const auto tmp_dir = std::filesystem::temp_directory_path() / "sonder_cplm_load_live_test";
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
     std::filesystem::create_directories(tmp_dir, ec);
     const auto gguf_path = tmp_dir / "tiny_qwen3.gguf";
     const auto sidecar_path = tmp_dir / "tiny_qwen3.gguf.cplm.safetensors";
 
-    // Build a valid 1-layer tiny Qwen3 GGUF matching the repo's test helper geometry.
+    // Build a valid 1-layer tiny Qwen3 GGUF with deterministic varied weights so logits are non-uniform.
     {
         struct GgufDel { void operator()(gguf_context* p) const noexcept { gguf_free(p); } };
         struct GgmlDel { void operator()(ggml_context* p) const noexcept { ggml_free(p); } };
         std::unique_ptr<gguf_context, GgufDel> ctx(gguf_init_empty());
         REQUIRE(ctx != nullptr);
         gguf_set_val_str(ctx.get(), "general.architecture", "qwen3");
-        gguf_set_val_str(ctx.get(), "general.name", "cplm-failclosed-tiny");
+        gguf_set_val_str(ctx.get(), "general.name", "cplm-live-tiny");
         gguf_set_val_u32(ctx.get(), "qwen3.context_length", 128);
         gguf_set_val_u32(ctx.get(), "qwen3.embedding_length", static_cast<std::uint32_t>(kEmbd));
         gguf_set_val_u32(ctx.get(), "qwen3.block_count", 1);
@@ -781,44 +983,67 @@ TEST_CASE("llamacpp cplm sidecar: LlamaCppBackend Load fails closed on corrupt o
         ggml_init_params gp{std::size_t{2} << 20, nullptr, /*no_alloc=*/false};
         std::unique_ptr<ggml_context, GgmlDel> gctx(ggml_init(gp));
         REQUIRE(gctx != nullptr);
-        auto add_fill = [&](ggml_tensor* t, const char* name, float v) {
+        std::mt19937 wrng(42);
+        std::uniform_real_distribution<float> dist(-0.25F, 0.25F);
+        auto add_rand = [&](ggml_tensor* t, const char* name) {
             ggml_set_name(t, name);
             auto* d = static_cast<float*>(t->data);
-            for (std::int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = v;
+            for (std::int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = dist(wrng);
             gguf_add_tensor(ctx.get(), t);
         };
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kVocab), "token_embd.weight", 0.01F);
-        add_fill(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "output_norm.weight", 1.0F);
-        add_fill(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.attn_norm.weight", 1.0F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHead), "blk.0.attn_q.weight", 0.01F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_k.weight", 0.01F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_v.weight", 0.01F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kHeadDim * kHead, kEmbd), "blk.0.attn_output.weight", 0.01F);
-        add_fill(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kHeadDim), "blk.0.attn_q_norm.weight", 1.0F);
-        add_fill(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kHeadDim), "blk.0.attn_k_norm.weight", 1.0F);
-        add_fill(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.ffn_norm.weight", 1.0F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_gate.weight", 0.01F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kFf, kEmbd), "blk.0.ffn_down.weight", 0.01F);
-        add_fill(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_up.weight", 0.01F);
+        auto add_ones = [&](ggml_tensor* t, const char* name) {
+            ggml_set_name(t, name);
+            auto* d = static_cast<float*>(t->data);
+            for (std::int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = 1.0F;
+            gguf_add_tensor(ctx.get(), t);
+        };
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kVocab), "token_embd.weight");
+        add_ones(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "output_norm.weight");
+        add_ones(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.attn_norm.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHead), "blk.0.attn_q.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_k.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_v.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kHeadDim * kHead, kEmbd), "blk.0.attn_output.weight");
+        add_ones(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kHeadDim), "blk.0.attn_q_norm.weight");
+        add_ones(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kHeadDim), "blk.0.attn_k_norm.weight");
+        add_ones(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.ffn_norm.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_gate.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kFf, kEmbd), "blk.0.ffn_down.weight");
+        add_rand(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_up.weight");
         REQUIRE(gguf_write_to_file(ctx.get(), gguf_path.string().c_str(), /*only_meta=*/false));
     }
 
     LoadOptions opts;
     opts.model_path = gguf_path.string();
     opts.vocab_only = false;
-    opts.n_ctx = 32;
-    opts.n_batch = 8;
+    opts.n_ctx = 64;
+    opts.n_batch = 16;
     opts.n_gpu_layers = 0;
     opts.n_slots = 1;
 
-    // 1. Without sidecar: loads cleanly.
+    GenerateRequest req;
+    req.prompt = {1, 2, 3, 2, 3};
+    req.max_new_tokens = 3;
+    req.sampling.temperature = 0.0F;
+    req.sampling.compute_logprobs = true;
+    req.sampling.top_logprobs = static_cast<std::int32_t>(kVocab);
+
+    // 1. Baseline without sidecar: record first-token logprob vector.
+    std::vector<TokenEvent> base_events;
     {
         LlamaCppBackend be;
         const Status st = be.Load(opts);
-        CHECK_MESSAGE(st.ok(), st.message);
+        REQUIRE_MESSAGE(st.ok(), st.message);
+        const GenerateResult res = be.Generate(req, [&](const TokenEvent& ev) {
+            base_events.push_back(ev);
+            return true;
+        });
+        REQUIRE_MESSAGE(res.status.ok(), res.status.message);
+        REQUIRE(!base_events.empty());
+        CHECK_FALSE(base_events[0].has_cplm_copy_gate);
     }
 
-    // 2. With corrupt sidecar: fails closed with exact validation rejection.
+    // 2. Corrupt sidecar: fails closed with exact validation rejection.
     {
         std::ofstream ofs(sidecar_path, std::ios::binary | std::ios::trunc);
         ofs << "corrupt";
@@ -831,20 +1056,136 @@ TEST_CASE("llamacpp cplm sidecar: LlamaCppBackend Load fails closed on corrupt o
         CHECK(st.message.find("CPLM sidecar rejected") != std::string::npos);
     }
 
-    // 3. With valid v1 sidecar (use_pmi_prior=0): still fails closed (no silent no-op serving base logits).
+    // 3. Valid v1 sidecar: LOADS and executes live CPLM (copy-gate telemetry + changed logits + simplex=1.0).
     {
         std::mt19937 rng(7);
-        const auto buf = BuildSafetensorsBuffer(MakeMeta(8, false, false, false, false, false, 0),
-                                                MakeMinimalV1Tensors(8, static_cast<std::size_t>(kEmbd), "F32", rng));
+        auto ts = MakeMinimalV1Tensors(8, static_cast<std::size_t>(kEmbd), "F32", rng);
+        // Raise copy_sym_bias so pointer mass decisively changes logits relative to base model.
+        for (auto& t : ts) {
+            if (t.name == "cplm_head.copy_sym_bias") {
+                t.values[0] = 3.5F;
+            }
+        }
+        const auto buf = BuildSafetensorsBuffer(MakeMeta(8, false, false, false, false, false, 0), ts);
         std::ofstream ofs(sidecar_path, std::ios::binary | std::ios::trunc);
         ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(buf.size()));
     }
     {
         LlamaCppBackend be;
         const Status st = be.Load(opts);
+        REQUIRE_MESSAGE(st.ok(), st.message);
+        std::vector<TokenEvent> cplm_events;
+        const GenerateResult res = be.Generate(req, [&](const TokenEvent& ev) {
+            cplm_events.push_back(ev);
+            return true;
+        });
+        REQUIRE_MESSAGE(res.status.ok(), res.status.message);
+        REQUIRE(!cplm_events.empty());
+        CHECK(cplm_events[0].has_cplm_copy_gate);
+        CHECK(cplm_events[0].cplm_copy_gate >= 0.0F);
+        CHECK(cplm_events[0].cplm_copy_gate <= 1.0F);
+        double prob_sum = 0.0;
+        for (const auto& tl : cplm_events[0].top_logprobs) {
+            prob_sum += std::exp(static_cast<double>(tl.second));
+        }
+        CHECK(std::abs(prob_sum - 1.0) < 1.0e-3);
+        CHECK(std::abs(cplm_events[0].logprob - base_events[0].logprob) > 1.0e-3F);
+
+        // 4. Reset/re-run isolation on single slot gives identical gate & logprob.
+        std::vector<TokenEvent> repeat_events;
+        GenerateRequest req_reset = req;
+        req_reset.reset_context = true;
+        req_reset.no_cache_retain = true;
+        const GenerateResult res2 = be.Generate(req_reset, [&](const TokenEvent& ev) {
+            repeat_events.push_back(ev);
+            return true;
+        });
+        REQUIRE_MESSAGE(res2.status.ok(), res2.status.message);
+        REQUIRE(!repeat_events.empty());
+        CHECK(repeat_events[0].has_cplm_copy_gate);
+        CHECK(std::abs(repeat_events[0].cplm_copy_gate - cplm_events[0].cplm_copy_gate) < 1.0e-5F);
+        CHECK(std::abs(repeat_events[0].logprob - cplm_events[0].logprob) < 1.0e-5F);
+    }
+
+    // 5. Concurrent multi-slot (`n_slots=2`) isolation check.
+    {
+        LoadOptions opts2 = opts;
+        opts2.n_slots = 2;
+        LlamaCppBackend be;
+        REQUIRE_MESSAGE(be.Load(opts2).ok(), "multi-slot CPLM load failed");
+        GenerateRequest ra = req;
+        ra.prompt = {1, 2, 3, 4};
+        ra.session_key = "slot-a";
+        GenerateRequest rb = req;
+        rb.prompt = {1, 5, 6, 7};
+        rb.session_key = "slot-b";
+        std::vector<TokenEvent> ea, eb;
+        auto fa = std::async(std::launch::async, [&] {
+            return be.Generate(ra, [&](const TokenEvent& ev) { ea.push_back(ev); return true; });
+        });
+        auto fb = std::async(std::launch::async, [&] {
+            return be.Generate(rb, [&](const TokenEvent& ev) { eb.push_back(ev); return true; });
+        });
+        REQUIRE(fa.get().status.ok());
+        REQUIRE(fb.get().status.ok());
+        REQUIRE(!ea.empty());
+        REQUIRE(!eb.empty());
+        CHECK(ea[0].has_cplm_copy_gate);
+        CHECK(eb[0].has_cplm_copy_gate);
+    }
+
+    // 6. Non-qwen3 architecture (`llama`) with valid sidecar loads in llama.cpp then fails closed in CPLM guard.
+    {
+        const auto nonq_path = tmp_dir / "tiny_llama.gguf";
+        const auto nonq_sidecar = tmp_dir / "tiny_llama.gguf.cplm.safetensors";
+        struct GgufDel { void operator()(gguf_context* p) const noexcept { gguf_free(p); } };
+        struct GgmlDel { void operator()(ggml_context* p) const noexcept { ggml_free(p); } };
+        std::unique_ptr<gguf_context, GgufDel> ctx(gguf_init_empty());
+        REQUIRE(ctx != nullptr);
+        gguf_set_val_str(ctx.get(), "general.architecture", "llama");
+        gguf_set_val_str(ctx.get(), "general.name", "cplm-unsupported-arch");
+        gguf_set_val_u32(ctx.get(), "llama.context_length", 128);
+        gguf_set_val_u32(ctx.get(), "llama.embedding_length", static_cast<std::uint32_t>(kEmbd));
+        gguf_set_val_u32(ctx.get(), "llama.block_count", 1);
+        gguf_set_val_u32(ctx.get(), "llama.feed_forward_length", static_cast<std::uint32_t>(kFf));
+        gguf_set_val_u32(ctx.get(), "llama.attention.head_count", static_cast<std::uint32_t>(kHead));
+        gguf_set_val_u32(ctx.get(), "llama.attention.head_count_kv", static_cast<std::uint32_t>(kHeadKv));
+        gguf_set_val_f32(ctx.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5F);
+        gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "gpt2");
+        const char* tokens[kVocab] = {"<|endoftext|>", "a", "b", "ab", "c", "d", "e", "f"};
+        gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens, kVocab);
+        const std::int32_t token_types[kVocab] = {3, 1, 1, 1, 1, 1, 1, 1};
+        gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types, kVocab);
+        const char* merges[1] = {"a b"};
+        gguf_set_arr_str(ctx.get(), "tokenizer.ggml.merges", merges, 1);
+        gguf_set_val_u32(ctx.get(), "tokenizer.ggml.eos_token_id", 0);
+        ggml_init_params gp{std::size_t{2} << 20, nullptr, /*no_alloc=*/false};
+        std::unique_ptr<ggml_context, GgmlDel> gctx(ggml_init(gp));
+        auto add_z = [&](ggml_tensor* t, const char* name, float v) {
+            ggml_set_name(t, name);
+            auto* d = static_cast<float*>(t->data);
+            for (std::int64_t i = 0; i < ggml_nelements(t); ++i) d[i] = v;
+            gguf_add_tensor(ctx.get(), t);
+        };
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kVocab), "token_embd.weight", 0.01F);
+        add_z(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "output_norm.weight", 1.0F);
+        add_z(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.attn_norm.weight", 1.0F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHead), "blk.0.attn_q.weight", 0.01F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_k.weight", 0.01F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kHeadDim * kHeadKv), "blk.0.attn_v.weight", 0.01F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kHeadDim * kHead, kEmbd), "blk.0.attn_output.weight", 0.01F);
+        add_z(ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, kEmbd), "blk.0.ffn_norm.weight", 1.0F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_gate.weight", 0.01F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kFf, kEmbd), "blk.0.ffn_down.weight", 0.01F);
+        add_z(ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, kEmbd, kFf), "blk.0.ffn_up.weight", 0.01F);
+        REQUIRE(gguf_write_to_file(ctx.get(), nonq_path.string().c_str(), /*only_meta=*/false));
+        std::filesystem::copy_file(sidecar_path, nonq_sidecar, std::filesystem::copy_options::overwrite_existing, ec);
+        LoadOptions nopts = opts;
+        nopts.model_path = nonq_path.string();
+        LlamaCppBackend be;
+        const Status st = be.Load(nopts);
         CHECK_FALSE(st.ok());
-        CHECK_FALSE(be.IsLoaded());
-        CHECK(st.message.find("not yet wired") != std::string::npos);
+        CHECK(st.message.find("unsupported model architecture") != std::string::npos);
     }
 
     std::filesystem::remove_all(tmp_dir, ec);

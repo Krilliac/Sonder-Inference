@@ -447,4 +447,32 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmApplySupportTilt(float* lp, std::size_t voc
 #endif
 }
 
+SONDER_CPLM_AVX2_TARGET void Avx2CplmAddToUnseen(float* lp, std::size_t vocab_size,
+                                                  const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+                                                  float add_unseen) noexcept {
+#if SONDER_CPLM_HAS_AVX2
+    const __m256 v_add = _mm256_set1_ps(add_unseen);
+    const __m256i v_cur = _mm256_set1_epi32(static_cast<int>(cur_gen));
+    std::size_t v = 0;
+    for (; v + 8 <= vocab_size; v += 8) {
+        const __m256 cur = _mm256_loadu_ps(lp + v);
+        const __m256i g = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(seen_gen + v));
+        const __m256 is_seen = _mm256_castsi256_ps(_mm256_cmpeq_epi32(g, v_cur));
+        const __m256 add_m = _mm256_andnot_ps(is_seen, v_add);
+        _mm256_storeu_ps(lp + v, _mm256_add_ps(cur, add_m));
+    }
+    for (; v < vocab_size; ++v) {
+        if (seen_gen[v] != cur_gen) {
+            lp[v] += add_unseen;
+        }
+    }
+#else
+    for (std::size_t v = 0; v < vocab_size; ++v) {
+        if (seen_gen[v] != cur_gen) {
+            lp[v] += add_unseen;
+        }
+    }
+#endif
+}
+
 }  // namespace sonder::backends::llamacpp::detail

@@ -1,5 +1,8 @@
 #include "shared_prefix_gqa_decode.hpp"
 
+#include "ggml.h"
+#include "ggml-cpu.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -1738,6 +1741,268 @@ SharedPrefixDecodeStepPlan SharedPrefixDecodePlanner::PlanStep(
     }
 
     return out;
+}
+
+namespace {
+
+bool VerifyLineageForCustom4d(const SlotSharedKvLineageTable* lineage_table,
+                              std::span<const std::size_t> slot_indices,
+                              std::size_t num_agents,
+                              std::size_t shared_len) noexcept {
+    if (lineage_table == nullptr) {
+        return true;
+    }
+    if (slot_indices.size() != num_agents || num_agents == 0u) {
+        return false;
+    }
+    const std::uint64_t ref_lid = lineage_table->lineage(slot_indices[0]);
+    if (ref_lid == 0u) {
+        return false;
+    }
+    for (std::size_t i = 0; i < num_agents; ++i) {
+        const std::size_t si = slot_indices[i];
+        if (lineage_table->lineage(si) != ref_lid || lineage_table->shared_len(si) < shared_len) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void SharedPrefixGqaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void* userdata) {
+    (void)nth;
+    if (ith != 0 || dst == nullptr || userdata == nullptr) {
+        return;
+    }
+    auto* state = static_cast<SharedPrefixCustom4dOpState*>(userdata);
+    state->executed = true;
+    state->ok = false;
+    state->executed_saved_kv_bytes = 0u;
+
+    const ggml_tensor* q_t = dst->src[0];
+    const ggml_tensor* k_t = dst->src[1];
+    const ggml_tensor* v_t = dst->src[2];
+    if (q_t == nullptr || k_t == nullptr || v_t == nullptr) {
+        return;
+    }
+    const auto* q_ptr = static_cast<const std::uint16_t*>(q_t->data);
+    const auto* k_ptr = static_cast<const std::uint16_t*>(k_t->data);
+    const auto* v_ptr = static_cast<const std::uint16_t*>(v_t->data);
+    std::uint16_t* out_bf16 = (dst->type == GGML_TYPE_BF16) ? static_cast<std::uint16_t*>(dst->data) : nullptr;
+    float* out_fp32 = (dst->type == GGML_TYPE_F32) ? static_cast<float*>(dst->data) : nullptr;
+    if (out_bf16 == nullptr && out_fp32 == nullptr) {
+        return;
+    }
+
+    const bool ok = ExecuteSharedPrefixGqaDecodeBf16(
+        state->geom, q_ptr, k_ptr, v_ptr,
+        state->k_suffix_per_agent, state->v_suffix_per_agent, state->suffix_lens,
+        out_bf16, out_fp32, state->pool, state->allow_avx2);
+    state->ok = ok;
+    if (ok) {
+        state->kv_bytes_uncoalesced = ComputeUncoalescedKvBytesBf16(state->geom, state->suffix_lens);
+        state->kv_bytes_fused = ComputeFusedKvBytesBf16(state->geom, state->suffix_lens);
+        state->executed_saved_kv_bytes = (state->kv_bytes_uncoalesced > state->kv_bytes_fused)
+                                             ? (state->kv_bytes_uncoalesced - state->kv_bytes_fused)
+                                             : 0u;
+    }
+}
+
+}  // namespace
+
+ggml_tensor* BuildSharedPrefixGqaCustom4dOp(
+    ggml_context* ctx,
+    ggml_tensor* q_agents_bf16,
+    ggml_tensor* k_shared_bf16,
+    ggml_tensor* v_shared_bf16,
+    SharedPrefixCustom4dOpState& state,
+    const SlotSharedKvLineageTable* lineage_table,
+    std::span<const std::size_t> slot_indices,
+    bool output_fp32) noexcept {
+    if (ctx == nullptr || q_agents_bf16 == nullptr || k_shared_bf16 == nullptr || v_shared_bf16 == nullptr) {
+        return nullptr;
+    }
+    if (q_agents_bf16->type != GGML_TYPE_BF16 || k_shared_bf16->type != GGML_TYPE_BF16 ||
+        v_shared_bf16->type != GGML_TYPE_BF16) {
+        return nullptr;
+    }
+    if (!ggml_is_contiguous(q_agents_bf16) || !ggml_is_contiguous(k_shared_bf16) ||
+        !ggml_is_contiguous(v_shared_bf16)) {
+        return nullptr;
+    }
+    const auto& g = state.geom;
+    if (g.num_agents == 0u || g.num_q_heads == 0u || g.num_kv_heads == 0u ||
+        g.head_dim == 0u || (g.num_q_heads % g.num_kv_heads) != 0u) {
+        return nullptr;
+    }
+    if (q_agents_bf16->ne[0] != static_cast<std::int64_t>(g.head_dim) ||
+        q_agents_bf16->ne[1] != static_cast<std::int64_t>(g.num_q_heads) ||
+        q_agents_bf16->ne[2] != static_cast<std::int64_t>(g.num_agents) ||
+        q_agents_bf16->ne[3] != 1) {
+        return nullptr;
+    }
+    if (g.shared_len > 0u) {
+        if (k_shared_bf16->ne[0] != static_cast<std::int64_t>(g.head_dim) ||
+            k_shared_bf16->ne[1] != static_cast<std::int64_t>(g.shared_len) ||
+            k_shared_bf16->ne[2] != static_cast<std::int64_t>(g.num_kv_heads) ||
+            k_shared_bf16->ne[3] != 1 ||
+            v_shared_bf16->ne[0] != static_cast<std::int64_t>(g.head_dim) ||
+            v_shared_bf16->ne[1] != static_cast<std::int64_t>(g.shared_len) ||
+            v_shared_bf16->ne[2] != static_cast<std::int64_t>(g.num_kv_heads) ||
+            v_shared_bf16->ne[3] != 1) {
+            return nullptr;
+        }
+    }
+    if (!VerifyLineageForCustom4d(lineage_table, slot_indices, g.num_agents, g.shared_len)) {
+        return nullptr;
+    }
+    state.executed = false;
+    state.ok = false;
+    state.kv_bytes_uncoalesced = 0u;
+    state.kv_bytes_fused = 0u;
+    state.executed_saved_kv_bytes = 0u;
+
+    ggml_tensor* args[3]{q_agents_bf16, k_shared_bf16, v_shared_bf16};
+    return ggml_custom_4d(
+        ctx,
+        output_fp32 ? GGML_TYPE_F32 : GGML_TYPE_BF16,
+        static_cast<std::int64_t>(g.head_dim),
+        static_cast<std::int64_t>(g.num_q_heads),
+        static_cast<std::int64_t>(g.num_agents),
+        1,
+        args,
+        3,
+        &SharedPrefixGqaCustom4dCallback,
+        /*n_tasks=*/1,
+        &state);
+}
+
+SharedPrefixCustom4dExecutionResult ExecuteSharedPrefixGqaCustom4dGraph(
+    const SharedPrefixGqaGeometry& geom,
+    const std::uint16_t* q_agents_bf16,
+    const std::uint16_t* k_shared_bf16,
+    const std::uint16_t* v_shared_bf16,
+    std::span<const std::uint16_t* const> k_suffix_per_agent,
+    std::span<const std::uint16_t* const> v_suffix_per_agent,
+    std::span<const std::size_t> suffix_lens,
+    std::uint16_t* out_bf16,
+    float* out_fp32,
+    const SlotSharedKvLineageTable* lineage_table,
+    std::span<const std::size_t> slot_indices,
+    bool enable_hook,
+    bool allow_avx2,
+    GqaDecodeThreadPool* pool) noexcept {
+    SharedPrefixCustom4dExecutionResult res{};
+    if (!ValidateGeometryCommon(geom, k_suffix_per_agent, v_suffix_per_agent, suffix_lens, q_agents_bf16, out_bf16,
+                                out_fp32)) {
+        return res;
+    }
+    res.kv_bytes_uncoalesced = ComputeUncoalescedKvBytesBf16(geom, suffix_lens);
+    res.kv_bytes_fused = ComputeFusedKvBytesBf16(geom, suffix_lens);
+    const std::uint64_t planned =
+        (res.kv_bytes_uncoalesced > res.kv_bytes_fused) ? (res.kv_bytes_uncoalesced - res.kv_bytes_fused) : 0u;
+    const bool lineage_ok = VerifyLineageForCustom4d(lineage_table, slot_indices, geom.num_agents, geom.shared_len);
+    if (lineage_ok && geom.num_agents >= 2u && geom.shared_len > 0u) {
+        res.planned_saved_kv_bytes = planned;
+    }
+
+    if (!enable_hook || !lineage_ok) {
+        // Hook disabled or lineage unverified: run baseline per-agent path; NEVER report executed savings.
+        res.hook_executed = false;
+        res.executed_saved_kv_bytes = 0u;
+        res.ok = ExecuteUncoalescedGqaDecodeBf16(
+            geom, q_agents_bf16, k_shared_bf16, v_shared_bf16,
+            k_suffix_per_agent, v_suffix_per_agent, suffix_lens,
+            out_bf16, out_fp32, pool, allow_avx2);
+        return res;
+    }
+
+    try {
+        const std::size_t mem_bytes =
+            ggml_tensor_overhead() * 8u + ggml_graph_overhead() + 8192u;
+        thread_local std::vector<std::uint8_t> arena;
+        if (arena.size() < mem_bytes) {
+            arena.resize(mem_bytes);
+        }
+        ggml_init_params gparams{arena.size(), arena.data(), /*no_alloc=*/true};
+        ggml_context* gctx = ggml_init(gparams);
+        if (gctx == nullptr) {
+            return res;
+        }
+        auto free_ctx = [](ggml_context* p) noexcept {
+            if (p != nullptr) ggml_free(p);
+        };
+        std::unique_ptr<ggml_context, decltype(free_ctx)> guard(gctx, free_ctx);
+
+        const std::int64_t s_len_t = static_cast<std::int64_t>(std::max<std::size_t>(1u, geom.shared_len));
+        ggml_tensor* q_t = ggml_new_tensor_3d(
+            gctx, GGML_TYPE_BF16,
+            static_cast<std::int64_t>(geom.head_dim),
+            static_cast<std::int64_t>(geom.num_q_heads),
+            static_cast<std::int64_t>(geom.num_agents));
+        ggml_tensor* k_t = ggml_new_tensor_3d(
+            gctx, GGML_TYPE_BF16,
+            static_cast<std::int64_t>(geom.head_dim),
+            s_len_t,
+            static_cast<std::int64_t>(geom.num_kv_heads));
+        ggml_tensor* v_t = ggml_new_tensor_3d(
+            gctx, GGML_TYPE_BF16,
+            static_cast<std::int64_t>(geom.head_dim),
+            s_len_t,
+            static_cast<std::int64_t>(geom.num_kv_heads));
+        if (q_t == nullptr || k_t == nullptr || v_t == nullptr) {
+            return res;
+        }
+        q_t->data = const_cast<std::uint16_t*>(q_agents_bf16);
+        k_t->data = const_cast<std::uint16_t*>(k_shared_bf16);
+        v_t->data = const_cast<std::uint16_t*>(v_shared_bf16);
+
+        SharedPrefixCustom4dOpState state;
+        state.geom = geom;
+        state.k_suffix_per_agent = k_suffix_per_agent;
+        state.v_suffix_per_agent = v_suffix_per_agent;
+        state.suffix_lens = suffix_lens;
+        state.allow_avx2 = allow_avx2;
+        state.pool = pool;
+
+        const bool want_fp32_out = (out_fp32 != nullptr && out_bf16 == nullptr);
+        ggml_tensor* out_t = BuildSharedPrefixGqaCustom4dOp(
+            gctx, q_t, k_t, v_t, state, lineage_table, slot_indices, want_fp32_out);
+        if (out_t == nullptr) {
+            return res;
+        }
+        if (want_fp32_out) {
+            out_t->data = out_fp32;
+        } else {
+            out_t->data = out_bf16;
+        }
+
+        ggml_cgraph* gf = ggml_new_graph(gctx);
+        if (gf == nullptr) {
+            return res;
+        }
+        ggml_build_forward_expand(gf, out_t);
+        const ggml_status gst = ggml_graph_compute_with_ctx(gctx, gf, /*n_threads=*/1);
+        if (gst != GGML_STATUS_SUCCESS || !state.executed || !state.ok) {
+            return res;
+        }
+        if (out_bf16 != nullptr && out_fp32 != nullptr) {
+            const std::size_t n_elems = geom.num_agents * geom.num_q_heads * geom.head_dim;
+            for (std::size_t i = 0; i < n_elems; ++i) {
+                out_fp32[i] = Bf16ToFp32(out_bf16[i]);
+            }
+        }
+        res.ok = true;
+        res.hook_executed = true;
+        res.executed_saved_kv_bytes = (geom.num_agents >= 2u && geom.shared_len > 0u)
+                                          ? state.executed_saved_kv_bytes
+                                          : 0u;
+        return res;
+    } catch (...) {
+        res.ok = false;
+        res.hook_executed = false;
+        res.executed_saved_kv_bytes = 0u;
+        return res;
+    }
 }
 
 }  // namespace sonder::backends::llamacpp

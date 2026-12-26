@@ -42,6 +42,9 @@
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include "sonder/inference/model_architecture.hpp"
 
+struct ggml_context;
+struct ggml_tensor;
+
 namespace sonder::backends::llamacpp {
 
 // ---- Low-level IEEE BF16 & Block-32 Q8_0 / FWHT-32 Helpers ----
@@ -410,5 +413,64 @@ private:
     std::vector<std::size_t> shared_len_;
     std::uint64_t next_lineage_ = 1u;
 };
+
+// ---- Opt-In CPU `ggml_custom_4d` Shared-Prefix GQA Execution Hook (Priority 4 / Track C) ----
+
+struct SharedPrefixCustom4dOpState {
+    SharedPrefixGqaGeometry geom{};
+    std::span<const std::uint16_t* const> k_suffix_per_agent{};
+    std::span<const std::uint16_t* const> v_suffix_per_agent{};
+    std::span<const std::size_t> suffix_lens{};
+    bool allow_avx2 = true;
+    GqaDecodeThreadPool* pool = nullptr;
+    // Output receipts populated strictly when the `ggml_custom_4d` callback actually executes.
+    bool executed = false;
+    bool ok = false;
+    std::uint64_t kv_bytes_uncoalesced = 0;
+    std::uint64_t kv_bytes_fused = 0;
+    std::uint64_t executed_saved_kv_bytes = 0;
+};
+
+// Builds a CPU `ggml_custom_4d` node (`args = {q_agents, k_shared, v_shared}`) that executes
+// single-read shared-prefix BF16 GQA attention into an F32 or BF16 output tensor of shape
+// `[head_dim, num_q_heads, num_agents, 1]`. Returns `nullptr` (fail-closed) on invalid geometry,
+// non-BF16/non-contiguous inputs, or unverified `seq_cp` lineage when provided.
+[[nodiscard]] ggml_tensor* BuildSharedPrefixGqaCustom4dOp(
+    ggml_context* ctx,
+    ggml_tensor* q_agents_bf16,
+    ggml_tensor* k_shared_bf16,
+    ggml_tensor* v_shared_bf16,
+    SharedPrefixCustom4dOpState& state,
+    const SlotSharedKvLineageTable* lineage_table = nullptr,
+    std::span<const std::size_t> slot_indices = {},
+    bool output_fp32 = false) noexcept;
+
+struct SharedPrefixCustom4dExecutionResult {
+    bool ok = false;
+    bool hook_executed = false;
+    std::uint64_t planned_saved_kv_bytes = 0;
+    std::uint64_t executed_saved_kv_bytes = 0;
+    std::uint64_t kv_bytes_uncoalesced = 0;
+    std::uint64_t kv_bytes_fused = 0;
+};
+
+// Executes a standalone `ggml_cgraph` containing `BuildSharedPrefixGqaCustom4dOp` on CPU
+// via `ggml_graph_compute_with_ctx`, tracking `planned_saved_kv_bytes` and
+// `executed_saved_kv_bytes` separately so unexecuted plans never masquerade as executed savings.
+[[nodiscard]] SharedPrefixCustom4dExecutionResult ExecuteSharedPrefixGqaCustom4dGraph(
+    const SharedPrefixGqaGeometry& geom,
+    const std::uint16_t* q_agents_bf16,
+    const std::uint16_t* k_shared_bf16,
+    const std::uint16_t* v_shared_bf16,
+    std::span<const std::uint16_t* const> k_suffix_per_agent,
+    std::span<const std::uint16_t* const> v_suffix_per_agent,
+    std::span<const std::size_t> suffix_lens,
+    std::uint16_t* out_bf16,
+    float* out_fp32 = nullptr,
+    const SlotSharedKvLineageTable* lineage_table = nullptr,
+    std::span<const std::size_t> slot_indices = {},
+    bool enable_hook = true,
+    bool allow_avx2 = true,
+    GqaDecodeThreadPool* pool = nullptr) noexcept;
 
 }  // namespace sonder::backends::llamacpp

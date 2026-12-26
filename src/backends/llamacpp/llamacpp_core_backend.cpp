@@ -2018,9 +2018,11 @@ private:
         req.requeue_count = requeue_count;
         req.no_cache_retain = no_cache_retain;
         req.cache_scope = std::string(cache_scope);
-        if (execution_resume != nullptr && !execution_resume->generated_token_ids.empty()) {
-            req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
-                              execution_resume->generated_token_ids.end());
+        if (execution_resume != nullptr) {
+            if (!execution_resume->generated_token_ids.empty()) {
+                req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
+                                  execution_resume->generated_token_ids.end());
+            }
             if (!execution_resume->backend_state_blob.empty() && execution_resume->token_position > 0 &&
                 execution_resume->token_position < req.prompt.size()) {
                 req.restore_state = execution_resume->backend_state_blob;
