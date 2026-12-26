@@ -1,13 +1,18 @@
 // Unit tests for LlamaCppBackend mid-smoke-decode fault injection, pending-queue
 // admission bounds, and pre-admission cancellation pruning.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1747,4 +1752,390 @@ TEST_CASE("llamacpp patch 0009: live llama_decode BF16 shared-prefix GQA hook ex
         static_cast<unsigned long long>(hooked_bf16.stats.executed_saved_kv_bytes),
         static_cast<unsigned long long>(hooked_bf16.stats.executed_kv_token_reads_saved),
         upstream_bf16.decode_ms, up_ms_tok, hooked_bf16.decode_ms, hk_ms_tok, speedup, min_cos);
+}
+
+namespace {
+
+std::string WriteOrrery3x1Q4Gguf(const std::string& suffix,
+                                 std::int64_t n_layers,
+                                 std::int64_t n_head,
+                                 std::int64_t n_head_kv,
+                                 std::int64_t head_dim,
+                                 std::int64_t n_ff,
+                                 std::uint32_t n_ctx) {
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    struct GgmlDeleter {
+        void operator()(ggml_context* p) const noexcept {
+            if (p != nullptr) ggml_free(p);
+        }
+    };
+    struct Q4_0Block {
+        ggml_fp16_t d;
+        std::uint8_t qs[16];
+    };
+    static_assert(sizeof(Q4_0Block) == 18u);
+    REQUIRE(ggml_type_size(GGML_TYPE_Q4_0) == 18u);
+    REQUIRE(ggml_blck_size(GGML_TYPE_Q4_0) == 32);
+
+    const std::int64_t n_embd = n_head * head_dim;
+    const std::int64_t n_embd_kv = n_head_kv * head_dim;
+    constexpr std::int64_t kVocab = 32;
+    REQUIRE((n_embd % 32) == 0);
+    REQUIRE((n_embd_kv % 32) == 0);
+    REQUIRE((n_ff % 32) == 0);
+
+    std::unique_ptr<gguf_context, GgufDeleter> ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    gguf_set_val_str(ctx.get(), "general.architecture", "llama");
+    gguf_set_val_str(ctx.get(), "general.name", "orrery-3x1-gqa-mt-bench");
+    gguf_set_val_u32(ctx.get(), "llama.context_length", n_ctx);
+    gguf_set_val_u32(ctx.get(), "llama.embedding_length", static_cast<std::uint32_t>(n_embd));
+    gguf_set_val_u32(ctx.get(), "llama.block_count", static_cast<std::uint32_t>(n_layers));
+    gguf_set_val_u32(ctx.get(), "llama.feed_forward_length", static_cast<std::uint32_t>(n_ff));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count", static_cast<std::uint32_t>(n_head));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count_kv", static_cast<std::uint32_t>(n_head_kv));
+    gguf_set_val_f32(ctx.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "gpt2");
+    std::vector<const char*> tokens = {
+        "<|endoftext|>", "a", "b", "c", "d", "e", "f", "g",
+        "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w",
+        "x", "y", "z", "0", "1", "2", "3", "4",
+    };
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens.data(), static_cast<std::size_t>(kVocab));
+    std::int32_t token_types[kVocab];
+    token_types[0] = 3;
+    for (std::int64_t i = 1; i < kVocab; ++i) token_types[i] = 1;
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types, kVocab);
+    const char* merges[1] = {"a b"};
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.merges", merges, 1);
+    gguf_set_val_u32(ctx.get(), "tokenizer.ggml.eos_token_id", 0u);
+
+    const std::size_t arena_bytes = static_cast<std::size_t>(160) << 20;
+    ggml_init_params gparams{arena_bytes, nullptr, /*no_alloc=*/false};
+    std::unique_ptr<ggml_context, GgmlDeleter> gctx(ggml_init(gparams));
+    REQUIRE(gctx != nullptr);
+
+    std::uint32_t rng_state = 20261227u;
+    auto next_u32 = [&]() -> std::uint32_t {
+        rng_state = rng_state * 1664525u + 1013904223u;
+        return rng_state;
+    };
+    auto add_1d = [&](const char* tname, std::int64_t n0, float val) {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n0);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        auto* p = static_cast<float*>(t->data);
+        for (std::int64_t i = 0; i < n0; ++i) p[i] = val;
+        gguf_add_tensor(ctx.get(), t);
+    };
+    auto add_2d_q4 = [&](const char* tname, std::int64_t n0, std::int64_t n1, float scale) {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_Q4_0, n0, n1);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        const std::size_t n_blocks = static_cast<std::size_t>((n0 * n1) / 32);
+        const ggml_fp16_t d_val = ggml_fp32_to_fp16(scale);
+        auto* blk = static_cast<Q4_0Block*>(t->data);
+        for (std::size_t b = 0; b < n_blocks; ++b) {
+            blk[b].d = d_val;
+            for (int k = 0; k < 16; k += 4) {
+                const std::uint32_t r = next_u32();
+                std::memcpy(&blk[b].qs[k], &r, 4u);
+            }
+        }
+        gguf_add_tensor(ctx.get(), t);
+    };
+
+    add_2d_q4("token_embd.weight", n_embd, kVocab, 0.03F);
+    add_1d("output_norm.weight", n_embd, 1.0F);
+    add_2d_q4("output.weight", n_embd, kVocab, 0.03F);
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(n_layers) * 9u);
+    auto keep_name = [&](const std::string& s) -> const char* {
+        names.push_back(s);
+        return names.back().c_str();
+    };
+    constexpr float kWScale = 0.004F;
+    for (std::int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_1d(keep_name(p + "attn_norm.weight"), n_embd, 1.0F);
+        add_2d_q4(keep_name(p + "attn_q.weight"), n_embd, n_embd, kWScale);
+        add_2d_q4(keep_name(p + "attn_k.weight"), n_embd, n_embd_kv, kWScale);
+        add_2d_q4(keep_name(p + "attn_v.weight"), n_embd, n_embd_kv, kWScale);
+        add_2d_q4(keep_name(p + "attn_output.weight"), n_embd, n_embd, kWScale);
+        add_1d(keep_name(p + "ffn_norm.weight"), n_embd, 1.0F);
+        add_2d_q4(keep_name(p + "ffn_gate.weight"), n_embd, n_ff, kWScale);
+        add_2d_q4(keep_name(p + "ffn_down.weight"), n_ff, n_embd, kWScale);
+        add_2d_q4(keep_name(p + "ffn_up.weight"), n_embd, n_ff, kWScale);
+    }
+
+    const std::string path = MakeTempTinyGgufPath(suffix);
+    REQUIRE(gguf_write_to_file(ctx.get(), path.c_str(), /*only_meta=*/false));
+    return path;
+}
+
+double MedianOf(std::vector<double> vals) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    const std::size_t n = vals.size();
+    if ((n & 1u) == 1u) return vals[n / 2u];
+    return 0.5 * (vals[n / 2u - 1u] + vals[n / 2u]);
+}
+
+}  // namespace
+
+TEST_CASE("llamacpp patch 0009: 20-layer Orrery 3x1 multi-thread scaling benchmark") {
+    const char* out_path_env = std::getenv("SONDER_PATCH0009_MT_BENCH_OUT");
+    if (out_path_env == nullptr || out_path_env[0] == '\0') {
+        return;
+    }
+
+    constexpr std::int64_t kLayers = 20;
+    constexpr std::int64_t kHead = 16;
+    constexpr std::int64_t kHeadKv = 4;
+    constexpr std::int64_t kHeadDim = 128;
+    constexpr std::int64_t kFf = 64;
+    constexpr std::uint32_t kNCtx = 2560;
+    constexpr std::size_t kSharedPrefix = 2048;
+    constexpr std::size_t kSuffixTokens = 4;
+    constexpr std::int32_t kGenTokens = 9;  // 8 pure concurrent decode steps after step 0
+    constexpr std::size_t kWarmupIters = 1;
+    constexpr std::size_t kMeasureIters = 7;
+
+    const std::string gguf_path =
+        WriteOrrery3x1Q4Gguf("orrery_3x1_20l_mt.gguf", kLayers, kHead, kHeadKv, kHeadDim, kFf, kNCtx);
+    const ScopedFileRemove cleanup{gguf_path};
+    const std::uint64_t model_file_bytes = static_cast<std::uint64_t>(std::filesystem::file_size(gguf_path));
+
+    std::vector<Token> shared_p(kSharedPrefix);
+    for (std::size_t i = 0; i < kSharedPrefix; ++i) {
+        shared_p[i] = static_cast<Token>((i % 30u) + 1u);
+    }
+
+    struct ModeStats {
+        double median_decode_ms = 0.0;
+        double median_e2e_ms = 0.0;
+        std::vector<double> decode_ms_samples;
+        std::vector<double> e2e_ms_samples;
+        std::uint64_t saved_kv_bytes_per_iter = 0;
+        std::uint64_t saved_kv_reads_per_iter = 0;
+        std::uint64_t fused_steps_per_iter = 0;
+        std::vector<std::vector<Token>> tokens;
+        std::vector<std::vector<float>> step0_lps;
+    };
+
+    auto run_mode = [&](std::size_t n_agents, std::int32_t n_threads, bool coalesce, bool hook_on) -> ModeStats {
+        std::vector<std::vector<Token>> prompts(n_agents);
+        for (std::size_t a = 0; a < n_agents; ++a) {
+            prompts[a] = shared_p;
+            for (std::size_t j = 0; j < kSuffixTokens; ++j) {
+                prompts[a].push_back(static_cast<Token>(((a * 7u + j * 3u) % 30u) + 1u));
+            }
+        }
+
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_gpu_layers = 0;
+        opts.n_ctx = static_cast<std::int32_t>(kNCtx);
+        opts.n_batch = 512;
+        opts.n_ubatch = 512;
+        opts.n_threads = n_threads;
+        opts.n_slots = static_cast<std::int32_t>(n_agents);
+        opts.kv_unified = true;
+        opts.type_k = KvCacheType::kBF16;
+        opts.type_v = KvCacheType::kBF16;
+        opts.flash_attn = FlashAttention::kEnabled;
+        opts.prefix_cache = true;
+        opts.prefix_coalesce = coalesce;
+        opts.enable_shared_prefix_gqa_cpu_hook = hook_on;
+        opts.min_coalesce_prefix_tokens = 32;
+        opts.max_coalesce_wait_ms = 60000;
+
+        LlamaCppBackend be;
+        const Status ls = be.Load(opts);
+        REQUIRE_MESSAGE(ls.ok(), ls.message);
+
+        ModeStats out;
+        for (std::size_t iter = 0; iter < kWarmupIters + kMeasureIters; ++iter) {
+            const auto stats_before = be.GetSharedPrefixDecodeStats();
+            std::vector<std::vector<Token>> iter_tokens(n_agents);
+            std::vector<std::vector<float>> iter_lps(n_agents);
+            std::vector<std::chrono::steady_clock::time_point> t_first(n_agents);
+            std::vector<std::chrono::steady_clock::time_point> t_last(n_agents);
+
+            detail::ScopedWaitForPendingBeforeFirstAdmitForTest admit_barrier(n_agents, 60000u);
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<std::future<GenerateResult>> futs;
+            futs.reserve(n_agents);
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                futs.push_back(std::async(std::launch::async, [&, a, iter] {
+                    GenerateRequest req;
+                    req.prompt = prompts[a];
+                    req.session_key = "mt-i" + std::to_string(iter) + "-a" + std::to_string(a);
+                    req.reset_context = true;
+                    req.max_new_tokens = kGenTokens;
+                    req.sampling.temperature = 0.0F;
+                    req.sampling.compute_logprobs = true;
+                    req.sampling.top_logprobs = 20;
+                    return be.Generate(req, [&, a](const TokenEvent& ev) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (ev.index == 0) {
+                            t_first[a] = now;
+                            if (!ev.top_logprobs.empty()) {
+                                std::vector<float> lp(32, -30.0F);
+                                for (const auto& c : ev.top_logprobs) {
+                                    if (c.first >= 0 && c.first < 32) {
+                                        lp[static_cast<std::size_t>(c.first)] = c.second;
+                                    }
+                                }
+                                iter_lps[a] = std::move(lp);
+                            }
+                        }
+                        if (ev.index == kGenTokens - 1) {
+                            t_last[a] = now;
+                        }
+                        iter_tokens[a].push_back(ev.token);
+                        return true;
+                    });
+                }));
+            }
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                const auto gr = futs[a].get();
+                REQUIRE_MESSAGE(gr.status.ok(), gr.status.message);
+                REQUIRE_MESSAGE(iter_tokens[a].size() == static_cast<std::size_t>(kGenTokens),
+                                "iter=" << iter << " agent=" << a << " stop=" << ToString(gr.stop_reason)
+                                        << " got=" << iter_tokens[a].size());
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto stats_after = be.GetSharedPrefixDecodeStats();
+            const std::uint64_t saved_bytes =
+                stats_after.executed_saved_kv_bytes - stats_before.executed_saved_kv_bytes;
+            const std::uint64_t saved_reads =
+                stats_after.executed_kv_token_reads_saved - stats_before.executed_kv_token_reads_saved;
+            const std::uint64_t fused_steps =
+                stats_after.fused_decode_steps - stats_before.fused_decode_steps;
+
+            if (hook_on) {
+                REQUIRE(saved_bytes > 0u);
+            } else {
+                REQUIRE(saved_bytes == 0u);
+            }
+
+            if (iter >= kWarmupIters) {
+                auto first_min = t_first[0];
+                auto last_max = t_last[0];
+                for (std::size_t a = 1; a < n_agents; ++a) {
+                    if (t_first[a] < first_min) first_min = t_first[a];
+                    if (t_last[a] > last_max) last_max = t_last[a];
+                }
+                const double decode_total_ms =
+                    std::chrono::duration<double, std::milli>(last_max - first_min).count();
+                const double ms_per_decode =
+                    decode_total_ms / static_cast<double>(kGenTokens - 1);
+                const double e2e_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                out.decode_ms_samples.push_back(ms_per_decode);
+                out.e2e_ms_samples.push_back(e2e_ms);
+                out.saved_kv_bytes_per_iter = saved_bytes;
+                out.saved_kv_reads_per_iter = saved_reads;
+                out.fused_steps_per_iter = fused_steps;
+                if (out.tokens.empty()) {
+                    out.tokens = std::move(iter_tokens);
+                    out.step0_lps = std::move(iter_lps);
+                }
+            }
+        }
+        out.median_decode_ms = MedianOf(out.decode_ms_samples);
+        out.median_e2e_ms = MedianOf(out.e2e_ms_samples);
+        be.Unload();
+        return out;
+    };
+
+    const std::vector<std::size_t> agent_counts{4u, 8u};
+    const std::vector<std::int32_t> thread_counts{1, 2, 4, 8};
+
+    std::ostringstream js;
+    js << "{\n";
+    js << "  \"model\": {\n";
+    js << "    \"layers\": " << kLayers << ", \"n_head\": " << kHead << ", \"n_head_kv\": " << kHeadKv
+       << ", \"head_dim\": " << kHeadDim << ", \"n_ff\": " << kFf << ", \"quant\": \"Q4_0\""
+       << ", \"file_bytes\": " << model_file_bytes << ", \"n_ctx\": " << kNCtx
+       << ", \"shared_prefix\": " << kSharedPrefix << ", \"suffix_tokens\": " << kSuffixTokens
+       << ", \"gen_tokens\": " << kGenTokens << ", \"decode_steps_measured\": " << (kGenTokens - 1)
+       << ", \"warmup_iters\": " << kWarmupIters << ", \"measure_iters\": " << kMeasureIters
+       << ", \"n_gpu_layers\": 0\n";
+    js << "  },\n";
+    js << "  \"results\": [\n";
+
+    bool first_row = true;
+    for (std::size_t n_agents : agent_counts) {
+        double base_off_1t = 0.0;
+        double base_on_1t = 0.0;
+        for (std::int32_t n_threads : thread_counts) {
+            // Both modes use identical shared KV cells (`coalesce=true`) to isolate
+            // upstream `ggml_flash_attn_ext` (hook OFF) vs Patch 0009 `shared_prefix_gqa` (hook ON).
+            const ModeStats off = run_mode(n_agents, n_threads, /*coalesce=*/true, /*hook_on=*/false);
+            const ModeStats on = run_mode(n_agents, n_threads, /*coalesce=*/true, /*hook_on=*/true);
+            if (n_threads == 1) {
+                base_off_1t = off.median_decode_ms;
+                base_on_1t = on.median_decode_ms;
+            }
+            const double speedup = (on.median_decode_ms > 0.0) ? (off.median_decode_ms / on.median_decode_ms) : 0.0;
+            const double off_scale = (off.median_decode_ms > 0.0) ? (base_off_1t / off.median_decode_ms) : 0.0;
+            const double on_scale = (on.median_decode_ms > 0.0) ? (base_on_1t / on.median_decode_ms) : 0.0;
+
+            double min_cos = 1.0;
+            std::size_t tok_match = 0u;
+            std::size_t tok_total = 0u;
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                for (std::size_t k = 0; k < off.tokens[a].size() && k < on.tokens[a].size(); ++k) {
+                    ++tok_total;
+                    if (off.tokens[a][k] == on.tokens[a][k]) ++tok_match;
+                }
+                CHECK(!off.step0_lps[a].empty());
+                CHECK(!on.step0_lps[a].empty());
+                if (!off.step0_lps[a].empty() && !on.step0_lps[a].empty()) {
+                    const double c = LogprobCosineSimilarity(off.step0_lps[a], on.step0_lps[a]);
+                    min_cos = std::min(min_cos, c);
+                }
+            }
+            CHECK(tok_match == tok_total);
+            CHECK(min_cos >= 0.999999);
+
+            std::printf(
+                "[PATCH0009-MT] N=%zu T=%d | off=%.3f ms/dec (%.2fx vs 1T) | on=%.3f ms/dec (%.2fx vs 1T) | "
+                "speedup=%.2fx | saved_bytes=%llu saved_reads=%llu | min_cos=%.7f tok=%zu/%zu\n",
+                n_agents, n_threads, off.median_decode_ms, off_scale, on.median_decode_ms, on_scale,
+                speedup, static_cast<unsigned long long>(on.saved_kv_bytes_per_iter),
+                static_cast<unsigned long long>(on.saved_kv_reads_per_iter),
+                min_cos, tok_match, tok_total);
+            std::fflush(stdout);
+
+            if (!first_row) js << ",\n";
+            first_row = false;
+            js << "    {\"N\": " << n_agents << ", \"n_threads\": " << n_threads
+               << ", \"off_median_ms_decode\": " << off.median_decode_ms
+               << ", \"on_median_ms_decode\": " << on.median_decode_ms
+               << ", \"off_median_e2e_ms\": " << off.median_e2e_ms
+               << ", \"on_median_e2e_ms\": " << on.median_e2e_ms
+               << ", \"speedup_off_over_on\": " << speedup
+               << ", \"off_scaling_vs_1t\": " << off_scale
+               << ", \"on_scaling_vs_1t\": " << on_scale
+               << ", \"executed_saved_kv_bytes\": " << on.saved_kv_bytes_per_iter
+               << ", \"executed_saved_kv_reads\": " << on.saved_kv_reads_per_iter
+               << ", \"fused_decode_steps\": " << on.fused_steps_per_iter
+               << ", \"min_cos\": " << min_cos
+               << ", \"token_match\": \"" << tok_match << "/" << tok_total << "\"}";
+        }
+    }
+    js << "\n  ]\n}\n";
+
+    std::ofstream ofs(out_path_env, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs << js.str();
 }

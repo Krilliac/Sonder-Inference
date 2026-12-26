@@ -18,6 +18,7 @@
 #include <limits>
 #include <memory>
 #include <random>
+#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1513,13 +1514,34 @@ TEST_CASE("cplm sidecar: Wave-10 CSR v1 inline self-contained parity and fail-cl
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_dense.data(), b_dense.size(), kD, kV, h_dense, err), err);
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_u16.data(), b_u16.size(), kD, kV, h_u16, err), err);
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_u32.data(), b_u32.size(), kD, kV, h_u32, err), err);
-    CHECK(h_dense.weights().lex_uni_keys == h_u16.weights().lex_uni_keys);
-    CHECK(h_dense.weights().lex_uni_ids == h_u16.weights().lex_uni_ids);
-    CHECK(h_dense.weights().lex_uni_cnts == h_u16.weights().lex_uni_cnts);
-    CHECK(h_dense.weights().lex_bi_keys == h_u16.weights().lex_bi_keys);
-    CHECK(h_dense.weights().lex_bi_ids == h_u16.weights().lex_bi_ids);
-    CHECK(h_dense.weights().lex_bi_cnts == h_u16.weights().lex_bi_cnts);
-    CHECK(h_u32.weights().lex_uni_cnts[0] == 70000.0F);
+    // Verify native compact CSR storage and zero leftover legacy dense vectors.
+    CHECK(h_dense.weights().lex_uni_keys.empty());
+    CHECK(h_dense.weights().lex_uni_keys.capacity() == 0u);
+    CHECK(h_dense.weights().lex_uni_ids.empty());
+    CHECK(h_dense.weights().lex_uni_cnts.empty());
+    CHECK(h_dense.weights().lex_bi_keys.empty());
+    CHECK(h_dense.weights().lex_bi_ids.empty());
+    CHECK(h_dense.weights().lex_bi_cnts.empty());
+    CHECK(h_u16.weights().lex_uni_keys.empty());
+    CHECK(h_u16.weights().lex_uni_keys.capacity() == 0u);
+    CHECK(h_u16.weights().lex_bi_keys.empty());
+    CHECK(h_u16.weights().lex_bi_keys.capacity() == 0u);
+    CHECK(h_dense.weights().lex_uni_csr.compact_u16_vocab);
+    CHECK(h_dense.weights().lex_uni_csr.cnts_is_u16);
+    CHECK(h_dense.weights().lex_uni_csr.keys_uni_u16 == h_u16.weights().lex_uni_csr.keys_uni_u16);
+    CHECK(h_dense.weights().lex_uni_csr.indptr == h_u16.weights().lex_uni_csr.indptr);
+    CHECK(h_dense.weights().lex_uni_csr.ids_u16 == h_u16.weights().lex_uni_csr.ids_u16);
+    CHECK(h_dense.weights().lex_uni_csr.cnts_u16 == h_u16.weights().lex_uni_csr.cnts_u16);
+    CHECK(h_dense.weights().lex_bi_csr.keys_bi_u32 == h_u16.weights().lex_bi_csr.keys_bi_u32);
+    CHECK(h_dense.weights().lex_bi_csr.indptr == h_u16.weights().lex_bi_csr.indptr);
+    CHECK(h_dense.weights().lex_bi_csr.ids_u16 == h_u16.weights().lex_bi_csr.ids_u16);
+    CHECK(h_dense.weights().lex_bi_csr.cnts_u16 == h_u16.weights().lex_bi_csr.cnts_u16);
+    CHECK(h_u16.LexicalResidentBytes() == h_dense.LexicalResidentBytes());
+    CHECK(h_u16.LexicalAllocatedBytes() == h_u16.LexicalResidentBytes());
+    CHECK_FALSE(h_u32.weights().lex_uni_csr.cnts_is_u16);
+    REQUIRE(!h_u32.weights().lex_uni_csr.cnts_f32.empty());
+    CHECK(h_u32.weights().lex_uni_csr.cnts_f32[0] == 70000.0F);
+    CHECK(h_u32.weights().lex_bi_csr.cnts_is_u16);
 
     std::mt19937 rng(20261226u);
     const std::vector<float> h = MakeVec(kD, rng, 0.35F);
@@ -1579,16 +1601,587 @@ TEST_CASE("cplm sidecar: Wave-10 CSR v1 inline self-contained parity and fail-cl
             fix_dir / "cplm_csr_u32_fallback.gguf.cplm.safetensors", kExpectedD, kExpectedV, f_u32_fb, err), err);
         REQUIRE_MESSAGE(CplmHead::LoadFromSafetensors(
             fix_dir / "cplm_csr_u32_both.gguf.cplm.safetensors", kExpectedD, kExpectedV, f_u32_both, err), err);
-        CHECK(f_dense.weights().lex_uni_keys == f_u16.weights().lex_uni_keys);
-        CHECK(f_dense.weights().lex_uni_cnts == f_u16.weights().lex_uni_cnts);
-        CHECK(f_dense.weights().lex_bi_cnts == f_u32_both.weights().lex_bi_cnts);
-        REQUIRE(!f_u32_fb.weights().lex_uni_cnts.empty());
-        CHECK(f_u32_fb.weights().lex_uni_cnts[0] == 70000.0F);
+        CHECK(f_dense.weights().lex_uni_keys.empty());
+        CHECK(f_u16.weights().lex_uni_keys.empty());
+        CHECK(f_dense.weights().lex_uni_csr.keys_uni_u16 == f_u16.weights().lex_uni_csr.keys_uni_u16);
+        CHECK(f_dense.weights().lex_uni_csr.indptr == f_u16.weights().lex_uni_csr.indptr);
+        CHECK(f_dense.weights().lex_uni_csr.ids_u16 == f_u16.weights().lex_uni_csr.ids_u16);
+        CHECK(f_u16.weights().lex_uni_csr.cnts_is_u16);
+        CHECK(f_u16.weights().lex_bi_csr.cnts_is_u16);
+        CHECK_FALSE(f_u32_both.weights().lex_bi_csr.cnts_is_u16);
+        REQUIRE(f_dense.weights().lex_bi_csr.cnts_is_u16);
+        REQUIRE(f_dense.weights().lex_bi_csr.cnts_u16.size() == f_u32_both.weights().lex_bi_csr.cnts_f32.size());
+        for (std::size_t i = 0; i < f_dense.weights().lex_bi_csr.cnts_u16.size(); ++i) {
+            CHECK(static_cast<float>(f_dense.weights().lex_bi_csr.cnts_u16[i]) ==
+                  f_u32_both.weights().lex_bi_csr.cnts_f32[i]);
+        }
+        CHECK_FALSE(f_u32_fb.weights().lex_uni_csr.cnts_is_u16);
+        REQUIRE(!f_u32_fb.weights().lex_uni_csr.cnts_f32.empty());
+        CHECK(f_u32_fb.weights().lex_uni_csr.cnts_f32[0] == 70000.0F);
+        // Score parity across external dense_v1 and csr_v1 u16/u16 golden fixtures.
+        std::mt19937 fx_rng(314159u);
+        const std::vector<float> fx_h = MakeVec(kExpectedD, fx_rng, 0.35F);
+        const std::vector<float> fx_logits = MakeVec(kExpectedV, fx_rng, 1.0F);
+        CplmWorkspace fw_d, fw_c;
+        fw_d.EnsureVocab(kExpectedV); fw_d.EnsureDim(16u);
+        fw_c.EnsureVocab(kExpectedV); fw_c.EnsureDim(16u);
+        CplmSession fs_d, fs_c;
+        fs_d.Init(&f_dense);
+        fs_c.Init(&f_u16);
+        for (std::int32_t tok : {std::int32_t{5}, std::int32_t{9}, std::int32_t{12}, std::int32_t{20}}) {
+            std::vector<float> lp_d(kExpectedV), lp_c(kExpectedV);
+            CplmScoreResult r_d{}, r_c{};
+            REQUIRE(f_dense.Score(fs_d, fw_d, fx_h.data(), tok, fx_logits.data(), nullptr, 0.0F, lp_d.data(), r_d, true, &err));
+            REQUIRE(f_u16.Score(fs_c, fw_c, fx_h.data(), tok, fx_logits.data(), nullptr, 0.0F, lp_c.data(), r_c, true, &err));
+            CHECK(MaxAbsDiffVec(lp_d, lp_c) == 0.0F);
+        }
         CHECK_FALSE(CplmHead::LoadFromSafetensors(
             fix_dir / "cplm_csr_malformed_unsorted_keys.gguf.cplm.safetensors", kExpectedD, kExpectedV, f_bad, err));
         CHECK_FALSE(CplmHead::LoadFromSafetensors(
             fix_dir / "cplm_csr_malformed_bad_indptr.gguf.cplm.safetensors", kExpectedD, kExpectedV, f_bad, err));
     }
+}
+
+TEST_CASE("cplm sidecar: Wave-11 large-vocab (>65536) CSR fallback and non-integer f32 counts") {
+    constexpr std::size_t kDc = 8u, kD = 16u, kV = 65537u, kTopK = 3u;
+    CplmConfig cfg{};
+    cfg.dim = kDc;
+    cfg.hidden_size = kD;
+    cfg.vocab_size = kV;
+    cfg.use_induction = true;
+    cfg.use_uncertainty_gate = true;
+    cfg.use_support_tilt = true;
+    cfg.use_novel_lexical_mem = true;
+    cfg.lexical_top_k = kTopK;
+
+    CplmHead base = BuildSynthHead(kDc, kD, kV, true, true, true, 65537u);
+    CplmWeights w = base.weights();
+    w.novel_lex_gate_w.assign(kCplmNovelLexGateFeatures, 0.1F);
+    w.novel_lex_gate_b = 1.5F;
+    w.lex_uni_keys = {65536};
+    w.lex_uni_ids = {65536, 100, static_cast<std::int32_t>(kV)};
+    w.lex_uni_cnts = {3.5F, 1.25F, 0.0F};
+    w.lex_bi_keys = {(static_cast<std::int64_t>(42) << 32u) | 65536};
+    w.lex_bi_ids = {50000, 65536, static_cast<std::int32_t>(kV)};
+    w.lex_bi_cnts = {7.0F, 2.0F, 0.0F};
+
+    CplmHead head;
+    std::string err;
+    REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err), err);
+    CHECK_FALSE(head.weights().lex_uni_csr.compact_u16_vocab);
+    CHECK_FALSE(head.weights().lex_uni_csr.cnts_is_u16);
+    CHECK(head.weights().lex_uni_csr.keys_uni_u32 == std::vector<std::uint32_t>{65536u});
+    CHECK(head.weights().lex_uni_csr.ids_u32 == std::vector<std::uint32_t>{65536u, 100u});
+    CHECK_FALSE(head.weights().lex_bi_csr.compact_u16_vocab);
+    CHECK(head.weights().lex_bi_csr.cnts_is_u16);
+    CHECK(head.weights().lex_bi_csr.keys_bi_u64 ==
+          std::vector<std::uint64_t>{(std::uint64_t{42} << 32u) | 65536ULL});
+    CHECK(head.weights().lex_uni_keys.empty());
+    CHECK(head.weights().lex_bi_keys.empty());
+    CHECK(head.LexicalResidentBytes() ==
+          (sizeof(std::uint32_t) + 2u * sizeof(std::uint32_t) + 2u * sizeof(std::uint32_t) + 2u * sizeof(float)) +
+          (sizeof(std::uint64_t) + 2u * sizeof(std::uint32_t) + 2u * sizeof(std::uint32_t) + 2u * sizeof(std::uint16_t)));
+
+    std::mt19937 rng(991122u);
+    const std::vector<float> h = MakeVec(kD, rng, 0.25F);
+    const std::vector<float> logits = MakeVec(kV, rng, 1.0F);
+    CplmWorkspace ws;
+    ws.EnsureVocab(kV); ws.EnsureDim(kDc);
+    CplmSession sess;
+    sess.Init(&head);
+    REQUIRE(sess.Append(head, h.data(), 42, nullptr, nullptr, &err));
+    std::vector<float> lp(kV);
+    CplmScoreResult r{};
+    REQUIRE(head.Score(sess, ws, h.data(), 65536, logits.data(), nullptr, 0.0F, lp.data(), r, true, &err));
+    CHECK(r.novel_lex_alpha > 0.0F);
+    CHECK(SimplexError(lp) < 1.0e-5F);
+}
+
+TEST_CASE("cplm sidecar: Wave-11 V==65536 boundary, INT32_MAX vocab guard, and dangling CSR rejection") {
+    constexpr std::size_t kDc = 8u, kD = 16u, kTopK = 2u;
+
+    // 1. Exact V == 65536 stays in compact u16/u32 mode and handles token ID 65535 without truncation/collision.
+    {
+        constexpr std::size_t kV = 65536u;
+        CplmConfig cfg{};
+        cfg.dim = kDc;
+        cfg.hidden_size = kD;
+        cfg.vocab_size = kV;
+        cfg.use_induction = true;
+        cfg.use_uncertainty_gate = true;
+        cfg.use_support_tilt = true;
+        cfg.use_novel_lexical_mem = true;
+        cfg.lexical_top_k = kTopK;
+
+        CplmHead base = BuildSynthHead(kDc, kD, kV, true, true, true, 65536u);
+        CplmWeights w = base.weights();
+        w.novel_lex_gate_w.assign(kCplmNovelLexGateFeatures, 0.1F);
+        w.novel_lex_gate_b = 1.5F;
+        w.lex_uni_keys = {65535};
+        w.lex_uni_ids = {65535, static_cast<std::int32_t>(kV)};
+        w.lex_uni_cnts = {4.0F, 0.0F};
+        w.lex_bi_keys = {(static_cast<std::int64_t>(65535) << 32u) | 65535};
+        w.lex_bi_ids = {65535, 123};
+        w.lex_bi_cnts = {6.0F, 2.0F};
+
+        CplmHead head;
+        std::string err;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err), err);
+        CHECK(head.weights().lex_uni_csr.compact_u16_vocab);
+        CHECK(head.weights().lex_uni_csr.cnts_is_u16);
+        CHECK(head.weights().lex_uni_csr.keys_uni_u16 == std::vector<std::uint16_t>{65535u});
+        CHECK(head.weights().lex_uni_csr.ids_u16 == std::vector<std::uint16_t>{65535u});
+        CHECK(head.weights().lex_bi_csr.keys_bi_u32 == std::vector<std::uint32_t>{0xFFFFFFFFu});
+        CHECK(head.weights().lex_bi_csr.ids_u16 == std::vector<std::uint16_t>{65535u, 123u});
+        CHECK(head.weights().lex_uni_keys.capacity() == 0u);
+        CHECK(head.weights().lex_bi_keys.capacity() == 0u);
+
+        std::mt19937 rng(655360u);
+        const std::vector<float> h = MakeVec(kD, rng, 0.25F);
+        const std::vector<float> logits = MakeVec(kV, rng, 1.0F);
+        CplmWorkspace ws;
+        ws.EnsureVocab(kV); ws.EnsureDim(kDc);
+        CplmSession sess;
+        sess.Init(&head);
+        REQUIRE(sess.Append(head, h.data(), 65535, nullptr, nullptr, &err));
+        std::vector<float> lp(kV);
+        CplmScoreResult r{};
+        REQUIRE(head.Score(sess, ws, h.data(), 65535, logits.data(), nullptr, 0.0F, lp.data(), r, true, &err));
+        CHECK(r.novel_lex_alpha > 0.0F);
+        CHECK(SimplexError(lp) < 1.0e-5F);
+    }
+
+    // 2. BuildFromWeights rejects cfg.vocab_size > INT32_MAX fail-closed.
+    {
+        CplmConfig cfg{};
+        cfg.dim = kDc;
+        cfg.hidden_size = kD;
+        cfg.vocab_size = static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max()) + 1u;
+        CplmWeights w{};
+        CplmHead head;
+        std::string err;
+        CHECK_FALSE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err));
+        CHECK(err.find("INT32_MAX") != std::string::npos);
+    }
+
+    // 3. Rejects corrupt CSR (rows == 0, nnz != 0) co-supplied with legacy vectors.
+    {
+        constexpr std::size_t kV = 64u;
+        CplmConfig cfg{};
+        cfg.dim = kDc;
+        cfg.hidden_size = kD;
+        cfg.vocab_size = kV;
+        cfg.use_induction = true;
+        cfg.use_uncertainty_gate = true;
+        cfg.use_support_tilt = true;
+        cfg.use_novel_lexical_mem = true;
+        cfg.lexical_top_k = kTopK;
+
+        CplmHead base = BuildSynthHead(kDc, kD, kV, true, true, true, 4242u);
+        CplmWeights w = base.weights();
+        w.novel_lex_gate_w.assign(kCplmNovelLexGateFeatures, 0.1F);
+        w.novel_lex_gate_b = 1.0F;
+        w.lex_uni_keys = {5};
+        w.lex_uni_ids = {10, static_cast<std::int32_t>(kV)};
+        w.lex_uni_cnts = {3.0F, 0.0F};
+        w.lex_uni_csr.rows = 0u;
+        w.lex_uni_csr.nnz = 1u;
+        CHECK(w.lex_uni_csr.has_any_storage());
+
+        CplmHead head;
+        std::string err;
+        CHECK_FALSE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err));
+        CHECK(err.find("both native CSR and legacy") != std::string::npos);
+    }
+}
+
+namespace {
+template <typename HeadT>
+std::size_t QueryLexResidentBytes(const HeadT& head) noexcept {
+    if constexpr (requires(const HeadT& hh) { hh.LexicalResidentBytes(); }) {
+        return head.LexicalResidentBytes();
+    } else {
+        const auto& w = head.weights();
+        return w.lex_uni_keys.size() * sizeof(std::int64_t) +
+               w.lex_uni_ids.size() * sizeof(std::int32_t) +
+               w.lex_uni_cnts.size() * sizeof(float) +
+               w.lex_bi_keys.size() * sizeof(std::int64_t) +
+               w.lex_bi_ids.size() * sizeof(std::int32_t) +
+               w.lex_bi_cnts.size() * sizeof(float);
+    }
+}
+
+template <typename HeadT>
+std::size_t QueryLexAllocatedBytes(const HeadT& head) noexcept {
+    if constexpr (requires(const HeadT& hh) { hh.LexicalAllocatedBytes(); }) {
+        return head.LexicalAllocatedBytes();
+    } else {
+        const auto& w = head.weights();
+        return w.lex_uni_keys.capacity() * sizeof(std::int64_t) +
+               w.lex_uni_ids.capacity() * sizeof(std::int32_t) +
+               w.lex_uni_cnts.capacity() * sizeof(float) +
+               w.lex_bi_keys.capacity() * sizeof(std::int64_t) +
+               w.lex_bi_ids.capacity() * sizeof(std::int32_t) +
+               w.lex_bi_cnts.capacity() * sizeof(float);
+    }
+}
+
+template <typename HeadT = CplmHead>
+constexpr bool HasNativeCsrApi() noexcept {
+    return requires(const HeadT& hh) { hh.LexicalResidentBytes(); };
+}
+}  // namespace
+
+TEST_CASE("cplm sidecar: Wave-11 e1-scale CSR RAM and Score latency benchmark") {
+    const char* out_path_env = std::getenv("SONDER_CPLM_CSR_BENCH_OUT");
+    if (out_path_env == nullptr || out_path_env[0] == '\0') {
+        return;
+    }
+
+    constexpr std::size_t kDc = 64u;
+    constexpr std::size_t kD = 2048u;
+    constexpr std::size_t kV = 32768u;
+    constexpr std::size_t kTopK = 32u;
+    constexpr std::size_t kMUni = 21955u;
+    constexpr std::size_t kMBi = 385000u;
+    constexpr std::size_t kIters = 100u;
+    constexpr std::array<std::size_t, 2> kContexts{256u, 4096u};
+
+    const CplmHead base = BuildSynthHead(kDc, kD, kV, true, true, true, 20261226u);
+    const CplmWeights& bw = base.weights();
+
+    // Build deterministic e1-scale tables with avg_nnz = 1.75 (pattern: 1,2,2,2 -> mean 1.75).
+    auto row_nnz = [](std::size_t r) -> std::uint32_t {
+        return ((r & 3u) == 0u) ? 1u : 2u;
+    };
+
+    std::vector<std::uint16_t> uni_keys(kMUni);
+    std::vector<std::uint32_t> uni_indptr(kMUni + 1u, 0u);
+    std::vector<std::uint16_t> uni_ids;
+    std::vector<std::uint16_t> uni_cnts;
+    uni_ids.reserve(kMUni * 2u);
+    uni_cnts.reserve(kMUni * 2u);
+    for (std::size_t r = 0; r < kMUni; ++r) {
+        uni_keys[r] = static_cast<std::uint16_t>(r + 1u);
+        const std::uint32_t len = row_nnz(r);
+        uni_indptr[r + 1u] = uni_indptr[r] + len;
+        for (std::uint32_t j = 0; j < len; ++j) {
+            // Choose target token IDs in the upper vocab range so many are unseen in ctx=256/4096.
+            const std::uint16_t cid = static_cast<std::uint16_t>(20000u + ((r * 7u + j * 131u) % 12000u));
+            const std::uint16_t cnt = static_cast<std::uint16_t>(20u - j * 5u + (r % 3u));
+            uni_ids.push_back(cid);
+            uni_cnts.push_back(cnt);
+        }
+    }
+
+    std::vector<std::uint32_t> bi_keys(kMBi);
+    std::vector<std::uint32_t> bi_indptr(kMBi + 1u, 0u);
+    std::vector<std::uint16_t> bi_ids;
+    std::vector<std::uint16_t> bi_cnts;
+    bi_ids.reserve(kMBi * 2u);
+    bi_cnts.reserve(kMBi * 2u);
+    // Strictly ascending (prev << 16) | cur pairs covering probe pairs near the middle of the table.
+    std::size_t made = 0u;
+    for (std::uint32_t prev = 1u; prev < 1024u && made < kMBi; ++prev) {
+        for (std::uint32_t cur = 1u; cur <= 512u && made < kMBi; ++cur) {
+            bi_keys[made] = (prev << 16u) | cur;
+            const std::uint32_t len = row_nnz(made);
+            bi_indptr[made + 1u] = bi_indptr[made] + len;
+            for (std::uint32_t j = 0; j < len; ++j) {
+                const std::uint16_t cid = static_cast<std::uint16_t>(16384u + ((made * 11u + j * 97u) % 16000u));
+                const std::uint16_t cnt = static_cast<std::uint16_t>(40u - j * 7u + (made % 5u));
+                bi_ids.push_back(cid);
+                bi_cnts.push_back(cnt);
+            }
+            ++made;
+        }
+    }
+    REQUIRE(made == kMBi);
+    const std::uint32_t uni_nnz = uni_indptr[kMUni];
+    const std::uint32_t bi_nnz = bi_indptr[kMBi];
+
+    auto append_raw = [](std::vector<std::uint8_t>& buf, const void* ptr, std::size_t nbytes) {
+        const auto* b = static_cast<const std::uint8_t*>(ptr);
+        buf.insert(buf.end(), b, b + nbytes);
+    };
+
+    auto build_buf = [&](bool dense) -> std::vector<std::uint8_t> {
+        std::vector<std::uint8_t> payload;
+        const std::size_t est_payload = dense ? (120u << 20) : (10u << 20);
+        payload.reserve(est_payload);
+        std::string json = "{\"__metadata__\":{";
+        json += "\"orrery_cplm_dim\":\"" + std::to_string(kDc) + "\",";
+        json += "\"orrery_cplm_use_induction\":\"1\",";
+        json += "\"orrery_cplm_use_pmi_prior\":\"0\",";
+        json += "\"orrery_cplm_use_uncertainty_gate\":\"1\",";
+        json += "\"orrery_cplm_use_support_tilt\":\"1\",";
+        json += "\"orrery_cplm_use_novel_lexical_mem\":\"1\",";
+        json += "\"orrery_cplm_lexical_top_k\":\"" + std::to_string(kTopK) + "\"";
+        if (!dense) {
+            json += ",\"orrery_cplm_lex_format\":\"csr_v1\"";
+            json += ",\"orrery_cplm_lex_vocab_size\":\"" + std::to_string(kV) + "\"";
+            json += ",\"orrery_cplm_lex_uni_rows\":\"" + std::to_string(kMUni) + "\"";
+            json += ",\"orrery_cplm_lex_bi_rows\":\"" + std::to_string(kMBi) + "\"";
+            json += ",\"orrery_cplm_lex_uni_nnz\":\"" + std::to_string(uni_nnz) + "\"";
+            json += ",\"orrery_cplm_lex_bi_nnz\":\"" + std::to_string(bi_nnz) + "\"";
+            json += ",\"orrery_cplm_lex_uni_keys_dtype\":\"U16\"";
+            json += ",\"orrery_cplm_lex_bi_keys_dtype\":\"U32\"";
+            json += ",\"orrery_cplm_lex_bi_key_shift\":\"16\"";
+            json += ",\"orrery_cplm_lex_indptr_dtype\":\"U32\"";
+            json += ",\"orrery_cplm_lex_ids_dtype\":\"U16\"";
+            json += ",\"orrery_cplm_lex_uni_cnts_dtype\":\"U16\"";
+            json += ",\"orrery_cplm_lex_bi_cnts_dtype\":\"U16\"";
+        }
+        json += "}";
+
+        auto add_t = [&](const std::string& name, const std::string& dtype,
+                         const std::string& shape_json, const void* data_ptr, std::size_t nbytes) {
+            const std::size_t off0 = payload.size();
+            append_raw(payload, data_ptr, nbytes);
+            const std::size_t off1 = payload.size();
+            json += ",\"" + name + "\":{\"dtype\":\"" + dtype + "\",\"shape\":" + shape_json +
+                    ",\"data_offsets\":[" + std::to_string(off0) + "," + std::to_string(off1) + "]}";
+        };
+        auto add_f = [&](const std::string& name, const std::string& shape_json, const std::vector<float>& vals) {
+            add_t(name, "F32", shape_json, vals.data(), vals.size() * sizeof(float));
+        };
+        auto add_s = [&](const std::string& name, float val) {
+            add_t(name, "F32", "[1]", &val, sizeof(float));
+        };
+
+        const std::string sd = "[" + std::to_string(kDc) + "," + std::to_string(kD) + "]";
+        const std::string sdc = "[" + std::to_string(kDc) + "]";
+        const std::string sdd = "[" + std::to_string(kD) + "]";
+        add_f("cplm_head.q_sym_proj.weight", sd, bw.q_sym_proj);
+        add_f("cplm_head.k_sym_proj.weight", sd, bw.k_sym_proj);
+        add_f("cplm_head.q_sym_norm.weight", sdc, bw.q_sym_norm);
+        add_f("cplm_head.k_sym_norm.weight", sdc, bw.k_sym_norm);
+        add_f("cplm_head.w_copy_sym", sdd, bw.w_copy_sym);
+        add_s("cplm_head.copy_sym_bias", bw.copy_sym_bias);
+        add_f("cplm_head.k_sym_sink", sdc, bw.k_sym_sink);
+        add_s("cplm_head.sink_sym_bias", bw.sink_sym_bias);
+        add_f("cplm_head.q_ind_proj.weight", sd, bw.q_ind_proj);
+        add_f("cplm_head.k_ind_proj.weight", sd, bw.k_ind_proj);
+        add_f("cplm_head.q_ind_norm.weight", sdc, bw.q_ind_norm);
+        add_f("cplm_head.k_ind_norm.weight", sdc, bw.k_ind_norm);
+        add_f("cplm_head.w_copy_ind", sdd, bw.w_copy_ind);
+        add_s("cplm_head.copy_ind_bias", bw.copy_ind_bias);
+        add_f("cplm_head.k_ind_sink", sdc, bw.k_ind_sink);
+        add_s("cplm_head.sink_ind_bias", bw.sink_ind_bias);
+        add_s("cplm_head.sink_ind_len_scale", bw.sink_ind_len_scale);
+        add_s("cplm_head.ssmax_ind", bw.ssmax_ind);
+        const std::vector<float> sfx{bw.sfx_weights[0], bw.sfx_weights[1], bw.sfx_weights[2]};
+        add_f("cplm_head.sfx_weights", "[3]", sfx);
+        add_s("cplm_head.raw_recency", bw.raw_recency);
+        add_f("cplm_head.router_gate_prior", "[10,2]", bw.router_gate_prior);
+        add_f("cplm_head.router_gate_fc1.weight", "[16,10]", bw.router_gate_fc1_w);
+        add_f("cplm_head.router_gate_fc1.bias", "[16]", bw.router_gate_fc1_b);
+        add_f("cplm_head.router_gate_fc2.weight", "[2,16]", bw.router_gate_fc2_w);
+        add_f("cplm_head.support_tilt_proj.weight", "[1,12]", bw.support_tilt_w);
+        add_s("cplm_head.support_tilt_proj.bias", bw.support_tilt_b);
+        const std::vector<float> lgate_w(kCplmNovelLexGateFeatures, 0.15F);
+        add_f("cplm_head.novel_lex_gate_proj.weight", "[1,14]", lgate_w);
+        add_s("cplm_head.novel_lex_gate_proj.bias", 1.5F);
+
+        if (!dense) {
+            add_t("cplm_head.lex_uni_keys", "U16", "[" + std::to_string(kMUni) + "]",
+                  uni_keys.data(), uni_keys.size() * sizeof(std::uint16_t));
+            add_t("cplm_head.lex_uni_indptr", "U32", "[" + std::to_string(kMUni + 1u) + "]",
+                  uni_indptr.data(), uni_indptr.size() * sizeof(std::uint32_t));
+            add_t("cplm_head.lex_uni_ids", "U16", "[" + std::to_string(uni_nnz) + "]",
+                  uni_ids.data(), uni_ids.size() * sizeof(std::uint16_t));
+            add_t("cplm_head.lex_uni_cnts", "U16", "[" + std::to_string(uni_nnz) + "]",
+                  uni_cnts.data(), uni_cnts.size() * sizeof(std::uint16_t));
+            add_t("cplm_head.lex_bi_keys", "U32", "[" + std::to_string(kMBi) + "]",
+                  bi_keys.data(), bi_keys.size() * sizeof(std::uint32_t));
+            add_t("cplm_head.lex_bi_indptr", "U32", "[" + std::to_string(kMBi + 1u) + "]",
+                  bi_indptr.data(), bi_indptr.size() * sizeof(std::uint32_t));
+            add_t("cplm_head.lex_bi_ids", "U16", "[" + std::to_string(bi_nnz) + "]",
+                  bi_ids.data(), bi_ids.size() * sizeof(std::uint16_t));
+            add_t("cplm_head.lex_bi_cnts", "U16", "[" + std::to_string(bi_nnz) + "]",
+                  bi_cnts.data(), bi_cnts.size() * sizeof(std::uint16_t));
+        } else {
+            auto pack_dense = [&](std::size_t rows,
+                                  const std::vector<std::uint32_t>& indptr,
+                                  const std::vector<std::uint16_t>& ids,
+                                  const std::vector<std::uint16_t>& cnts,
+                                  bool is_bi,
+                                  std::vector<std::int64_t>& d_keys,
+                                  std::vector<std::int32_t>& d_ids,
+                                  std::vector<float>& d_cnts) {
+                d_keys.resize(rows);
+                d_ids.assign(rows * kTopK, static_cast<std::int32_t>(kV));
+                d_cnts.assign(rows * kTopK, 0.0F);
+                for (std::size_t r = 0; r < rows; ++r) {
+                    if (!is_bi) {
+                        d_keys[r] = static_cast<std::int64_t>(uni_keys[r]);
+                    } else {
+                        const std::uint64_t p = bi_keys[r] >> 16u;
+                        const std::uint64_t c = bi_keys[r] & 0xFFFFu;
+                        d_keys[r] = static_cast<std::int64_t>((p << 32u) | c);
+                    }
+                    const std::uint32_t beg = indptr[r];
+                    const std::uint32_t end = indptr[r + 1u];
+                    for (std::uint32_t k = beg; k < end; ++k) {
+                        const std::size_t j = k - beg;
+                        d_ids[r * kTopK + j] = static_cast<std::int32_t>(ids[k]);
+                        d_cnts[r * kTopK + j] = static_cast<float>(cnts[k]);
+                    }
+                }
+            };
+            std::vector<std::int64_t> du_k, db_k;
+            std::vector<std::int32_t> du_i, db_i;
+            std::vector<float> du_c, db_c;
+            pack_dense(kMUni, uni_indptr, uni_ids, uni_cnts, false, du_k, du_i, du_c);
+            pack_dense(kMBi, bi_indptr, bi_ids, bi_cnts, true, db_k, db_i, db_c);
+            add_t("cplm_head.lex_uni_keys", "I64", "[" + std::to_string(kMUni) + "]",
+                  du_k.data(), du_k.size() * sizeof(std::int64_t));
+            add_t("cplm_head.lex_uni_ids", "I32", "[" + std::to_string(kMUni) + "," + std::to_string(kTopK) + "]",
+                  du_i.data(), du_i.size() * sizeof(std::int32_t));
+            add_t("cplm_head.lex_uni_cnts", "F32", "[" + std::to_string(kMUni) + "," + std::to_string(kTopK) + "]",
+                  du_c.data(), du_c.size() * sizeof(float));
+            add_t("cplm_head.lex_bi_keys", "I64", "[" + std::to_string(kMBi) + "]",
+                  db_k.data(), db_k.size() * sizeof(std::int64_t));
+            add_t("cplm_head.lex_bi_ids", "I32", "[" + std::to_string(kMBi) + "," + std::to_string(kTopK) + "]",
+                  db_i.data(), db_i.size() * sizeof(std::int32_t));
+            add_t("cplm_head.lex_bi_cnts", "F32", "[" + std::to_string(kMBi) + "," + std::to_string(kTopK) + "]",
+                  db_c.data(), db_c.size() * sizeof(float));
+        }
+        json += "}";
+
+        std::vector<std::uint8_t> out;
+        out.reserve(8u + json.size() + payload.size());
+        const std::uint64_t hlen = json.size();
+        for (int b = 0; b < 8; ++b) out.push_back(static_cast<std::uint8_t>((hlen >> (b * 8)) & 0xFFu));
+        out.insert(out.end(), json.begin(), json.end());
+        out.insert(out.end(), payload.begin(), payload.end());
+        return out;
+    };
+
+    const std::vector<std::uint8_t> buf_csr = build_buf(false);
+    const std::vector<std::uint8_t> buf_dense = build_buf(true);
+
+    std::string err;
+    CplmHead h_csr, h_dense;
+    const auto tl0 = std::chrono::steady_clock::now();
+    REQUIRE_MESSAGE(CplmHead::LoadFromMemory(buf_csr.data(), buf_csr.size(), kD, kV, h_csr, err), err);
+    const auto tl1 = std::chrono::steady_clock::now();
+    const double csr_load_ms = std::chrono::duration<double, std::milli>(tl1 - tl0).count();
+
+    const auto td0 = std::chrono::steady_clock::now();
+    REQUIRE_MESSAGE(CplmHead::LoadFromMemory(buf_dense.data(), buf_dense.size(), kD, kV, h_dense, err), err);
+    const auto td1 = std::chrono::steady_clock::now();
+    const double dense_load_ms = std::chrono::duration<double, std::milli>(td1 - td0).count();
+
+    const std::size_t csr_res_bytes = QueryLexResidentBytes(h_csr);
+    const std::size_t csr_alloc_bytes = QueryLexAllocatedBytes(h_csr);
+    const std::size_t dense_loaded_res_bytes = QueryLexResidentBytes(h_dense);
+    const std::size_t dense_loaded_alloc_bytes = QueryLexAllocatedBytes(h_dense);
+    const std::size_t theoretical_dense_bytes =
+        (kMUni + kMBi) * (sizeof(std::int64_t) + kTopK * (sizeof(std::int32_t) + sizeof(float)));
+
+    std::mt19937 rng(424242u);
+    const std::vector<float> h = MakeVec(kD, rng, 0.35F);
+    const std::vector<float> logits = MakeVec(kV, rng, 1.5F);
+    std::vector<float> lp_csr(kV, 0.0F), lp_dense(kV, 0.0F);
+    CplmWorkspace ws_c, ws_d;
+    ws_c.EnsureVocab(kV); ws_c.EnsureDim(kDc);
+    ws_d.EnsureVocab(kV); ws_d.EnsureDim(kDc);
+
+    CplmSession sc, sd;
+    sc.Init(&h_csr); sc.Reserve(kContexts.back() + 16u);
+    sd.Init(&h_dense); sd.Reserve(kContexts.back() + 16u);
+
+    std::ostringstream js;
+    js << "{\n";
+    js << "  \"native_csr_api\": " << (HasNativeCsrApi() ? "true" : "false") << ",\n";
+    js << "  \"geometry\": {\"D\": " << kD << ", \"d_c\": " << kDc << ", \"V\": " << kV
+       << ", \"K\": " << kTopK << ", \"M_uni\": " << kMUni << ", \"M_bi\": " << kMBi
+       << ", \"uni_nnz\": " << uni_nnz << ", \"bi_nnz\": " << bi_nnz
+       << ", \"avg_nnz\": " << (static_cast<double>(uni_nnz + bi_nnz) / static_cast<double>(kMUni + kMBi)) << "},\n";
+    js << "  \"disk_bytes\": {\"csr_v1\": " << buf_csr.size() << ", \"dense_v1\": " << buf_dense.size() << "},\n";
+    js << "  \"load_ms\": {\"csr_v1\": " << csr_load_ms << ", \"dense_v1\": " << dense_load_ms << "},\n";
+    js << "  \"resident_bytes\": {\n";
+    js << "    \"theoretical_dense\": " << theoretical_dense_bytes << ",\n";
+    js << "    \"csr_v1_loaded\": " << csr_res_bytes << ",\n";
+    js << "    \"csr_v1_allocated\": " << csr_alloc_bytes << ",\n";
+    js << "    \"dense_v1_loaded\": " << dense_loaded_res_bytes << ",\n";
+    js << "    \"dense_v1_allocated\": " << dense_loaded_alloc_bytes << ",\n";
+    js << "    \"reduction_vs_theoretical_dense\": "
+       << (static_cast<double>(theoretical_dense_bytes) / static_cast<double>(csr_res_bytes)) << "\n";
+    js << "  },\n";
+    js << "  \"score_latency\": [\n";
+
+    float global_max_diff = 0.0F;
+    for (std::size_t ci = 0; ci < kContexts.size(); ++ci) {
+        const std::size_t ctx_len = kContexts[ci];
+        while (sc.size() < ctx_len - 1u) {
+            // End on prev=384 so varying probe_tok in [1..512] hits distinct bigram rows!
+            const std::int32_t tok = (sc.size() + 2u == ctx_len)
+                ? 384
+                : static_cast<std::int32_t>(1u + ((sc.size() * 37u) % 1020u));
+            REQUIRE(sc.Append(h_csr, h.data(), tok, nullptr, nullptr, &err));
+            REQUIRE(sd.Append(h_dense, h.data(), tok, nullptr, nullptr, &err));
+        }
+
+        CplmScoreResult rc{}, rd{};
+        // Warmup with distinct hitting bigram probes
+        for (std::size_t w = 0; w < 16u; ++w) {
+            const std::int32_t ptok = static_cast<std::int32_t>(1u + ((w * 29u) % 512u));
+            REQUIRE(h_csr.Score(sc, ws_c, h.data(), ptok, logits.data(), nullptr, 0.0F, lp_csr.data(), rc, false, &err));
+            REQUIRE(h_dense.Score(sd, ws_d, h.data(), ptok, logits.data(), nullptr, 0.0F, lp_dense.data(), rd, false, &err));
+            global_max_diff = std::max(global_max_diff, MaxAbsDiffVec(lp_csr, lp_dense));
+        }
+        CHECK(global_max_diff == 0.0F);
+
+        std::vector<double> samples_csr_us;
+        samples_csr_us.reserve(kIters);
+        for (std::size_t it = 0; it < kIters; ++it) {
+            const std::int32_t ptok = static_cast<std::int32_t>(1u + ((it * 29u) % 512u));
+            const auto t0 = std::chrono::steady_clock::now();
+            REQUIRE(h_csr.Score(sc, ws_c, h.data(), ptok, logits.data(), nullptr, 0.0F, lp_csr.data(), rc, false, &err));
+            const auto t1 = std::chrono::steady_clock::now();
+            samples_csr_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(samples_csr_us.begin(), samples_csr_us.end());
+        const double p50 = samples_csr_us[samples_csr_us.size() / 2u];
+        const double p95 = samples_csr_us[std::min(samples_csr_us.size() - 1u, (samples_csr_us.size() * 95u) / 100u)];
+
+        std::vector<double> samples_dense_us;
+        samples_dense_us.reserve(kIters);
+        for (std::size_t it = 0; it < kIters; ++it) {
+            const std::int32_t ptok = static_cast<std::int32_t>(1u + ((it * 29u) % 512u));
+            const auto t0 = std::chrono::steady_clock::now();
+            REQUIRE(h_dense.Score(sd, ws_d, h.data(), ptok, logits.data(), nullptr, 0.0F, lp_dense.data(), rd, false, &err));
+            const auto t1 = std::chrono::steady_clock::now();
+            samples_dense_us.push_back(std::chrono::duration<double, std::micro>(t1 - t0).count());
+        }
+        std::sort(samples_dense_us.begin(), samples_dense_us.end());
+        const double dp50 = samples_dense_us[samples_dense_us.size() / 2u];
+        const double dp95 = samples_dense_us[std::min(samples_dense_us.size() - 1u, (samples_dense_us.size() * 95u) / 100u)];
+
+        CHECK(SimplexError(lp_csr) < 1.0e-5F);
+        js << "    {\"ctx\": " << ctx_len
+           << ", \"csr_p50_us\": " << p50 << ", \"csr_p95_us\": " << p95
+           << ", \"dense_p50_us\": " << dp50 << ", \"dense_p95_us\": " << dp95
+           << ", \"max_abs_diff\": " << global_max_diff
+           << ", \"novel_lex_alpha\": " << rc.novel_lex_alpha << "}"
+           << (ci + 1u < kContexts.size() ? "," : "") << "\n";
+        std::cout << "[CPLM-CSR-BENCH] native=" << HasNativeCsrApi()
+                  << " ctx=" << ctx_len
+                  << " | csr_res_MiB=" << (static_cast<double>(csr_res_bytes) / (1024.0 * 1024.0))
+                  << " dense_theo_MiB=" << (static_cast<double>(theoretical_dense_bytes) / (1024.0 * 1024.0))
+                  << " | load_csr_ms=" << csr_load_ms << " load_dense_ms=" << dense_load_ms
+                  << " | csr_p50_us=" << p50 << " csr_p95_us=" << p95
+                  << " | max_diff=" << global_max_diff << "\n";
+    }
+    js << "  ],\n";
+    js << "  \"max_abs_diff\": " << global_max_diff << "\n";
+    js << "}\n";
+
+    std::ofstream ofs(out_path_env, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs << js.str();
 }
 
 }  // namespace sonder::backends::llamacpp

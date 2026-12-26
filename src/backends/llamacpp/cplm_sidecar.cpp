@@ -1389,18 +1389,42 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 err_out = "CPLM CSR v1 metadata nnz violates rows <= nnz <= rows * lexical_top_k";
                 return false;
             }
-            constexpr std::uint64_t kMaxCsrDenseBytes = 512ULL * 1024ULL * 1024ULL;
-            std::uint64_t total_rows = 0u;
-            std::uint64_t row_bytes = 0u;
-            std::uint64_t dense_bytes = 0u;
-            if (uni_rows > std::numeric_limits<std::uint64_t>::max() - bi_rows ||
-                !CheckedMulSize(k_u64, 8u, row_bytes) || row_bytes > std::numeric_limits<std::uint64_t>::max() - 8u) {
-                err_out = "CPLM CSR v1 dense expansion size overflow";
+            const std::uint64_t u32_max = static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max());
+            if (uni_rows >= u32_max || bi_rows >= u32_max || uni_nnz > u32_max || bi_nnz > u32_max) {
+                err_out = "CPLM CSR v1 table rows or nnz exceed uint32_t capacity";
                 return false;
             }
-            total_rows = uni_rows + bi_rows;
-            if (!CheckedMulSize(total_rows, 8u + row_bytes, dense_bytes) || dense_bytes > kMaxCsrDenseBytes) {
-                err_out = "CPLM CSR v1 dense expansion exceeds 512 MiB cap";
+            const bool compact_u16_vocab = (eff_v <= 65536ULL);
+            constexpr std::uint64_t kMaxCsrBytes = 256ULL * 1024ULL * 1024ULL;
+            auto table_compact_bytes = [&](std::uint64_t rows, std::uint64_t nnz, bool is_bi,
+                                           const std::string& cnts_dt, std::uint64_t& out_b) -> bool {
+                out_b = 0u;
+                if (rows == 0u) return true;
+                const std::uint64_t key_elem = is_bi ? (compact_u16_vocab ? 4ULL : 8ULL)
+                                                     : (compact_u16_vocab ? 2ULL : 4ULL);
+                const std::uint64_t id_elem = compact_u16_vocab ? 2ULL : 4ULL;
+                const std::uint64_t cnt_elem = (cnts_dt == "U16") ? 2ULL : 4ULL;
+                std::uint64_t b_keys = 0u, b_ip = 0u, b_ids = 0u, b_cnts = 0u;
+                if (!CheckedMulSize(rows, key_elem, b_keys) ||
+                    !CheckedMulSize(rows + 1u, 4ULL, b_ip) ||
+                    !CheckedMulSize(nnz, id_elem, b_ids) ||
+                    !CheckedMulSize(nnz, cnt_elem, b_cnts)) {
+                    return false;
+                }
+                if (b_keys > std::numeric_limits<std::uint64_t>::max() - b_ip) return false;
+                const std::uint64_t t0 = b_keys + b_ip;
+                if (b_ids > std::numeric_limits<std::uint64_t>::max() - b_cnts) return false;
+                const std::uint64_t t1 = b_ids + b_cnts;
+                if (t0 > std::numeric_limits<std::uint64_t>::max() - t1) return false;
+                out_b = t0 + t1;
+                return true;
+            };
+            std::uint64_t uni_bytes = 0u, bi_bytes = 0u;
+            if (!table_compact_bytes(uni_rows, uni_nnz, false, uni_cnts_dt, uni_bytes) ||
+                !table_compact_bytes(bi_rows, bi_nnz, true, bi_cnts_dt, bi_bytes) ||
+                uni_bytes > std::numeric_limits<std::uint64_t>::max() - bi_bytes ||
+                (uni_bytes + bi_bytes) > kMaxCsrBytes) {
+                err_out = "CPLM CSR v1 compact resident table exceeds 256 MiB cap";
                 return false;
             }
             if (uni_keys_dt != "U16" && uni_keys_dt != "U32" && uni_keys_dt != "I64") {
@@ -1471,9 +1495,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                                         const std::string& keys_dt,
                                         bool is_bigram,
                                         const std::string& cnts_dt,
-                                        std::vector<std::int64_t>& out_keys,
-                                        std::vector<std::int32_t>& out_ids,
-                                        std::vector<float>& out_cnts) -> bool {
+                                        CplmCsrLexTable& out_table) -> bool {
                 const std::string prefix = std::string("cplm_head.lex_") + label;
                 const TensorEntry* e_keys = nullptr;
                 const TensorEntry* e_indptr = nullptr;
@@ -1486,38 +1508,67 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                     return false;
                 }
                 const std::size_t m = static_cast<std::size_t>(rows);
+                const std::size_t nnz_sz = static_cast<std::size_t>(nnz);
                 const std::size_t k_lex = cfg.lexical_top_k;
-                if (m > std::numeric_limits<std::size_t>::max() / k_lex) {
-                    err_out = std::string("CPLM CSR v1 ") + label + " table size overflow";
-                    return false;
+                const std::uint8_t* p_ip = payload + e_indptr->begin;
+
+                if (m == 0u) {
+                    const std::uint64_t ip0 = (indptr_dt == "U32")
+                                                  ? static_cast<std::uint64_t>(ReadLeU32(p_ip))
+                                                  : ReadLeU64(p_ip);
+                    if (ip0 != 0u || nnz != 0u) {
+                        err_out = std::string("CPLM CSR v1 ") + label + "_indptr endpoints do not match [0, nnz]";
+                        return false;
+                    }
+                    out_table.clear();
+                    return true;
                 }
 
-                // 1. Decode & validate indptr
-                std::vector<std::uint64_t> indptr(m + 1u);
-                const std::uint8_t* p_ip = payload + e_indptr->begin;
+                out_table.clear();
+                out_table.rows = static_cast<std::uint32_t>(rows);
+                out_table.nnz = static_cast<std::uint32_t>(nnz);
+                out_table.is_bigram = is_bigram;
+                out_table.compact_u16_vocab = compact_u16_vocab;
+                out_table.cnts_is_u16 = (cnts_dt == "U16");
+
+                // 1. Decode & validate indptr directly into uint32_t storage (no transient U64 copy).
+                out_table.indptr.resize(m + 1u);
                 for (std::size_t r = 0; r <= m; ++r) {
-                    indptr[r] = (indptr_dt == "U32") ? static_cast<std::uint64_t>(ReadLeU32(p_ip + r * 4u))
-                                                     : ReadLeU64(p_ip + r * 8u);
+                    const std::uint64_t ip = (indptr_dt == "U32")
+                                                 ? static_cast<std::uint64_t>(ReadLeU32(p_ip + r * 4u))
+                                                 : ReadLeU64(p_ip + r * 8u);
+                    if (ip > nnz) {
+                        err_out = std::string("CPLM CSR v1 ") + label + "_indptr entry exceeds nnz";
+                        return false;
+                    }
+                    out_table.indptr[r] = static_cast<std::uint32_t>(ip);
                 }
-                if (indptr[0] != 0u || indptr[m] != nnz) {
+                if (out_table.indptr[0] != 0u || out_table.indptr[m] != out_table.nnz) {
                     err_out = std::string("CPLM CSR v1 ") + label + "_indptr endpoints do not match [0, nnz]";
                     return false;
                 }
                 for (std::size_t r = 0; r < m; ++r) {
-                    if (indptr[r + 1u] <= indptr[r]) {
+                    if (out_table.indptr[r + 1u] <= out_table.indptr[r]) {
                         err_out = std::string("CPLM CSR v1 ") + label + "_indptr contains empty or decreasing row";
                         return false;
                     }
-                    if (indptr[r + 1u] - indptr[r] > static_cast<std::uint64_t>(k_lex)) {
+                    if (out_table.indptr[r + 1u] - out_table.indptr[r] > static_cast<std::uint32_t>(k_lex)) {
                         err_out = std::string("CPLM CSR v1 ") + label + "_indptr row length exceeds lexical_top_k";
                         return false;
                     }
                 }
 
-                // 2. Decode & validate strictly ascending keys, widening bigram keys to internal (prev<<32)|cur
-                out_keys.resize(m);
+                // 2. Decode & validate strictly ascending keys directly into compact width-adaptive array.
+                if (!is_bigram) {
+                    if (compact_u16_vocab) out_table.keys_uni_u16.resize(m);
+                    else out_table.keys_uni_u32.resize(m);
+                } else {
+                    if (compact_u16_vocab) out_table.keys_bi_u32.resize(m);
+                    else out_table.keys_bi_u64.resize(m);
+                }
                 const std::uint8_t* p_k = payload + e_keys->begin;
                 const std::uint64_t mask_lo = (bi_shift == 16ULL) ? 0xFFFFULL : 0xFFFFFFFFULL;
+                std::uint64_t prev_key = 0u;
                 for (std::size_t r = 0; r < m; ++r) {
                     std::uint64_t raw_key = 0u;
                     if (keys_dt == "U16") {
@@ -1532,13 +1583,13 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                         }
                         raw_key = static_cast<std::uint64_t>(sk);
                     }
-                    std::int64_t norm_key = 0;
+                    std::uint64_t compact_key = 0u;
                     if (!is_bigram) {
                         if (raw_key >= eff_v) {
                             err_out = "CPLM CSR v1 uni_keys token ID >= vocab_size";
                             return false;
                         }
-                        norm_key = static_cast<std::int64_t>(raw_key);
+                        compact_key = raw_key;
                     } else {
                         const std::uint64_t prev_t = raw_key >> bi_shift;
                         const std::uint64_t cur_t = raw_key & mask_lo;
@@ -1546,40 +1597,51 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                             err_out = "CPLM CSR v1 bi_keys unpacked token ID >= vocab_size";
                             return false;
                         }
-                        norm_key = static_cast<std::int64_t>((prev_t << 32u) | cur_t);
+                        compact_key = compact_u16_vocab
+                                          ? ((prev_t << 16u) | cur_t)
+                                          : ((prev_t << 32u) | cur_t);
                     }
-                    if (r > 0u && norm_key <= out_keys[r - 1u]) {
+                    if (r > 0u && compact_key <= prev_key) {
                         err_out = std::string("CPLM CSR v1 ") + label + "_keys must be strictly sorted ascending";
                         return false;
                     }
-                    out_keys[r] = norm_key;
+                    prev_key = compact_key;
+                    if (!is_bigram) {
+                        if (compact_u16_vocab) out_table.keys_uni_u16[r] = static_cast<std::uint16_t>(compact_key);
+                        else out_table.keys_uni_u32[r] = static_cast<std::uint32_t>(compact_key);
+                    } else {
+                        if (compact_u16_vocab) out_table.keys_bi_u32[r] = static_cast<std::uint32_t>(compact_key);
+                        else out_table.keys_bi_u64[r] = compact_key;
+                    }
                 }
 
-                // 3. Decode & validate ids + cnts and unpack into dense padded [m, k_lex] layout for CplmHead
-                out_ids.assign(m * k_lex, static_cast<std::int32_t>(eff_v));
-                out_cnts.assign(m * k_lex, 0.0F);
+                // 3. Decode & validate ids + cnts directly into compact CSR arrays (zero dense [M, K] alloc).
+                if (compact_u16_vocab) out_table.ids_u16.resize(nnz_sz);
+                else out_table.ids_u32.resize(nnz_sz);
+                if (out_table.cnts_is_u16) out_table.cnts_u16.resize(nnz_sz);
+                else out_table.cnts_f32.resize(nnz_sz);
+
                 const std::uint8_t* p_id = payload + e_ids->begin;
                 const std::uint8_t* p_c = payload + e_cnts->begin;
-                std::vector<std::int32_t> row_seen;
+                std::vector<std::uint32_t> row_seen;
                 row_seen.reserve(k_lex);
                 for (std::size_t r = 0; r < m; ++r) {
-                    const std::uint64_t beg = indptr[r];
-                    const std::uint64_t end = indptr[r + 1u];
-                    const std::size_t rlen = static_cast<std::size_t>(end - beg);
+                    const std::uint32_t beg = out_table.indptr[r];
+                    const std::uint32_t end = out_table.indptr[r + 1u];
                     row_seen.clear();
                     double prev_cnt_d = std::numeric_limits<double>::infinity();
-                    std::int32_t prev_id_ord = -1;
-                    for (std::size_t j = 0; j < rlen; ++j) {
-                        const std::size_t idx = static_cast<std::size_t>(beg) + j;
+                    std::uint32_t prev_id_ord = 0u;
+                    bool have_prev = false;
+                    for (std::uint32_t idx = beg; idx < end; ++idx) {
                         const std::uint64_t cid_u64 = (ids_dt == "U16")
-                                                          ? static_cast<std::uint64_t>(ReadLeU16(p_id + idx * 2u))
-                                                          : static_cast<std::uint64_t>(ReadLeU32(p_id + idx * 4u));
+                                                          ? static_cast<std::uint64_t>(ReadLeU16(p_id + static_cast<std::size_t>(idx) * 2u))
+                                                          : static_cast<std::uint64_t>(ReadLeU32(p_id + static_cast<std::size_t>(idx) * 4u));
                         if (cid_u64 >= eff_v) {
                             err_out = std::string("CPLM CSR v1 ") + label + "_ids contains token ID >= vocab_size";
                             return false;
                         }
-                        const auto cid = static_cast<std::int32_t>(cid_u64);
-                        for (std::int32_t prev_cid : row_seen) {
+                        const auto cid = static_cast<std::uint32_t>(cid_u64);
+                        for (std::uint32_t prev_cid : row_seen) {
                             if (prev_cid == cid) {
                                 err_out = std::string("CPLM CSR v1 ") + label + "_ids contains duplicate ID within row";
                                 return false;
@@ -1587,42 +1649,49 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                         }
                         row_seen.push_back(cid);
 
-                        float cval = 0.0F;
                         double cnt_ord = 0.0;
                         if (cnts_dt == "U16") {
-                            const std::uint16_t u = ReadLeU16(p_c + idx * 2u);
+                            const std::uint16_t u = ReadLeU16(p_c + static_cast<std::size_t>(idx) * 2u);
+                            if (u == 0u) {
+                                err_out = std::string("CPLM CSR v1 ") + label + "_cnts must be strictly positive and finite";
+                                return false;
+                            }
                             cnt_ord = static_cast<double>(u);
-                            cval = static_cast<float>(u);
+                            out_table.cnts_u16[idx] = u;
                         } else if (cnts_dt == "U32") {
-                            const std::uint32_t u = ReadLeU32(p_c + idx * 4u);
+                            const std::uint32_t u = ReadLeU32(p_c + static_cast<std::size_t>(idx) * 4u);
+                            if (u == 0u) {
+                                err_out = std::string("CPLM CSR v1 ") + label + "_cnts must be strictly positive and finite";
+                                return false;
+                            }
                             cnt_ord = static_cast<double>(u);
-                            cval = static_cast<float>(u);
+                            out_table.cnts_f32[idx] = static_cast<float>(u);
                         } else {
-                            cval = std::bit_cast<float>(ReadLeU32(p_c + idx * 4u));
+                            const float cval = std::bit_cast<float>(ReadLeU32(p_c + static_cast<std::size_t>(idx) * 4u));
+                            if (!std::isfinite(cval) || cval <= 0.0F) {
+                                err_out = std::string("CPLM CSR v1 ") + label + "_cnts must be strictly positive and finite";
+                                return false;
+                            }
                             cnt_ord = static_cast<double>(cval);
+                            out_table.cnts_f32[idx] = cval;
                         }
-                        if (!std::isfinite(cval) || cval <= 0.0F) {
-                            err_out = std::string("CPLM CSR v1 ") + label + "_cnts must be strictly positive and finite";
-                            return false;
-                        }
-                        if (j > 0u && (cnt_ord > prev_cnt_d || (cnt_ord == prev_cnt_d && cid <= prev_id_ord))) {
+                        if (have_prev && (cnt_ord > prev_cnt_d || (cnt_ord == prev_cnt_d && cid <= prev_id_ord))) {
                             err_out = std::string("CPLM CSR v1 ") + label +
                                       " row is not canonically sorted by (-cnt, id)";
                             return false;
                         }
+                        have_prev = true;
                         prev_cnt_d = cnt_ord;
                         prev_id_ord = cid;
-                        out_ids[r * k_lex + j] = cid;
-                        out_cnts[r * k_lex + j] = cval;
+                        if (compact_u16_vocab) out_table.ids_u16[idx] = static_cast<std::uint16_t>(cid);
+                        else out_table.ids_u32[idx] = cid;
                     }
                 }
                 return true;
             };
 
-            if (!decode_csr_table("uni", uni_rows, uni_nnz, uni_keys_dt, false, uni_cnts_dt,
-                                  w.lex_uni_keys, w.lex_uni_ids, w.lex_uni_cnts) ||
-                !decode_csr_table("bi", bi_rows, bi_nnz, bi_keys_dt, true, bi_cnts_dt,
-                                  w.lex_bi_keys, w.lex_bi_ids, w.lex_bi_cnts)) {
+            if (!decode_csr_table("uni", uni_rows, uni_nnz, uni_keys_dt, false, uni_cnts_dt, w.lex_uni_csr) ||
+                !decode_csr_table("bi", bi_rows, bi_nnz, bi_keys_dt, true, bi_cnts_dt, w.lex_bi_csr)) {
                 return false;
             }
         } else {
@@ -1647,6 +1716,10 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
     err_out.clear();
     if (cfg.dim < 2u || (cfg.dim % 2u) != 0u || cfg.hidden_size == 0u || cfg.vocab_size == 0u) {
         err_out = "CplmHead invalid config dimensions";
+        return false;
+    }
+    if (cfg.vocab_size > static_cast<std::size_t>(std::numeric_limits<std::int32_t>::max())) {
+        err_out = "CplmHead vocab_size exceeds INT32_MAX";
         return false;
     }
     if (cfg.use_uncertainty_gate && !cfg.use_induction) {
@@ -1773,18 +1846,143 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
             return false;
         }
         const std::size_t k_lex = cfg.lexical_top_k;
-        auto validate_lex = [&](const char* label,
-                                const std::vector<std::int64_t>& keys,
-                                const std::vector<std::int32_t>& ids,
-                                const std::vector<float>& cnts) -> bool {
+        const bool compact_u16_vocab = (v <= 65536u);
+        auto validate_csr_table = [&](const char* label, bool is_bigram, const CplmCsrLexTable& tbl) -> bool {
+            if (tbl.empty()) {
+                if (tbl.has_any_storage()) {
+                    err_out = std::string("CplmHead lexical CSR ") + label + " empty table has dangling storage";
+                    return false;
+                }
+                return true;
+            }
+            if (tbl.is_bigram != is_bigram || tbl.compact_u16_vocab != compact_u16_vocab) {
+                err_out = std::string("CplmHead lexical CSR ") + label + " metadata flags mismatch config";
+                return false;
+            }
+            const std::size_t m = static_cast<std::size_t>(tbl.rows);
+            const std::size_t nnz_sz = static_cast<std::size_t>(tbl.nnz);
+            if (tbl.rows == std::numeric_limits<std::uint32_t>::max() ||
+                tbl.indptr.size() != m + 1u) {
+                err_out = std::string("CplmHead lexical CSR ") + label + " indptr shape mismatch";
+                return false;
+            }
+            const bool keys_ok =
+                (!is_bigram &&  compact_u16_vocab && tbl.keys_uni_u16.size() == m && tbl.keys_uni_u32.empty() && tbl.keys_bi_u32.empty() && tbl.keys_bi_u64.empty()) ||
+                (!is_bigram && !compact_u16_vocab && tbl.keys_uni_u32.size() == m && tbl.keys_uni_u16.empty() && tbl.keys_bi_u32.empty() && tbl.keys_bi_u64.empty()) ||
+                ( is_bigram &&  compact_u16_vocab && tbl.keys_bi_u32.size() == m && tbl.keys_uni_u16.empty() && tbl.keys_uni_u32.empty() && tbl.keys_bi_u64.empty()) ||
+                ( is_bigram && !compact_u16_vocab && tbl.keys_bi_u64.size() == m && tbl.keys_uni_u16.empty() && tbl.keys_uni_u32.empty() && tbl.keys_bi_u32.empty());
+            const bool ids_ok =
+                ( compact_u16_vocab && tbl.ids_u16.size() == nnz_sz && tbl.ids_u32.empty()) ||
+                (!compact_u16_vocab && tbl.ids_u32.size() == nnz_sz && tbl.ids_u16.empty());
+            const bool cnts_ok =
+                ( tbl.cnts_is_u16 && tbl.cnts_u16.size() == nnz_sz && tbl.cnts_f32.empty()) ||
+                (!tbl.cnts_is_u16 && tbl.cnts_f32.size() == nnz_sz && tbl.cnts_u16.empty());
+            if (!keys_ok || !ids_ok || !cnts_ok) {
+                err_out = std::string("CplmHead lexical CSR ") + label + " array length mismatch";
+                return false;
+            }
+            if (tbl.indptr[0] != 0u || tbl.indptr[m] != tbl.nnz) {
+                err_out = std::string("CplmHead lexical CSR ") + label + " indptr endpoints mismatch";
+                return false;
+            }
+            std::uint64_t prev_key = 0u;
+            for (std::size_t r = 0; r < m; ++r) {
+                if (tbl.indptr[r + 1u] < tbl.indptr[r] ||
+                    tbl.indptr[r + 1u] - tbl.indptr[r] > static_cast<std::uint32_t>(k_lex)) {
+                    err_out = std::string("CplmHead lexical CSR ") + label + " invalid indptr row span";
+                    return false;
+                }
+                std::uint64_t cur_key = 0u;
+                if (!is_bigram) {
+                    cur_key = compact_u16_vocab ? static_cast<std::uint64_t>(tbl.keys_uni_u16[r])
+                                                : static_cast<std::uint64_t>(tbl.keys_uni_u32[r]);
+                    if (cur_key >= v) {
+                        err_out = std::string("CplmHead lexical CSR ") + label + " key out of vocab range";
+                        return false;
+                    }
+                } else {
+                    cur_key = compact_u16_vocab ? static_cast<std::uint64_t>(tbl.keys_bi_u32[r])
+                                                : tbl.keys_bi_u64[r];
+                    const std::uint64_t p_t = compact_u16_vocab ? (cur_key >> 16u) : (cur_key >> 32u);
+                    const std::uint64_t c_t = compact_u16_vocab ? (cur_key & 0xFFFFULL) : (cur_key & 0xFFFFFFFFULL);
+                    if (p_t >= v || c_t >= v) {
+                        err_out = std::string("CplmHead lexical CSR ") + label + " bigram key out of vocab range";
+                        return false;
+                    }
+                }
+                if (r > 0u && cur_key <= prev_key) {
+                    err_out = std::string("CplmHead lexical CSR ") + label + " keys must be strictly sorted ascending";
+                    return false;
+                }
+                prev_key = cur_key;
+            }
+            for (std::size_t idx = 0; idx < nnz_sz; ++idx) {
+                const std::uint64_t cid = compact_u16_vocab ? static_cast<std::uint64_t>(tbl.ids_u16[idx])
+                                                            : static_cast<std::uint64_t>(tbl.ids_u32[idx]);
+                if (cid >= v) {
+                    err_out = std::string("CplmHead lexical CSR ") + label + " id out of vocab range";
+                    return false;
+                }
+                if (tbl.cnts_is_u16) {
+                    if (tbl.cnts_u16[idx] == 0u) {
+                        err_out = std::string("CplmHead lexical CSR ") + label + " count must be strictly positive";
+                        return false;
+                    }
+                } else {
+                    const float c = tbl.cnts_f32[idx];
+                    if (!std::isfinite(c) || c <= 0.0F) {
+                        err_out = std::string("CplmHead lexical CSR ") + label + " count must be finite and positive";
+                        return false;
+                    }
+                }
+            }
+            return true;
+        };
+
+        auto validate_and_compact_lex = [&](const char* label,
+                                            bool is_bigram,
+                                            std::vector<std::int64_t>& keys,
+                                            std::vector<std::int32_t>& ids,
+                                            std::vector<float>& cnts,
+                                            CplmCsrLexTable& csr) -> bool {
+            const bool has_legacy = !keys.empty() || !ids.empty() || !cnts.empty();
+            if (!has_legacy) {
+                return validate_csr_table(label, is_bigram, csr);
+            }
+            if (csr.has_any_storage()) {
+                err_out = std::string("CplmHead lexical ") + label + " specifies both native CSR and legacy dense arrays";
+                return false;
+            }
             const std::size_t m = keys.size();
             if (m > std::numeric_limits<std::size_t>::max() / k_lex ||
                 ids.size() != m * k_lex || cnts.size() != m * k_lex) {
                 err_out = std::string("CplmHead lexical ") + label + " table shape mismatch";
                 return false;
             }
-            for (std::size_t i = 1; i < m; ++i) {
-                if (keys[i] <= keys[i - 1]) {
+            if (m >= static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max())) {
+                err_out = std::string("CplmHead lexical ") + label + " row count exceeds uint32_t capacity";
+                return false;
+            }
+            for (std::size_t i = 0; i < m; ++i) {
+                if (keys[i] < 0) {
+                    err_out = std::string("CplmHead lexical ") + label + "_keys contains negative key";
+                    return false;
+                }
+                if (!is_bigram) {
+                    if (static_cast<std::uint64_t>(keys[i]) >= v) {
+                        err_out = std::string("CplmHead lexical ") + label + "_keys token ID >= vocab_size";
+                        return false;
+                    }
+                } else {
+                    const std::uint64_t raw = static_cast<std::uint64_t>(keys[i]);
+                    const std::uint64_t p_t = raw >> 32u;
+                    const std::uint64_t c_t = raw & 0xFFFFFFFFULL;
+                    if (p_t >= v || c_t >= v) {
+                        err_out = std::string("CplmHead lexical ") + label + "_keys bigram token ID >= vocab_size";
+                        return false;
+                    }
+                }
+                if (i > 0u && keys[i] <= keys[i - 1u]) {
                     err_out = std::string("CplmHead lexical ") + label + "_keys must be strictly sorted ascending";
                     return false;
                 }
@@ -1801,10 +1999,87 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
                     return false;
                 }
             }
+
+            // Count exact active non-zeros and check whether counts fit lossless uint16_t.
+            std::uint64_t nnz_u64 = 0u;
+            bool all_u16 = true;
+            for (std::size_t idx = 0; idx < ids.size(); ++idx) {
+                const std::size_t tid = static_cast<std::size_t>(ids[idx]);
+                const float c = cnts[idx];
+                if (tid < v && c > 0.0F) {
+                    ++nnz_u64;
+                    if (!(c >= 1.0F && c <= 65535.0F && std::floor(c) == c)) {
+                        all_u16 = false;
+                    }
+                }
+            }
+            if (nnz_u64 > static_cast<std::uint64_t>(std::numeric_limits<std::uint32_t>::max())) {
+                err_out = std::string("CplmHead lexical ") + label + " active nnz exceeds uint32_t capacity";
+                return false;
+            }
+            if (m > 0u) {
+                csr.clear();
+                csr.rows = static_cast<std::uint32_t>(m);
+                csr.nnz = static_cast<std::uint32_t>(nnz_u64);
+                csr.is_bigram = is_bigram;
+                csr.compact_u16_vocab = compact_u16_vocab;
+                csr.cnts_is_u16 = all_u16;
+                csr.indptr.resize(m + 1u);
+                if (!is_bigram) {
+                    if (compact_u16_vocab) csr.keys_uni_u16.resize(m);
+                    else csr.keys_uni_u32.resize(m);
+                } else {
+                    if (compact_u16_vocab) csr.keys_bi_u32.resize(m);
+                    else csr.keys_bi_u64.resize(m);
+                }
+                const std::size_t nnz_sz = static_cast<std::size_t>(nnz_u64);
+                if (compact_u16_vocab) csr.ids_u16.resize(nnz_sz);
+                else csr.ids_u32.resize(nnz_sz);
+                if (all_u16) csr.cnts_u16.resize(nnz_sz);
+                else csr.cnts_f32.resize(nnz_sz);
+
+                std::uint32_t out_pos = 0u;
+                csr.indptr[0] = 0u;
+                for (std::size_t r = 0; r < m; ++r) {
+                    if (!is_bigram) {
+                        if (compact_u16_vocab) csr.keys_uni_u16[r] = static_cast<std::uint16_t>(keys[r]);
+                        else csr.keys_uni_u32[r] = static_cast<std::uint32_t>(keys[r]);
+                    } else {
+                        const std::uint64_t raw = static_cast<std::uint64_t>(keys[r]);
+                        const std::uint64_t p_t = raw >> 32u;
+                        const std::uint64_t c_t = raw & 0xFFFFFFFFULL;
+                        if (compact_u16_vocab) csr.keys_bi_u32[r] = static_cast<std::uint32_t>((p_t << 16u) | c_t);
+                        else csr.keys_bi_u64[r] = raw;
+                    }
+                    const std::size_t row_base = r * k_lex;
+                    for (std::size_t j = 0; j < k_lex; ++j) {
+                        const std::size_t tid = static_cast<std::size_t>(ids[row_base + j]);
+                        const float c = cnts[row_base + j];
+                        if (tid < v && c > 0.0F) {
+                            if (compact_u16_vocab) csr.ids_u16[out_pos] = static_cast<std::uint16_t>(tid);
+                            else csr.ids_u32[out_pos] = static_cast<std::uint32_t>(tid);
+                            if (all_u16) csr.cnts_u16[out_pos] = static_cast<std::uint16_t>(c);
+                            else csr.cnts_f32[out_pos] = c;
+                            ++out_pos;
+                        }
+                    }
+                    csr.indptr[r + 1u] = out_pos;
+                }
+            } else {
+                csr.clear();
+            }
+
+            // Release legacy dense vectors with guaranteed zero capacity so only compact native CSR stays resident.
+            std::vector<std::int64_t>{}.swap(keys);
+            std::vector<std::int32_t>{}.swap(ids);
+            std::vector<float>{}.swap(cnts);
             return true;
         };
-        if (!validate_lex("uni", weights.lex_uni_keys, weights.lex_uni_ids, weights.lex_uni_cnts) ||
-            !validate_lex("bi", weights.lex_bi_keys, weights.lex_bi_ids, weights.lex_bi_cnts)) {
+
+        if (!validate_and_compact_lex("uni", false, weights.lex_uni_keys, weights.lex_uni_ids,
+                                      weights.lex_uni_cnts, weights.lex_uni_csr) ||
+            !validate_and_compact_lex("bi", true, weights.lex_bi_keys, weights.lex_bi_ids,
+                                      weights.lex_bi_cnts, weights.lex_bi_csr)) {
             return false;
         }
     }
@@ -1864,6 +2139,28 @@ bool CplmHead::Finalize(std::string& err_out) {
 
     (void)err_out;
     return true;
+}
+
+std::size_t CplmHead::LexicalResidentBytes() const noexcept {
+    return w_.lex_uni_csr.resident_bytes() +
+           w_.lex_bi_csr.resident_bytes() +
+           w_.lex_uni_keys.size() * sizeof(std::int64_t) +
+           w_.lex_uni_ids.size() * sizeof(std::int32_t) +
+           w_.lex_uni_cnts.size() * sizeof(float) +
+           w_.lex_bi_keys.size() * sizeof(std::int64_t) +
+           w_.lex_bi_ids.size() * sizeof(std::int32_t) +
+           w_.lex_bi_cnts.size() * sizeof(float);
+}
+
+std::size_t CplmHead::LexicalAllocatedBytes() const noexcept {
+    return w_.lex_uni_csr.allocated_bytes() +
+           w_.lex_bi_csr.allocated_bytes() +
+           w_.lex_uni_keys.capacity() * sizeof(std::int64_t) +
+           w_.lex_uni_ids.capacity() * sizeof(std::int32_t) +
+           w_.lex_uni_cnts.capacity() * sizeof(float) +
+           w_.lex_bi_keys.capacity() * sizeof(std::int64_t) +
+           w_.lex_bi_ids.capacity() * sizeof(std::int32_t) +
+           w_.lex_bi_cnts.capacity() * sizeof(float);
 }
 
 void CplmHead::ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept {
@@ -2307,86 +2604,168 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         }
 
         if (cfg_.use_novel_lexical_mem) {
-            const std::size_t k_lex = cfg_.lexical_top_k;
             const std::size_t q_abs_in_doc = doc_len - 1u;
             const std::int32_t q_tok = tok_ptr[doc_start + q_abs_in_doc];
             const std::int32_t q_prev_tok = (dp_q >= 1) ? tok_ptr[doc_start + q_abs_in_doc - 1u] : -1;
 
-            auto lookup_table = [&](const std::vector<std::int64_t>& keys,
-                                    const std::vector<std::int32_t>& ids,
-                                    const std::vector<float>& cnts,
-                                    bool valid_q,
-                                    std::int64_t query,
-                                    const std::int32_t*& out_ids,
-                                    const float*& out_cnts,
-                                    float& out_unseen_sum) noexcept -> bool {
-                out_ids = nullptr;
-                out_cnts = nullptr;
+            auto find_csr_row = [](const CplmCsrLexTable& tbl,
+                                   std::int32_t prev_tok,
+                                   std::int32_t cur_tok,
+                                   std::size_t& out_row) noexcept -> bool {
+                if (tbl.empty()) return false;
+                if (!tbl.is_bigram) {
+                    if (tbl.compact_u16_vocab) {
+                        const auto q = static_cast<std::uint16_t>(cur_tok);
+                        const auto it = std::lower_bound(tbl.keys_uni_u16.begin(), tbl.keys_uni_u16.end(), q);
+                        if (it == tbl.keys_uni_u16.end() || *it != q) return false;
+                        out_row = static_cast<std::size_t>(it - tbl.keys_uni_u16.begin());
+                        return true;
+                    }
+                    const auto q = static_cast<std::uint32_t>(cur_tok);
+                    const auto it = std::lower_bound(tbl.keys_uni_u32.begin(), tbl.keys_uni_u32.end(), q);
+                    if (it == tbl.keys_uni_u32.end() || *it != q) return false;
+                    out_row = static_cast<std::size_t>(it - tbl.keys_uni_u32.begin());
+                    return true;
+                }
+                if (tbl.compact_u16_vocab) {
+                    const std::uint32_t q = (static_cast<std::uint32_t>(prev_tok) << 16u) |
+                                            static_cast<std::uint32_t>(cur_tok);
+                    const auto it = std::lower_bound(tbl.keys_bi_u32.begin(), tbl.keys_bi_u32.end(), q);
+                    if (it == tbl.keys_bi_u32.end() || *it != q) return false;
+                    out_row = static_cast<std::size_t>(it - tbl.keys_bi_u32.begin());
+                    return true;
+                }
+                const std::uint64_t q = (static_cast<std::uint64_t>(prev_tok) << 32u) |
+                                        static_cast<std::uint64_t>(cur_tok);
+                const auto it = std::lower_bound(tbl.keys_bi_u64.begin(), tbl.keys_bi_u64.end(), q);
+                if (it == tbl.keys_bi_u64.end() || *it != q) return false;
+                out_row = static_cast<std::size_t>(it - tbl.keys_bi_u64.begin());
+                return true;
+            };
+
+            auto lookup_csr = [&](const CplmCsrLexTable& tbl,
+                                  bool valid_q,
+                                  std::int32_t prev_tok,
+                                  std::int32_t cur_tok,
+                                  std::uint32_t& out_beg,
+                                  std::uint32_t& out_end,
+                                  float& out_unseen_sum) noexcept -> bool {
+                out_beg = 0u;
+                out_end = 0u;
                 out_unseen_sum = 0.0F;
-                if (!valid_q || keys.empty()) return false;
-                const auto it = std::lower_bound(keys.begin(), keys.end(), query);
-                if (it == keys.end() || *it != query) return false;
-                const std::size_t row = static_cast<std::size_t>(it - keys.begin());
-                out_ids = ids.data() + row * k_lex;
-                out_cnts = cnts.data() + row * k_lex;
+                std::size_t row = 0u;
+                if (!valid_q || !find_csr_row(tbl, prev_tok, cur_tok, row)) return false;
+                out_beg = tbl.indptr[row];
+                out_end = tbl.indptr[row + 1u];
                 double s = 0.0;
-                for (std::size_t k = 0; k < k_lex; ++k) {
-                    const std::int32_t cid = out_ids[k];
-                    if (cid >= 0 && static_cast<std::size_t>(cid) < v &&
-                        ws.seen_gen[static_cast<std::size_t>(cid)] != cur_seen) {
-                        s += static_cast<double>(out_cnts[k]);
+                if (tbl.compact_u16_vocab) {
+                    const std::uint16_t* ids_p = tbl.ids_u16.data();
+                    if (tbl.cnts_is_u16) {
+                        const std::uint16_t* cnts_p = tbl.cnts_u16.data();
+                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
+                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
+                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
+                                s += static_cast<double>(cnts_p[idx]);
+                            }
+                        }
+                    } else {
+                        const float* cnts_p = tbl.cnts_f32.data();
+                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
+                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
+                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
+                                s += static_cast<double>(cnts_p[idx]);
+                            }
+                        }
+                    }
+                } else {
+                    const std::uint32_t* ids_p = tbl.ids_u32.data();
+                    if (tbl.cnts_is_u16) {
+                        const std::uint16_t* cnts_p = tbl.cnts_u16.data();
+                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
+                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
+                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
+                                s += static_cast<double>(cnts_p[idx]);
+                            }
+                        }
+                    } else {
+                        const float* cnts_p = tbl.cnts_f32.data();
+                        for (std::uint32_t idx = out_beg; idx < out_end; ++idx) {
+                            const std::size_t cid = static_cast<std::size_t>(ids_p[idx]);
+                            if (cid < v && ws.seen_gen[cid] != cur_seen) {
+                                s += static_cast<double>(cnts_p[idx]);
+                            }
+                        }
                     }
                 }
                 out_unseen_sum = static_cast<float>(s);
                 return std::isfinite(out_unseen_sum);
             };
 
-            const std::int32_t* bi_ids_row = nullptr;
-            const float* bi_cnts_row = nullptr;
+            std::uint32_t bi_beg = 0u, bi_end = 0u;
             float bi_unseen_sum = 0.0F;
-            const bool bi_valid = (q_prev_tok >= 0) && (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
-            const std::int64_t bi_query = bi_valid
-                ? ((static_cast<std::int64_t>(q_prev_tok) << 32u) | static_cast<std::int64_t>(q_tok))
-                : 0;
-            const bool bi_ok = lookup_table(w_.lex_bi_keys, w_.lex_bi_ids, w_.lex_bi_cnts,
-                                            bi_valid, bi_query, bi_ids_row, bi_cnts_row, bi_unseen_sum);
+            const bool bi_valid = (q_prev_tok >= 0) && (static_cast<std::size_t>(q_prev_tok) < v) &&
+                                  (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
+            const bool bi_ok = lookup_csr(w_.lex_bi_csr, bi_valid, q_prev_tok, q_tok,
+                                          bi_beg, bi_end, bi_unseen_sum);
 
-            const std::int32_t* uni_ids_row = nullptr;
-            const float* uni_cnts_row = nullptr;
+            std::uint32_t uni_beg = 0u, uni_end = 0u;
             float uni_unseen_sum = 0.0F;
             const bool uni_valid = (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
-            const std::int64_t uni_query = uni_valid ? static_cast<std::int64_t>(q_tok) : 0;
-            const bool uni_ok = lookup_table(w_.lex_uni_keys, w_.lex_uni_ids, w_.lex_uni_cnts,
-                                             uni_valid, uni_query, uni_ids_row, uni_cnts_row, uni_unseen_sum);
+            const bool uni_ok = lookup_csr(w_.lex_uni_csr, uni_valid, -1, q_tok,
+                                           uni_beg, uni_end, uni_unseen_sum);
 
             const bool use2 = bi_ok && (bi_unseen_sum > 0.0F);
+            const CplmCsrLexTable& sel_tbl = use2 ? w_.lex_bi_csr : w_.lex_uni_csr;
             const bool sel_ok = use2 ? bi_ok : uni_ok;
-            const std::int32_t* sel_ids = use2 ? bi_ids_row : uni_ids_row;
-            const float* sel_cnts = use2 ? bi_cnts_row : uni_cnts_row;
+            const std::uint32_t sel_beg = use2 ? bi_beg : uni_beg;
+            const std::uint32_t sel_end = use2 ? bi_end : uni_end;
             const float count_tot = use2 ? bi_unseen_sum : uni_unseen_sum;
-            const bool has_cand = sel_ok && std::isfinite(count_tot) && (count_tot > 0.0F) &&
-                                  has_outside && std::isfinite(lu) &&
-                                  (sel_ids != nullptr) && (sel_cnts != nullptr);
+            const bool has_cand = sel_ok && (sel_beg < sel_end) && std::isfinite(count_tot) &&
+                                  (count_tot > 0.0F) && has_outside && std::isfinite(lu);
 
             if (has_cand) {
                 const float inv_tot = 1.0F / std::max(count_tot, 1.0F);
                 const std::uint32_t lex_gen = ws.NextAccumGen();
                 float max_w_norm = 0.0F;
-                for (std::size_t k = 0; k < k_lex; ++k) {
-                    const std::int32_t cid = sel_ids[k];
-                    if (cid >= 0 && static_cast<std::size_t>(cid) < v &&
-                        ws.seen_gen[static_cast<std::size_t>(cid)] != cur_seen) {
-                        const float wn = sel_cnts[k] * inv_tot;
+                auto scatter_lex = [&](std::size_t uid, float cval) noexcept {
+                    if (uid < v && ws.seen_gen[uid] != cur_seen) {
+                        const float wn = cval * inv_tot;
                         if (std::isfinite(wn) && wn > 0.0F) {
                             if (wn > max_w_norm) max_w_norm = wn;
-                            const std::size_t uid = static_cast<std::size_t>(cid);
                             if (ws.accum_gen[uid] != lex_gen) {
                                 ws.accum_gen[uid] = lex_gen;
                                 ws.accum_val[uid] = wn;
-                                ws.touched_ids.push_back(cid);
+                                ws.touched_ids.push_back(static_cast<std::int32_t>(uid));
                             } else {
                                 ws.accum_val[uid] += wn;
                             }
+                        }
+                    }
+                };
+                if (sel_tbl.compact_u16_vocab) {
+                    const std::uint16_t* ids_p = sel_tbl.ids_u16.data();
+                    if (sel_tbl.cnts_is_u16) {
+                        const std::uint16_t* cnts_p = sel_tbl.cnts_u16.data();
+                        for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
+                            scatter_lex(static_cast<std::size_t>(ids_p[idx]), static_cast<float>(cnts_p[idx]));
+                        }
+                    } else {
+                        const float* cnts_p = sel_tbl.cnts_f32.data();
+                        for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
+                            scatter_lex(static_cast<std::size_t>(ids_p[idx]), cnts_p[idx]);
+                        }
+                    }
+                } else {
+                    const std::uint32_t* ids_p = sel_tbl.ids_u32.data();
+                    if (sel_tbl.cnts_is_u16) {
+                        const std::uint16_t* cnts_p = sel_tbl.cnts_u16.data();
+                        for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
+                            scatter_lex(static_cast<std::size_t>(ids_p[idx]), static_cast<float>(cnts_p[idx]));
+                        }
+                    } else {
+                        const float* cnts_p = sel_tbl.cnts_f32.data();
+                        for (std::uint32_t idx = sel_beg; idx < sel_end; ++idx) {
+                            scatter_lex(static_cast<std::size_t>(ids_p[idx]), cnts_p[idx]);
                         }
                     }
                 }

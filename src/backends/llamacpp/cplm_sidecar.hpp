@@ -47,6 +47,90 @@ struct CplmConfig {
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
 };
 
+struct CplmCsrLexTable {
+    std::uint32_t rows = 0u;
+    std::uint32_t nnz = 0u;
+    bool is_bigram = false;
+    bool compact_u16_vocab = false;  // true when vocab_size <= 65536
+    bool cnts_is_u16 = false;        // true when counts are lossless uint16_t in [1, 65535]
+
+    // Exactly one key vector is populated when rows > 0:
+    //   !is_bigram &&  compact_u16_vocab -> keys_uni_u16 (2 B/row)
+    //   !is_bigram && !compact_u16_vocab -> keys_uni_u32 (4 B/row)
+    //    is_bigram &&  compact_u16_vocab -> keys_bi_u32  (4 B/row, (prev << 16) | cur)
+    //    is_bigram && !compact_u16_vocab -> keys_bi_u64  (8 B/row, (prev << 32) | cur)
+    std::vector<std::uint16_t> keys_uni_u16;
+    std::vector<std::uint32_t> keys_uni_u32;
+    std::vector<std::uint32_t> keys_bi_u32;
+    std::vector<std::uint64_t> keys_bi_u64;
+
+    // Length rows + 1 when rows > 0 (4 B/row).
+    std::vector<std::uint32_t> indptr;
+
+    // Exactly one ids vector is populated when nnz > 0:
+    //    compact_u16_vocab -> ids_u16 (2 B/nnz)
+    //   !compact_u16_vocab -> ids_u32 (4 B/nnz)
+    std::vector<std::uint16_t> ids_u16;
+    std::vector<std::uint32_t> ids_u32;
+
+    // Exactly one counts vector is populated when nnz > 0:
+    //    cnts_is_u16 -> cnts_u16 (2 B/nnz)
+    //   !cnts_is_u16 -> cnts_f32 (4 B/nnz)
+    std::vector<std::uint16_t> cnts_u16;
+    std::vector<float> cnts_f32;
+
+    [[nodiscard]] bool empty() const noexcept { return rows == 0u; }
+
+    [[nodiscard]] bool has_any_storage() const noexcept {
+        return rows != 0u || nnz != 0u || !indptr.empty() ||
+               !keys_uni_u16.empty() || !keys_uni_u32.empty() ||
+               !keys_bi_u32.empty() || !keys_bi_u64.empty() ||
+               !ids_u16.empty() || !ids_u32.empty() ||
+               !cnts_u16.empty() || !cnts_f32.empty();
+    }
+
+    [[nodiscard]] std::size_t resident_bytes() const noexcept {
+        return keys_uni_u16.size() * sizeof(std::uint16_t) +
+               keys_uni_u32.size() * sizeof(std::uint32_t) +
+               keys_bi_u32.size() * sizeof(std::uint32_t) +
+               keys_bi_u64.size() * sizeof(std::uint64_t) +
+               indptr.size() * sizeof(std::uint32_t) +
+               ids_u16.size() * sizeof(std::uint16_t) +
+               ids_u32.size() * sizeof(std::uint32_t) +
+               cnts_u16.size() * sizeof(std::uint16_t) +
+               cnts_f32.size() * sizeof(float);
+    }
+
+    [[nodiscard]] std::size_t allocated_bytes() const noexcept {
+        return keys_uni_u16.capacity() * sizeof(std::uint16_t) +
+               keys_uni_u32.capacity() * sizeof(std::uint32_t) +
+               keys_bi_u32.capacity() * sizeof(std::uint32_t) +
+               keys_bi_u64.capacity() * sizeof(std::uint64_t) +
+               indptr.capacity() * sizeof(std::uint32_t) +
+               ids_u16.capacity() * sizeof(std::uint16_t) +
+               ids_u32.capacity() * sizeof(std::uint32_t) +
+               cnts_u16.capacity() * sizeof(std::uint16_t) +
+               cnts_f32.capacity() * sizeof(float);
+    }
+
+    void clear() noexcept {
+        rows = 0u;
+        nnz = 0u;
+        is_bigram = false;
+        compact_u16_vocab = false;
+        cnts_is_u16 = false;
+        std::vector<std::uint16_t>{}.swap(keys_uni_u16);
+        std::vector<std::uint32_t>{}.swap(keys_uni_u32);
+        std::vector<std::uint32_t>{}.swap(keys_bi_u32);
+        std::vector<std::uint64_t>{}.swap(keys_bi_u64);
+        std::vector<std::uint32_t>{}.swap(indptr);
+        std::vector<std::uint16_t>{}.swap(ids_u16);
+        std::vector<std::uint32_t>{}.swap(ids_u32);
+        std::vector<std::uint16_t>{}.swap(cnts_u16);
+        std::vector<float>{}.swap(cnts_f32);
+    }
+};
+
 struct CplmWeights {
     // Symbol stream (always required)
     std::vector<float> q_sym_proj;      // [d_c, D]
@@ -87,9 +171,14 @@ struct CplmWeights {
     std::vector<float> support_tilt_w;        // [12] (from [1, 12])
     float support_tilt_b = 0.0F;              // scalar (from [1])
 
-    // Optional disjoint exclusive novel-token lexical memory (required iff `use_novel_lexical_mem`)
+    // Optional disjoint exclusive novel-token lexical memory (required iff `use_novel_lexical_mem`).
     std::vector<float> novel_lex_gate_w;      // [14] (from [1, 14])
     float novel_lex_gate_b = 0.0F;            // scalar (from [1])
+    // Native compact in-RAM CSR tables (always used by CplmHead::ScoreInternal).
+    CplmCsrLexTable lex_uni_csr;
+    CplmCsrLexTable lex_bi_csr;
+    // Legacy dense input vectors kept for backward-compatible BuildFromWeights callers and dense_v1 loads;
+    // BuildFromWeights compacts them into lex_*_csr and clears/shrinks these to 0 bytes.
     std::vector<std::int64_t> lex_uni_keys;   // [M_uni], strictly sorted ascending
     std::vector<std::int32_t> lex_uni_ids;    // [M_uni * K_lex]
     std::vector<float> lex_uni_cnts;          // [M_uni * K_lex]
@@ -208,6 +297,8 @@ public:
 
     [[nodiscard]] const CplmConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const CplmWeights& weights() const noexcept { return w_; }
+    [[nodiscard]] std::size_t LexicalResidentBytes() const noexcept;
+    [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
     [[nodiscard]] std::span<const float> inv_freq_sym() const noexcept { return inv_freq_sym_; }
     [[nodiscard]] std::span<const float> inv_freq_ind() const noexcept { return inv_freq_ind_; }
     [[nodiscard]] std::span<const float> k_sym_sink_normed() const noexcept { return k_sym_sink_normed_; }
