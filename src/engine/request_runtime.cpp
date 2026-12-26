@@ -1025,6 +1025,10 @@ public:
         c.preemptions_priority = s.preemptions_priority;
         c.preemptions_recompute = s.preemptions_recompute;
         c.preemptions_swap = s.preemptions_swap;
+        c.recomputed_tokens = s.recomputed_tokens;
+        c.swapped_tokens = s.swapped_tokens;
+        c.spill_budget_fallbacks = s.spill_budget_fallbacks;
+        c.anti_starvation_protections = s.anti_starvation_protections;
         c.batch_token_occupancy = s.batch_token_occupancy();
         return c;
     }

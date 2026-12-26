@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "cplm_sidecar_avx2_internal.hpp"
+#include "ocsr14_unpack.hpp"
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <cpuid.h>
@@ -114,10 +115,11 @@ inline void DispatchCplmPointerDots(const float* q, const float* keys, std::size
     }
 }
 
-[[nodiscard]] detail::CplmVocabStatsRaw DispatchCplmVocabStats(const float* logits, std::size_t vocab_size,
-                                                               const std::uint32_t* seen_gen,
-                                                               std::uint32_t cur_gen) noexcept {
-    if (UseCplmAvx2()) {
+[[nodiscard]] detail::CplmVocabStatsRaw ComputeCplmVocabStatsWithMode(
+    const float* logits, std::size_t vocab_size,
+    const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+    bool use_avx2) noexcept {
+    if (use_avx2) {
         return detail::Avx2CplmVocabStats(logits, vocab_size, seen_gen, cur_gen);
     }
     detail::CplmVocabStatsRaw out{};
@@ -176,6 +178,12 @@ inline void DispatchCplmPointerDots(const float* q, const float* keys, std::size
     out.sum_neg_d_exp = t;
     out.unseen_sum_exp = s_unseen;
     return out;
+}
+
+[[nodiscard]] inline detail::CplmVocabStatsRaw DispatchCplmVocabStats(
+    const float* logits, std::size_t vocab_size,
+    const std::uint32_t* seen_gen, std::uint32_t cur_gen) noexcept {
+    return ComputeCplmVocabStatsWithMode(logits, vocab_size, seen_gen, cur_gen, UseCplmAvx2());
 }
 
 inline void DispatchCplmFillBaseLogProbs(const float* logits, std::size_t vocab_size,
@@ -330,7 +338,7 @@ void ScalarPointerDotsCplmQ8_0(const CplmPointerBlockQ8_0* q_blocks, const CplmP
     if (cfg.use_dirichlet_backoff) {
         std::size_t extra = cfg.use_skip_bigram ? 6u : 4u;
         if (cfg.use_rich_lex_gate) {
-            extra += 1u;  // `modeling_orrery.py:7613,7631` appends `cards`.
+            extra += cfg.use_skip_bigram ? 3u : 2u;  // `cards`: bi, uni [, skip]
         }
         return 12u + extra;
     }
@@ -1627,6 +1635,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         if (entry.dtype == "F32" || entry.dtype == "I32" || entry.dtype == "U32") entry.elem_bytes = 4u;
         else if (entry.dtype == "I64" || entry.dtype == "U64") entry.elem_bytes = 8u;
         else if (entry.dtype == "BF16" || entry.dtype == "F16" || entry.dtype == "U16") entry.elem_bytes = 2u;
+        else if (entry.dtype == "U8") entry.elem_bytes = 1u;
         else {
             err_out = "CPLM safetensors tensor '" + k + "' has unsupported dtype '" + entry.dtype + "'";
             return false;
@@ -1909,6 +1918,8 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         }
     }
 
+    std::string lex_receipt_sha256;
+    bool morph_loaded_from_rans = false;
     if (cfg.use_novel_lexical_mem) {
         const std::uint64_t expected_lex_feats = static_cast<std::uint64_t>(ExpectedNovelLexGateWidth(cfg));
         if (!require_tensor("cplm_head.novel_lex_gate_proj.weight", {1u, expected_lex_feats}, w.novel_lex_gate_w) ||
@@ -2462,6 +2473,121 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                     return false;
                 }
             }
+        } else if (lex_format == "rans_v1") {
+            if (cfg.vocab_size != kOcsr14VocabSize) {
+                err_out = "CPLM rans_v1 (OCSR14) requires vocab_size == 32768";
+                return false;
+            }
+            if (!cfg.use_mkn_backoff || !cfg.use_skip_bigram) {
+                err_out = "CPLM rans_v1 (OCSR14) requires use_mkn_backoff=1 and use_skip_bigram=1";
+                return false;
+            }
+            std::array<std::uint8_t, 32> expected_blob_sha{};
+            const std::array<std::uint8_t, 32>* expected_blob_ptr = nullptr;
+            if (const auto rec_it = meta.find("orrery_cplm_lex_receipt_sha256"); rec_it != meta.end()) {
+                std::array<std::uint8_t, 32> receipt_sha{};
+                if (!Ocsr14ParseHexSha256(rec_it->second, receipt_sha)) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_receipt_sha256' must be 64 hex chars";
+                    return false;
+                }
+                lex_receipt_sha256 = Ocsr14BytesToHex(receipt_sha.data(), receipt_sha.size());
+            }
+            if (const auto bsha_it = meta.find("orrery_cplm_lex_rans_blob_sha256"); bsha_it != meta.end()) {
+                if (!Ocsr14ParseHexSha256(bsha_it->second, expected_blob_sha)) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_blob_sha256' must be 64 hex chars";
+                    return false;
+                }
+                expected_blob_ptr = &expected_blob_sha;
+            }
+            const auto blob_it = tensors.find("cplm_head.lex_rans_v1_blob");
+            if (blob_it == tensors.end()) {
+                err_out = "CPLM rans_v1 sidecar missing required tensor 'cplm_head.lex_rans_v1_blob'";
+                return false;
+            }
+            consumed.insert("cplm_head.lex_rans_v1_blob");
+            if (blob_it->second.dtype != "U8" || blob_it->second.shape.size() != 1u) {
+                err_out = "CPLM 'cplm_head.lex_rans_v1_blob' must be a 1-D U8 tensor";
+                return false;
+            }
+            const std::uint64_t blob_len = blob_it->second.shape[0];
+            if (blob_len < kOcsr14HeaderBytes || blob_len > kOcsr14MaxBytes) {
+                err_out = "CPLM 'cplm_head.lex_rans_v1_blob' size out of [108, 16 MiB] bounds";
+                return false;
+            }
+            Ocsr14Unpacked unpacked;
+            if (!UnpackOcsr14Ans(payload + blob_it->second.begin,
+                                 static_cast<std::size_t>(blob_len),
+                                 unpacked, err_out, UseCplmAvx2(), expected_blob_ptr)) {
+                return false;
+            }
+            if (const auto tsha_it = meta.find("orrery_cplm_lex_rans_tokenizer_sha256"); tsha_it != meta.end()) {
+                std::array<std::uint8_t, 32> expected_tok_sha{};
+                if (!Ocsr14ParseHexSha256(tsha_it->second, expected_tok_sha)) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_tokenizer_sha256' must be 64 hex chars";
+                    return false;
+                }
+                if (expected_tok_sha != unpacked.header.tokenizer_sha256) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_tokenizer_sha256' mismatches OCSR14 header digest";
+                    return false;
+                }
+            }
+            if (const auto raw_it = meta.find("orrery_cplm_lex_rans_raw_bytes"); raw_it != meta.end()) {
+                std::uint64_t expected_raw_bytes = 0u;
+                if (!ParseU64Strict(raw_it->second, expected_raw_bytes)) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_raw_bytes' is not a valid unsigned integer";
+                    return false;
+                }
+                const std::uint64_t actual_raw_bytes =
+                    2ULL * (static_cast<std::uint64_t>(unpacked.header.stems) + 1ULL +
+                            unpacked.header.members + kOcsr14VocabSize) +
+                    8ULL * (static_cast<std::uint64_t>(kOcsr14VocabSize) + 1ULL) +
+                    (6ULL * unpacked.header.bi_rows + 4ULL * unpacked.header.bi_nnz + 4ULL) +
+                    (6ULL * unpacked.header.skip_rows + 4ULL * unpacked.header.skip_nnz + 4ULL) +
+                    (6ULL * unpacked.header.uni_rows + 4ULL * unpacked.header.uni_nnz + 4ULL);
+                if (actual_raw_bytes != expected_raw_bytes) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_raw_bytes' mismatches unpacked OCSR14 payload size";
+                    return false;
+                }
+            }
+            if (const auto psha_it = meta.find("orrery_cplm_lex_rans_payload_sha256"); psha_it != meta.end()) {
+                std::array<std::uint8_t, 32> expected_payload_sha{};
+                if (!Ocsr14ParseHexSha256(psha_it->second, expected_payload_sha)) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_payload_sha256' must be 64 hex chars";
+                    return false;
+                }
+                if (expected_payload_sha != unpacked.header.payload_sha256) {
+                    err_out = "CPLM metadata 'orrery_cplm_lex_rans_payload_sha256' mismatches OCSR14 header digest";
+                    return false;
+                }
+            }
+            auto fill_from_group = [](Ocsr14UnpackedGroup& src, CplmCsrLexTable& dst) {
+                dst.clear();
+                dst.rows = src.rows;
+                dst.nnz = src.nnz;
+                dst.is_bigram = !src.is_uni;
+                dst.compact_u16_vocab = true;
+                dst.cnts_is_u16 = true;
+                dst.is_mkn_u16 = true;
+                dst.indptr = std::move(src.indptr);
+                dst.ids_u16 = std::move(src.ids);
+                dst.cnts_u16 = std::move(src.codes);
+                if (src.is_uni) {
+                    dst.keys_uni_u16 = std::move(src.keys);
+                } else {
+                    dst.dir_vocab_size = kOcsr14VocabSize;
+                    dst.prev_offsets = std::move(src.prev_offsets);
+                    dst.cur_keys_u16 = std::move(src.keys);
+                }
+            };
+            fill_from_group(unpacked.uni, w.lex_uni_csr);
+            fill_from_group(unpacked.bi, w.lex_bi_csr);
+            fill_from_group(unpacked.skip, w.lex_skip_csr);
+            if (cfg.use_subword_morphology && tensors.find("cplm_head.morph_stem_of_tok") == tensors.end()) {
+                w.morph_stem_of_tok = std::move(unpacked.stem_of_tok);
+                w.morph_indptr = std::move(unpacked.stem_indptr);
+                w.morph_members = std::move(unpacked.stem_members);
+                morph_loaded_from_rans = true;
+            }
         } else {
             err_out = "CPLM sidecar has unsupported orrery_cplm_lex_format '" + lex_format + "'";
             return false;
@@ -2469,63 +2595,74 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     }
 
     if (cfg.use_subword_morphology) {
-        auto require_raw_1d = [&](const std::string& name, const std::string& exp_dt,
-                                  const TensorEntry*& out_entry) -> bool {
-            const auto it = tensors.find(name);
-            if (it == tensors.end()) {
-                err_out = "CPLM sidecar missing required morphology tensor '" + name + "'";
+        if (morph_loaded_from_rans) {
+            if (!require_tensor("cplm_head.morph_gate_proj.weight", {1u, kCplmMorphGateFeatures}, w.morph_gate_w) ||
+                !require_scalar("cplm_head.morph_gate_proj.bias", true, w.morph_gate_b)) {
                 return false;
             }
-            consumed.insert(name);
-            if (it->second.dtype != exp_dt || it->second.shape.size() != 1u) {
-                err_out = "CPLM morphology tensor '" + name + "' must be 1-D " + exp_dt;
+            if (!ValidateMorphCsr(w.morph_stem_of_tok, w.morph_indptr, w.morph_members,
+                                  cfg.vocab_size, cfg.bos_token_id, err_out)) {
                 return false;
             }
-            out_entry = &it->second;
-            return true;
-        };
-        const TensorEntry* e_stem = nullptr;
-        const TensorEntry* e_ip = nullptr;
-        const TensorEntry* e_mem = nullptr;
-        if (!require_raw_1d("cplm_head.morph_stem_of_tok", "I16", e_stem) ||
-            !require_raw_1d("cplm_head.morph_indptr", "U16", e_ip) ||
-            !require_raw_1d("cplm_head.morph_members", "U16", e_mem) ||
-            !require_tensor("cplm_head.morph_gate_proj.weight", {1u, kCplmMorphGateFeatures}, w.morph_gate_w) ||
-            !require_scalar("cplm_head.morph_gate_proj.bias", true, w.morph_gate_b)) {
-            return false;
-        }
-        const std::uint64_t n_stem_u64 = e_stem->shape[0];
-        const std::uint64_t n_ip_u64 = e_ip->shape[0];
-        const std::uint64_t n_mem_u64 = e_mem->shape[0];
-        if (n_stem_u64 != static_cast<std::uint64_t>(cfg.vocab_size) ||
-            n_ip_u64 < 1u ||
-            n_ip_u64 > static_cast<std::uint64_t>(cfg.vocab_size) + 1u ||
-            (n_ip_u64 - 1u) > 32767u ||
-            n_mem_u64 > static_cast<std::uint64_t>(cfg.vocab_size)) {
-            err_out = "CPLM morphology tensor shapes out of valid vocab/INT16_MAX bounds";
-            return false;
-        }
-        const std::size_t n_stem = static_cast<std::size_t>(n_stem_u64);
-        const std::size_t n_ip = static_cast<std::size_t>(n_ip_u64);
-        const std::size_t n_mem = static_cast<std::size_t>(n_mem_u64);
-        w.morph_stem_of_tok.resize(n_stem);
-        w.morph_indptr.resize(n_ip);
-        w.morph_members.resize(n_mem);
-        const std::uint8_t* p_stem = payload + e_stem->begin;
-        for (std::size_t i = 0u; i < n_stem; ++i) {
-            w.morph_stem_of_tok[i] = std::bit_cast<std::int16_t>(ReadLeU16(p_stem + i * 2u));
-        }
-        const std::uint8_t* p_ip = payload + e_ip->begin;
-        for (std::size_t i = 0u; i < n_ip; ++i) {
-            w.morph_indptr[i] = ReadLeU16(p_ip + i * 2u);
-        }
-        const std::uint8_t* p_mem = payload + e_mem->begin;
-        for (std::size_t i = 0u; i < n_mem; ++i) {
-            w.morph_members[i] = ReadLeU16(p_mem + i * 2u);
-        }
-        if (!ValidateMorphCsr(w.morph_stem_of_tok, w.morph_indptr, w.morph_members,
-                              cfg.vocab_size, cfg.bos_token_id, err_out)) {
-            return false;
+        } else {
+            auto require_raw_1d = [&](const std::string& name, const std::string& exp_dt,
+                                      const TensorEntry*& out_entry) -> bool {
+                const auto it = tensors.find(name);
+                if (it == tensors.end()) {
+                    err_out = "CPLM sidecar missing required morphology tensor '" + name + "'";
+                    return false;
+                }
+                consumed.insert(name);
+                if (it->second.dtype != exp_dt || it->second.shape.size() != 1u) {
+                    err_out = "CPLM morphology tensor '" + name + "' must be 1-D " + exp_dt;
+                    return false;
+                }
+                out_entry = &it->second;
+                return true;
+            };
+            const TensorEntry* e_stem = nullptr;
+            const TensorEntry* e_ip = nullptr;
+            const TensorEntry* e_mem = nullptr;
+            if (!require_raw_1d("cplm_head.morph_stem_of_tok", "I16", e_stem) ||
+                !require_raw_1d("cplm_head.morph_indptr", "U16", e_ip) ||
+                !require_raw_1d("cplm_head.morph_members", "U16", e_mem) ||
+                !require_tensor("cplm_head.morph_gate_proj.weight", {1u, kCplmMorphGateFeatures}, w.morph_gate_w) ||
+                !require_scalar("cplm_head.morph_gate_proj.bias", true, w.morph_gate_b)) {
+                return false;
+            }
+            const std::uint64_t n_stem_u64 = e_stem->shape[0];
+            const std::uint64_t n_ip_u64 = e_ip->shape[0];
+            const std::uint64_t n_mem_u64 = e_mem->shape[0];
+            if (n_stem_u64 != static_cast<std::uint64_t>(cfg.vocab_size) ||
+                n_ip_u64 < 1u ||
+                n_ip_u64 > static_cast<std::uint64_t>(cfg.vocab_size) + 1u ||
+                (n_ip_u64 - 1u) > 32767u ||
+                n_mem_u64 > static_cast<std::uint64_t>(cfg.vocab_size)) {
+                err_out = "CPLM morphology tensor shapes out of valid vocab/INT16_MAX bounds";
+                return false;
+            }
+            const std::size_t n_stem = static_cast<std::size_t>(n_stem_u64);
+            const std::size_t n_ip = static_cast<std::size_t>(n_ip_u64);
+            const std::size_t n_mem = static_cast<std::size_t>(n_mem_u64);
+            w.morph_stem_of_tok.resize(n_stem);
+            w.morph_indptr.resize(n_ip);
+            w.morph_members.resize(n_mem);
+            const std::uint8_t* p_stem = payload + e_stem->begin;
+            for (std::size_t i = 0u; i < n_stem; ++i) {
+                w.morph_stem_of_tok[i] = std::bit_cast<std::int16_t>(ReadLeU16(p_stem + i * 2u));
+            }
+            const std::uint8_t* p_ip = payload + e_ip->begin;
+            for (std::size_t i = 0u; i < n_ip; ++i) {
+                w.morph_indptr[i] = ReadLeU16(p_ip + i * 2u);
+            }
+            const std::uint8_t* p_mem = payload + e_mem->begin;
+            for (std::size_t i = 0u; i < n_mem; ++i) {
+                w.morph_members[i] = ReadLeU16(p_mem + i * 2u);
+            }
+            if (!ValidateMorphCsr(w.morph_stem_of_tok, w.morph_indptr, w.morph_members,
+                                  cfg.vocab_size, cfg.bos_token_id, err_out)) {
+                return false;
+            }
         }
     }
 
@@ -2537,7 +2674,11 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
         }
     }
 
-    return BuildFromWeights(cfg, std::move(w), out_head, err_out);
+    if (!BuildFromWeights(cfg, std::move(w), out_head, err_out)) {
+        return false;
+    }
+    out_head.lex_receipt_sha256_ = std::move(lex_receipt_sha256);
+    return true;
 }
 
 bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
@@ -3170,6 +3311,16 @@ bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_nor
                      const float* lm_w_mean_opt, float softcap,
                      float* out_log_probs, CplmScoreResult& out_result,
                      bool commit_to_session, std::string* err_out) const {
+    return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
+                           softcap, out_log_probs, out_result, nullptr, commit_to_session, err_out);
+}
+
+bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                               std::int32_t current_token_id, const float* base_logits,
+                               const float* lm_w_mean_opt, float softcap,
+                               float* out_log_probs, CplmScoreResult& out_result,
+                               CplmStatsWorker* helper,
+                               bool commit_to_session, std::string* err_out) const {
     if (h_normed == nullptr || base_logits == nullptr || out_log_probs == nullptr) {
         if (err_out != nullptr) *err_out = "CplmHead::Score received null pointer argument";
         return false;
@@ -3201,7 +3352,7 @@ bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_nor
                                       doc_start, doc_len, dp_q,
                                       ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
                                       ws, h_normed, base_logits, lm_w_mean_opt, softcap,
-                                      out_log_probs, out_result, err_out);
+                                      out_log_probs, out_result, err_out, helper, false, nullptr);
         if (!ok) {
             session.Truncate(prev_len);
         }
@@ -3288,7 +3439,16 @@ bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const fl
                          const float* base_logits, const float* lm_w_mean_opt, float softcap,
                          float* out_log_probs, CplmScoreResult& out_result,
                          std::string* err_out) const {
-    if (session.empty() || h_normed == nullptr) {
+    return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                               out_log_probs, out_result, nullptr, err_out);
+}
+
+bool CplmHead::ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                                   const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                                   float* out_log_probs, CplmScoreResult& out_result,
+                                   CplmStatsWorker* helper,
+                                   std::string* err_out) const {
+    if (session.empty() || h_normed == nullptr || base_logits == nullptr || out_log_probs == nullptr) {
         if (err_out != nullptr) *err_out = "CplmHead::ScoreLast called with empty session or null hidden state";
         return false;
     }
@@ -3304,10 +3464,28 @@ bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const fl
         }
         return false;
     }
+    if (cfg_.use_pmi_prior && lm_w_mean_opt == nullptr) {
+        if (err_out != nullptr) *err_out = "CplmHead PMI prior requires non-null lm_w_mean_opt vector";
+        return false;
+    }
     ws.EnsureDim(cfg_.dim);
+    ws.EnsureVocab(cfg_.vocab_size);
     const std::size_t doc_start = session.current_doc_start();
     const std::size_t doc_len = session.size() - doc_start;
+    if (doc_len == 0u) {
+        if (err_out != nullptr) *err_out = "CplmHead::ScoreLast empty active doc";
+        return false;
+    }
     const std::int32_t dp_q = session.current_doc_pos();
+
+    // Overlap neural vocab stats with Q/K projection AND pointer scan when logits are unmodified.
+    const bool need_support = cfg_.use_support_tilt || cfg_.use_novel_lexical_mem || cfg_.use_subword_morphology;
+    bool helper_started = false;
+    if (helper != nullptr && !cfg_.use_pmi_prior && softcap <= 0.0F && !need_support) {
+        helper->Begin(base_logits, cfg_.vocab_size, nullptr, 0u, UseCplmAvx2());
+        helper_started = true;
+    }
+
     ProjectSymQK(h_normed, dp_q, ws.q_sym.data(), ws.k_sym.data());
     if (cfg_.use_induction) {
         ProjectIndQK(h_normed, dp_q, ws.q_ind.data(), ws.k_ind.data());
@@ -3321,7 +3499,7 @@ bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const fl
                          doc_start, doc_len, dp_q,
                          ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
                          ws, h_normed, base_logits, lm_w_mean_opt, softcap,
-                         out_log_probs, out_result, err_out);
+                         out_log_probs, out_result, err_out, helper, helper_started, nullptr);
 }
 
 bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr, const float* k_ind_ptr,
@@ -3331,7 +3509,20 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                              CplmWorkspace& ws, const float* h_normed,
                              const float* base_logits, const float* lm_w_mean_opt, float softcap,
                              float* out_log_probs, CplmScoreResult& out_result,
-                             std::string* err_out) const {
+                             std::string* err_out,
+                             CplmStatsWorker* helper,
+                             bool helper_already_started,
+                             const detail::CplmVocabStatsRaw* precomputed_stats) const {
+    struct HelperJoinGuard {
+        CplmStatsWorker* worker = nullptr;
+        bool active = false;
+        ~HelperJoinGuard() noexcept {
+            if (active && worker != nullptr) {
+                (void)worker->Finish();
+            }
+        }
+    } helper_guard{helper, helper != nullptr && helper_already_started};
+
     out_result = {};
     if (base_logits == nullptr || out_log_probs == nullptr || doc_len == 0u) {
         if (err_out != nullptr) *err_out = "CplmHead::ScoreInternal invalid pointers or empty doc";
@@ -3397,15 +3588,13 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
         seen_ptr = ws.seen_gen.data();
     }
 
-    // 3. Base LM vocab stats: exact LSE + optional uncertainty features + unseen-support LSE.
-    const detail::CplmVocabStatsRaw stats = DispatchCplmVocabStats(eff_logits, v, seen_ptr, cur_seen);
-    if (!stats.has_finite || !(stats.sum_exp > 0.0F)) {
-        if (err_out != nullptr) *err_out = "CplmHead received non-finite base logits";
-        return false;
+    // 3. Launch neural vocab stats helper concurrently with pointer scans when enabled.
+    bool helper_active = helper_guard.active;
+    if (helper != nullptr && precomputed_stats == nullptr && !helper_active) {
+        helper->Begin(eff_logits, v, seen_ptr, cur_seen, UseCplmAvx2());
+        helper_guard.active = true;
+        helper_active = true;
     }
-    const float ln_s = std::log(stats.sum_exp);
-    const float lse_base = stats.top1 + ln_s;
-    out_result.lse_base = lse_base;
 
     // 4. Symbol stream pointer attention over active doc `[doc_start, doc_start + doc_len)`.
     if (k_sym_q8_ptr != nullptr) {
@@ -3522,6 +3711,24 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
             ls_ind = 0.0F;
         }
     }
+
+    // Join neural vocab stats after both pointer scans complete (Wave-14 lane07 overlap).
+    detail::CplmVocabStatsRaw stats{};
+    if (precomputed_stats != nullptr) {
+        stats = *precomputed_stats;
+    } else if (helper_active) {
+        stats = helper->Finish();
+        helper_guard.active = false;
+    } else {
+        stats = DispatchCplmVocabStats(eff_logits, v, seen_ptr, cur_seen);
+    }
+    if (!stats.has_finite || !(stats.sum_exp > 0.0F)) {
+        if (err_out != nullptr) *err_out = "CplmHead received non-finite base logits";
+        return false;
+    }
+    const float ln_s = std::log(stats.sum_exp);
+    const float lse_base = stats.top1 + ln_s;
+    out_result.lse_base = lse_base;
 
     // 6. Mixture gate (`log_w_lm0`, `log_w_sym`, `log_w_ind`).
     float phi[kCplmNumGateFeatures]{};
@@ -3946,6 +4153,10 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                     feats_buf[n_feats++] = max_w_norm;
                     if (cfg_.use_rich_lex_gate) {
                         feats_buf[n_feats++] = std::log1p(static_cast<float>(bi_n)) / 4.0F;
+                        feats_buf[n_feats++] = std::log1p(static_cast<float>(uni_n)) / 4.0F;
+                        if (cfg_.use_skip_bigram) {
+                            feats_buf[n_feats++] = std::log1p(static_cast<float>(sk_n)) / 4.0F;
+                        }
                     }
                     commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot);
                 }
@@ -4218,6 +4429,99 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     out_result.dirichlet_lam_bi = dirichlet_lam_bi;
     out_result.touched_vocab = sym_ind_touched + lex_touched;
     return true;
+}
+
+CplmStatsWorker::CplmStatsWorker()
+    : thread_([this] {
+          constexpr int kSpinLimit = 128;
+          int spins = 0;
+          for (;;) {
+              const int st = state_.load(std::memory_order_acquire);
+              if (st == 2) return;
+              if (st == 1) {
+                  spins = 0;
+                  result_ = ComputeCplmVocabStatsWithMode(logits_, vocab_size_, seen_gen_, cur_gen_, use_avx2_);
+                  {
+                      std::lock_guard<std::mutex> lock(mu_);
+                      state_.store(0, std::memory_order_release);
+                  }
+                  cv_.notify_one();
+                  continue;
+              }
+              if (spins < kSpinLimit) {
+                  ++spins;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+                  _mm_pause();
+#else
+                  std::this_thread::yield();
+#endif
+                  continue;
+              }
+              std::unique_lock<std::mutex> lock(mu_);
+              cv_.wait(lock, [this] { return state_.load(std::memory_order_acquire) != 0; });
+              spins = 0;
+          }
+      }) {}
+
+CplmStatsWorker::~CplmStatsWorker() {
+    (void)Finish();
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        state_.store(2, std::memory_order_release);
+    }
+    cv_.notify_one();
+    if (thread_.joinable()) {
+        thread_.join();
+    }
+}
+
+void CplmStatsWorker::Begin(const float* logits, std::size_t vocab_size,
+                            const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+                            bool use_avx2) noexcept {
+    constexpr int kSpinLimit = 128;
+    int spins = 0;
+    while (state_.load(std::memory_order_acquire) != 0) {
+        if (spins < kSpinLimit) {
+            ++spins;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        } else {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [this] { return state_.load(std::memory_order_acquire) == 0; });
+        }
+    }
+    logits_ = logits;
+    vocab_size_ = vocab_size;
+    seen_gen_ = seen_gen;
+    cur_gen_ = cur_gen;
+    use_avx2_ = use_avx2;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        state_.store(1, std::memory_order_release);
+    }
+    cv_.notify_one();
+}
+
+detail::CplmVocabStatsRaw CplmStatsWorker::Finish() noexcept {
+    constexpr int kSpinLimit = 128;
+    int spins = 0;
+    while (state_.load(std::memory_order_acquire) != 0) {
+        if (spins < kSpinLimit) {
+            ++spins;
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+            _mm_pause();
+#else
+            std::this_thread::yield();
+#endif
+        } else {
+            std::unique_lock<std::mutex> lock(mu_);
+            cv_.wait(lock, [this] { return state_.load(std::memory_order_acquire) == 0; });
+        }
+    }
+    return result_;
 }
 
 bool HasCplmPointerAvx2Support() noexcept {

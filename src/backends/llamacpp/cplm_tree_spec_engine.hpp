@@ -530,6 +530,7 @@ struct Row {
     Id pos{};
     Id batch_index{};
     int parent = -1;
+    int mask = 0;  // laminar descendant leaf bitmask (bit 0 = main_id, bit 1 = fork_id)
     double weight{};
     bool shared{};
     bool secondary{};
@@ -547,6 +548,7 @@ struct Plan {
     Stops stop{};
     Phase phase{};
     [[nodiscard]] bool branched() const noexcept { return fork_id >= 0; }
+    [[nodiscard]] bool is_poisoned() const noexcept { return phase == Phase::poisoned; }
 };
 
 struct Capacity {
@@ -607,10 +609,12 @@ bool EmitLlamaBatchTreePlan(Batch& b, Capacity cap, Id main_id, Id fork_id,
     tmp.split = base + 1 + common;
     tmp.stop = stop;
     tmp.phase = Phase::emitted;
-    tmp.rows[0] = {pending, base, b.n_tokens, -1, 1.0, branch, false};
+    tmp.rows[0] = {pending, base, b.n_tokens, -1, branch ? 3 : 1, 1.0, branch, false};
     tmp.count = 1;
+    std::array<int, 2> tips{0, 0};
     for (const auto* path : {&a, &c}) {
         const bool second = (path == &c);
+        const int leaf_bit = second ? 2 : 1;
         int parent = second ? common : 0;
         for (int i = second ? common : 0; i < path->len; ++i) {
             const auto pi = static_cast<std::size_t>(i);
@@ -620,9 +624,25 @@ bool EmitLlamaBatchTreePlan(Batch& b, Capacity cap, Id main_id, Id fork_id,
                 return false;
             }
             const int r = tmp.count++;
-            tmp.rows[static_cast<std::size_t>(r)] = {t, base + i + 1, b.n_tokens + r, parent, w, i < common, second};
+            const bool is_shared = (i < common) && branch;
+            tmp.rows[static_cast<std::size_t>(r)] = {
+                t, base + i + 1, b.n_tokens + r, parent,
+                is_shared ? 3 : leaf_bit, w, is_shared, second};
             parent = r;
         }
+        if (second) {
+            tips[1] = parent;
+        } else {
+            tips[0] = parent;
+        }
+    }
+    // Wave-14 lane07 laminar invariant: every leaf tip must carry ONLY its own descendant bit
+    // (rejects duplicate or proper-prefix leaves even for degenerate caller-built Drafts).
+    if (tmp.rows[static_cast<std::size_t>(tips[0])].mask != 1) {
+        return false;
+    }
+    if (branch && tmp.rows[static_cast<std::size_t>(tips[1])].mask != 2) {
+        return false;
     }
     for (int i = 0; i < tmp.count; ++i) {
         const auto& r = tmp.rows[static_cast<std::size_t>(i)];
@@ -641,9 +661,19 @@ bool EmitLlamaBatchTreePlan(Batch& b, Capacity cap, Id main_id, Id fork_id,
     return true;
 }
 
+// Releases all scratch leases unconditionally so one failed rm never leaks remaining leases.
+template <class Mem>
+bool ReleaseScratch(const Plan& p, Mem& m) noexcept {
+    if (!p.branched()) {
+        return true;
+    }
+    return m.rm(p.fork_id, 0, -1) && m.prefix(p.fork_id, 0);
+}
+
 // `Mem` contract: `prefix(id, len)` checks bounds of a known dense sequence;
 // `rm(id, lo, hi)` and `cp(src, dst, lo, hi)` use half-open ranges (`-1` means end).
 // `cp` may be `void` in `llama.cpp`, hence mandatory postconditions below.
+// Occupied-lease precheck runs before any copy so a busy lease is left completely untouched.
 template <class Mem>
 bool Stage(Plan& p, Mem& m) noexcept {
     if (p.phase != Phase::emitted || !m.prefix(p.main_id, p.base) ||
@@ -654,7 +684,7 @@ bool Stage(Plan& p, Mem& m) noexcept {
     if (p.branched() && p.base > 0) {
         m.cp(p.main_id, p.fork_id, 0, p.base);
         if (!m.prefix(p.fork_id, p.base)) {
-            p.phase = (m.rm(p.fork_id, 0, -1) && m.prefix(p.fork_id, 0)) ? Phase::aborted : Phase::poisoned;
+            p.phase = ReleaseScratch(p, m) ? Phase::aborted : Phase::poisoned;
             return false;
         }
     }
@@ -666,12 +696,13 @@ bool Abort(Plan& p, Mem& m, Session& s) noexcept {
     if (p.phase != Phase::staged) {
         return false;
     }
-    s.Truncate(static_cast<std::size_t>(p.base));
+    const auto base = static_cast<std::size_t>(p.base);
+    if (s.size() >= base) {
+        s.Truncate(base);
+    }
     const bool a = m.rm(p.main_id, p.base, -1);
-    const bool b = !p.branched() || m.rm(p.fork_id, 0, -1);
-    const bool ok = a && b && m.prefix(p.main_id, p.base) &&
-                    (!p.branched() || m.prefix(p.fork_id, 0)) &&
-                    s.size() == static_cast<std::size_t>(p.base);
+    const bool b = ReleaseScratch(p, m);
+    const bool ok = a && b && m.prefix(p.main_id, p.base) && s.size() == base;
     p.phase = ok ? Phase::aborted : Phase::poisoned;
     return ok;
 }
@@ -684,6 +715,52 @@ struct Result {
     Id pending = -1;            // correction or bonus, NOT YET represented by KV or keys
     std::array<int, K + 1> path{};  // selected row indices, including pending input
 };
+
+// Wave-14 lane07 laminar single-copy [S, H) scratch-winner promotion.
+// Verifies the selected path chain and removes the primary suffix at S before copying
+// [S, H) from the winning scratch lease in exactly one `cp`. Releases all scratch leases.
+template <class Mem>
+bool Collapse(Plan& p, Mem& m, const Result& r) noexcept {
+    if (p.phase != Phase::staged || r.consumed < 1 || r.consumed > p.count ||
+        r.consumed > static_cast<int>(r.path.size())) {
+        return false;
+    }
+    int prev = -1;
+    const Id keep = p.base + r.consumed;
+    Id split = keep;
+    for (int d = 0; d < r.consumed; ++d) {
+        const int idx = r.path[static_cast<std::size_t>(d)];
+        if (idx < 0 || idx >= p.count) {
+            return false;
+        }
+        const Row& row = p.rows[static_cast<std::size_t>(idx)];
+        if (row.parent != prev) {
+            return false;
+        }
+        if ((row.mask & 1) == 0 && row.pos < split) {
+            split = row.pos;
+        }
+        prev = idx;
+    }
+    if (!m.rm(p.main_id, split, -1) || !m.prefix(p.main_id, split)) {
+        return false;
+    }
+    if (split < keep) {
+        const unsigned last_mask = static_cast<unsigned>(p.rows[static_cast<std::size_t>(prev)].mask);
+        if ((last_mask & 2u) == 0u || !p.branched()) {
+            return false;
+        }
+        if (!m.rm(p.fork_id, keep, -1) || !m.prefix(p.fork_id, keep)) {
+            return false;
+        }
+        m.cp(p.fork_id, p.main_id, split, keep);
+    }
+    if (!m.prefix(p.main_id, keep) || !ReleaseScratch(p, m)) {
+        return false;
+    }
+    p.phase = Phase::committed;
+    return true;
+}
 
 // Call only after successful decode. `step(row, children, need_sample, draw)`
 // appends exactly this row to `s`, then scores/samples it if requested.
@@ -749,24 +826,10 @@ Result ResolveVerificationAndRollback(Plan& p, Mem& m, Session& s, Step&& step,
         Abort(p, m, s);
         throw;
     }
-    const Id keep = p.base + result.consumed;
-    if (!m.rm(p.main_id, result.switched ? p.split : keep, -1)) {
-        return fail();
-    }
-    if (result.switched) {
-        if (!m.rm(p.fork_id, keep, -1) || !m.prefix(p.fork_id, keep)) {
-            return fail();
-        }
-        m.cp(p.fork_id, p.main_id, p.split, keep);
-    }
-    if (!m.prefix(p.main_id, keep)) {
-        return fail();
-    }
-    if (p.branched() && (!m.rm(p.fork_id, 0, -1) || !m.prefix(p.fork_id, 0))) {
+    if (!Collapse(p, m, result)) {
         return fail();
     }
     result.ok = true;
-    p.phase = Phase::committed;
     return result;
 }
 

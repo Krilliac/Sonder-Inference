@@ -14,12 +14,16 @@
 //   - Generation-stamped sparse `LogAddExp` vocabulary fusion (`O(|S_t|)` nonlinear log-adds).
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "cplm_sidecar_avx2_internal.hpp"
@@ -310,6 +314,35 @@ struct CplmWorkspace {
 
 class CplmHead;
 
+// Persistent single-helper worker for Wave-14 lane07 2-thread overlapped CPLM scoring.
+// Computes neural logit `logsumexp` + entropy stats on immutable `base_logits` concurrently
+// while the calling thread projects queries and scans Q8_0 pointer keys.
+// Release/acquire handshake guarantees zero mutation races and bit-exact 1T == 2T output.
+class CplmStatsWorker {
+public:
+    CplmStatsWorker();
+    ~CplmStatsWorker();
+    CplmStatsWorker(const CplmStatsWorker&) = delete;
+    CplmStatsWorker& operator=(const CplmStatsWorker&) = delete;
+
+    void Begin(const float* logits, std::size_t vocab_size,
+               const std::uint32_t* seen_gen, std::uint32_t cur_gen,
+               bool use_avx2) noexcept;
+    [[nodiscard]] detail::CplmVocabStatsRaw Finish() noexcept;
+
+private:
+    std::atomic<int> state_{0};  // 0=idle, 1=busy, 2=stop
+    std::mutex mu_;
+    std::condition_variable cv_;
+    const float* logits_ = nullptr;
+    std::size_t vocab_size_ = 0u;
+    const std::uint32_t* seen_gen_ = nullptr;
+    std::uint32_t cur_gen_ = 0u;
+    bool use_avx2_ = true;
+    detail::CplmVocabStatsRaw result_{};
+    std::thread thread_;
+};
+
 class CplmSession {
 public:
     void Init(const CplmHead* head);
@@ -393,6 +426,7 @@ public:
 
     [[nodiscard]] const CplmConfig& config() const noexcept { return cfg_; }
     [[nodiscard]] const CplmWeights& weights() const noexcept { return w_; }
+    [[nodiscard]] const std::string& lex_receipt_sha256() const noexcept { return lex_receipt_sha256_; }
     [[nodiscard]] std::size_t LexicalResidentBytes() const noexcept;
     [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
     [[nodiscard]] std::span<const float> inv_freq_sym() const noexcept { return inv_freq_sym_; }
@@ -415,12 +449,28 @@ public:
                float* out_log_probs, CplmScoreResult& out_result,
                bool commit_to_session = true, std::string* err_out = nullptr) const;
 
+    // Opt-in 2-thread overlapped variant (Wave-14 lane07): when `helper != nullptr`,
+    // overlaps neural vocab stats computation on immutable logits with query projection
+    // and Q8_0 pointer scanning. Bit-exact parity with 1T `Score`.
+    bool ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                         std::int32_t current_token_id, const float* base_logits,
+                         const float* lm_w_mean_opt, float softcap,
+                         float* out_log_probs, CplmScoreResult& out_result,
+                         CplmStatsWorker* helper,
+                         bool commit_to_session = true, std::string* err_out = nullptr) const;
+
     // Computes normalized CPLM log-probabilities `[V]` for the LAST already-appended token in `session`.
     // Does not mutate `session`. Useful for batched/speculative verification.
     bool ScoreLast(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
                    const float* base_logits, const float* lm_w_mean_opt, float softcap,
                    float* out_log_probs, CplmScoreResult& out_result,
                    std::string* err_out = nullptr) const;
+
+    bool ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
+                             const float* base_logits, const float* lm_w_mean_opt, float softcap,
+                             float* out_log_probs, CplmScoreResult& out_result,
+                             CplmStatsWorker* helper,
+                             std::string* err_out = nullptr) const;
 
 private:
     bool Finalize(std::string& err_out);
@@ -431,10 +481,14 @@ private:
                        CplmWorkspace& ws, const float* h_normed,
                        const float* base_logits, const float* lm_w_mean_opt, float softcap,
                        float* out_log_probs, CplmScoreResult& out_result,
-                       std::string* err_out) const;
+                       std::string* err_out,
+                       CplmStatsWorker* helper = nullptr,
+                       bool helper_already_started = false,
+                       const detail::CplmVocabStatsRaw* precomputed_stats = nullptr) const;
 
     CplmConfig cfg_{};
     CplmWeights w_{};
+    std::string lex_receipt_sha256_;
     std::vector<float> inv_freq_sym_;       // [d_c / 2]
     std::vector<float> inv_freq_ind_;       // [ind_rope_dim / 2]
     std::vector<float> k_sym_sink_normed_;  // [d_c]

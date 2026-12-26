@@ -487,6 +487,13 @@ struct RuntimeState {
     bool observed_host_l2_restore = false;
     bool observed_concurrent_batch = false;
     bool observed_layer_telemetry = false;
+    // Value-sampled backend telemetry (Rank 7 & Rank 8), reset cleanly when last active model unloads.
+    bool has_backend_stats = false;
+    lc::QueueStats queue_stats{};
+    lc::PrefixCoalescerStats prefix_coalescer_stats{};
+    lc::SharedPrefixDecodeStats shared_prefix_decode_stats{};
+    lc::PrefixCheckpointCounters prefix_checkpoint_stats{};
+    std::uint64_t kv_observe_dropped = 0;
     std::optional<EffectiveExecutionReport> last_execution_report;
     std::shared_ptr<lc::DeviceHealthTracker> device_health;
 
@@ -554,8 +561,35 @@ struct RuntimeState {
             active_models.erase(std::remove_if(active_models.begin(), active_models.end(),
                                                [id](const ActiveModelEntry& e) noexcept { return e.id == id; }),
                                 active_models.end());
+            if (active_models.empty()) {
+                has_backend_stats = false;
+                queue_stats = {};
+                prefix_coalescer_stats = {};
+                shared_prefix_decode_stats = {};
+                prefix_checkpoint_stats = {};
+                kv_observe_dropped = 0;
+            }
         }
         kv_registry->Unregister(id);
+    }
+
+    void RecordBackendStats(const lc::LlamaCppBackend& runtime) noexcept {
+        // Sample all stats by value outside any backend lock so RuntimeState never holds pointers.
+        const lc::QueueStats q = runtime.GetQueueStats();
+        const lc::PrefixCoalescerStats pc = runtime.GetPrefixCoalescerStats();
+        const lc::SharedPrefixDecodeStats spd = runtime.GetSharedPrefixDecodeStats();
+        const lc::PrefixCheckpointCounters ckpt = runtime.GetPrefixCheckpointStats();
+        const std::uint64_t kv_drop = runtime.GetKvObserveDropped();
+        std::lock_guard<std::mutex> lock(mutex);
+        if (active_models.empty()) {
+            return;
+        }
+        has_backend_stats = true;
+        queue_stats = q;
+        prefix_coalescer_stats = pc;
+        shared_prefix_decode_stats = spd;
+        prefix_checkpoint_stats = ckpt;
+        kv_observe_dropped = kv_drop;
     }
 
     void RecordExecution(const EffectiveExecutionReport& report) {
@@ -971,12 +1005,60 @@ struct RuntimeState {
         }
         status.capability_statuses = BuildCapabilityStatusesLocked();
         status.effective_execution = BuildEffectiveExecutionLocked();
-        if (configured_chat_template_override) {
-            json::Object tpl{{"overridden", true}};
-            if (!chat_effective_template_sha256.empty()) {
-                tpl.set("source_sha256", chat_effective_template_sha256);
+        if (configured_chat_template_override || has_backend_stats) {
+            json::Object diag;
+            if (configured_chat_template_override) {
+                json::Object tpl{{"overridden", true}};
+                if (!chat_effective_template_sha256.empty()) {
+                    tpl.set("source_sha256", chat_effective_template_sha256);
+                }
+                diag.set("chat_template", std::move(tpl));
             }
-            status.diagnostics = json::Object{{"chat_template", std::move(tpl)}};
+            if (has_backend_stats) {
+                diag.set("queue", json::Object{
+                    {"pending_requests", static_cast<std::uint64_t>(queue_stats.pending_requests)},
+                    {"pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.pending_prompt_bytes)},
+                    {"max_pending_requests", static_cast<std::uint64_t>(queue_stats.max_pending_requests)},
+                    {"max_pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.max_pending_prompt_bytes)},
+                    {"rejected_requests", queue_stats.rejected_requests},
+                    {"cancelled_pending_requests", queue_stats.cancelled_pending_requests}});
+                diag.set("prefix_coalescer", json::Object{
+                    {"coalesced_groups", prefix_coalescer_stats.coalesced_groups},
+                    {"coalesced_followers", prefix_coalescer_stats.coalesced_followers},
+                    {"coalesced_tokens_saved", prefix_coalescer_stats.coalesced_tokens_saved},
+                    {"coalesce_fallbacks_timeout", prefix_coalescer_stats.coalesce_fallbacks_timeout},
+                    {"coalesce_fallbacks_producer_failed",
+                     prefix_coalescer_stats.coalesce_fallbacks_producer_failed}});
+                diag.set("shared_prefix_decode", json::Object{
+                    {"fused_decode_steps", shared_prefix_decode_stats.fused_decode_steps},
+                    {"fused_decode_groups", shared_prefix_decode_stats.fused_decode_groups},
+                    {"active_coalesced_agents",
+                     static_cast<std::uint64_t>(shared_prefix_decode_stats.active_coalesced_agents)},
+                    {"peak_coalesced_agents",
+                     static_cast<std::uint64_t>(shared_prefix_decode_stats.peak_coalesced_agents)},
+                    {"cumulative_coalesced_agent_steps",
+                     shared_prefix_decode_stats.cumulative_coalesced_agent_steps},
+                    {"planned_kv_token_reads_saved", shared_prefix_decode_stats.kv_token_reads_saved},
+                    {"executed_kv_token_reads_saved",
+                     shared_prefix_decode_stats.executed_kv_token_reads_saved},
+                    {"planned_saved_kv_bytes", shared_prefix_decode_stats.planned_saved_kv_bytes},
+                    {"executed_saved_kv_bytes", shared_prefix_decode_stats.executed_saved_kv_bytes}});
+                diag.set("prefix_checkpoints", json::Object{
+                    {"checkpoints_planned", prefix_checkpoint_stats.checkpoints_planned},
+                    {"checkpoints_captured", prefix_checkpoint_stats.checkpoints_captured},
+                    {"captured_bytes", prefix_checkpoint_stats.captured_bytes},
+                    {"slot_hits", prefix_checkpoint_stats.slot_hits},
+                    {"host_hits", prefix_checkpoint_stats.host_hits},
+                    {"misses", prefix_checkpoint_stats.misses},
+                    {"restored_tokens", prefix_checkpoint_stats.restored_tokens},
+                    {"host_puts", prefix_checkpoint_stats.host_puts},
+                    {"host_evictions", prefix_checkpoint_stats.host_evictions},
+                    {"host_rejected", prefix_checkpoint_stats.host_rejected},
+                    {"host_bytes", prefix_checkpoint_stats.host_bytes},
+                    {"host_entries", prefix_checkpoint_stats.host_entries}});
+                diag.set("kv_observe_dropped", kv_observe_dropped);
+            }
+            status.diagnostics = std::move(diag);
         }
         status.take_events = [dh = device_health, reg = kv_registry] {
             auto events = dh ? dh->DrainTelemetryEvents() : decltype(DrainKvEvents(*reg)){};
@@ -1025,6 +1107,9 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.prefix_coalesce = o.prefix_coalesce;
     lo.enable_shared_prefix_gqa_cpu_hook = o.enable_shared_prefix_gqa_cpu_hook;
     lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
+    lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
+    lo.max_pending_requests = o.max_pending_requests;
+    lo.max_pending_prompt_bytes = o.max_pending_prompt_bytes;
     lo.min_coalesce_prefix_tokens = o.min_coalesce_prefix_tokens;
     lo.max_followers_per_producer = o.max_followers_per_producer;
     lo.max_coalesce_wait_ms = o.max_coalesce_wait_ms;
@@ -2231,6 +2316,9 @@ private:
         }
 
         llamacpp_detail::PopulateGenerateStats(r, req.restore_tokens, load_ns_, stats);
+        if (runtime_state_) {
+            runtime_state_->RecordBackendStats(runtime_);
+        }
         if (stats.effective_execution) {
             stats.effective_execution->target_identity = desc_.name;
             if (runtime_state_) {
@@ -2872,6 +2960,7 @@ public:
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
         const std::uint64_t model_id = runtime_state_->RegisterModel(
             info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim);
+        runtime_state_->RecordBackendStats(runtime);
         if (options_.telemetry_bus != nullptr) {
             // Direct kv.sequence.usage emission from the decode thread: a bounded,
             // non-blocking enqueue (rate limited by KvTelemetry). Without a bus the

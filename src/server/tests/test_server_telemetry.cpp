@@ -1974,4 +1974,8 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
     CHECK(m.samples.at("sonder_inference_grammar_cache_misses_total") == doctest::Approx(10.0));
     CHECK(m.samples.at("sonder_inference_grammar_cache_evictions_total") == doctest::Approx(1.0));
     CHECK(m.samples.at("sonder_inference_grammar_cache_compile_failures_total") == doctest::Approx(3.0));
+    CHECK(m.samples.count("sonder_inference_scheduler_recomputed_tokens_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_swapped_tokens_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_spill_budget_fallbacks_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_anti_starvation_protections_total") == 1u);
 }

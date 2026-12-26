@@ -563,6 +563,10 @@ json::Object scheduler_counters_json(const SchedulerCounters& c) {
                                      {"priority", c.preemptions_priority},
                                      {"recompute", c.preemptions_recompute},
                                      {"swap", c.preemptions_swap}}},
+        {"recomputed_tokens", c.recomputed_tokens},
+        {"swapped_tokens", c.swapped_tokens},
+        {"spill_budget_fallbacks", c.spill_budget_fallbacks},
+        {"anti_starvation_protections", c.anti_starvation_protections},
         {"batch_token_occupancy", c.batch_token_occupancy}};
 }
 
@@ -891,6 +895,22 @@ std::string build_metrics_body(const HealthSnapshot& s) {
         w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_recompute,
                      {{"reason", "recompute"}});
         w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_swap, {{"reason", "swap"}});
+
+        w.header("sonder_inference_scheduler_recomputed_tokens_total", "counter",
+                 "Cumulative KV tokens discarded by recompute preemption.");
+        w.sample_u64("sonder_inference_scheduler_recomputed_tokens_total", c.recomputed_tokens);
+
+        w.header("sonder_inference_scheduler_swapped_tokens_total", "counter",
+                 "Cumulative KV tokens moved out by spill/swap preemption.");
+        w.sample_u64("sonder_inference_scheduler_swapped_tokens_total", c.swapped_tokens);
+
+        w.header("sonder_inference_scheduler_spill_budget_fallbacks_total", "counter",
+                 "Cumulative fallbacks to recompute because the spill tier lacked budget.");
+        w.sample_u64("sonder_inference_scheduler_spill_budget_fallbacks_total", c.spill_budget_fallbacks);
+
+        w.header("sonder_inference_scheduler_anti_starvation_protections_total", "counter",
+                 "Cumulative priority-preemption skips due to the anti-starvation cap.");
+        w.sample_u64("sonder_inference_scheduler_anti_starvation_protections_total", c.anti_starvation_protections);
 
         w.header("sonder_inference_scheduler_batch_token_occupancy", "gauge",
                  "Current scheduler batch token occupancy ratio.");

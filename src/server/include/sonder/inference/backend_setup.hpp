@@ -71,6 +71,9 @@ struct BackendSetup {
     std::optional<bool> llamacpp_use_mlock;
     std::optional<bool> llamacpp_prefix_coalesce;
     std::optional<bool> llamacpp_enable_shared_prefix_gqa_cpu_hook;
+    std::optional<bool> llamacpp_enable_fused_q4_cpu_moe_swiglu;
+    std::optional<std::size_t> llamacpp_max_pending_requests;
+    std::optional<std::size_t> llamacpp_max_pending_prompt_bytes;
     std::optional<std::uint32_t> llamacpp_checkpoint_spacing_tokens;
     std::optional<std::uint32_t> llamacpp_checkpoint_dense_spacing_tokens;
     std::optional<std::uint32_t> llamacpp_checkpoint_max_per_slot;

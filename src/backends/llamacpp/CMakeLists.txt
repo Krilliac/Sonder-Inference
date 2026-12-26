@@ -671,6 +671,10 @@ add_library(sonder_backend_llamacpp STATIC
     shared_prefix_gqa_decode_avx2.cpp
     cplm_sidecar.cpp
     cplm_sidecar_avx2.cpp
+    ocsr14_unpack.cpp
+    ocsr14_unpack_avx2.cpp
+    routed_moe_swiglu.cpp
+    routed_moe_swiglu_avx2.cpp
 )
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
    AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
@@ -678,7 +682,9 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
         cplm_sidecar_avx2.cpp
-        PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
+        ocsr14_unpack_avx2.cpp
+        routed_moe_swiglu_avx2.cpp
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline")
 endif()
 add_library(sonder::backend_llamacpp ALIAS sonder_backend_llamacpp)
 target_include_directories(sonder_backend_llamacpp

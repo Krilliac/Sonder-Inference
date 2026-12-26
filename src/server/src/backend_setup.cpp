@@ -99,6 +99,15 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     if (setup.llamacpp_enable_shared_prefix_gqa_cpu_hook) {
         lo.enable_shared_prefix_gqa_cpu_hook = *setup.llamacpp_enable_shared_prefix_gqa_cpu_hook;
     }
+    if (setup.llamacpp_enable_fused_q4_cpu_moe_swiglu) {
+        lo.enable_fused_q4_cpu_moe_swiglu = *setup.llamacpp_enable_fused_q4_cpu_moe_swiglu;
+    }
+    if (setup.llamacpp_max_pending_requests) {
+        lo.max_pending_requests = *setup.llamacpp_max_pending_requests;
+    }
+    if (setup.llamacpp_max_pending_prompt_bytes) {
+        lo.max_pending_prompt_bytes = *setup.llamacpp_max_pending_prompt_bytes;
+    }
     if (setup.llamacpp_checkpoint_spacing_tokens) {
         lo.checkpoint_spacing_tokens = *setup.llamacpp_checkpoint_spacing_tokens;
     }

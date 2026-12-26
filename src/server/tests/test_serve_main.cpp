@@ -2002,6 +2002,8 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
     // Any other backend would ignore them: refused, never silently dropped.
     for (const auto& flag : std::vector<std::vector<std::string>>{
              {"--mlock"}, {"--no-prefix-coalesce"}, {"--enable-shared-prefix-gqa-cpu-hook"},
+             {"--enable-fused-q4-cpu-moe-swiglu"},
+             {"--max-pending-requests", "16"}, {"--max-pending-prompt-bytes", "1048576"},
              {"--spec-batch"}, {"--no-graph-telemetry-timings"},
              {"--checkpoint-max-per-slot", "4"}, {"--spec-route-rule", "a=b"}, {"--embed-max-sequences", "4"},
              {"--lora-root", "x"}, {"--lora-alias", "a=b=c"}, {"--graph-telemetry-sample-every", "2"}}) {
@@ -2012,6 +2014,28 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         std::string e;
         CHECK(build_cli(args, c, e) == 2);
         CHECK(e.find("applies only to --backend llamacpp") != std::string::npos);
+    }
+
+    // Valid round-trip for Wave-14A flags (--enable-fused-q4-cpu-moe-swiglu, Rank 7 queue limits).
+    {
+        det::ServeCliConfig c;
+        std::string e;
+        REQUIRE(build_cli({"--backend", "llamacpp", "--model", "m.gguf",
+                           "--enable-fused-q4-cpu-moe-swiglu",
+                           "--max-pending-requests", "32",
+                           "--max-pending-prompt-bytes", "2097152"},
+                          c, e) == 0);
+        CHECK(c.options.backend.llamacpp_enable_fused_q4_cpu_moe_swiglu == std::optional<bool>(true));
+        CHECK(c.options.backend.llamacpp_max_pending_requests == std::optional<std::size_t>(32u));
+        CHECK(c.options.backend.llamacpp_max_pending_prompt_bytes == std::optional<std::size_t>(2097152u));
+    }
+    {
+        det::ServeCliConfig c;
+        std::string e;
+        CHECK(build_cli({"--backend", "llamacpp", "--model", "m.gguf", "--max-pending-requests", "1025"}, c, e) == 2);
+        CHECK(e.find("--max-pending-requests") != std::string::npos);
+        CHECK(build_cli({"--backend", "llamacpp", "--model", "m.gguf", "--max-pending-prompt-bytes", "1073741825"}, c, e) == 2);
+        CHECK(e.find("--max-pending-prompt-bytes") != std::string::npos);
     }
 }
 

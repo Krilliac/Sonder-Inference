@@ -233,6 +233,8 @@ struct LoadOptions {
     // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
     // Fails closed at load time when an active CPLM sidecar has `dim % 32 != 0`.
     bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
+    bool enable_fused_q4_cpu_moe_swiglu = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
     std::uint32_t max_coalesce_wait_ms = kDefaultMaxCoalesceWaitMs;

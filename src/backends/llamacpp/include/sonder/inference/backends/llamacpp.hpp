@@ -91,6 +91,11 @@ struct LlamaCppBackendOptions {
     bool enable_shared_prefix_gqa_cpu_hook = false;
     // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
     bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-14 lane04 B3 coupled-scale INT4 fused AVX2 routed MoE SwiGLU CPU kernel (default off).
+    bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Bounded pending queue limits forwarded into LoadOptions (0 = backend default).
+    std::size_t max_pending_requests = 0;
+    std::size_t max_pending_prompt_bytes = 0;
     std::uint32_t min_coalesce_prefix_tokens = 64;
     std::uint32_t max_followers_per_producer = 8;
     std::uint32_t max_coalesce_wait_ms = 5000;
