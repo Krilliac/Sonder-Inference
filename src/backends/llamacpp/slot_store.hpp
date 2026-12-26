@@ -49,6 +49,7 @@ enum class SlotStoreError : std::uint8_t {
     kOk = 0,
     kInvalidArgument,
     kInvalidPath,
+    kNotFound,
     kIoError,
     kInvalidGguf,
     kTruncatedFile,

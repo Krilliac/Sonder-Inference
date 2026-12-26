@@ -217,8 +217,17 @@ json::Object effective_execution_diagnostics(const std::shared_ptr<Backend>& bac
         report.fallback_reason = std::string(kSpecReasonNotSupported);
         report.speculation_observed_active = CapabilityState::no;
     }
-    return json::Object{{"capability_status", capability_status_matrix(backend, options, runtime)},
+    json::Object out{{"capability_status", capability_status_matrix(backend, options, runtime)},
                         {"effective_execution", to_json(report)}};
+    if (runtime && runtime->diagnostics) {
+        if (const auto* moe_tel = runtime->diagnostics->find("moe_routing_telemetry")) {
+            out.set("moe_routing_telemetry", *moe_tel);
+        }
+        if (const auto* fused_moe = runtime->diagnostics->find("fused_q4_cpu_moe_swiglu")) {
+            out.set("fused_q4_cpu_moe_swiglu", *fused_moe);
+        }
+    }
+    return out;
 }
 
 json::Array gpu_inventory_json(const std::vector<GpuDeviceInfo>& gpus) {

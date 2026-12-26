@@ -95,6 +95,10 @@ struct LlamaCppBackendOptions {
     bool enable_cplm_q8_projections = false;
     // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Load-time down-projection encoding for fused Q4_0 CPU MoE:
+    // "auto" (default; detects GGUF `sonder.moe.down_had32`), "native",
+    // "already_had32_rotated", or "b5_had32".
+    std::string cpu_moe_down_encoding = "auto";
     // Bounded pending queue limits forwarded into LoadOptions (0 = backend default).
     std::size_t max_pending_requests = 0;
     std::size_t max_pending_prompt_bytes = 0;

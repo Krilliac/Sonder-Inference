@@ -14,6 +14,9 @@ struct Layer {
     const float* gamma = nullptr;
     float epsilon = 0;
     float shared_weight = 1;
+    int layer_id = -1;
+    void (*route_observer)(void* ctx, int layer_id, const int* expert_ids, int count) = nullptr;
+    void* route_observer_ctx = nullptr;
 };
 bool Prepare(Layer& dst, const RoutedMoeLayerPacked& bank, std::span<const float> rows,
              std::span<const float> gamma, float eps = 1e-5F, float shared_weight = 1.f);

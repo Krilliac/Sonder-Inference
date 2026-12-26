@@ -66,6 +66,15 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
         }
     });
     for (int i = 0; i < m; ++i) if (!ok[i]) return false;
+    if (l.route_observer != nullptr && l.layer_id >= 0) {
+        int expert_ids[16]{};
+        int count = 0;
+        for (int i = 0; i < m && count + 2 <= 16; ++i) {
+            expert_ids[count++] = 1 + s.routes[i].ids[0];
+            expert_ids[count++] = 1 + s.routes[i].ids[1];
+        }
+        l.route_observer(l.route_observer_ctx, l.layer_id, expert_ids, count);
+    }
     const auto routed = profile ? Clock::now() : Clock::time_point{};
     // Run winning experts before shared in the pair phase. Slots remain
     // [shared, winner 0, winner 1] for deterministic down accumulation.

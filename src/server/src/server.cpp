@@ -32,6 +32,9 @@
 #include "tool_call_parser.hpp"
 #include "sonder/inference/engine.hpp"
 #include "sonder/inference/json.hpp"
+#if defined(SONDER_HAS_SCHEDULER)
+#include "sonder/inference/scheduler/kv_capacity.hpp"
+#endif
 
 namespace sonder::inference::server {
 
@@ -112,6 +115,15 @@ struct Server::Impl {
     // on first use, pinned by in-flight requests, optionally evicted when
     // idle (docs/SERVER.md "Model residency").
     std::shared_ptr<ModelResidency> residency;
+
+    // Dynamic KV pool capacity tracked against remaining resident VRAM budget (Wave-15G).
+    mutable std::mutex kv_cap_mu;
+#if defined(SONDER_HAS_SCHEDULER)
+    scheduler::DynamicKvCapacity dynamic_kv_capacity{0, 16};
+    scheduler::KvGeometry kv_cap_geometry{};
+    bool kv_cap_geometry_valid = false;
+#endif
+    DynamicKvCapacitySnapshot kv_cap_snap{};
 
     // Backend probe cache (health must stay cheap: it never does backend I/O).
     BackendProbeRefresher probe;
@@ -245,12 +257,22 @@ struct Server::Impl {
                                                                   const ModelResourceFootprint& reserved) {
         (void)id;
         ModelResourceFootprint observed = reserved;
-        if (model && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
-            model->descriptor().size_bytes > 0) {
-            if (model->device_id().rfind("gpu:", 0) == 0) {
-                observed.vram.weights_bytes = model->descriptor().size_bytes;
-            } else {
-                observed.ram.weights_bytes = model->descriptor().size_bytes;
+        if (model) {
+            if (const auto bfp = model->backend_model().observed_footprint()) {
+                observed.vram.weights_bytes = std::max(observed.vram.weights_bytes, bfp->vram_weights_bytes);
+                observed.vram.kv_cache_bytes = std::max(observed.vram.kv_cache_bytes, bfp->vram_kv_cache_bytes);
+                observed.vram.workspace_bytes = std::max(observed.vram.workspace_bytes, bfp->vram_workspace_bytes);
+                observed.ram.weights_bytes = std::max(observed.ram.weights_bytes, bfp->ram_weights_bytes);
+                observed.ram.kv_cache_bytes = std::max(observed.ram.kv_cache_bytes, bfp->ram_kv_cache_bytes);
+                observed.ram.workspace_bytes = std::max(observed.ram.workspace_bytes, bfp->ram_workspace_bytes);
+            }
+            if (observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
+                model->descriptor().size_bytes > 0) {
+                if (model->device_id().rfind("gpu:", 0) == 0) {
+                    observed.vram.weights_bytes = model->descriptor().size_bytes;
+                } else {
+                    observed.ram.weights_bytes = model->descriptor().size_bytes;
+                }
             }
         }
         std::shared_ptr<Backend> b;
@@ -282,6 +304,113 @@ struct Server::Impl {
         return observed;
     }
 
+    static bool is_terminal_sse_frame(std::string_view data) noexcept {
+        return data.find("data: [DONE]") != std::string_view::npos ||
+               data.find("event: message_stop\n") != std::string_view::npos ||
+               data.find("event: response.completed\n") != std::string_view::npos ||
+               data.find("event: response.incomplete\n") != std::string_view::npos;
+    }
+
+    struct ReconcileGuard {
+        Impl* self = nullptr;
+        std::string id;
+        std::shared_ptr<Model> model;
+        bool done = false;
+        void finish() {
+            if (!done && self && model && !id.empty()) {
+                done = true;
+                self->reconcile_runtime_footprint(id, model);
+            }
+        }
+        ~ReconcileGuard() noexcept {
+            try {
+                finish();
+            } catch (...) {
+            }
+        }
+    };
+
+    void refresh_dynamic_kv_capacity() {
+#if defined(SONDER_HAS_SCHEDULER)
+        if (opts.max_resident_vram_bytes == 0 || !residency) {
+            return;
+        }
+        // Strict lock order: kv_cap_mu -> residency->mu_ (residency never touches kv_cap_mu).
+        // Serializes totals() read + update_from_vram_budget() + kv_cap_snap publish atomically.
+        std::lock_guard<std::mutex> lk(kv_cap_mu);
+        const ResidencyTotals t = residency->totals();
+        const std::uint64_t remaining =
+            opts.max_resident_vram_bytes > t.resident_vram_bytes
+                ? (opts.max_resident_vram_bytes - t.resident_vram_bytes)
+                : 0u;
+        if (!kv_cap_geometry_valid) {
+            kv_cap_geometry.kv_layers = 32;
+            kv_cap_geometry.kv_heads = 8;
+            kv_cap_geometry.head_dim_k = 128;
+            kv_cap_geometry.block_size_tokens = 16;
+            kv_cap_geometry.k_format = scheduler::KvQuantFormat::f16;
+            kv_cap_geometry.v_format = scheduler::KvQuantFormat::f16;
+            kv_cap_geometry_valid = true;
+        }
+        // Update geometry from configured profile metadata when available (non-zero overrides).
+        if (opts.kv_bytes_per_token && *opts.kv_bytes_per_token > 0) {
+            // Preserve valid geometry fields while letting update_from_vram_budget recompute blocks.
+            const std::uint64_t bpt = *opts.kv_bytes_per_token;
+            const std::uint64_t half_elems = std::max<std::uint64_t>(1u, bpt / 4u);  // f16 K+V => 4 B/elem
+            kv_cap_geometry.kv_layers = 1;
+            kv_cap_geometry.kv_heads = 1;
+            kv_cap_geometry.head_dim_k = static_cast<std::uint32_t>(
+                std::min<std::uint64_t>(half_elems, std::numeric_limits<std::uint32_t>::max()));
+            kv_cap_geometry.head_dim_v = 0;
+            kv_cap_geometry.k_format = scheduler::KvQuantFormat::f16;
+            kv_cap_geometry.v_format = scheduler::KvQuantFormat::f16;
+        }
+        dynamic_kv_capacity.update_from_vram_budget(remaining, kv_cap_geometry);
+        std::uint64_t observed_used_blocks = dynamic_kv_capacity.used_blocks();
+        if (engine_ptr() && engine_ptr()->scheduling_active()) {
+            const KvUsage u = engine_ptr()->kv_usage();
+            if (u.total_blocks >= u.free_blocks) {
+                observed_used_blocks = u.total_blocks - u.free_blocks;
+            }
+        }
+        kv_cap_snap.configured = true;
+        kv_cap_snap.budget_bytes = remaining;
+        kv_cap_snap.block_size_tokens = dynamic_kv_capacity.block_size_tokens();
+        kv_cap_snap.total_blocks = dynamic_kv_capacity.total_blocks();
+        kv_cap_snap.used_blocks = observed_used_blocks;
+        kv_cap_snap.free_blocks = kv_cap_snap.total_blocks > observed_used_blocks
+                                      ? (kv_cap_snap.total_blocks - observed_used_blocks)
+                                      : 0u;
+        kv_cap_snap.over_budget_blocks = observed_used_blocks > kv_cap_snap.total_blocks
+                                             ? (observed_used_blocks - kv_cap_snap.total_blocks)
+                                             : 0u;
+        kv_cap_snap.resize_count = dynamic_kv_capacity.resize_count();
+#endif
+    }
+
+    void reconcile_runtime_footprint(const std::string& id, const std::shared_ptr<Model>& model) {
+        if (!residency || !model) {
+            return;
+        }
+        const auto observed = observe_model_footprint(id, model, ModelResourceFootprint{});
+        if (!observed || observed->empty()) {
+            refresh_dynamic_kv_capacity();
+            return;
+        }
+        bool changed = false;
+        for (const auto& s : residency->snapshot()) {
+            if (s.id == id && s.state == ResidencyState::resident) {
+                changed = (s.observed_footprint.vram_bytes() != observed->vram_bytes()) ||
+                          (s.observed_footprint.ram_bytes() != observed->ram_bytes());
+                break;
+            }
+        }
+        if (changed) {
+            (void)residency->reconcile_footprint(id, *observed);
+        }
+        refresh_dynamic_kv_capacity();
+    }
+
     // Residency evictor: `model.evicted`, then the engine's `model.unload`.
     void on_model_evicted(Eviction& ev) {
         if (!ev.model) {
@@ -309,6 +438,7 @@ struct Server::Impl {
                                          {"eviction_cost", ev.eviction_cost}},
                             TelemetryLevel::metrics);
         (void)e->unload_model(model_instance);
+        refresh_dynamic_kv_capacity();
         log_message("info", "unloaded model '" + ev.id + "' (" + ev.reason + ")");
     }
 
@@ -514,10 +644,15 @@ struct Server::Impl {
             http_requests_4xx.load(std::memory_order_relaxed),
             http_requests_5xx.load(std::memory_order_relaxed),
             http_requests_other.load(std::memory_order_relaxed)};
+        DynamicKvCapacitySnapshot kv_cap;
+        {
+            std::lock_guard<std::mutex> lk(kv_cap_mu);
+            kv_cap = kv_cap_snap;
+        }
         return HealthSnapshot{
             opts, s, available, std::move(version), std::move(b), *residency, hub->stats(), emitted, dropped,
             admission.queued(), log_queue.stats(), instance_id, node_id, started_at, synthetic,
-            grammar_cache.stats(), std::move(sched), http_metrics};
+            grammar_cache.stats(), std::move(sched), http_metrics, kv_cap};
     }
 
     void handle_health(Exchange& ex) {
@@ -741,6 +876,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -836,7 +972,12 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
@@ -844,8 +985,14 @@ struct Server::Impl {
                 h.emplace_back("X-Accel-Buffering", "no");
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; chat request refused (503)"); }};
         execute_chat(exchange, job, corr, pin.id(), pin.backend(), session, protocol,
                      backend_has_capability(Capability::tool_calling), &grammar_cache, tokenizer_id,
@@ -901,6 +1048,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -994,7 +1142,12 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
@@ -1002,8 +1155,14 @@ struct Server::Impl {
                 h.emplace_back("X-Accel-Buffering", "no");
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; responses request refused (503)"); }};
         const std::string caller_scope = derive_responses_caller_scope(head, corr);
         execute_responses(exchange, job, corr, pin.id(), pin.backend(), session, response_history,
@@ -1061,6 +1220,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if (job.fim) {
             // Fill-in-the-middle is assembled by token id inside the backend (llamacpp only; the
             // mock does not advertise Capability::fim). Other backends (llamaserver, ollama, ollama_cloud, remote)
@@ -1160,7 +1320,12 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
@@ -1171,8 +1336,14 @@ struct Server::Impl {
                 }
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc, completion_extra_headers); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc, completion_extra_headers);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; completion request refused (503)"); }};
         execute_completion(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1226,6 +1397,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1281,8 +1453,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; embeddings request refused (503)"); }};
         execute_embeddings(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1336,6 +1514,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1391,8 +1570,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; rerank request refused (503)"); }};
         execute_rerank(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1446,6 +1631,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1501,8 +1687,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; score request refused (503)"); }};
         execute_score(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1633,6 +1825,191 @@ struct Server::Impl {
                           {"synthetic", synthetic}};
         write_json(ex, 200,
                    json::Object{{"content", std::move(res).value()}, {"model", pin.id()}, {"sonder", std::move(meta)}});
+    }
+
+    static bool is_safe_slot_filename(std::string_view name) noexcept {
+        if (name.empty() || name.size() > 255u || name == "." || name == "..") {
+            return false;
+        }
+        if (name.size() <= 5u || name.substr(name.size() - 5u) != ".slot") {
+            return false;
+        }
+        if (name.back() == '.' || name.back() == ' ') {
+            return false;
+        }
+        for (const char raw : name) {
+            const auto ch = static_cast<unsigned char>(raw);
+            if (ch < 0x20u || ch == 0x7Fu) return false;
+            if (ch == '/' || ch == '\\' || ch == ':' || ch == '<' || ch == '>' ||
+                ch == '"' || ch == '|' || ch == '?' || ch == '*') {
+                return false;
+            }
+        }
+        const std::size_t dot = name.find('.');
+        std::string_view stem = (dot == std::string_view::npos) ? name : name.substr(0, dot);
+        while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+        auto lower = [](char c) noexcept {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (stem.size() == 3u) {
+            const char c0 = lower(stem[0]), c1 = lower(stem[1]), c2 = lower(stem[2]);
+            if ((c0 == 'c' && c1 == 'o' && c2 == 'n') || (c0 == 'p' && c1 == 'r' && c2 == 'n') ||
+                (c0 == 'a' && c1 == 'u' && c2 == 'x') || (c0 == 'n' && c1 == 'u' && c2 == 'l')) {
+                return false;
+            }
+        } else if (stem.size() == 4u || stem.size() == 5u) {
+            const char c0 = lower(stem[0]), c1 = lower(stem[1]), c2 = lower(stem[2]);
+            const bool com_lpt = (c0 == 'c' && c1 == 'o' && c2 == 'm') || (c0 == 'l' && c1 == 'p' && c2 == 't');
+            if (com_lpt) {
+                if (stem.size() == 4u && stem[3] >= '0' && stem[3] <= '9') {
+                    return false;
+                }
+                if (stem.size() == 5u && static_cast<unsigned char>(stem[3]) == 0xC2u) {
+                    const auto lo = static_cast<unsigned char>(stem[4]);
+                    if (lo == 0xB2u || lo == 0xB3u || lo == 0xB9u) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool parse_slot_action_query(std::string_view query, std::string& out_action) {
+        out_action.clear();
+        if (query.empty()) return false;
+        // Strict: accept exactly one query parameter `action=save` or `action=restore`.
+        if (query.find('&') != std::string_view::npos || query.find(';') != std::string_view::npos) {
+            return false;
+        }
+        constexpr std::string_view kKey = "action=";
+        if (query.size() <= kKey.size() || query.substr(0, kKey.size()) != kKey) {
+            return false;
+        }
+        const auto decoded = url_decode(query.substr(kKey.size()));
+        if (!decoded) return false;
+        if (*decoded != "save" && *decoded != "restore") return false;
+        out_action = *decoded;
+        return true;
+    }
+
+    void handle_slot_action(Exchange& ex, const RequestHead& head, const std::string& body) {
+        auto corr_v = parse_correlation(head);
+        if (auto* e = std::get_if<ApiError>(&corr_v)) {
+            write_error(ex, *e);
+            return;
+        }
+        const Correlation corr = std::get<Correlation>(corr_v);
+        if (opts.slot_save_path.empty()) {
+            write_error(ex, make_error(403, "slot_persistence_disabled",
+                                       "slot persistence is disabled; configure slot_save_path to enable POST /slots/{id}"));
+            return;
+        }
+        std::int32_t slot_id = -1;
+        if (!parse_slot_route_id(head.path, slot_id)) {
+            write_error(ex, make_error(400, "invalid_request",
+                                       "slot_id in path must be a non-negative integer (/slots/{id})"));
+            return;
+        }
+        std::string action;
+        if (!parse_slot_action_query(head.query, action)) {
+            write_error(ex, make_error(400, "invalid_request",
+                                       "query string must specify exactly action=save or action=restore"));
+            return;
+        }
+        std::string filename;
+        std::string model_req = "default";
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) return;
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            const auto parsed = json::parse(body);
+            if (!parsed.ok() || !parsed.value().is_object()) {
+                write_error(ex, make_error(400, "invalid_request", "request body must be a JSON object"));
+                return;
+            }
+            const json::Object& obj = parsed.value().as_object();
+            bool has_filename = false;
+            for (const auto& kv : obj) {
+                if (kv.first == "filename") {
+                    if (!kv.second.is_string()) {
+                        write_error(ex, make_error(400, "invalid_request", "'filename' must be a string", "filename"));
+                        return;
+                    }
+                    filename = kv.second.as_string();
+                    has_filename = true;
+                } else if (kv.first == "model") {
+                    if (!kv.second.is_string() || kv.second.as_string().empty()) {
+                        write_error(ex, make_error(400, "invalid_request", "'model' must be a non-empty string", "model"));
+                        return;
+                    }
+                    model_req = kv.second.as_string();
+                } else {
+                    write_error(ex, make_error(400, "invalid_request", "unknown field '" + kv.first + "'", kv.first));
+                    return;
+                }
+            }
+            if (!has_filename || !is_safe_slot_filename(filename)) {
+                write_error(ex, make_error(400, "invalid_request",
+                                           "'filename' must be a safe basename ending in '.slot'", "filename"));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        if (refuse_local_only_remote(ex, corr)) {
+            return;
+        }
+        const auto served_id = residency->resolve(model_req);
+        if (!served_id) {
+            write_error(ex, make_error(404, "model_not_found", "model '" + model_req + "' is not served", "model"));
+            return;
+        }
+        auto pinned = acquire_utility_model(ex, *served_id, corr);
+        if (!pinned) {
+            return;
+        }
+        const ModelResidency::Pin pin = std::move(*pinned);
+        const Status st = (action == "save")
+                              ? pin.model()->backend_model().save_slot(slot_id, opts.slot_save_path, filename)
+                              : pin.model()->backend_model().restore_slot(slot_id, opts.slot_save_path, filename);
+        if (!st.ok()) {
+            const std::string& msg = st.message();
+            switch (st.code()) {
+                case ErrorCode::unsupported:
+                    write_error(ex, make_error(403, "unsupported", msg));
+                    return;
+                case ErrorCode::not_found:
+                    write_error(ex, make_error(404, "slot_file_not_found", msg));
+                    return;
+                case ErrorCode::invalid_argument:
+                    if (msg.find("busy") != std::string::npos) {
+                        write_error(ex, make_error(409, "slot_busy", msg));
+                    } else {
+                        write_error(ex, make_error(400, "invalid_request", msg));
+                    }
+                    return;
+                case ErrorCode::unavailable:
+                case ErrorCode::cancelled:
+                case ErrorCode::timeout:
+                    write_error(ex, make_error(503, "not_ready", msg));
+                    return;
+                default:
+                    write_error(ex, make_error(409, "slot_action_failed", msg));
+                    return;
+            }
+        }
+        write_json(ex, 200,
+                   json::Object{{"ok", true},
+                                {"slot_id", static_cast<std::int64_t>(slot_id)},
+                                {"action", action},
+                                {"model", pin.id()},
+                                {"filename", filename}});
     }
 
     // --------------------------------------------------------- connection
@@ -1775,6 +2152,7 @@ struct Server::Impl {
             case Route::score: handle_score(ex, head, checked.body); break;
             case Route::tokenize: handle_tokenize(ex, head, checked.body); break;
             case Route::detokenize: handle_detokenize(ex, head, checked.body); break;
+            case Route::slot_action: handle_slot_action(ex, head, checked.body); break;
             case Route::discovery:
                 write_json(ex, 200, build_discovery_document(opts, *hub, instance_id, node_id, synthetic));
                 break;
@@ -2183,6 +2561,7 @@ struct Server::Impl {
             admission.configure(capacity, opts.max_concurrent_subagent, opts.max_concurrent_background,
                                 opts.max_queue_per_class);
         }
+        refresh_dynamic_kv_capacity();
         State expected = State::starting;
         state.compare_exchange_strong(expected, State::ready);
         return Status::success();

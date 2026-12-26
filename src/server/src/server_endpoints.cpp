@@ -479,10 +479,11 @@ json::Array build_health_models(const ModelResidency& residency) {
     return models;
 }
 
-json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency) {
+json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency,
+                                     const DynamicKvCapacitySnapshot& kv_cap) {
     const ResidencyTotals t = residency.totals();
     const ResidencyConfig& c = residency.config();
-    return json::Object{
+    json::Object out{
         {"mode", opts.lazy_models ? "lazy" : "eager"},
         {"idle_ttl_s", c.idle_ttl.count() > 0 ? json::Value(std::chrono::duration<double>(c.idle_ttl).count())
                                               : json::Value(nullptr)},
@@ -503,6 +504,17 @@ json::Object build_residency_summary(const ServerOptions& opts, const ModelResid
         {"resident_ram_bytes", t.resident_ram_bytes},
         {"reserved_vram_bytes", t.reserved_vram_bytes},
         {"reserved_ram_bytes", t.reserved_ram_bytes}};
+    if (kv_cap.configured) {
+        out.set("dynamic_kv_capacity", json::Object{
+            {"budget_bytes", kv_cap.budget_bytes},
+            {"block_size_tokens", kv_cap.block_size_tokens},
+            {"total_blocks", kv_cap.total_blocks},
+            {"used_blocks", kv_cap.used_blocks},
+            {"free_blocks", kv_cap.free_blocks},
+            {"over_budget_blocks", kv_cap.over_budget_blocks},
+            {"resize_count", kv_cap.resize_count}});
+    }
+    return out;
 }
 
 namespace {
@@ -629,7 +641,7 @@ json::Object build_health_body(const HealthSnapshot& s) {
         {"queued_by_class", json::Object{{"interactive", s.queued_by_class[0]},
                                          {"subagent", s.queued_by_class[1]},
                                          {"background", s.queued_by_class[2]}}},
-        {"residency", build_residency_summary(s.opts, s.residency)},
+        {"residency", build_residency_summary(s.opts, s.residency, s.dynamic_kv_capacity)},
         {"telemetry", json::Object{{"level", to_string(s.opts.telemetry_level)},
                                    {"subscribers", s.hub_stats.subscribers},
                                    {"retained", s.hub_stats.retained},

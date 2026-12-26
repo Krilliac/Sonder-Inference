@@ -95,6 +95,24 @@ enum class FlashAttention { kAuto, kDisabled, kEnabled };
 // (--split-mode). kLayer matches llama.cpp's default.
 enum class SplitMode { kNone, kLayer, kRow };
 
+// Load-time down-projection encoding for fused Q4_0 CPU MoE (Wave-15G).
+enum class CpuMoeDownEncoding : std::uint8_t {
+    kAuto = 0,                 // Detect GGUF `sonder.moe.down_had32`; else Native.
+    kNative = 1,               // Ordinary GGUF Q4_0 down weights (B3 execution).
+    kAlreadyHad32Rotated = 2,  // Pre-rotated Had32 Q4_0 down weights (bit-exact copy).
+    kB5Had32 = 3,              // Opt-in FP32 Had32 rotation + Q4_0 requant via PackRoutedMoeLayerB5Had32.
+};
+
+[[nodiscard]] inline std::string_view ToString(CpuMoeDownEncoding enc) noexcept {
+    switch (enc) {
+        case CpuMoeDownEncoding::kAuto: return "auto";
+        case CpuMoeDownEncoding::kNative: return "native";
+        case CpuMoeDownEncoding::kAlreadyHad32Rotated: return "already_had32_rotated";
+        case CpuMoeDownEncoding::kB5Had32: return "b5_had32";
+    }
+    return "auto";
+}
+
 // In-process speculative decoding strategy.
 enum class SpeculativeType { kNone, kAuto, kNgram, kNgramMod, kSuffix, kDraftMtp };
 
@@ -237,6 +255,8 @@ struct LoadOptions {
     bool enable_cplm_q8_projections = false;
     // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Load-time down-projection encoding for fused Q4_0 CPU MoE (default kAuto).
+    CpuMoeDownEncoding cpu_moe_down_encoding = CpuMoeDownEncoding::kAuto;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
     std::uint32_t max_coalesce_wait_ms = kDefaultMaxCoalesceWaitMs;
@@ -938,6 +958,9 @@ struct FusedQ4CpuMoeDiagnostics {
     bool effective = false;
     std::uint64_t executed = 0;
     std::string fallback_reason{};
+    bool down_had32 = false;
+    std::string down_encoding = "native";
+    std::uint64_t resident_bytes = 0;
 };
 
 // Pure eligibility helper for CPU Q4 MoE SwiGLU fusion (Wave-16 lane07 Rank 2).
@@ -1096,6 +1119,11 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q4_moe.requested = agg.fused_q4_moe.requested || s.fused_q4_moe.requested;
         agg.fused_q4_moe.effective = agg.fused_q4_moe.effective || s.fused_q4_moe.effective;
         agg.fused_q4_moe.executed += s.fused_q4_moe.executed;
+        agg.fused_q4_moe.down_had32 = agg.fused_q4_moe.down_had32 || s.fused_q4_moe.down_had32;
+        if (!s.fused_q4_moe.down_encoding.empty() && s.fused_q4_moe.down_encoding != "native") {
+            agg.fused_q4_moe.down_encoding = s.fused_q4_moe.down_encoding;
+        }
+        agg.fused_q4_moe.resident_bytes += s.fused_q4_moe.resident_bytes;
         if (!s.fused_q4_moe.fallback_reason.empty()) {
             agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
         }
@@ -1376,6 +1404,14 @@ public:
     // verifying model header identity, KV cache types, context length, and payload SHA-256
     // before mutating the slot or KV cache.
     Status RestoreSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename);
+    // Performs a real KV-cache context shift on `slot_id`: removes positions [n_keep, n_keep + n_discard),
+    // shifts remaining positions >= n_keep + n_discard left by -n_discard, updates slot tokens/SWA state,
+    // and emits `kv.shifted` via `KvTelemetry`.
+    Status ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std::int32_t n_discard);
+
+    // Optional lock-free-when-unset callback invoked for each routed expert selected by live CPU MoE.
+    using MoeRoutingObserver = std::function<void(std::uint32_t layer_id, std::uint32_t expert_id)>;
+    void SetMoeRoutingObserver(MoeRoutingObserver observer);
 
     void SetTelemetrySink(TelemetrySink sink);
     // Physical KV telemetry (kv_telemetry.hpp). Set before Load(): the backend

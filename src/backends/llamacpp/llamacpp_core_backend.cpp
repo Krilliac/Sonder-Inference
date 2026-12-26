@@ -43,6 +43,9 @@
 #include "sonder/inference/backends/llamacpp.hpp"
 #include "sonder/inference/coopmat_canary.hpp"
 #include "sonder/inference/json.hpp"
+#if defined(SONDER_HAS_SERVER)
+#include "sonder/inference/moe_routing_telemetry.hpp"
+#endif
 #include "json_schema_normalize.hpp"
 #include "kv_policy.hpp"
 #include "llguidance_sampler.hpp"
@@ -443,6 +446,10 @@ struct RuntimeState {
     // Per-loaded-model physical KV event queues; drained by the engine sampler
     // through BackendRuntimeStatus::take_events so resident models stay isolated.
     std::shared_ptr<lc::KvTelemetryRegistry> kv_registry = std::make_shared<lc::KvTelemetryRegistry>();
+#if defined(SONDER_HAS_SERVER)
+    // Bounded Space-Saving heavy-hitter MoE routing telemetry (active only when CPU MoE / offload is on).
+    std::shared_ptr<MoeRoutingTelemetry> moe_telemetry = std::make_shared<MoeRoutingTelemetry>();
+#endif
 
     mutable std::mutex mutex;
     llamacpp_detail::ProcessGpuMemoryProbe probe;
@@ -566,6 +573,12 @@ struct RuntimeState {
                 std::remove_if(backend_stats_by_model.begin(), backend_stats_by_model.end(),
                                [id](const lc::ModelBackendStatsSnapshot& s) noexcept { return s.model_id == id; }),
                 backend_stats_by_model.end());
+#if defined(SONDER_HAS_SERVER)
+            if (active_models.empty() && moe_telemetry) {
+                moe_telemetry->set_offload_active(false);
+                moe_telemetry->reset();
+            }
+#endif
         }
         kv_registry->Unregister(id);
     }
@@ -1087,7 +1100,18 @@ struct RuntimeState {
                     {"requested", fused_q4_moe.requested},
                     {"effective", fused_q4_moe.effective},
                     {"executed", fused_q4_moe.executed},
-                    {"fallback_reason", fused_q4_moe.fallback_reason}});
+                    {"fallback_reason", fused_q4_moe.fallback_reason},
+                    {"down_had32", fused_q4_moe.down_had32},
+                    {"down_encoding", fused_q4_moe.down_encoding},
+                    {"resident_bytes", fused_q4_moe.resident_bytes}});
+#if defined(SONDER_HAS_SERVER)
+                if (moe_telemetry) {
+                    const MoeRoutingSnapshot moe_snap = moe_telemetry->snapshot();
+                    if (moe_snap.offload_active || moe_snap.total_routes > 0) {
+                        diag.set("moe_routing_telemetry", moe_routing_telemetry_to_json(moe_snap));
+                    }
+                }
+#endif
                 diag.set("batch_planner", json::Object{
                     {"planned_steps", batch_planner.planned_steps},
                     {"observed_steps", batch_planner.observed_steps},
@@ -1181,6 +1205,19 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
     lo.enable_cplm_q8_projections = o.enable_cplm_q8_projections;
     lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
+    if (o.cpu_moe_down_encoding.empty() || o.cpu_moe_down_encoding == "auto") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAuto;
+    } else if (o.cpu_moe_down_encoding == "native") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kNative;
+    } else if (o.cpu_moe_down_encoding == "already_had32_rotated") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAlreadyHad32Rotated;
+    } else if (o.cpu_moe_down_encoding == "b5_had32") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kB5Had32;
+    } else {
+        return Status(ErrorCode::invalid_argument,
+                      "unknown cpu_moe_down_encoding '" + o.cpu_moe_down_encoding +
+                          "' (expected auto, native, already_had32_rotated or b5_had32)");
+    }
     lo.max_pending_requests = o.max_pending_requests;
     lo.max_pending_prompt_bytes = o.max_pending_prompt_bytes;
     lo.min_coalesce_prefix_tokens = o.min_coalesce_prefix_tokens;
@@ -1336,7 +1373,8 @@ public:
                   std::vector<std::string> gpu_devices = {},
                   std::shared_ptr<lc::SpecController> spec_controller = nullptr,
                   lc::SpecModelCaps spec_caps = {}, ChatTemplateConfig chat_cfg = {},
-                  std::optional<ModelOffloadSummary> offload = std::nullopt)
+                  std::optional<ModelOffloadSummary> offload = std::nullopt,
+                  std::shared_ptr<lc::KvTelemetry> kv_telemetry = nullptr)
         : desc_(std::move(desc)),
           runtime_(std::move(runtime)),
           load_ns_(MsToNs(load_ms)),
@@ -1349,7 +1387,8 @@ public:
           gpu_devices_(std::move(gpu_devices)),
           spec_controller_(std::move(spec_controller)),
           spec_caps_(spec_caps),
-          offload_(std::move(offload)) {
+          offload_(std::move(offload)),
+          kv_telemetry_handle_(std::move(kv_telemetry)) {
         const std::string legacy_source =
             chat_cfg_.override_source.empty() ? runtime_.ChatTemplate() : chat_cfg_.override_source;
         chat_template_id_ = ChatFormatId(llamacpp_detail::ToString(chat_cfg_.engine), "sonder-hermes",
@@ -1385,6 +1424,38 @@ public:
     [[nodiscard]] const ModelDescriptor& descriptor() const override { return desc_; }
 
     [[nodiscard]] std::optional<ModelOffloadSummary> offload_summary() const override { return offload_; }
+
+    Status save_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) override {
+        return ToStatus(runtime_.SaveSlot(slot_id, root_dir, slot_filename));
+    }
+
+    Status restore_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) override {
+        return ToStatus(runtime_.RestoreSlot(slot_id, root_dir, slot_filename));
+    }
+
+    [[nodiscard]] std::optional<BackendModelFootprint> observed_footprint() const override {
+        BackendModelFootprint fp{};
+        const bool is_gpu = offload_ && offload_->gpu_layers > 0;
+        const std::uint64_t bpt = kv_telemetry_handle_ ? kv_telemetry_handle_->BytesPerToken() : 0u;
+        const std::uint64_t ctx = static_cast<std::uint64_t>(desc_.context_length);
+        const std::uint64_t kv_bytes =
+            (bpt == 0u || ctx == 0u)
+                ? 0u
+                : (bpt > std::numeric_limits<std::uint64_t>::max() / ctx
+                       ? std::numeric_limits<std::uint64_t>::max()
+                       : bpt * ctx);
+        const auto moe_diag = runtime_.GetFusedQ4CpuMoeDiagnostics();
+        if (is_gpu) {
+            fp.vram_weights_bytes = desc_.size_bytes;
+            fp.vram_kv_cache_bytes = kv_bytes;
+            fp.ram_workspace_bytes = moe_diag.resident_bytes;
+        } else {
+            fp.ram_weights_bytes = desc_.size_bytes;
+            fp.ram_kv_cache_bytes = kv_bytes;
+            fp.ram_workspace_bytes = moe_diag.resident_bytes;
+        }
+        return fp;
+    }
 
     // tokenize/detokenize touch only the vocabulary, which is fixed at load and read-only afterwards
     // (llama.cpp's own server tokenizes on its HTTP threads while the decode loop runs). They take no
@@ -2623,6 +2694,7 @@ private:
     std::shared_ptr<lc::SpecController> spec_controller_;
     lc::SpecModelCaps spec_caps_;
     const std::optional<ModelOffloadSummary> offload_;  // fixed at load
+    const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle_;
     bool spec_controller_active_ = false;
     bool native_chat_ = false;  // set in the constructor, read-only afterwards
     // Waits for the model lock (shared when `shared`, else exclusive) without ignoring `cancel`:
@@ -2915,6 +2987,18 @@ public:
         auto kv_telemetry = std::make_shared<lc::KvTelemetry>();
         const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle = kv_telemetry;
         runtime.SetKvTelemetry(kv_telemetry);
+#if defined(SONDER_HAS_SERVER)
+        if (runtime_state_ && runtime_state_->moe_telemetry) {
+            const bool moe_active = lo.enable_fused_q4_cpu_moe_swiglu || lo.moe_cache_mib > 0;
+            if (moe_active) {
+                runtime_state_->moe_telemetry->set_offload_active(true);
+            }
+            runtime.SetMoeRoutingObserver(
+                [tel = runtime_state_->moe_telemetry](std::uint32_t layer_id, std::uint32_t expert_id) {
+                    tel->record_expert_access(layer_id, expert_id, /*cache_hit=*/true);
+                });
+        }
+#endif
         runtime.SetTelemetrySink([&](const lc::TelemetryEvent& e) {
             if (e.kind == lc::TelemetryKind::kModelLoaded) load_ms = e.elapsed_ms;
         });
@@ -3097,7 +3181,8 @@ public:
         ModelOffloadSummary offload = llamacpp_detail::BuildLlamaCppOffloadSummary(offload_in);
         return std::shared_ptr<BackendModel>(std::make_shared<LlamaCppModel>(
             std::move(d), std::move(runtime), load_ms, loaded_slots, runtime_state_, model_id,
-            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg), std::move(offload)));
+            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg), std::move(offload),
+            kv_telemetry_handle));
     }
 
     Status RecoverDevice(std::string_view device) {

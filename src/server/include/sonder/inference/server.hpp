@@ -247,6 +247,9 @@ struct ServerOptions {
     bool disable_response_store = false;
     std::chrono::milliseconds response_history_ttl{std::chrono::hours(1)};
 
+    // Opt-in directory for POST /slots/{id}?action=save|restore (empty = disabled, returns 403).
+    std::string slot_save_path;
+
     // Hardware readings POST /v1/sonder/plan hands to the placement planner.
     // Null (the default, and what serve uses) reads the live host:
     // read_host_memory() and the server's short-lived cached

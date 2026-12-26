@@ -63,6 +63,7 @@ enum class Route {
     score,
     tokenize,
     detokenize,
+    slot_action,
     discovery,
     telemetry,
     telemetry_sse,
@@ -71,6 +72,8 @@ enum class Route {
 
 // Maximum JSON request body size accepted by POST /v1/sonder/plan.
 inline constexpr std::size_t kPlanMaxBodyBytes = 64u * 1024u;
+// Maximum JSON request body size accepted by POST /slots/{id}?action=save|restore.
+inline constexpr std::size_t kSlotActionMaxBodyBytes = 4096u;
 
 struct RouteInfo {
     Route route = Route::none;
@@ -78,6 +81,8 @@ struct RouteInfo {
 };
 
 RouteInfo lookup_route(std::string_view path);
+// Strictly parses a non-negative int32 slot id from "/slots/<digits>".
+bool parse_slot_route_id(std::string_view path, std::int32_t& out_slot_id) noexcept;
 
 // A serialized origin as browsers send it in the Origin header (RFC 6454
 // section 6.2): lowercase scheme "://" lowercase host, an optional numeric

@@ -743,6 +743,15 @@ enum class OffloadSource {
     observed,   // read back from the backend after the load
 };
 
+struct BackendModelFootprint {
+    std::uint64_t vram_weights_bytes = 0;
+    std::uint64_t vram_kv_cache_bytes = 0;
+    std::uint64_t vram_workspace_bytes = 0;
+    std::uint64_t ram_weights_bytes = 0;
+    std::uint64_t ram_kv_cache_bytes = 0;
+    std::uint64_t ram_workspace_bytes = 0;
+};
+
 struct ModelOffloadSummary {
     // Transformer blocks in the model, NextN/MTP blocks included (the output
     // layer is not counted).
@@ -886,6 +895,23 @@ public:
     // Diagnostic counters for physical slot occupancy and reclamation.
     [[nodiscard]] virtual std::size_t active_physical_slots() const { return 0; }
     [[nodiscard]] virtual std::uint64_t reclaimed_physical_slots() const { return 0; }
+
+    // Optional slot persistence confined inside `root_dir` (Wave-15G).
+    virtual Status save_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+        (void)slot_id;
+        (void)root_dir;
+        (void)slot_filename;
+        return Status(ErrorCode::unsupported, "backend does not expose slot persistence");
+    }
+    virtual Status restore_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+        (void)slot_id;
+        (void)root_dir;
+        (void)slot_filename;
+        return Status(ErrorCode::unsupported, "backend does not expose slot persistence");
+    }
+
+    // Optional observed per-model memory footprint (weights + KV pool + workspace/MoE buffers).
+    [[nodiscard]] virtual std::optional<BackendModelFootprint> observed_footprint() const { return std::nullopt; }
 
     // Optional GPU placement of this loaded model. Cheap, non-blocking, safe
     // from any thread. nullopt (the default) means the backend cannot know

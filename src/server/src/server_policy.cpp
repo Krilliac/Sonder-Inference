@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <limits>
 
 #include "../../common/loopback.hpp"
 #include "anthropic.hpp"
@@ -27,6 +28,29 @@ const char* state_name(State s) noexcept {
     return "draining";
 }
 
+bool parse_slot_route_id(std::string_view path, std::int32_t& out_slot_id) noexcept {
+    constexpr std::string_view kPrefix = "/slots/";
+    if (path.size() <= kPrefix.size() || path.substr(0, kPrefix.size()) != kPrefix) {
+        return false;
+    }
+    const std::string_view id_part = path.substr(kPrefix.size());
+    if (id_part.empty() || id_part.size() > 10u || (id_part.size() > 1u && id_part[0] == '0')) {
+        return false;
+    }
+    std::uint64_t val = 0;
+    for (const char ch : id_part) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        val = val * 10u + static_cast<std::uint64_t>(ch - '0');
+        if (val > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            return false;
+        }
+    }
+    out_slot_id = static_cast<std::int32_t>(val);
+    return true;
+}
+
 RouteInfo lookup_route(std::string_view path) {
     if (path == "/v1/sonder/health") return {Route::health, "GET"};
     if (path == "/metrics") return {Route::metrics, "GET"};
@@ -45,6 +69,7 @@ RouteInfo lookup_route(std::string_view path) {
     if (path == "/v1/score") return {Route::score, "POST"};
     if (path == "/v1/tokenize") return {Route::tokenize, "POST"};
     if (path == "/v1/detokenize") return {Route::detokenize, "POST"};
+    if (path.rfind("/slots/", 0) == 0) return {Route::slot_action, "POST"};
     if (path == "/.well-known/sonder-telemetry") return {Route::discovery, "GET"};
     if (path == "/v1/telemetry") return {Route::telemetry, "GET"};
     if (path == "/v1/telemetry/sse") return {Route::telemetry_sse, "GET"};
@@ -547,7 +572,10 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
                                    "POST requires Content-Length (chunked bodies are not accepted)"));
         }
         const std::size_t max_body =
-            route.route == Route::sonder_plan ? std::min(opts.max_body_bytes, kPlanMaxBodyBytes) : opts.max_body_bytes;
+            route.route == Route::sonder_plan
+                ? std::min(opts.max_body_bytes, kPlanMaxBodyBytes)
+                : (route.route == Route::slot_action ? std::min(opts.max_body_bytes, kSlotActionMaxBodyBytes)
+                                                     : opts.max_body_bytes);
         if (*head.content_length > max_body) {
             return fail(make_error(413, "payload_too_large",
                                    "request body exceeds " + std::to_string(max_body) + " bytes"));
@@ -736,6 +764,9 @@ Status validate_options(const ServerOptions& o) {
     }
     if (o.response_history_ttl.count() < 0) {
         return Status(ErrorCode::invalid_argument, "--response-history-ttl must not be negative");
+    }
+    if (o.slot_save_path.find('\0') != std::string::npos) {
+        return Status(ErrorCode::invalid_argument, "slot_save_path must not contain NUL bytes");
     }
     for (const auto& origin : o.cors_origins) {
         if (!detail::is_serialized_origin(origin)) {

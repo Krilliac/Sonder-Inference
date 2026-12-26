@@ -1386,6 +1386,8 @@ struct LlamaCppBackend::Impl {
     FusedQ4CpuMoeDiagnostics fused_q4_moe_diag{};
     std::atomic<std::uint64_t> stat_fused_q4_moe_executed{0};
     std::shared_ptr<LiveCpuMoe> live_cpu_moe;
+    mutable std::mutex moe_route_observer_mu;
+    MoeRoutingObserver moe_route_observer;
 
     // Wave-16 lane07 Rank 6: AdaptiveBudgetDecision physical batch planner diagnostics.
     mutable std::mutex batch_planner_diag_mu;
@@ -1739,10 +1741,24 @@ struct LlamaCppBackend::Impl {
     void AdvanceSwaSlot(std::size_t slot_idx, llama_memory_t mem, llama_seq_id slot_id,
                         std::uint64_t new_seq_len) noexcept {
         if (slot_idx >= slot_swa_guards.size()) return;
+        const std::uint64_t prev_oldest = slot_swa_guards[slot_idx].oldest_retained_row();
         slot_swa_guards[slot_idx].OnAdvance(new_seq_len);
         if (mem != nullptr && swa_compact_active) {
             slot_swa_guards[slot_idx].ObserveBackendPosMin(
                 static_cast<std::int64_t>(llama_memory_seq_pos_min(mem, slot_id)));
+            const std::uint64_t next_oldest = slot_swa_guards[slot_idx].oldest_retained_row();
+            if (kv_tel && next_oldest > prev_oldest) {
+                const std::uint64_t discarded = next_oldest - prev_oldest;
+                try {
+                    kv_tel->NoteShifted(static_cast<std::int64_t>(slot_id),
+                                        static_cast<std::int64_t>(prev_oldest),
+                                        static_cast<std::int64_t>(next_oldest),
+                                        -static_cast<std::int64_t>(discarded),
+                                        discarded, KvNowMs());
+                } catch (...) {
+                    kv_tel->NoteObserveFailed();
+                }
+            }
         }
     }
 
@@ -5238,18 +5254,29 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             const bool requested = options.enable_fused_q4_cpu_moe_swiglu;
             const bool avx2 = HasRoutedMoeAvx2Support();
             std::string reason;
+            LiveCpuMoeInstallResult install_info{};
             impl_->stat_fused_q4_moe_executed.store(0u, std::memory_order_relaxed);
             if (requested && moe_cpu && avx2 && options.moe_cache_mib) {
                 reason = "moe_cache_active";
             } else if (requested && moe_cpu && avx2) {
                 const int resolved_threads = llama_n_threads(impl_->ctx);
                 const int moe_threads = resolved_threads > 0 ? resolved_threads : options.n_threads;
+                MoeRoutingObserver obs;
+                {
+                    std::lock_guard<std::mutex> olk(impl_->moe_route_observer_mu);
+                    obs = impl_->moe_route_observer;
+                }
                 impl_->live_cpu_moe = InstallCpuMoe(impl_->ctx, moe_threads,
-                                                   impl_->stat_fused_q4_moe_executed, reason);
+                                                    impl_->stat_fused_q4_moe_executed, reason,
+                                                    options.cpu_moe_down_encoding, &install_info,
+                                                    std::move(obs));
             }
             const bool layout_compatible = static_cast<bool>(impl_->live_cpu_moe);
             auto diag = EvaluateFusedQ4CpuMoeEligibility(requested, moe_cpu, avx2, layout_compatible);
             if (!reason.empty()) diag.fallback_reason = std::move(reason);
+            diag.down_had32 = install_info.down_had32;
+            diag.down_encoding = std::move(install_info.down_encoding);
+            diag.resident_bytes = install_info.resident_bytes;
             std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
             impl_->fused_q4_moe_diag = std::move(diag);
         }
@@ -5492,7 +5519,8 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     if (options.vocab_only) {
         std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
         impl_->fused_q4_moe_diag = {options.enable_fused_q4_cpu_moe_swiglu, false, 0,
-                                   options.enable_fused_q4_cpu_moe_swiglu ? "vocab_only" : "disabled"};
+                                    options.enable_fused_q4_cpu_moe_swiglu ? "vocab_only" : "disabled",
+                                    false, "native", 0};
     }
     impl_->requested_spec_verification_mode = options.spec_verification_mode;
     impl_->effective_spec_verification_mode = ResolveSpeculativeVerificationMode(
@@ -5869,6 +5897,21 @@ Status LlamaCppBackend::FormatChat(std::string_view chat_template, const std::ve
 
 void LlamaCppBackend::SetTelemetrySink(TelemetrySink sink) { impl_->telemetry = std::move(sink); }
 void LlamaCppBackend::SetKvTelemetry(std::shared_ptr<KvTelemetry> kv) { impl_->kv_tel = std::move(kv); }
+void LlamaCppBackend::SetMoeRoutingObserver(MoeRoutingObserver observer) {
+    if (!impl_) return;
+    std::shared_ptr<LiveCpuMoe> moe;
+    {
+        std::lock_guard<std::mutex> lk(impl_->moe_route_observer_mu);
+        impl_->moe_route_observer = observer;
+    }
+    {
+        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+        moe = impl_->live_cpu_moe;
+    }
+    if (moe) {
+        SetLiveCpuMoeRouteObserver(moe.get(), std::move(observer));
+    }
+}
 
 void LlamaCppBackend::SetGraphEvalSink(GraphEvalSink sink) { impl_->graph_eval_sink = std::move(sink); }
 
@@ -6285,6 +6328,128 @@ Status LlamaCppBackend::RestoreSlot(std::int32_t slot_id, std::string_view root_
         ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
     } slot_guard{impl_.get()};
     return run_restore();
+}
+
+Status LlamaCppBackend::ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std::int32_t n_discard) {
+    if (!impl_) return Status::Error(ErrorCode::kNotLoaded, "no model loaded");
+    std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+    if (impl_->model == nullptr || impl_->ctx == nullptr) {
+        return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+    }
+    if (n_keep < 0 || n_discard <= 0) {
+        return Status::Error(ErrorCode::kInvalidArgument, "n_keep must be >= 0 and n_discard must be > 0");
+    }
+
+    auto run_shift = [&]() -> Status {
+        if (impl_->model == nullptr || impl_->ctx == nullptr) {
+            return Status::Error(ErrorCode::kNotLoaded, "no model context loaded");
+        }
+        if (slot_id < 0 || static_cast<std::size_t>(slot_id) >= impl_->slots.size()) {
+            return Status::Error(ErrorCode::kInvalidArgument, "slot_id out of range");
+        }
+        const auto idx = static_cast<std::size_t>(slot_id);
+        if (idx < impl_->slot_busy.size() && impl_->slot_busy[idx] != 0u) {
+            return Status::Error(ErrorCode::kInvalidArgument, "cannot shift active busy slot");
+        }
+        if (!llama_memory_can_shift(llama_get_memory(impl_->ctx))) {
+            return Status::Error(ErrorCode::kUnsupported, "model memory does not support context shift");
+        }
+        llama_memory_t mem = llama_get_memory(impl_->ctx);
+        if (mem == nullptr) {
+            return Status::Error(ErrorCode::kNotLoaded, "model memory unavailable");
+        }
+        const auto sid = static_cast<llama_seq_id>(impl_->slots[idx].id);
+        const int64_t pos_max = llama_memory_seq_pos_max(mem, sid);
+        if (pos_max < 0) {
+            return Status::Error(ErrorCode::kInvalidArgument, "slot has no cached KV tokens to shift");
+        }
+        const int64_t p0 = static_cast<int64_t>(n_keep);
+        const int64_t p1 = p0 + static_cast<int64_t>(n_discard);
+        if (pos_max >= std::numeric_limits<llama_pos>::max() ||
+            p1 > static_cast<int64_t>(std::numeric_limits<llama_pos>::max()) ||
+            p1 > pos_max + 1) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "shift range [n_keep, n_keep + n_discard) exceeds cached KV length or llama_pos range");
+        }
+        return RunGuarded(ErrorCode::kDecodeFailed, "ShiftSlot", [&]() -> Status {
+            if (!llama_memory_seq_rm(mem, sid, static_cast<llama_pos>(p0), static_cast<llama_pos>(p1))) {
+                return Status::Error(ErrorCode::kDecodeFailed, "llama_memory_seq_rm failed during context shift");
+            }
+            llama_memory_seq_add(mem, sid, static_cast<llama_pos>(p1), -1, -static_cast<llama_pos>(n_discard));
+            auto& slot = impl_->slots[idx];
+            if (static_cast<std::size_t>(p1) <= slot.tokens.size()) {
+                slot.tokens.erase(slot.tokens.begin() + p0, slot.tokens.begin() + p1);
+            } else if (static_cast<std::size_t>(p0) < slot.tokens.size()) {
+                slot.tokens.resize(static_cast<std::size_t>(p0));
+            }
+            slot.last_used = ++impl_->slot_clock;
+            if (idx < impl_->slot_mtp_synced.size()) impl_->slot_mtp_synced[idx] = false;
+            if (idx < impl_->slot_mtp_pending_h_pos.size()) impl_->slot_mtp_pending_h_pos[idx] = -1;
+            impl_->ClearSlotCheckpoints(idx, /*spill_to_host=*/false);
+            impl_->shared_kv_lineage.ClearSlot(idx);
+            if (idx < impl_->cplm_sessions.size()) impl_->cplm_sessions[idx].Reset();
+            impl_->ResetSwaSlot(idx);
+            const int64_t new_pos_max = llama_memory_seq_pos_max(mem, sid);
+            const std::uint64_t new_kv_len =
+                (new_pos_max >= 0) ? (static_cast<std::uint64_t>(new_pos_max) + 1u) : 0u;
+            impl_->AdvanceSwaSlot(idx, mem, sid, std::max<std::uint64_t>(slot.tokens.size(), new_kv_len));
+            if (impl_->kv_tel) {
+                impl_->kv_tel->NoteShifted(static_cast<std::int64_t>(sid), p0, p1,
+                                           -static_cast<std::int64_t>(n_discard),
+                                           static_cast<std::uint64_t>(n_discard), Impl::KvNowMs());
+            }
+            return Status::Ok();
+        });
+    };
+
+    GenerateRequest dummy_req{};
+    Impl::PendingRequest task;
+    task.req = &dummy_req;
+    task.exclusive = false;
+    task.queued_bytes = 0;
+    task.enqueue_time_us = impl_->NowUs();
+    if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+        task.exclusive = true;
+        task.admin_fn = run_shift;
+        {
+            std::lock_guard<std::mutex> lock(impl_->queue_mu);
+            if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+            }
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+            impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+        }
+        impl_->worker_cv.notify_one();
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done; });
+        return std::move(task.result.status);
+    }
+
+    bool run_immediately = false;
+    {
+        std::lock_guard<std::mutex> lock(impl_->queue_mu);
+        if (impl_->worker_stop.load(std::memory_order_acquire)) {
+            return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
+        }
+        if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+            impl_->single_slot_active = true;
+            run_immediately = true;
+        } else {
+            impl_->pending_queue.push_back(&task);
+            impl_->pending_count.fetch_add(1, std::memory_order_release);
+        }
+    }
+    if (!run_immediately) {
+        std::unique_lock<std::mutex> dlock(task.done_mu);
+        task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+        if (task.done) return std::move(task.result.status);
+    }
+    struct SingleSlotReleaseGuard {
+        Impl* impl;
+        ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+    } slot_guard{impl_.get()};
+    return run_shift();
 }
 
 namespace {
@@ -7586,6 +7751,17 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         slots[slot_idx].cache_scope = request.cache_scope;
         slots[slot_idx].last_used = ++slot_clock;
     } else if (request.reset_context) {
+        if (kv_tel) {
+            for (const auto& s : slots) {
+                const auto sid = static_cast<llama_seq_id>(s.id);
+                const int64_t kv_max = llama_memory_seq_pos_max(mem, sid);
+                const std::uint64_t evicted = std::max<std::uint64_t>(
+                    s.tokens.size(), kv_max >= 0 ? static_cast<std::uint64_t>(kv_max) + 1u : 0u);
+                if (evicted > 0) {
+                    kv_tel->NoteEvicted(static_cast<std::int64_t>(sid), evicted, "context_reset", KvNowMs());
+                }
+            }
+        }
         llama_memory_clear(mem, true);
         ResetAllSlots();
         if (!slots.empty()) {
