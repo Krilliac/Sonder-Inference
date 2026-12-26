@@ -29,6 +29,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <functional>
 #include <limits>
@@ -302,6 +303,40 @@ public:
         }
     }
 
+    // Commits a decode step using exact callback-measured executed savings from live `llama_decode`
+    // (`ggml_custom_4d` hook invoked per layer), keeping planned and executed counters strictly separate.
+    void CommitStepExecuted(const SharedPrefixDecodeStepPlan& step_plan,
+                            std::uint64_t executed_saved_reads,
+                            std::uint64_t executed_saved_bytes) noexcept {
+        if (step_plan.fused_groups == 0u || step_plan.kv_token_reads_saved == 0u) {
+            stats_.active_coalesced_agents = 0u;
+            return;
+        }
+        ++stats_.fused_decode_steps;
+        stats_.fused_decode_groups += step_plan.fused_groups;
+        stats_.active_coalesced_agents = step_plan.fused_agents;
+        stats_.peak_coalesced_agents = std::max(stats_.peak_coalesced_agents, step_plan.fused_agents);
+        stats_.cumulative_coalesced_agent_steps += step_plan.fused_agents;
+        stats_.kv_token_reads_saved += step_plan.kv_token_reads_saved;
+        const std::uint64_t planned_bytes =
+            (config_.kv_bytes_per_token > 0u &&
+             step_plan.kv_token_reads_saved > (std::numeric_limits<std::uint64_t>::max() / config_.kv_bytes_per_token))
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (step_plan.kv_token_reads_saved * config_.kv_bytes_per_token);
+        stats_.planned_saved_kv_bytes =
+            (stats_.planned_saved_kv_bytes > std::numeric_limits<std::uint64_t>::max() - planned_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (stats_.planned_saved_kv_bytes + planned_bytes);
+        stats_.executed_kv_token_reads_saved =
+            (stats_.executed_kv_token_reads_saved > std::numeric_limits<std::uint64_t>::max() - executed_saved_reads)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (stats_.executed_kv_token_reads_saved + executed_saved_reads);
+        stats_.executed_saved_kv_bytes =
+            (stats_.executed_saved_kv_bytes > std::numeric_limits<std::uint64_t>::max() - executed_saved_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (stats_.executed_saved_kv_bytes + executed_saved_bytes);
+    }
+
     // Clears instantaneous `active_coalesced_agents` gauge when a non-coalesced decode step runs or
     // when active decoding drains to idle, while preserving cumulative step/byte counters.
     void ClearActiveStep() noexcept { stats_.active_coalesced_agents = 0u; }
@@ -472,5 +507,48 @@ struct SharedPrefixCustom4dExecutionResult {
     bool enable_hook = true,
     bool allow_avx2 = true,
     GqaDecodeThreadPool* pool = nullptr) noexcept;
+
+// ---- Live `llama_decode` CPU Shared-Prefix FlashAttention Hook (Patch 0009) ----
+
+struct LiveSharedPrefixFaGroupHint {
+    std::size_t tok_start = 0;            // First token index in `llama_batch`
+    std::size_t num_agents = 0;           // Contiguous sibling decode tokens (>= 2)
+    std::size_t verified_shared_len = 0;  // Capped by `SlotSharedKvLineageTable` (`seq_cp` physical KV)
+};
+
+struct LiveSharedPrefixFaLayerState {
+    struct LiveSharedPrefixFaHookState* owner = nullptr;
+    float kq_scale = 1.0F;
+    int layer_idx = -1;
+    bool executed = false;
+    bool ok = false;
+    std::uint64_t executed_saved_kv_reads = 0;
+    std::uint64_t executed_saved_kv_bytes = 0;
+};
+
+struct LiveSharedPrefixFaHookState {
+    std::size_t batch_n_tokens = 0;
+    std::vector<LiveSharedPrefixFaGroupHint> groups;
+    bool allow_avx2 = true;
+    GqaDecodeThreadPool* pool = nullptr;
+    // Deque guarantees stable element addresses across per-layer `emplace_back` until `llama_decode` returns.
+    std::deque<LiveSharedPrefixFaLayerState> layer_states;
+    std::atomic<std::uint64_t> callback_invocations{0};
+    std::atomic<std::uint64_t> failed_layers{0};
+    std::atomic<std::uint64_t> executed_saved_kv_reads{0};
+    std::atomic<std::uint64_t> executed_saved_kv_bytes{0};
+};
+
+// `llama_sonder_shared_prefix_fa_hook_fn`-compatible entrypoint installed around eligible
+// CPU-only BF16 unified-KV decode steps inside `LlamaCppBackend`.
+ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
+                                                 ggml_tensor* q,
+                                                 ggml_tensor* k,
+                                                 ggml_tensor* v,
+                                                 ggml_tensor* kq_mask,
+                                                 ggml_tensor* kv_rows,
+                                                 float kq_scale,
+                                                 int il,
+                                                 void* user_data) noexcept;
 
 }  // namespace sonder::backends::llamacpp

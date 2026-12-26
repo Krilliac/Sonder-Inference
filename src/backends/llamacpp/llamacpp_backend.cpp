@@ -1333,6 +1333,7 @@ struct LlamaCppBackend::Impl {
 
     SharedPrefixDecodePlanner shared_prefix_decode_planner;
     SlotSharedKvLineageTable shared_kv_lineage;
+    std::unique_ptr<GqaDecodeThreadPool> shared_prefix_gqa_pool;
     std::size_t last_single_touched_slot = 0;
     bool last_single_wiped_all_slots = false;
     std::atomic<std::uint64_t> stat_fused_decode_steps{0};
@@ -2030,6 +2031,7 @@ struct LlamaCppBackend::Impl {
         SyncCoalescerStats();
         shared_prefix_decode_planner.Reset();
         shared_kv_lineage.Resize(0);
+        shared_prefix_gqa_pool.reset();
         SyncSharedPrefixDecodeStats();
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
@@ -4294,6 +4296,22 @@ std::uint32_t ScopedSmokeDecodeFaultInjectorForTest::CallsObserved() noexcept {
     return g_smoke_fault_calls_observed_for_test.load(std::memory_order_acquire);
 }
 
+namespace {
+std::atomic<std::size_t> g_test_min_pending_before_admit{0u};
+std::atomic<std::uint32_t> g_test_min_pending_timeout_ms{0u};
+}  // namespace
+
+ScopedWaitForPendingBeforeFirstAdmitForTest::ScopedWaitForPendingBeforeFirstAdmitForTest(
+    std::size_t min_pending, std::uint32_t timeout_ms) noexcept {
+    g_test_min_pending_timeout_ms.store(timeout_ms, std::memory_order_relaxed);
+    g_test_min_pending_before_admit.store(min_pending, std::memory_order_release);
+}
+
+ScopedWaitForPendingBeforeFirstAdmitForTest::~ScopedWaitForPendingBeforeFirstAdmitForTest() noexcept {
+    g_test_min_pending_before_admit.store(0u, std::memory_order_release);
+    g_test_min_pending_timeout_ms.store(0u, std::memory_order_relaxed);
+}
+
 }  // namespace detail
 
 Status SelectGreedyWithPromptSeedForTest(const SamplingParams& params, std::span<const std::int32_t> prompt,
@@ -4766,12 +4784,18 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         decode_coalesce_cfg.kv_bytes_per_token = impl_->EstimateModelKvBytesPerToken(cp).value_or(0u);
         impl_->shared_prefix_decode_planner.Configure(decode_coalesce_cfg);
         impl_->shared_kv_lineage.Resize(n_slots);
+        if (options.enable_shared_prefix_gqa_cpu_hook && options.n_gpu_layers == 0 && options.n_threads > 1) {
+            impl_->shared_prefix_gqa_pool =
+                std::make_unique<GqaDecodeThreadPool>(static_cast<std::size_t>(options.n_threads));
+        } else {
+            impl_->shared_prefix_gqa_pool.reset();
+        }
         impl_->SyncSharedPrefixDecodeStats();
         if (options.enable_shared_prefix_gqa_cpu_hook) {
             RouteLog(LogLevel::kInfo,
-                     "shared_prefix_gqa_cpu_hook: enabled (ggml_custom_4d standalone executor active; "
-                     "llama_decode still runs upstream ggml attention, so executed_saved_kv_bytes stays 0 "
-                     "until a seq_cp-aware llama-graph.cpp patch is installed)\n");
+                     "shared_prefix_gqa_cpu_hook: enabled (Patch 0009 live llama_decode CPU BF16 "
+                     "shared-prefix FlashAttention hook active for verified seq_cp unified-KV groups; "
+                     "non-BF16/non-CPU/ineligible calls fall back to upstream ggml)\n");
         }
 
 #if defined(SONDER_LLAMACPP_HAS_MTMD)
@@ -8109,6 +8133,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             follower->committed_tokens.clear();
                             follower->prefill_offset = 0;
                             follower->pos = 0;
+                            follower->result.cached_tokens = 0;
+                            follower->result.device_prefix_reused_tokens = 0;
+                            follower->result.device_cross_slot_reused_tokens = 0;
                         } else {
                             cloned_ok = true;
                             link_shared_kv_clone(producer->slot_idx, follower->slot_idx, act.clone_prefix_len);
@@ -9095,6 +9122,21 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             worker_cv.wait(qlock, [&] { return worker_stop.load(std::memory_order_acquire) || !pending_queue.empty(); });
             if (worker_stop.load(std::memory_order_acquire)) {
                 break;
+            }
+            const std::size_t wait_min =
+                (detail::g_test_min_pending_before_admit.load(std::memory_order_acquire) > 0u)
+                    ? detail::g_test_min_pending_before_admit.exchange(0u, std::memory_order_acq_rel)
+                    : 0u;
+            if (wait_min > 0u) {
+                const std::uint32_t wait_ms =
+                    detail::g_test_min_pending_timeout_ms.load(std::memory_order_relaxed);
+                const auto deadline = Clock::now() + std::chrono::milliseconds(wait_ms > 0u ? wait_ms : 5000u);
+                worker_cv.wait_until(qlock, deadline, [&] {
+                    return worker_stop.load(std::memory_order_acquire) || pending_queue.size() >= wait_min;
+                });
+                if (worker_stop.load(std::memory_order_acquire)) {
+                    break;
+                }
             }
         }
 
@@ -10735,6 +10777,93 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const auto step_start = Clock::now();
         auto decode_start = step_start;
         Status decode_err;
+        // Opt-in live CPU BF16 shared-prefix FlashAttention hook (Patch 0009):
+        // attaches `ggml_custom_4d` only when CPU-only, BF16 KV cache, and at least one
+        // `SlotSharedKvLineageTable`-verified `seq_cp` decode group is packed in `plan`.
+        LiveSharedPrefixFaHookState live_fa_hook_state;
+        const bool can_install_live_fa_hook =
+            options.enable_shared_prefix_gqa_cpu_hook &&
+            (options.n_gpu_layers == 0) &&
+            (options.type_k == KvCacheType::kBF16) &&
+            (options.type_v == KvCacheType::kBF16) &&
+            (decode_group_plan.fused_groups > 0u) &&
+            (!is_aux_workload || !gate_active || batch_slice_guard.acquired());
+        auto build_live_fa_hook_state = [&](const PlannedBatchStep& step_plan,
+                                            const SharedPrefixDecodeStepPlan& grp_plan) {
+            live_fa_hook_state.groups.clear();
+            live_fa_hook_state.layer_states.clear();
+            live_fa_hook_state.batch_n_tokens = static_cast<std::size_t>(std::max<int32_t>(0, batch.n_tokens));
+            live_fa_hook_state.allow_avx2 = true;
+            live_fa_hook_state.pool = shared_prefix_gqa_pool.get();
+            live_fa_hook_state.callback_invocations.store(0u, std::memory_order_relaxed);
+            live_fa_hook_state.failed_layers.store(0u, std::memory_order_relaxed);
+            live_fa_hook_state.executed_saved_kv_reads.store(0u, std::memory_order_relaxed);
+            live_fa_hook_state.executed_saved_kv_bytes.store(0u, std::memory_order_relaxed);
+            if (!can_install_live_fa_hook || grp_plan.fused_groups == 0u || grp_plan.groups.empty()) {
+                return;
+            }
+            // Map each slot_index to its exact token offset inside `batch` (matching `pack_plan`).
+            std::unordered_map<std::size_t, std::size_t> slot_tok_offset;
+            slot_tok_offset.reserve(step_plan.items.size());
+            std::size_t tok_cursor = 0u;
+            for (const PlannedBatchItem& item : step_plan.items) {
+                ActiveBatchSlot* s = find_active_by_slot(item.slot_index);
+                if (s == nullptr) continue;
+                if (item.is_prefill) {
+                    tok_cursor += static_cast<std::size_t>(std::max<int32_t>(0, item.token_count));
+                } else {
+                    slot_tok_offset[item.slot_index] = tok_cursor;
+                    ++tok_cursor;
+                }
+            }
+            for (const SharedPrefixDecodeGroup& g : grp_plan.groups) {
+                if (g.slot_indices.size() < 2u || g.shared_prefix_len == 0u) continue;
+                std::size_t first_tok = 0u;
+                bool contiguous = true;
+                for (std::size_t i = 0; i < g.slot_indices.size(); ++i) {
+                    const auto it = slot_tok_offset.find(g.slot_indices[i]);
+                    if (it == slot_tok_offset.end()) {
+                        contiguous = false;
+                        break;
+                    }
+                    if (i == 0u) {
+                        first_tok = it->second;
+                    } else if (it->second != first_tok + i) {
+                        contiguous = false;
+                        break;
+                    }
+                }
+                if (!contiguous) continue;
+                LiveSharedPrefixFaGroupHint hint;
+                hint.tok_start = first_tok;
+                hint.num_agents = g.slot_indices.size();
+                hint.verified_shared_len = g.shared_prefix_len;
+                live_fa_hook_state.groups.push_back(hint);
+            }
+        };
+        struct ScopedLiveFaHook {
+            llama_context* lctx = nullptr;
+            bool installed = false;
+            void Install(llama_context* c, LiveSharedPrefixFaHookState& st) noexcept {
+                if (c != nullptr && !st.groups.empty()) {
+                    lctx = c;
+                    installed = true;
+                    llama_sonder_set_shared_prefix_fa_hook(c, &BuildLiveSharedPrefixFaCustom4dNode, &st);
+                }
+            }
+            void Uninstall() noexcept {
+                if (installed && lctx != nullptr) {
+                    llama_sonder_set_shared_prefix_fa_hook(lctx, nullptr, nullptr);
+                    installed = false;
+                }
+            }
+            ~ScopedLiveFaHook() noexcept { Uninstall(); }
+        };
+        ScopedLiveFaHook live_fa_hook_guard;
+        if (can_install_live_fa_hook) {
+            build_live_fa_hook_state(plan, decode_group_plan);
+            live_fa_hook_guard.Install(ctx, live_fa_hook_state);
+        }
         int32_t rc = (!is_aux_workload || !gate_active || batch_slice_guard.acquired())
                          ? DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err)
                          : 2;
@@ -10748,9 +10877,21 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         rc = RecoverBatchStepFromKvFull(
             rc, plan, evict_one_idle_slot,
             [&](PlannedBatchStep& step_plan, bool plan_mutated) -> int32_t {
+                live_fa_hook_state.layer_states.clear();
+                live_fa_hook_state.callback_invocations.store(0u, std::memory_order_relaxed);
+                live_fa_hook_state.failed_layers.store(0u, std::memory_order_relaxed);
+                live_fa_hook_state.executed_saved_kv_reads.store(0u, std::memory_order_relaxed);
+                live_fa_hook_state.executed_saved_kv_bytes.store(0u, std::memory_order_relaxed);
                 if (plan_mutated) {
+                    live_fa_hook_guard.Uninstall();
                     recompute_decode_group_plan(step_plan);
                     pack_plan(step_plan);
+                    if (options.enable_shared_prefix_gqa_cpu_hook &&
+                        options.n_gpu_layers == 0 && options.type_k == KvCacheType::kBF16 &&
+                        options.type_v == KvCacheType::kBF16) {
+                        build_live_fa_hook_state(step_plan, decode_group_plan);
+                        live_fa_hook_guard.Install(ctx, live_fa_hook_state);
+                    }
                 }
                 abort_requested.store(false, std::memory_order_relaxed);
                 decode_start = Clock::now();
@@ -10921,8 +11062,26 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 exec_kv = detail::SaturatingAddI64(exec_kv, std::max<std::int64_t>(0, item.pos_start));
             }
             step_cost_estimator.Observe(StepCostObservation{exec_decode, exec_prefill, exec_kv, decode_call_ms});
+            const std::uint64_t hook_calls =
+                live_fa_hook_state.callback_invocations.load(std::memory_order_relaxed);
+            const std::uint64_t hook_failed =
+                live_fa_hook_state.failed_layers.load(std::memory_order_relaxed);
+            const std::uint64_t hook_saved_reads =
+                live_fa_hook_state.executed_saved_kv_reads.load(std::memory_order_relaxed);
+            const std::uint64_t hook_saved_bytes =
+                live_fa_hook_state.executed_saved_kv_bytes.load(std::memory_order_relaxed);
+            live_fa_hook_guard.Uninstall();
             if (decode_group_plan.fused_groups > 0u) {
-                shared_prefix_decode_planner.CommitStep(decode_group_plan, /*kernel_executed=*/false);
+                if (hook_calls > 0u && hook_failed == 0u && hook_saved_bytes > 0u) {
+                    // Normalize summed per-layer saved reads to the single-step token-read unit
+                    // used by `decode_group_plan.kv_token_reads_saved` (`executed_saved_kv_bytes`
+                    // stays exact summed across all executed layers).
+                    const std::uint64_t normalized_saved_reads = hook_saved_reads / hook_calls;
+                    shared_prefix_decode_planner.CommitStepExecuted(
+                        decode_group_plan, normalized_saved_reads, hook_saved_bytes);
+                } else {
+                    shared_prefix_decode_planner.CommitStep(decode_group_plan, /*kernel_executed=*/false);
+                }
                 SyncSharedPrefixDecodeStats();
             } else if (exec_decode > 0) {
                 shared_prefix_decode_planner.ClearActiveStep();

@@ -225,9 +225,10 @@ struct LoadOptions {
     // (when n_slots > 1 and prefix_cache is enabled). Explicitly bypassed on
     // hybrid/recurrent models without a valid checkpoint.
     bool prefix_coalesce = true;
-    // Opt-in CPU `ggml_custom_4d` shared-prefix GQA execution hook (default off).
-    // While `llama_decode` runs upstream per-sequence attention, `executed_saved_kv_bytes`
-    // stays 0 (never conflated with `planned_saved_kv_bytes`).
+    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16 GQA execution hook (Patch 0009,
+    // default off). When enabled on CPU-only unified-KV BF16 contexts, `llama_decode`
+    // invokes the hook for verified `seq_cp` decode groups and records callback-measured
+    // `executed_saved_kv_bytes` separately from `planned_saved_kv_bytes`.
     bool enable_shared_prefix_gqa_cpu_hook = false;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
@@ -408,6 +409,19 @@ public:
     ScopedSmokeDecodeFaultInjectorForTest& operator=(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
 
     [[nodiscard]] static std::uint32_t CallsObserved() noexcept;
+};
+
+// RAII test seam that makes the continuous-batching worker wait (one-shot, up to
+// `timeout_ms`) until at least `min_pending` requests are queued before admitting
+// the first request from idle. Eliminates OS-thread-scheduling flakes when testing
+// concurrent cold-prefix coalescing under heavy CPU contention.
+class ScopedWaitForPendingBeforeFirstAdmitForTest {
+public:
+    explicit ScopedWaitForPendingBeforeFirstAdmitForTest(std::size_t min_pending,
+                                                         std::uint32_t timeout_ms = 5000u) noexcept;
+    ~ScopedWaitForPendingBeforeFirstAdmitForTest() noexcept;
+    ScopedWaitForPendingBeforeFirstAdmitForTest(const ScopedWaitForPendingBeforeFirstAdmitForTest&) = delete;
+    ScopedWaitForPendingBeforeFirstAdmitForTest& operator=(const ScopedWaitForPendingBeforeFirstAdmitForTest&) = delete;
 };
 
 }  // namespace detail

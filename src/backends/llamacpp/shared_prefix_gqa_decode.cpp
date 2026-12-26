@@ -2005,4 +2005,661 @@ SharedPrefixCustom4dExecutionResult ExecuteSharedPrefixGqaCustom4dGraph(
     }
 }
 
+namespace {
+
+[[nodiscard]] inline float ReadMaskValSlice(const ggml_tensor* mask_t,
+                                            std::size_t slice,
+                                            std::size_t row,
+                                            std::size_t col) noexcept {
+    const auto* row_ptr = static_cast<const std::uint8_t*>(mask_t->data) +
+                          slice * mask_t->nb[3] + row * mask_t->nb[1];
+    if (mask_t->type == GGML_TYPE_F16) {
+        const auto* f16 = reinterpret_cast<const ggml_fp16_t*>(row_ptr);
+        return ggml_fp16_to_fp32(f16[col]);
+    }
+    const auto* f32 = reinterpret_cast<const float*>(row_ptr);
+    return f32[col];
+}
+
+[[nodiscard]] inline const std::int32_t* ReadKvRowsSlice(const ggml_tensor* kv_rows_t, std::size_t slice) noexcept {
+    if (kv_rows_t == nullptr) return nullptr;
+    return reinterpret_cast<const std::int32_t*>(
+        static_cast<const std::uint8_t*>(kv_rows_t->data) + slice * kv_rows_t->nb[1]);
+}
+
+[[nodiscard]] inline const std::uint8_t* ReadQTokPtr(const ggml_tensor* q_t,
+                                                     std::size_t flat_tok,
+                                                     std::size_t n_tok_per_slice) noexcept {
+    const std::size_t slice = flat_tok / n_tok_per_slice;
+    const std::size_t tok_in_slice = flat_tok % n_tok_per_slice;
+    return static_cast<const std::uint8_t*>(q_t->data) + slice * q_t->nb[3] + tok_in_slice * q_t->nb[1];
+}
+
+[[nodiscard]] inline float* WriteDstTokPtr(ggml_tensor* dst,
+                                           std::size_t flat_tok,
+                                           std::size_t n_tok_per_slice) noexcept {
+    const std::size_t slice = flat_tok / n_tok_per_slice;
+    const std::size_t tok_in_slice = flat_tok % n_tok_per_slice;
+    return reinterpret_cast<float*>(
+        static_cast<std::uint8_t*>(dst->data) + slice * dst->nb[3] + tok_in_slice * dst->nb[2]);
+}
+
+// Reuses our exact online-softmax helper + AVX2 BF16 dot/axpy kernels directly against strided
+// `llama_kv_cache` rows (`k_base + cell * k_nb1 + h_kv * k_nb2`), reading each shared-prefix
+// KV cell `[c_0, ..., c_{S-1}]` ONCE across all `num_agents * (h_q / h_kv)` queries.
+void ComputeStridedKvBf16OnlineSoftmaxRow(const float* q_fp32,       // [M, D]
+                                          std::size_t num_queries,   // M
+                                          const std::uint8_t* k_h_base,
+                                          std::size_t k_nb1,
+                                          const std::uint8_t* v_h_base,
+                                          std::size_t v_nb1,
+                                          std::span<const std::int32_t> cells,
+                                          std::size_t dim,
+                                          std::size_t tile_tokens,
+                                          float scale,
+                                          bool use_avx2,
+                                          float* m_acc,
+                                          float* l_acc,
+                                          float* o_acc,
+                                          GqaThreadScratch& scratch) {
+    const std::size_t n_cells = cells.size();
+    if (n_cells == 0u) {
+        return;
+    }
+    const std::size_t tile = std::max<std::size_t>(16u, tile_tokens);
+    const std::size_t max_tlen = std::min(tile, n_cells);
+
+    if (use_avx2 && num_queries >= 8u) {
+        const std::size_t eff_tile =
+            (num_queries >= 96u && dim >= 128u) ? std::min<std::size_t>(tile, 64u) : tile;
+        const std::size_t eff_max_tlen = std::min(eff_tile, n_cells);
+        const std::size_t m8 = (num_queries / 8u) * 8u;
+        float* q_t_all = EnsureScratchFloats(scratch.q_t, m8 * dim);
+        float* o_t_all = EnsureScratchFloats(scratch.o_t, m8 * dim);
+        float* k_tile_fp32 = EnsureScratchFloats(scratch.k_tile_fp32, eff_max_tlen * dim);
+        float* v_tile_fp32 = EnsureScratchFloats(scratch.v_tile_fp32, eff_max_tlen * dim);
+        float* score_scratch = EnsureScratchFloats(scratch.score_buf, 16u * eff_max_tlen);
+        float* weight_scratch = EnsureScratchFloats(scratch.weight_buf, 4u * eff_max_tlen);
+
+        PackPrepackedQueryAndOutputBlocksAvx2(q_fp32, m_acc, o_acc, m8, dim, q_t_all, o_t_all);
+        for (std::size_t t0 = 0; t0 < n_cells; t0 += eff_tile) {
+            const std::size_t tlen = std::min(eff_tile, n_cells - t0);
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                const auto* k_row = reinterpret_cast<const std::uint16_t*>(k_h_base + cell * k_nb1);
+                const auto* v_row = reinterpret_cast<const std::uint16_t*>(v_h_base + cell * v_nb1);
+                detail::Avx2UnpackBf16ToFp32(k_row, k_tile_fp32 + t * dim, dim);
+                detail::Avx2UnpackBf16ToFp32(v_row, v_tile_fp32 + t * dim, dim);
+            }
+            DispatchPrepackedFp32TileAvx2(q_fp32, q_t_all, num_queries, k_tile_fp32, v_tile_fp32, tlen, dim, scale,
+                                          m_acc, l_acc, o_t_all, o_acc, score_scratch, weight_scratch);
+        }
+        UnpackPrepackedOutputBlocksAvx2(o_t_all, m8, dim, o_acc);
+        return;
+    }
+
+    float* score_buf = EnsureScratchFloats(scratch.score_buf, (use_avx2 ? 12u : 4u) * max_tlen);
+    for (std::size_t t0 = 0; t0 < n_cells; t0 += tile) {
+        const std::size_t tlen = std::min(tile, n_cells - t0);
+        std::size_t m = 0;
+        for (; m + 4u <= num_queries; m += 4u) {
+            const float* q0 = q_fp32 + (m + 0u) * dim;
+            const float* q1 = q_fp32 + (m + 1u) * dim;
+            const float* q2 = q_fp32 + (m + 2u) * dim;
+            const float* q3 = q_fp32 + (m + 3u) * dim;
+            float mt0 = -std::numeric_limits<float>::infinity();
+            float mt1 = -std::numeric_limits<float>::infinity();
+            float mt2 = -std::numeric_limits<float>::infinity();
+            float mt3 = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                const auto* k_row = reinterpret_cast<const std::uint16_t*>(k_h_base + cell * k_nb1);
+                float s4[4];
+                if (use_avx2) {
+                    detail::Avx2DotBf16Batch4(q0, q1, q2, q3, k_row, dim, scale, s4);
+                } else {
+                    ScalarDotBf16Batch4(q0, q1, q2, q3, k_row, dim, scale, s4);
+                }
+                score_buf[t * 4u + 0u] = s4[0];
+                score_buf[t * 4u + 1u] = s4[1];
+                score_buf[t * 4u + 2u] = s4[2];
+                score_buf[t * 4u + 3u] = s4[3];
+                mt0 = MaxPreservingNan(mt0, s4[0]);
+                mt1 = MaxPreservingNan(mt1, s4[1]);
+                mt2 = MaxPreservingNan(mt2, s4[2]);
+                mt3 = MaxPreservingNan(mt3, s4[3]);
+            }
+            const float mn0 = MaxPreservingNan(m_acc[m + 0u], mt0);
+            const float mn1 = MaxPreservingNan(m_acc[m + 1u], mt1);
+            const float mn2 = MaxPreservingNan(m_acc[m + 2u], mt2);
+            const float mn3 = MaxPreservingNan(m_acc[m + 3u], mt3);
+            float* o0 = o_acc + (m + 0u) * dim;
+            float* o1 = o_acc + (m + 1u) * dim;
+            float* o2 = o_acc + (m + 2u) * dim;
+            float* o3 = o_acc + (m + 3u) * dim;
+            const float a0 = RescalePriorOnlineSoftmaxRow(m_acc[m + 0u], mn0, o0, dim);
+            const float a1 = RescalePriorOnlineSoftmaxRow(m_acc[m + 1u], mn1, o1, dim);
+            const float a2 = RescalePriorOnlineSoftmaxRow(m_acc[m + 2u], mn2, o2, dim);
+            const float a3 = RescalePriorOnlineSoftmaxRow(m_acc[m + 3u], mn3, o3, dim);
+            float lsum0 = 0.0F, lsum1 = 0.0F, lsum2 = 0.0F, lsum3 = 0.0F;
+            if (use_avx2) {
+                float* sc_t = score_buf + 4u * max_tlen;
+                float* wt_t = score_buf + 8u * max_tlen;
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    sc_t[0u * tlen + t] = score_buf[t * 4u + 0u];
+                    sc_t[1u * tlen + t] = score_buf[t * 4u + 1u];
+                    sc_t[2u * tlen + t] = score_buf[t * 4u + 2u];
+                    sc_t[3u * tlen + t] = score_buf[t * 4u + 3u];
+                }
+                detail::Avx2ExpSubMaxAndSum(sc_t + 0u * tlen, mn0, tlen, wt_t + 0u * tlen, &lsum0);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 1u * tlen, mn1, tlen, wt_t + 1u * tlen, &lsum1);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 2u * tlen, mn2, tlen, wt_t + 2u * tlen, &lsum2);
+                detail::Avx2ExpSubMaxAndSum(sc_t + 3u * tlen, mn3, tlen, wt_t + 3u * tlen, &lsum3);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                    const auto* v_row = reinterpret_cast<const std::uint16_t*>(v_h_base + cell * v_nb1);
+                    detail::Avx2AxpyBf16Batch4(wt_t[0u * tlen + t], wt_t[1u * tlen + t], wt_t[2u * tlen + t],
+                                               wt_t[3u * tlen + t], v_row, dim, o0, o1, o2, o3);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w0 = std::exp(score_buf[t * 4u + 0u] - mn0);
+                    const float w1 = std::exp(score_buf[t * 4u + 1u] - mn1);
+                    const float w2 = std::exp(score_buf[t * 4u + 2u] - mn2);
+                    const float w3 = std::exp(score_buf[t * 4u + 3u] - mn3);
+                    lsum0 += w0; lsum1 += w1; lsum2 += w2; lsum3 += w3;
+                    const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                    const auto* v_row = reinterpret_cast<const std::uint16_t*>(v_h_base + cell * v_nb1);
+                    ScalarAxpyBf16Batch4(w0, w1, w2, w3, v_row, dim, o0, o1, o2, o3);
+                }
+            }
+            l_acc[m + 0u] = a0 * l_acc[m + 0u] + lsum0;
+            l_acc[m + 1u] = a1 * l_acc[m + 1u] + lsum1;
+            l_acc[m + 2u] = a2 * l_acc[m + 2u] + lsum2;
+            l_acc[m + 3u] = a3 * l_acc[m + 3u] + lsum3;
+            m_acc[m + 0u] = mn0; m_acc[m + 1u] = mn1; m_acc[m + 2u] = mn2; m_acc[m + 3u] = mn3;
+        }
+        for (; m < num_queries; ++m) {
+            const float* q = q_fp32 + m * dim;
+            float mt = -std::numeric_limits<float>::infinity();
+            for (std::size_t t = 0; t < tlen; ++t) {
+                const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                const auto* k_row = reinterpret_cast<const std::uint16_t*>(k_h_base + cell * k_nb1);
+                const float s = use_avx2 ? detail::Avx2DotBf16Single(q, k_row, dim, scale)
+                                         : ScalarDotBf16Single(q, k_row, dim, scale);
+                score_buf[t] = s;
+                mt = MaxPreservingNan(mt, s);
+            }
+            const float mn = MaxPreservingNan(m_acc[m], mt);
+            float* o = o_acc + m * dim;
+            const float a = RescalePriorOnlineSoftmaxRow(m_acc[m], mn, o, dim);
+            float lsum = 0.0F;
+            if (use_avx2) {
+                float* wt = score_buf + 4u * max_tlen;
+                detail::Avx2ExpSubMaxAndSum(score_buf, mn, tlen, wt, &lsum);
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                    const auto* v_row = reinterpret_cast<const std::uint16_t*>(v_h_base + cell * v_nb1);
+                    detail::Avx2AxpyBf16Single(wt[t], v_row, dim, o);
+                }
+            } else {
+                for (std::size_t t = 0; t < tlen; ++t) {
+                    const float w = std::exp(score_buf[t] - mn);
+                    lsum += w;
+                    const std::size_t cell = static_cast<std::size_t>(cells[t0 + t]);
+                    const auto* v_row = reinterpret_cast<const std::uint16_t*>(v_h_base + cell * v_nb1);
+                    ScalarAxpyBf16Single(w, v_row, dim, o);
+                }
+            }
+            l_acc[m] = a * l_acc[m] + lsum;
+            m_acc[m] = mn;
+        }
+    }
+}
+
+void ComputeSingleRowExactStridedKvBf16(const ggml_tensor* q_t,
+                                        const ggml_tensor* k_t,
+                                        const ggml_tensor* v_t,
+                                        const ggml_tensor* mask_t,
+                                        const ggml_tensor* kv_rows_t,
+                                        std::size_t flat_tok,
+                                        std::size_t n_tok_per_slice,
+                                        float kq_scale,
+                                        bool use_avx2,
+                                        ggml_tensor* dst,
+                                        GqaThreadScratch& scratch) {
+    const std::size_t slice = flat_tok / n_tok_per_slice;
+    const std::size_t tok_in_slice = flat_tok % n_tok_per_slice;
+    const std::size_t dim = static_cast<std::size_t>(q_t->ne[0]);
+    const std::size_t n_head = static_cast<std::size_t>(q_t->ne[2]);
+    const std::size_t n_kv_head = static_cast<std::size_t>(k_t->ne[2]);
+    const std::size_t n_kv = static_cast<std::size_t>(k_t->ne[1]);
+    const std::size_t g_ratio = n_head / n_kv_head;
+    const std::size_t n_kv_cols = kv_rows_t ? static_cast<std::size_t>(kv_rows_t->ne[0]) : n_kv;
+    const std::int32_t* rows = ReadKvRowsSlice(kv_rows_t, slice);
+
+    thread_local std::vector<std::int32_t> active_cells;
+    thread_local std::vector<float> active_biases;
+    active_cells.clear();
+    active_biases.clear();
+    for (std::size_t c = 0; c < n_kv_cols; ++c) {
+        const std::int32_t cell = rows ? rows[c] : static_cast<std::int32_t>(c);
+        if (cell < 0 || static_cast<std::size_t>(cell) >= n_kv) continue;
+        const float mv = ReadMaskValSlice(mask_t, slice, tok_in_slice, c);
+        if (mv == -std::numeric_limits<float>::infinity()) continue;
+        active_cells.push_back(cell);
+        active_biases.push_back(mv);
+    }
+
+    const auto* q_base = ReadQTokPtr(q_t, flat_tok, n_tok_per_slice);
+    const auto* k_base = static_cast<const std::uint8_t*>(k_t->data);
+    const auto* v_base = static_cast<const std::uint8_t*>(v_t->data);
+    auto* dst_base = WriteDstTokPtr(dst, flat_tok, n_tok_per_slice);
+
+    if (active_cells.empty()) {
+        std::memset(dst_base, 0, n_head * dim * sizeof(float));
+        return;
+    }
+
+    bool all_zero_bias = true;
+    for (float b : active_biases) {
+        if (b != 0.0F) {
+            all_zero_bias = false;
+            break;
+        }
+    }
+
+    for (std::size_t h_kv = 0; h_kv < n_kv_head; ++h_kv) {
+        const auto* kh = k_base + h_kv * k_t->nb[2];
+        const auto* vh = v_base + h_kv * v_t->nb[2];
+        if (all_zero_bias) {
+            float* q_buf = EnsureScratchFloats(scratch.q_unrot, g_ratio * dim);
+            float* m_buf = EnsureScratchFloats(scratch.m_acc, g_ratio);
+            float* l_buf = EnsureScratchFloats(scratch.l_acc, g_ratio);
+            float* o_buf = EnsureScratchFloats(scratch.o_acc, g_ratio * dim);
+            for (std::size_t g = 0; g < g_ratio; ++g) {
+                const std::size_t h_q = h_kv * g_ratio + g;
+                const auto* q_ptr = reinterpret_cast<const float*>(q_base + h_q * q_t->nb[2]);
+                std::memcpy(q_buf + g * dim, q_ptr, dim * sizeof(float));
+                m_buf[g] = -std::numeric_limits<float>::infinity();
+                l_buf[g] = 0.0F;
+            }
+            std::memset(o_buf, 0, g_ratio * dim * sizeof(float));
+            ComputeStridedKvBf16OnlineSoftmaxRow(q_buf, g_ratio, kh, k_t->nb[1], vh, v_t->nb[1],
+                                                active_cells, dim, /*tile_tokens=*/256u, kq_scale,
+                                                use_avx2, m_buf, l_buf, o_buf, scratch);
+            for (std::size_t g = 0; g < g_ratio; ++g) {
+                const std::size_t h_q = h_kv * g_ratio + g;
+                float* out_row = dst_base + h_q * dim;
+                const float inv_l = (l_buf[g] > 0.0F && std::isfinite(l_buf[g])) ? (1.0F / l_buf[g]) : 0.0F;
+                for (std::size_t d = 0; d < dim; ++d) {
+                    out_row[d] = o_buf[g * dim + d] * inv_l;
+                }
+            }
+        } else {
+            for (std::size_t g = 0; g < g_ratio; ++g) {
+                const std::size_t h_q = h_kv * g_ratio + g;
+                const auto* q_ptr = reinterpret_cast<const float*>(q_base + h_q * q_t->nb[2]);
+                float* sc = EnsureScratchFloats(scratch.score_buf, active_cells.size());
+                float max_s = -std::numeric_limits<float>::infinity();
+                for (std::size_t t = 0; t < active_cells.size(); ++t) {
+                    const auto* kr = reinterpret_cast<const std::uint16_t*>(kh + static_cast<std::size_t>(active_cells[t]) * k_t->nb[1]);
+                    const float s = ScalarDotBf16Single(q_ptr, kr, dim, kq_scale) + active_biases[t];
+                    sc[t] = s;
+                    max_s = MaxPreservingNan(max_s, s);
+                }
+                float* out_row = dst_base + h_q * dim;
+                std::memset(out_row, 0, dim * sizeof(float));
+                float sum_w = 0.0F;
+                for (std::size_t t = 0; t < active_cells.size(); ++t) {
+                    const float w = std::exp(sc[t] - max_s);
+                    sum_w += w;
+                    const auto* vr = reinterpret_cast<const std::uint16_t*>(vh + static_cast<std::size_t>(active_cells[t]) * v_t->nb[1]);
+                    ScalarAxpyBf16Single(w, vr, dim, out_row);
+                }
+                const float inv_w = (sum_w > 0.0F && std::isfinite(sum_w)) ? (1.0F / sum_w) : 0.0F;
+                for (std::size_t d = 0; d < dim; ++d) out_row[d] *= inv_w;
+            }
+        }
+    }
+}
+
+void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void* userdata) {
+    (void)nth;
+    if (ith != 0 || dst == nullptr || userdata == nullptr) {
+        return;
+    }
+    auto* layer_state = static_cast<LiveSharedPrefixFaLayerState*>(userdata);
+    auto* owner = layer_state->owner;
+    if (owner == nullptr) {
+        return;
+    }
+    layer_state->executed = true;
+    layer_state->ok = false;
+    layer_state->executed_saved_kv_reads = 0u;
+    layer_state->executed_saved_kv_bytes = 0u;
+    owner->callback_invocations.fetch_add(1u, std::memory_order_relaxed);
+
+    const ggml_tensor* q_t = dst->src[0];
+    const ggml_tensor* k_t = dst->src[1];
+    const ggml_tensor* v_t = dst->src[2];
+    const ggml_tensor* mask_t = dst->src[3];
+    const ggml_tensor* kv_rows_t = dst->src[4];
+    if (q_t == nullptr || k_t == nullptr || v_t == nullptr || mask_t == nullptr || dst->type != GGML_TYPE_F32) {
+        owner->failed_layers.fetch_add(1u, std::memory_order_relaxed);
+        return;
+    }
+
+    try {
+        const std::size_t dim = static_cast<std::size_t>(q_t->ne[0]);
+        const std::size_t n_tok_per_slice = static_cast<std::size_t>(q_t->ne[1]);
+        const std::size_t n_slices = static_cast<std::size_t>(q_t->ne[3]);
+        const std::size_t n_tokens = n_tok_per_slice * n_slices;
+        const std::size_t n_head = static_cast<std::size_t>(q_t->ne[2]);
+        const std::size_t n_kv = static_cast<std::size_t>(k_t->ne[1]);
+        const std::size_t n_kv_head = static_cast<std::size_t>(k_t->ne[2]);
+        if (dim == 0u || n_tok_per_slice == 0u || n_slices == 0u || n_kv_head == 0u ||
+            (n_head % n_kv_head) != 0u || n_tokens != owner->batch_n_tokens) {
+            owner->failed_layers.fetch_add(1u, std::memory_order_relaxed);
+            return;
+        }
+        const std::size_t g_ratio = n_head / n_kv_head;
+        const std::size_t n_kv_cols = kv_rows_t ? static_cast<std::size_t>(kv_rows_t->ne[0]) : n_kv;
+        const bool use_avx2 = owner->allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+
+        thread_local std::vector<std::uint8_t> handled;
+        handled.assign(n_tokens, 0u);
+        thread_local std::vector<std::int32_t> shared_cells;
+        thread_local std::vector<std::vector<std::int32_t>> agent_cells;
+        thread_local std::vector<std::vector<std::int32_t>> suffix_cells;
+        thread_local std::vector<std::uint32_t> cell_gen;
+        thread_local std::vector<std::uint32_t> cell_cnt;
+        thread_local std::uint32_t cur_cell_gen = 0u;
+
+        if (cell_gen.size() < n_kv) {
+            cell_gen.assign(n_kv, 0u);
+            cell_cnt.assign(n_kv, 0u);
+            cur_cell_gen = 0u;
+        }
+
+        std::uint64_t layer_saved_reads = 0u;
+        std::uint64_t layer_saved_bytes = 0u;
+        const std::uint64_t bytes_per_tok_layer =
+            static_cast<std::uint64_t>(n_kv_head) * static_cast<std::uint64_t>(dim) * 2u * sizeof(std::uint16_t);
+
+        const auto* k_base = static_cast<const std::uint8_t*>(k_t->data);
+        const auto* v_base = static_cast<const std::uint8_t*>(v_t->data);
+
+        for (const LiveSharedPrefixFaGroupHint& grp : owner->groups) {
+            if (grp.num_agents < 2u || grp.tok_start > n_tokens ||
+                grp.num_agents > (n_tokens - grp.tok_start) || grp.verified_shared_len == 0u) {
+                continue;
+            }
+            bool overlap = false;
+            for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                if (handled[grp.tok_start + a] != 0u) {
+                    overlap = true;
+                    break;
+                }
+            }
+            if (overlap) continue;
+
+            // Gather physical unified-KV cell IDs attended by each agent (works identically for
+            // both `n_slices == 1` and `n_slices == N` from `llama_kv_cache::get_n_kv_slices`!).
+            if (agent_cells.size() < grp.num_agents) agent_cells.resize(grp.num_agents);
+            if (suffix_cells.size() < grp.num_agents) suffix_cells.resize(grp.num_agents);
+            shared_cells.clear();
+            bool has_nonzero_finite_mask = false;
+            bool all_agents_nonempty = true;
+            ++cur_cell_gen;
+            if (cur_cell_gen == 0u) {
+                std::fill(cell_gen.begin(), cell_gen.end(), 0u);
+                cur_cell_gen = 1u;
+            }
+
+            for (std::size_t a = 0; a < grp.num_agents && !has_nonzero_finite_mask; ++a) {
+                const std::size_t flat_tok = grp.tok_start + a;
+                const std::size_t slice = flat_tok / n_tok_per_slice;
+                const std::size_t tok_in_slice = flat_tok % n_tok_per_slice;
+                const std::int32_t* rows = ReadKvRowsSlice(kv_rows_t, slice);
+                auto& ac = agent_cells[a];
+                ac.clear();
+                suffix_cells[a].clear();
+                for (std::size_t c = 0; c < n_kv_cols; ++c) {
+                    const std::int32_t cell = rows ? rows[c] : static_cast<std::int32_t>(c);
+                    if (cell < 0 || static_cast<std::size_t>(cell) >= n_kv) continue;
+                    const float mv = ReadMaskValSlice(mask_t, slice, tok_in_slice, c);
+                    if (mv == 0.0F) {
+                        ac.push_back(cell);
+                    } else if (mv != -std::numeric_limits<float>::infinity()) {
+                        has_nonzero_finite_mask = true;
+                        break;
+                    }
+                }
+                if (ac.empty()) {
+                    all_agents_nonempty = false;
+                    break;
+                }
+            }
+            if (has_nonzero_finite_mask || !all_agents_nonempty) {
+                continue;
+            }
+
+            // Recompute exact physical cell intersection using generation-stamped counts:
+            // increment once per unique cell across agents 0..N-1.
+            ++cur_cell_gen;
+            if (cur_cell_gen == 0u) {
+                std::fill(cell_gen.begin(), cell_gen.end(), 0u);
+                cur_cell_gen = 1u;
+            }
+            for (std::int32_t cell : agent_cells[0]) {
+                const std::size_t uc = static_cast<std::size_t>(cell);
+                if (cell_gen[uc] != cur_cell_gen) {
+                    cell_gen[uc] = cur_cell_gen;
+                    cell_cnt[uc] = 1u;
+                }
+            }
+            for (std::size_t a = 1u; a < grp.num_agents; ++a) {
+                const std::uint32_t prev_needed = static_cast<std::uint32_t>(a);
+                const std::uint32_t next_cnt = static_cast<std::uint32_t>(a + 1u);
+                for (std::int32_t cell : agent_cells[a]) {
+                    const std::size_t uc = static_cast<std::size_t>(cell);
+                    if (cell_gen[uc] == cur_cell_gen && cell_cnt[uc] == prev_needed) {
+                        cell_cnt[uc] = next_cnt;
+                    }
+                }
+            }
+
+            // Mark shared cells (up to `verified_shared_len`) with sentinel `cur_cell_gen + 1`?
+            // Use `cell_cnt[uc] = UINT32_MAX` to distinguish promoted shared cells cleanly!
+            constexpr std::uint32_t kSharedMark = std::numeric_limits<std::uint32_t>::max();
+            const std::uint32_t full_n = static_cast<std::uint32_t>(grp.num_agents);
+            for (std::int32_t cell : agent_cells[0]) {
+                const std::size_t uc = static_cast<std::size_t>(cell);
+                if (cell_gen[uc] == cur_cell_gen && cell_cnt[uc] == full_n &&
+                    shared_cells.size() < grp.verified_shared_len) {
+                    cell_cnt[uc] = kSharedMark;
+                    shared_cells.push_back(cell);
+                }
+            }
+            for (std::size_t a = 0u; a < grp.num_agents; ++a) {
+                auto& sf = suffix_cells[a];
+                for (std::int32_t cell : agent_cells[a]) {
+                    const std::size_t uc = static_cast<std::size_t>(cell);
+                    if (!(cell_gen[uc] == cur_cell_gen && cell_cnt[uc] == kSharedMark)) {
+                        sf.push_back(cell);
+                    }
+                }
+            }
+
+            // Bind plain pointers on the calling thread so worker threads inside `ParallelFor`
+            // NEVER resolve function-local `thread_local` variables on their own uninitialized TLS.
+            const std::vector<std::int32_t>* const shared_cells_ptr = &shared_cells;
+            const std::vector<std::vector<std::int32_t>>* const suffix_cells_ptr = &suffix_cells;
+            const std::size_t m_total = grp.num_agents * g_ratio;
+            auto run_kv_head = [&, shared_cells_ptr, suffix_cells_ptr](std::size_t h_kv) {
+                ScopedGqaScratch scratch_guard;
+                GqaThreadScratch& sc = scratch_guard.get();
+                float* q_packed = EnsureScratchFloats(sc.q_unrot, m_total * dim);
+                float* m_acc = EnsureScratchFloats(sc.m_acc, m_total);
+                float* l_acc = EnsureScratchFloats(sc.l_acc, m_total);
+                float* o_acc = EnsureScratchFloats(sc.o_acc, m_total * dim);
+                std::fill(m_acc, m_acc + m_total, -std::numeric_limits<float>::infinity());
+                std::fill(l_acc, l_acc + m_total, 0.0F);
+                std::memset(o_acc, 0, m_total * dim * sizeof(float));
+
+                for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                    const auto* q_tok_ptr = ReadQTokPtr(q_t, grp.tok_start + a, n_tok_per_slice);
+                    for (std::size_t g = 0; g < g_ratio; ++g) {
+                        const std::size_t h_q = h_kv * g_ratio + g;
+                        const auto* q_row = reinterpret_cast<const float*>(q_tok_ptr + h_q * q_t->nb[2]);
+                        std::memcpy(q_packed + (a * g_ratio + g) * dim, q_row, dim * sizeof(float));
+                    }
+                }
+
+                const auto* kh = k_base + h_kv * k_t->nb[2];
+                const auto* vh = v_base + h_kv * v_t->nb[2];
+                ComputeStridedKvBf16OnlineSoftmaxRow(q_packed, m_total, kh, k_t->nb[1], vh, v_t->nb[1],
+                                                    *shared_cells_ptr, dim, /*tile_tokens=*/256u, layer_state->kq_scale,
+                                                    use_avx2, m_acc, l_acc, o_acc, sc);
+                for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                    const auto& sf_a = (*suffix_cells_ptr)[a];
+                    if (sf_a.empty()) continue;
+                    const std::size_t row_off = a * g_ratio;
+                    ComputeStridedKvBf16OnlineSoftmaxRow(q_packed + row_off * dim, g_ratio, kh, k_t->nb[1],
+                                                        vh, v_t->nb[1], sf_a, dim, /*tile_tokens=*/256u,
+                                                        layer_state->kq_scale, use_avx2,
+                                                        m_acc + row_off, l_acc + row_off, o_acc + row_off * dim, sc);
+                }
+                for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                    float* dst_tok = WriteDstTokPtr(dst, grp.tok_start + a, n_tok_per_slice);
+                    for (std::size_t g = 0; g < g_ratio; ++g) {
+                        const std::size_t h_q = h_kv * g_ratio + g;
+                        const std::size_t r = a * g_ratio + g;
+                        const float inv_l = (l_acc[r] > 0.0F && std::isfinite(l_acc[r])) ? (1.0F / l_acc[r]) : 0.0F;
+                        float* out_row = dst_tok + h_q * dim;
+                        const float* acc_row = o_acc + r * dim;
+                        for (std::size_t d = 0; d < dim; ++d) {
+                            out_row[d] = acc_row[d] * inv_l;
+                        }
+                    }
+                }
+            };
+
+            if (owner->pool != nullptr && owner->pool->num_threads() > 1u && n_kv_head > 1u) {
+                owner->pool->ParallelFor(n_kv_head, run_kv_head);
+            } else {
+                for (std::size_t h_kv = 0; h_kv < n_kv_head; ++h_kv) {
+                    run_kv_head(h_kv);
+                }
+            }
+
+            for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                handled[grp.tok_start + a] = 1u;
+            }
+            if (!shared_cells.empty()) {
+                const std::uint64_t saved_reads =
+                    static_cast<std::uint64_t>(grp.num_agents - 1u) * static_cast<std::uint64_t>(shared_cells.size());
+                layer_saved_reads += saved_reads;
+                layer_saved_bytes += saved_reads * bytes_per_tok_layer;
+            }
+        }
+
+        ScopedGqaScratch sc_guard;
+        for (std::size_t t = 0; t < n_tokens; ++t) {
+            if (handled[t] != 0u) continue;
+            ComputeSingleRowExactStridedKvBf16(q_t, k_t, v_t, mask_t, kv_rows_t, t, n_tok_per_slice,
+                                               layer_state->kq_scale, use_avx2, dst, sc_guard.get());
+        }
+
+        layer_state->ok = true;
+        layer_state->executed_saved_kv_reads = layer_saved_reads;
+        layer_state->executed_saved_kv_bytes = layer_saved_bytes;
+        owner->executed_saved_kv_reads.fetch_add(layer_saved_reads, std::memory_order_relaxed);
+        owner->executed_saved_kv_bytes.fetch_add(layer_saved_bytes, std::memory_order_relaxed);
+    } catch (...) {
+        layer_state->ok = false;
+        owner->failed_layers.fetch_add(1u, std::memory_order_relaxed);
+    }
+}
+
+}  // namespace
+
+ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
+                                                 ggml_tensor* q,
+                                                 ggml_tensor* k,
+                                                 ggml_tensor* v,
+                                                 ggml_tensor* kq_mask,
+                                                 ggml_tensor* kv_rows,
+                                                 float kq_scale,
+                                                 int il,
+                                                 void* user_data) noexcept {
+    if (ctx == nullptr || q == nullptr || k == nullptr || v == nullptr || kq_mask == nullptr || user_data == nullptr) {
+        return nullptr;
+    }
+    auto* state = static_cast<LiveSharedPrefixFaHookState*>(user_data);
+    if (state->groups.empty() || state->batch_n_tokens < 2u) {
+        return nullptr;
+    }
+    if (q->type != GGML_TYPE_F32 || k->type != GGML_TYPE_BF16 || v->type != GGML_TYPE_BF16) {
+        return nullptr;
+    }
+    if (q->nb[0] != sizeof(float) || k->nb[0] != sizeof(std::uint16_t) || v->nb[0] != sizeof(std::uint16_t)) {
+        return nullptr;
+    }
+    if (kq_mask->type != GGML_TYPE_F16 && kq_mask->type != GGML_TYPE_F32) {
+        return nullptr;
+    }
+    const std::size_t mask_elem_sz = (kq_mask->type == GGML_TYPE_F16) ? sizeof(ggml_fp16_t) : sizeof(float);
+    if (kq_mask->nb[0] != mask_elem_sz) {
+        return nullptr;
+    }
+    if (kv_rows != nullptr && (kv_rows->type != GGML_TYPE_I32 || kv_rows->nb[0] != sizeof(std::int32_t))) {
+        return nullptr;
+    }
+    const std::int64_t n_slices = q->ne[3];
+    if (q->ne[1] <= 0 || n_slices <= 0 || (n_slices > 1 && kv_rows == nullptr)) {
+        return nullptr;
+    }
+    if (q->ne[1] > (std::numeric_limits<std::int64_t>::max() / n_slices)) {
+        return nullptr;
+    }
+    if (static_cast<std::size_t>(q->ne[1] * n_slices) != state->batch_n_tokens ||
+        k->ne[3] != 1 || v->ne[3] != 1 || q->ne[0] != k->ne[0] || k->ne[0] != v->ne[0] ||
+        k->ne[1] != v->ne[1] || k->ne[2] <= 0 || k->ne[2] != v->ne[2] || (q->ne[2] % k->ne[2]) != 0) {
+        return nullptr;
+    }
+    if (kq_mask->ne[1] != q->ne[1] || kq_mask->ne[2] != 1 || kq_mask->ne[3] != n_slices) {
+        return nullptr;
+    }
+    const std::int64_t expected_cols = kv_rows ? kv_rows->ne[0] : k->ne[1];
+    if (kq_mask->ne[0] != expected_cols || (kv_rows != nullptr && kv_rows->ne[1] != n_slices)) {
+        return nullptr;
+    }
+
+    try {
+        LiveSharedPrefixFaLayerState& layer_state = state->layer_states.emplace_back();
+        layer_state.owner = state;
+        layer_state.kq_scale = kq_scale;
+        layer_state.layer_idx = il;
+
+        ggml_tensor* args[5]{q, k, v, kq_mask, kv_rows};
+        const int n_args = (kv_rows != nullptr) ? 5 : 4;
+        return ggml_custom_4d(
+            ctx,
+            GGML_TYPE_F32,
+            q->ne[0],
+            q->ne[2],
+            q->ne[1],
+            n_slices,
+            args,
+            n_args,
+            &LiveSharedPrefixFaCustom4dCallback,
+            /*n_tasks=*/1,
+            &layer_state);
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 }  // namespace sonder::backends::llamacpp
