@@ -60,4 +60,11 @@ void Avx2CplmApplySupportTilt(float* lp, std::size_t vocab_size, const std::uint
 void Avx2CplmAddToUnseen(float* lp, std::size_t vocab_size, const std::uint32_t* seen_gen,
                           std::uint32_t cur_gen, float add_unseen) noexcept;
 
+// Pure leaf AVX2 16-way u16 lookup inside a pre-narrowed sorted slice [lo, hi) with hi - lo <= 32.
+// Caller must gate on full CPUID + OSXSAVE + XGETBV YMM support and guarantee keys[0..rows-1] remain
+// immutable during the call. Anchors 32-byte loads inside [0, rows) so short buckets never read OOB.
+bool Avx2CplmCsrFindU16(const std::uint16_t* keys, std::size_t rows,
+                        std::size_t lo, std::size_t hi, std::uint16_t query,
+                        std::size_t* out_row) noexcept;
+
 }  // namespace sonder::backends::llamacpp::detail

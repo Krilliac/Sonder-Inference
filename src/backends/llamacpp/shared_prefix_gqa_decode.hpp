@@ -132,6 +132,40 @@ struct SharedPrefixGqaGeometry {
     std::size_t tile_tokens = 256;  // L2 tile size (default 256 tokens = 128 KiB BF16 K+V @ 4 KV x 128D)
 };
 
+// ---- 2D (H_kv x Split-K) Deterministic Online-Softmax Plan & Partitioning ----
+
+struct SplitKRange {
+    std::size_t begin = 0;
+    std::size_t count = 0;
+};
+
+struct SplitKPlan {
+    SharedPrefixGqaGeometry geom{};
+    std::size_t groups = 0;
+    std::size_t rows = 0;
+    std::size_t splits = 1;
+    std::size_t tasks = 0;
+    std::size_t scalar_pitch = 0;
+    std::size_t vector_pitch = 0;
+    std::size_t floats = 0;
+    bool borrow_fp32 = false;
+};
+
+// Plans a 2D (H_kv x S) shared-prefix partition with at least one full tile and >= 256 tokens
+// per split (falls back to S = 1 when `threads <= num_kv_heads` or `shared_len < 512`).
+[[nodiscard]] bool MakeSplitKPlan(const SharedPrefixGqaGeometry& geom,
+                                  std::size_t threads,
+                                  bool borrow_fp32,
+                                  SplitKPlan& out) noexcept;
+
+// Returns the disjoint shared-prefix token span `[begin, begin + count)` for `split in [0, p.splits)`.
+[[nodiscard]] SplitKRange PartitionSplitK(const SplitKPlan& p, std::size_t split) noexcept;
+
+// Deterministically merges online-softmax partial `(mb, lb, ub)` into `(m, l, u)`.
+void MergeOnlineSoftmaxRow(float& m, float& l, float* u,
+                           float mb, float lb, const float* ub,
+                           std::size_t dim) noexcept;
+
 // Computes exact KV cache bytes read across one layer for telemetry/benchmark verification (0 on overflow).
 [[nodiscard]] std::size_t ComputeUncoalescedKvBytesBf16(const SharedPrefixGqaGeometry& geom,
                                                         std::span<const std::size_t> suffix_lens) noexcept;
@@ -533,6 +567,8 @@ struct LiveSharedPrefixFaHookState {
     GqaDecodeThreadPool* pool = nullptr;
     // Deque guarantees stable element addresses across per-layer `emplace_back` until `llama_decode` returns.
     std::deque<LiveSharedPrefixFaLayerState> layer_states;
+    // Reusable per-`llama_decode` Split-K partial-state arena (zero per-layer heap churn, bound by pointer before ParallelFor).
+    std::vector<float> splitk_arena;
     std::atomic<std::uint64_t> callback_invocations{0};
     std::atomic<std::uint64_t> failed_layers{0};
     std::atomic<std::uint64_t> executed_saved_kv_reads{0};

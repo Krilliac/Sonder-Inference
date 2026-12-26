@@ -29,6 +29,7 @@ inline constexpr std::size_t kCplmNumGateFeatures = 10u;
 inline constexpr std::size_t kCplmGateHiddenDim = 16u;
 inline constexpr std::size_t kCplmSupportTiltFeatures = 12u;
 inline constexpr std::size_t kCplmNovelLexGateFeatures = 14u;
+inline constexpr std::size_t kCplmDirichletLexGateFeatures = 16u;
 inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
 
 struct CplmConfig {
@@ -42,6 +43,7 @@ struct CplmConfig {
     bool use_uncertainty_gate = false;
     bool use_support_tilt = false;
     bool use_novel_lexical_mem = false;
+    bool use_dirichlet_backoff = false;
     double rope_theta = 10000.0;
     float rms_norm_eps = 1.0e-6F;
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
@@ -54,15 +56,20 @@ struct CplmCsrLexTable {
     bool compact_u16_vocab = false;  // true when vocab_size <= 65536
     bool cnts_is_u16 = false;        // true when counts are lossless uint16_t in [1, 65535]
 
-    // Exactly one key vector is populated when rows > 0:
+    // Exactly one key representation is populated when rows > 0:
     //   !is_bigram &&  compact_u16_vocab -> keys_uni_u16 (2 B/row)
     //   !is_bigram && !compact_u16_vocab -> keys_uni_u32 (4 B/row)
-    //    is_bigram &&  compact_u16_vocab -> keys_bi_u32  (4 B/row, (prev << 16) | cur)
+    //    is_bigram &&  compact_u16_vocab -> prev_offsets (4 B/(V+1)) + cur_keys_u16 (2 B/row)
+    //                                       (replaces keys_bi_u32, released with 0 capacity)
     //    is_bigram && !compact_u16_vocab -> keys_bi_u64  (8 B/row, (prev << 32) | cur)
     std::vector<std::uint16_t> keys_uni_u16;
     std::vector<std::uint32_t> keys_uni_u32;
     std::vector<std::uint32_t> keys_bi_u32;
     std::vector<std::uint64_t> keys_bi_u64;
+    // O(1) prefix directory for compact bigram tables (is_bigram && compact_u16_vocab):
+    std::vector<std::uint32_t> prev_offsets;  // length dir_vocab_size + 1 (128 KiB at V=32768)
+    std::vector<std::uint16_t> cur_keys_u16;  // length rows (2 B/row)
+    std::uint32_t dir_vocab_size = 0u;
 
     // Length rows + 1 when rows > 0 (4 B/row).
     std::vector<std::uint32_t> indptr;
@@ -82,9 +89,10 @@ struct CplmCsrLexTable {
     [[nodiscard]] bool empty() const noexcept { return rows == 0u; }
 
     [[nodiscard]] bool has_any_storage() const noexcept {
-        return rows != 0u || nnz != 0u || !indptr.empty() ||
+        return rows != 0u || nnz != 0u || dir_vocab_size != 0u || !indptr.empty() ||
                !keys_uni_u16.empty() || !keys_uni_u32.empty() ||
                !keys_bi_u32.empty() || !keys_bi_u64.empty() ||
+               !prev_offsets.empty() || !cur_keys_u16.empty() ||
                !ids_u16.empty() || !ids_u32.empty() ||
                !cnts_u16.empty() || !cnts_f32.empty();
     }
@@ -94,6 +102,8 @@ struct CplmCsrLexTable {
                keys_uni_u32.size() * sizeof(std::uint32_t) +
                keys_bi_u32.size() * sizeof(std::uint32_t) +
                keys_bi_u64.size() * sizeof(std::uint64_t) +
+               prev_offsets.size() * sizeof(std::uint32_t) +
+               cur_keys_u16.size() * sizeof(std::uint16_t) +
                indptr.size() * sizeof(std::uint32_t) +
                ids_u16.size() * sizeof(std::uint16_t) +
                ids_u32.size() * sizeof(std::uint32_t) +
@@ -101,11 +111,17 @@ struct CplmCsrLexTable {
                cnts_f32.size() * sizeof(float);
     }
 
+    [[nodiscard]] std::size_t resident_payload_bytes() const noexcept {
+        return resident_bytes();
+    }
+
     [[nodiscard]] std::size_t allocated_bytes() const noexcept {
         return keys_uni_u16.capacity() * sizeof(std::uint16_t) +
                keys_uni_u32.capacity() * sizeof(std::uint32_t) +
                keys_bi_u32.capacity() * sizeof(std::uint32_t) +
                keys_bi_u64.capacity() * sizeof(std::uint64_t) +
+               prev_offsets.capacity() * sizeof(std::uint32_t) +
+               cur_keys_u16.capacity() * sizeof(std::uint16_t) +
                indptr.capacity() * sizeof(std::uint32_t) +
                ids_u16.capacity() * sizeof(std::uint16_t) +
                ids_u32.capacity() * sizeof(std::uint32_t) +
@@ -113,9 +129,18 @@ struct CplmCsrLexTable {
                cnts_f32.capacity() * sizeof(float);
     }
 
+    // Builds O(1) prefix directory (`prev_offsets[vocab_size + 1]` + `cur_keys_u16[rows]`) for
+    // compact u16 bigram tables and releases `keys_bi_u32` (0 capacity). Returns false on invalid input.
+    bool build_bigram_directory(std::uint32_t vocab_size) noexcept;
+
+    // Exact row lookup using O(1) directory + AVX2 16-way u16 probe (or scalar lower_bound fallback).
+    [[nodiscard]] bool find_row(std::int32_t prev_tok, std::int32_t cur_tok,
+                                std::size_t& out_row, bool allow_avx2 = true) const noexcept;
+
     void clear() noexcept {
         rows = 0u;
         nnz = 0u;
+        dir_vocab_size = 0u;
         is_bigram = false;
         compact_u16_vocab = false;
         cnts_is_u16 = false;
@@ -123,6 +148,8 @@ struct CplmCsrLexTable {
         std::vector<std::uint32_t>{}.swap(keys_uni_u32);
         std::vector<std::uint32_t>{}.swap(keys_bi_u32);
         std::vector<std::uint64_t>{}.swap(keys_bi_u64);
+        std::vector<std::uint32_t>{}.swap(prev_offsets);
+        std::vector<std::uint16_t>{}.swap(cur_keys_u16);
         std::vector<std::uint32_t>{}.swap(indptr);
         std::vector<std::uint16_t>{}.swap(ids_u16);
         std::vector<std::uint32_t>{}.swap(ids_u32);
@@ -172,8 +199,10 @@ struct CplmWeights {
     float support_tilt_b = 0.0F;              // scalar (from [1])
 
     // Optional disjoint exclusive novel-token lexical memory (required iff `use_novel_lexical_mem`).
-    std::vector<float> novel_lex_gate_w;      // [14] (from [1, 14])
+    std::vector<float> novel_lex_gate_w;      // [14] or [16] when `use_dirichlet_backoff`
     float novel_lex_gate_b = 0.0F;            // scalar (from [1])
+    float raw_dirichlet_tau = 0.0F;           // scalar (required iff `use_dirichlet_backoff`)
+    float raw_count_gamma = 0.0F;             // scalar (required iff `use_dirichlet_backoff`)
     // Native compact in-RAM CSR tables (always used by CplmHead::ScoreInternal).
     CplmCsrLexTable lex_uni_csr;
     CplmCsrLexTable lex_bi_csr;
@@ -196,6 +225,7 @@ struct CplmScoreResult {
     float log_z = 0.0F;
     float support_tilt_delta = 0.0F;
     float novel_lex_alpha = 0.0F;
+    float dirichlet_lam_bi = 0.0F;
     float lse_base = 0.0F;
     std::size_t touched_vocab = 0;
 };

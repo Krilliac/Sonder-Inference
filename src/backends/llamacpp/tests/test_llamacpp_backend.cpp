@@ -2057,7 +2057,7 @@ TEST_CASE("llamacpp patch 0009: 20-layer Orrery 3x1 multi-thread scaling benchma
     };
 
     const std::vector<std::size_t> agent_counts{4u, 8u};
-    const std::vector<std::int32_t> thread_counts{1, 2, 4, 8};
+    const std::vector<std::int32_t> thread_counts{1, 2, 4, 8, 12};
 
     std::ostringstream js;
     js << "{\n";

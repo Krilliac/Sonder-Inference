@@ -1469,4 +1469,208 @@ TEST_CASE("shared_prefix_gqa_custom4d: ggml_custom_4d hook parity, lineage gatin
     }
 }
 
+TEST_CASE("llamacpp shared-prefix gqa: Wave-12 2D Split-K determinism, uneven tiles, Q8_0/Had32 and S=1 preservation") {
+    // 1. Verify MakeSplitKPlan S=1 fallback rules and exact PartitionSplitK coverage.
+    {
+        SplitKPlan p{};
+        REQUIRE(MakeSplitKPlan({4, 16, 4, 128, 511, 256}, 12, true, p));
+        CHECK(p.splits == 1u);
+        REQUIRE(MakeSplitKPlan({4, 16, 4, 128, 2048, 256}, 4, true, p));
+        CHECK(p.splits == 1u);
+        REQUIRE(MakeSplitKPlan({4, 16, 4, 128, 2048, 256}, 8, true, p));
+        CHECK(p.splits == 2u);
+        CHECK(p.tasks == 8u);
+        REQUIRE(MakeSplitKPlan({4, 16, 4, 128, 2048, 256}, 12, true, p));
+        CHECK(p.splits == 3u);
+        CHECK(p.tasks == 12u);
+        REQUIRE(MakeSplitKPlan({2, 16, 2, 128, 2048, 256}, 16, true, p));
+        CHECK(p.splits == 8u);
+        CHECK(p.tasks == 16u);
+
+        // Verify disjoint contiguous full coverage for uneven shared lengths.
+        for (const std::size_t sh : {std::size_t{0}, std::size_t{15}, std::size_t{256}, std::size_t{512},
+                                     std::size_t{1031}, std::size_t{1811}, std::size_t{2048}}) {
+            for (const std::size_t hkv : {std::size_t{2}, std::size_t{4}}) {
+                for (const std::size_t nt : {std::size_t{1}, std::size_t{2}, std::size_t{4},
+                                             std::size_t{8}, std::size_t{12}, std::size_t{16}}) {
+                    REQUIRE(MakeSplitKPlan({4, hkv * 4u, hkv, 64, sh, 256}, nt, true, p));
+                    std::size_t cursor = 0u;
+                    for (std::size_t s = 0u; s < p.splits; ++s) {
+                        const SplitKRange r = PartitionSplitK(p, s);
+                        CHECK(r.begin == cursor);
+                        cursor += r.count;
+                    }
+                    CHECK(cursor == sh);
+                }
+            }
+        }
+        // Overflow / invalid fail-closed.
+        CHECK_FALSE(MakeSplitKPlan({4, 16, 4, 128, std::numeric_limits<std::size_t>::max(), 256}, 8, true, p));
+        CHECK_FALSE(MakeSplitKPlan({4, 15, 4, 128, 1024, 256}, 8, true, p));
+        CHECK_FALSE(MakeSplitKPlan({4, 16, 4, 128, 1024, 256}, 0, true, p));
+    }
+
+    // 2. Exhaustive Hkv=2 & Hkv=4 x threads={1,2,4,8,12,16} x uneven shared_len x mixed zero suffixes.
+    struct SplitKCase {
+        std::size_t n_agents;
+        std::size_t h_q;
+        std::size_t h_kv;
+        std::size_t dim;
+        std::size_t shared_len;
+        std::size_t tile_tokens;
+        std::vector<std::size_t> suf_lens;
+    };
+    const std::vector<SplitKCase> cases = {
+        {4, 8, 2, 64, 1811, 256, {0, 7, 13, 0}},
+        {3, 12, 4, 128, 1031, 256, {0, 1, 9}},
+        {2, 4, 2, 32, 15, 256, {1, 5}},
+        {3, 12, 4, 64, 0, 256, {1, 3, 7}},
+        {8, 16, 4, 128, 2048, 256, {4, 0, 4, 0, 4, 0, 4, 0}},
+        {4, 8, 2, 128, 1024, 256, {0, 0, 0, 0}},
+    };
+
+    GqaDecodeThreadPool pool1(1);
+    GqaDecodeThreadPool pool2(2);
+    GqaDecodeThreadPool pool4(4);
+    GqaDecodeThreadPool pool8(8);
+    GqaDecodeThreadPool pool12(12);
+    GqaDecodeThreadPool pool16(16);
+    GqaDecodeThreadPool* pools[] = {&pool1, &pool2, &pool4, &pool8, &pool12, &pool16};
+
+    for (std::size_t ci = 0; ci < cases.size(); ++ci) {
+        const auto& tc = cases[ci];
+        SharedPrefixGqaGeometry geom{tc.n_agents, tc.h_q, tc.h_kv, tc.dim, tc.shared_len, tc.tile_tokens};
+        const auto q = MakeRandomBf16(tc.n_agents * tc.h_q * tc.dim, static_cast<std::uint32_t>(12000 + ci * 17));
+        const auto k_sh = MakeRandomBf16(std::max<std::size_t>(1u, tc.h_kv * tc.shared_len * tc.dim),
+                                         static_cast<std::uint32_t>(12100 + ci * 17));
+        const auto v_sh = MakeRandomBf16(std::max<std::size_t>(1u, tc.h_kv * tc.shared_len * tc.dim),
+                                         static_cast<std::uint32_t>(12200 + ci * 17));
+
+        std::vector<std::vector<std::uint16_t>> ks(tc.n_agents), vs(tc.n_agents);
+        std::vector<const std::uint16_t*> kp(tc.n_agents, nullptr), vp(tc.n_agents, nullptr);
+        for (std::size_t a = 0; a < tc.n_agents; ++a) {
+            if (tc.suf_lens[a] > 0u) {
+                ks[a] = MakeRandomBf16(tc.h_kv * tc.suf_lens[a] * tc.dim, static_cast<std::uint32_t>(12300 + ci * 32 + a));
+                vs[a] = MakeRandomBf16(tc.h_kv * tc.suf_lens[a] * tc.dim, static_cast<std::uint32_t>(12400 + ci * 32 + a));
+                kp[a] = ks[a].data();
+                vp[a] = vs[a].data();
+            }
+        }
+
+        const std::size_t out_n = tc.n_agents * tc.h_q * tc.dim;
+        const std::uint16_t* k_ptr = (tc.shared_len > 0u) ? k_sh.data() : nullptr;
+        const std::uint16_t* v_ptr = (tc.shared_len > 0u) ? v_sh.data() : nullptr;
+
+        // Reference S=1 unsplit scalar and AVX2 outputs (both fp32 and bf16-only paths).
+        std::vector<float> ref_bf16_s1(out_n, 0.0F);
+        std::vector<std::uint16_t> ref_bf16_pack(out_n, 0u);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                 ref_bf16_pack.data(), ref_bf16_s1.data(), &pool1, /*allow_avx2=*/false));
+
+        std::vector<SharedKvBlockQ8_0> k_q8, v_q8, k_q8_had, v_q8_had;
+        if (tc.shared_len > 0u) {
+            const std::size_t nblk = tc.h_kv * tc.shared_len * (tc.dim / 32u);
+            k_q8.resize(nblk);
+            v_q8.resize(nblk);
+            k_q8_had.resize(nblk);
+            v_q8_had.resize(nblk);
+            QuantizeSharedKvBf16ToQ8_0(k_ptr, tc.h_kv, tc.shared_len, tc.dim, k_q8.data(), false, true);
+            QuantizeSharedKvBf16ToQ8_0(v_ptr, tc.h_kv, tc.shared_len, tc.dim, v_q8.data(), false, true);
+            QuantizeSharedKvBf16ToQ8_0(k_ptr, tc.h_kv, tc.shared_len, tc.dim, k_q8_had.data(), true, true);
+            QuantizeSharedKvBf16ToQ8_0(v_ptr, tc.h_kv, tc.shared_len, tc.dim, v_q8_had.data(), true, true);
+        }
+
+        std::vector<float> ref_q8_s1(out_n, 0.0F), ref_had_s1(out_n, 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.empty() ? nullptr : k_q8.data(),
+                                                 v_q8.empty() ? nullptr : v_q8.data(), kp, vp, tc.suf_lens,
+                                                 nullptr, ref_q8_s1.data(), false, &pool1, true));
+        REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_had.empty() ? nullptr : k_q8_had.data(),
+                                                 v_q8_had.empty() ? nullptr : v_q8_had.data(), kp, vp, tc.suf_lens,
+                                                 nullptr, ref_had_s1.data(), true, &pool1, true));
+
+        std::vector<float> prev_bf16_8;
+        std::vector<float> prev_bf16_12;
+        std::vector<float> prev_had_8;
+
+        for (GqaDecodeThreadPool* pool : pools) {
+            std::vector<float> got_sc(out_n, 0.0F);
+            std::vector<float> got_avx(out_n, 0.0F);
+            std::vector<std::uint16_t> got_bf16_only(out_n, 0u);
+            std::vector<float> got_q8(out_n, 0.0F);
+            std::vector<float> got_had(out_n, 0.0F);
+
+            REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                     nullptr, got_sc.data(), pool, /*allow_avx2=*/false));
+            REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                     nullptr, got_avx.data(), pool, /*allow_avx2=*/true));
+            REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                     got_bf16_only.data(), nullptr, pool, /*allow_avx2=*/false));
+            REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8.empty() ? nullptr : k_q8.data(),
+                                                     v_q8.empty() ? nullptr : v_q8.data(), kp, vp, tc.suf_lens,
+                                                     nullptr, got_q8.data(), false, pool, true));
+            REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_had.empty() ? nullptr : k_q8_had.data(),
+                                                     v_q8_had.empty() ? nullptr : v_q8_had.data(), kp, vp, tc.suf_lens,
+                                                     nullptr, got_had.data(), true, pool, true));
+
+            CHECK(MaxAbsDiff(ref_bf16_s1, got_sc) <= 1.5e-6F);
+            CHECK(MaxAbsDiff(ref_bf16_s1, got_avx) <= 1.0e-5F);
+            CHECK(MaxAbsDiff(ref_q8_s1, got_q8) <= 1.5e-5F);
+            CHECK(MaxAbsDiff(ref_had_s1, got_had) <= 1.5e-5F);
+
+            // Verify bf16-only (non-borrowed arena path) matches borrowed fp32 pack bit-for-bit.
+            for (std::size_t i = 0; i < out_n; ++i) {
+                CHECK(got_bf16_only[i] == Fp32ToBf16Rne(got_sc[i]));
+            }
+
+            if (pool->num_threads() == 8u) {
+                prev_bf16_8 = got_avx;
+                prev_had_8 = got_had;
+                for (int rep = 0; rep < 5; ++rep) {
+                    std::vector<float> again(out_n, 0.0F);
+                    std::vector<float> again_h(out_n, 0.0F);
+                    REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                             nullptr, again.data(), pool, true));
+                    REQUIRE(ExecuteSharedPrefixGqaDecodeQ8_0(geom, q.data(), k_q8_had.empty() ? nullptr : k_q8_had.data(),
+                                                             v_q8_had.empty() ? nullptr : v_q8_had.data(), kp, vp, tc.suf_lens,
+                                                             nullptr, again_h.data(), true, pool, true));
+                    for (std::size_t i = 0; i < out_n; ++i) {
+                        CHECK(std::bit_cast<std::uint32_t>(again[i]) == std::bit_cast<std::uint32_t>(prev_bf16_8[i]));
+                        CHECK(std::bit_cast<std::uint32_t>(again_h[i]) == std::bit_cast<std::uint32_t>(prev_had_8[i]));
+                    }
+                }
+            }
+            if (pool->num_threads() == 12u) {
+                prev_bf16_12 = got_avx;
+                for (int rep = 0; rep < 5; ++rep) {
+                    std::vector<float> again(out_n, 0.0F);
+                    REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_ptr, v_ptr, kp, vp, tc.suf_lens,
+                                                             nullptr, again.data(), pool, true));
+                    for (std::size_t i = 0; i < out_n; ++i) {
+                        CHECK(std::bit_cast<std::uint32_t>(again[i]) == std::bit_cast<std::uint32_t>(prev_bf16_12[i]));
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. NaN propagation across Split-K boundary (NaN inside split 1 of 2).
+    {
+        SharedPrefixGqaGeometry geom{4u, 16u, 4u, 64u, 1024u, 256u};
+        auto q = MakeRandomBf16(4u * 16u * 64u, 13001u);
+        auto k_sh = MakeRandomBf16(4u * 1024u * 64u, 13002u);
+        auto v_sh = MakeRandomBf16(4u * 1024u * 64u, 13003u);
+        k_sh[(1u * 1024u + 600u) * 64u + 3u] = Fp32ToBf16Rne(std::numeric_limits<float>::quiet_NaN());
+        std::vector<const std::uint16_t*> np(4u, nullptr);
+        std::vector<std::size_t> zs(4u, 0u);
+        std::vector<float> out(4u * 16u * 64u, 0.0F);
+        REQUIRE(ExecuteSharedPrefixGqaDecodeBf16(geom, q.data(), k_sh.data(), v_sh.data(), np, np, zs,
+                                                 nullptr, out.data(), &pool8, true));
+        // Head 1 (q heads 4..7) must contain NaN across all agents; head 0 remains finite.
+        for (std::size_t a = 0; a < 4u; ++a) {
+            CHECK(std::isnan(out[(a * 16u + 4u) * 64u]));
+            CHECK(std::isfinite(out[(a * 16u + 0u) * 64u]));
+        }
+    }
+}
+
 }  // namespace sonder::backends::llamacpp

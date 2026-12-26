@@ -330,6 +330,7 @@ struct GqaThreadScratch {
     std::vector<float> v_tile_fp32;
     std::vector<float> score_buf;
     std::vector<float> weight_buf;
+    std::vector<float> splitk_arena;
     bool in_use = false;
 };
 
@@ -910,7 +911,261 @@ void RunAcrossKvHeads(std::size_t num_kv_heads, GqaDecodeThreadPool* pool,
     }
 }
 
+struct SplitKBlock {
+    float* m = nullptr;
+    float* l = nullptr;
+    float* u = nullptr;  // Null only for split 0 when `borrow_fp32 == true`.
+};
+
+inline void ResetSplitKBlock(SplitKBlock b, std::size_t n, std::size_t dim) noexcept {
+    for (std::size_t i = 0; i < n; ++i) {
+        b.m[i] = -std::numeric_limits<float>::infinity();
+        b.l[i] = 0.0F;
+    }
+    if (b.u != nullptr) {
+        std::memset(b.u, 0, n * dim * sizeof(float));
+    }
+}
+
+inline SplitKBlock GetSplitKBlock(const SplitKPlan& p, float* arena, std::size_t h, std::size_t s) noexcept {
+    const std::size_t task = s * p.geom.num_kv_heads + h;
+    float* const m = arena + task * p.scalar_pitch;
+    const std::size_t skip = p.borrow_fp32 ? p.geom.num_kv_heads : 0u;
+    float* const u = (task < skip)
+                         ? nullptr
+                         : (arena + p.tasks * p.scalar_pitch + (task - skip) * p.vector_pitch);
+    return {m, m + p.rows, u};
+}
+
+template <class Fn>
+inline void DispatchSplitK(GqaDecodeThreadPool* pool, std::size_t n, const Fn& fn) {
+    if (pool != nullptr && pool->num_threads() > 1u && n > 1u) {
+        pool->ParallelFor(n, fn);
+    } else {
+        for (std::size_t i = 0; i < n; ++i) {
+            fn(i);
+        }
+    }
+}
+
+template <class Ops>
+inline bool RunSplitK(const SplitKPlan& p, float* arena, std::size_t capacity,
+                      GqaDecodeThreadPool* pool, const Ops& ops) noexcept {
+    if (arena == nullptr || capacity < p.floats) {
+        return false;
+    }
+    const std::size_t heads = p.geom.num_kv_heads;
+    const std::size_t dim = p.geom.head_dim;
+    const std::size_t n = p.geom.num_agents;
+    const std::size_t g = p.groups;
+
+    const auto finish = [&](std::size_t h, std::size_t a) {
+        const std::size_t r = a * g;
+        const SplitKBlock z = GetSplitKBlock(p, arena, h, 0u);
+        SplitKBlock dst{z.m + r, z.l + r, z.u != nullptr ? (z.u + r * dim) : ops.output(h, a)};
+        // Canonical ascending merge order across s = 1..S-1 (100% schedule-deterministic).
+        for (std::size_t s = 1u; s < p.splits; ++s) {
+            const SplitKBlock b = GetSplitKBlock(p, arena, h, s);
+            for (std::size_t j = 0; j < g; ++j) {
+                MergeOnlineSoftmaxRow(dst.m[j], dst.l[j], dst.u + j * dim,
+                                      b.m[r + j], b.l[r + j], b.u + (r + j) * dim, dim);
+            }
+        }
+        if (ops.suffix_len(a) > 0u) {
+            if (p.splits == 1u) {
+                ops.suffix(h, a, dst);
+            } else {
+                // Recycle just rows [r, r+g) of split 1 (already consumed above by this same (h, a) task).
+                const SplitKBlock tmp = GetSplitKBlock(p, arena, h, 1u);
+                const SplitKBlock tail{tmp.m + r, tmp.l + r, tmp.u + r * dim};
+                ResetSplitKBlock(tail, g, dim);
+                ops.suffix(h, a, tail);
+                for (std::size_t j = 0; j < g; ++j) {
+                    MergeOnlineSoftmaxRow(dst.m[j], dst.l[j], dst.u + j * dim,
+                                          tail.m[j], tail.l[j], tail.u + j * dim, dim);
+                }
+            }
+        }
+        ops.store(h, a, dst);
+    };
+
+    try {
+        DispatchSplitK(pool, p.tasks, [&](std::size_t task) {
+            const std::size_t h = task % heads;
+            const std::size_t s = task / heads;
+            const SplitKBlock b = GetSplitKBlock(p, arena, h, s);
+            ResetSplitKBlock(b, p.rows, dim);
+            const SplitKRange span = PartitionSplitK(p, s);
+            if (span.count > 0u) {
+                ops.prefix(h, span, b);
+            } else if (b.u == nullptr) {
+                for (std::size_t a = 0; a < n; ++a) {
+                    std::memset(ops.output(h, a), 0, g * dim * sizeof(float));
+                }
+            }
+            if (p.splits == 1u) {
+                for (std::size_t a = 0; a < n; ++a) {
+                    finish(h, a);
+                }
+            }
+        });
+        if (p.splits > 1u) {
+            DispatchSplitK(pool, heads * n, [&](std::size_t i) {
+                finish(i % heads, i / heads);
+            });
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+template <class Ops, class ScanFn>
+inline void RunPackedSplitKPrefix(const Ops& ops, std::size_t h, SplitKBlock b,
+                                  GqaThreadScratch& sc, const ScanFn& scan) {
+    const SplitKPlan& p = ops.p;
+    const std::size_t stride = p.groups * p.geom.head_dim;
+    if (b.u != nullptr) {
+        scan(b);
+        return;
+    }
+    b.u = EnsureScratchFloats(sc.o_acc, p.rows * p.geom.head_dim);
+    std::memset(b.u, 0, p.rows * p.geom.head_dim * sizeof(float));
+    scan(b);
+    for (std::size_t a = 0; a < p.geom.num_agents; ++a) {
+        std::memcpy(ops.output(h, a), b.u + a * stride, stride * sizeof(float));
+    }
+}
+
+inline void StoreSplitKOutputRow(std::size_t out_offset,
+                                 std::size_t dim, float l_val, const float* u_row,
+                                 bool use_avx2, std::uint16_t* out_bf16, float* out_fp32) noexcept {
+    const float inv_l = (l_val > 0.0F && std::isfinite(l_val)) ? (1.0F / l_val) : (std::isnan(l_val) ? std::numeric_limits<float>::quiet_NaN() : 0.0F);
+    if (use_avx2) {
+        detail::Avx2ScaleAndPackBf16(u_row, inv_l, dim,
+                                     out_bf16 != nullptr ? (out_bf16 + out_offset) : nullptr,
+                                     out_fp32 != nullptr ? (out_fp32 + out_offset) : nullptr);
+    } else {
+        if (out_fp32 != nullptr) {
+            float* dst_f = out_fp32 + out_offset;
+            for (std::size_t d = 0; d < dim; ++d) {
+                dst_f[d] = u_row[d] * inv_l;
+            }
+        }
+        if (out_bf16 != nullptr) {
+            std::uint16_t* dst_b = out_bf16 + out_offset;
+            for (std::size_t d = 0; d < dim; ++d) {
+                dst_b[d] = Fp32ToBf16Rne(u_row[d] * inv_l);
+            }
+        }
+    }
+}
+
 }  // namespace
+
+bool MakeSplitKPlan(const SharedPrefixGqaGeometry& geom,
+                    std::size_t threads,
+                    bool borrow_fp32,
+                    SplitKPlan& out) noexcept {
+    out = {};
+    if (threads == 0u || geom.num_agents == 0u || geom.num_kv_heads == 0u ||
+        geom.num_q_heads == 0u || geom.head_dim == 0u ||
+        (geom.num_q_heads % geom.num_kv_heads) != 0u) {
+        return false;
+    }
+    SharedPrefixGqaGeometry g = geom;
+    if (g.tile_tokens < 16u) {
+        g.tile_tokens = 16u;
+    }
+    const std::size_t tile = g.tile_tokens;
+    const std::size_t grain_tiles = 1u + 255u / tile;
+    const std::size_t budget = (g.shared_len / tile) / grain_tiles;
+    const std::size_t wanted = 1u + (threads - 1u) / g.num_kv_heads;
+    const std::size_t s = (budget == 0u) ? 1u : std::min(wanted, budget);
+    const std::size_t groups = g.num_q_heads / g.num_kv_heads;
+
+    std::size_t rows = 0u, tasks = 0u, elems = 0u, full = 0u, plane = 0u, shared = 0u;
+    constexpr std::size_t kPtrDiffMax = static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    constexpr std::size_t kSizeMax = std::numeric_limits<std::size_t>::max();
+    if (!CheckedMul(g.num_agents, groups, &rows) ||
+        !CheckedMul(g.num_kv_heads, s, &tasks) ||
+        !CheckedMul(rows, g.head_dim, &elems) ||
+        !CheckedMul(elems, g.num_kv_heads, &full) ||
+        !CheckedMul(g.num_kv_heads, g.head_dim, &plane) ||
+        !CheckedMul(plane, g.shared_len, &shared) ||
+        full > kPtrDiffMax / sizeof(float) ||
+        shared > kPtrDiffMax / sizeof(std::uint16_t) ||
+        rows > (kSizeMax - 15u) / 2u ||
+        elems > (kSizeMax - 15u)) {
+        return false;
+    }
+    const std::size_t mp = ((2u * rows + 15u) / 16u) * 16u;
+    const std::size_t vp = ((elems + 15u) / 16u) * 16u;
+    std::size_t sm = 0u, sv = 0u;
+    if (!CheckedMul(mp, tasks, &sm) ||
+        !CheckedMul(vp, tasks - (borrow_fp32 ? g.num_kv_heads : 0u), &sv) ||
+        sm > kSizeMax - sv ||
+        (sm + sv) > kPtrDiffMax / sizeof(float)) {
+        return false;
+    }
+    out = SplitKPlan{g, groups, rows, s, tasks, mp, vp, sm + sv, borrow_fp32};
+    return true;
+}
+
+SplitKRange PartitionSplitK(const SplitKPlan& p, std::size_t split) noexcept {
+    if (p.splits == 0u || split >= p.splits) {
+        return {0u, 0u};
+    }
+    const std::size_t tile = p.geom.tile_tokens;
+    const std::size_t full = p.geom.shared_len / tile;
+    const std::size_t q = full / p.splits;
+    const std::size_t r = full % p.splits;
+    const std::size_t first = (split * q + std::min(split, r)) * tile;
+    const std::size_t len = (q + (split < r ? 1u : 0u)) * tile;
+    const std::size_t tail = (split + 1u == p.splits) ? (p.geom.shared_len % tile) : 0u;
+    return {first, len + tail};
+}
+
+void MergeOnlineSoftmaxRow(float& m, float& l, float* u,
+                           float mb, float lb, const float* ub,
+                           std::size_t dim) noexcept {
+    if (std::isnan(mb) || std::isnan(lb) || std::isnan(m) || std::isnan(l)) {
+        const float qnan = std::numeric_limits<float>::quiet_NaN();
+        m = qnan;
+        l = qnan;
+        for (std::size_t d = 0; d < dim; ++d) {
+            u[d] = qnan;
+        }
+        return;
+    }
+    if (lb == 0.0F) {
+        return;
+    }
+    if (l == 0.0F) {
+        m = mb;
+        l = lb;
+        std::memcpy(u, ub, dim * sizeof(float));
+        return;
+    }
+    const float peak = (m < mb) ? mb : m;
+    const float a = (m == peak) ? 1.0F : std::exp(m - peak);
+    const float b = (mb == peak) ? 1.0F : std::exp(mb - peak);
+    if (a == 0.0F) {
+        for (std::size_t d = 0; d < dim; ++d) {
+            u[d] = b * ub[d];
+        }
+    } else if (b == 0.0F) {
+        for (std::size_t d = 0; d < dim; ++d) {
+            u[d] = a * u[d];
+        }
+    } else {
+        for (std::size_t d = 0; d < dim; ++d) {
+            u[d] = a * u[d] + b * ub[d];
+        }
+    }
+    l = a * l + b * lb;
+    m = peak;
+}
 
 bool HasSharedPrefixAvx2FmaSupport() noexcept {
     static const bool supported = DetectAvx2FmaOnce();
@@ -1391,6 +1646,94 @@ bool ExecuteSharedPrefixGqaDecodeBf16(const SharedPrefixGqaGeometry& geom,
         const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
         const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
 
+        const std::size_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
+        SplitKPlan sk_plan{};
+        const bool try_splitk =
+            (n_threads > h_kv) && (geom.shared_len >= 512u) &&
+            MakeSplitKPlan(geom, n_threads, /*borrow_fp32=*/(out_fp32 != nullptr), sk_plan) &&
+            (sk_plan.splits > 1u);
+        if (try_splitk) {
+            ScopedGqaScratch arena_guard;
+            float* const arena_ptr = EnsureScratchFloats(arena_guard.get().splitk_arena, sk_plan.floats);
+            const std::size_t arena_cap = arena_guard.get().splitk_arena.size();
+            struct Bf16SplitKOps {
+                const SplitKPlan& p;
+                const std::uint16_t* q;
+                const std::uint16_t* k;
+                const std::uint16_t* v;
+                std::span<const std::uint16_t* const> ks;
+                std::span<const std::uint16_t* const> vs;
+                std::span<const std::size_t> lens;
+                std::uint16_t* out_bf16;
+                float* out_fp32;
+                float scale;
+                bool use_avx2;
+
+                [[nodiscard]] std::size_t offset(std::size_t h, std::size_t a) const noexcept {
+                    return (a * p.geom.num_q_heads + h * p.groups) * p.geom.head_dim;
+                }
+                [[nodiscard]] float* output(std::size_t h, std::size_t a) const noexcept {
+                    return (out_fp32 != nullptr) ? (out_fp32 + offset(h, a)) : nullptr;
+                }
+                [[nodiscard]] std::size_t suffix_len(std::size_t a) const noexcept { return lens[a]; }
+                void prefix(std::size_t h, SplitKRange span, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_packed = EnsureScratchFloats(sc.q_unrot, p.rows * d);
+                    for (std::size_t a = 0; a < p.geom.num_agents; ++a) {
+                        const std::uint16_t* q_src = q + offset(h, a);
+                        float* q_dst = q_packed + a * stride;
+                        if (use_avx2) {
+                            detail::Avx2UnpackBf16ToFp32(q_src, q_dst, stride);
+                        } else {
+                            for (std::size_t i = 0; i < stride; ++i) {
+                                q_dst[i] = Bf16ToFp32(q_src[i]);
+                            }
+                        }
+                    }
+                    const std::size_t start = h * p.geom.shared_len + span.begin;
+                    RunPackedSplitKPrefix(*this, h, b, sc, [&](SplitKBlock acc) {
+                        SweepBf16SpanOnlineSoftmax(q_packed, p.rows, k + start * d, v + start * d,
+                                                   span.count, d, p.geom.tile_tokens, scale, use_avx2,
+                                                   acc.m, acc.l, acc.u, sc);
+                    });
+                }
+                void suffix(std::size_t h, std::size_t a, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_packed = EnsureScratchFloats(sc.q_unrot, stride);
+                    const std::uint16_t* q_src = q + offset(h, a);
+                    if (use_avx2) {
+                        detail::Avx2UnpackBf16ToFp32(q_src, q_packed, stride);
+                    } else {
+                        for (std::size_t i = 0; i < stride; ++i) {
+                            q_packed[i] = Bf16ToFp32(q_src[i]);
+                        }
+                    }
+                    const std::size_t start = h * lens[a] * d;
+                    SweepBf16SpanOnlineSoftmax(q_packed, p.groups, ks[a] + start, vs[a] + start,
+                                               lens[a], d, p.geom.tile_tokens, scale, use_avx2,
+                                               b.m, b.l, b.u, sc);
+                }
+                void store(std::size_t h, std::size_t a, SplitKBlock b) const noexcept {
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t base_off = offset(h, a);
+                    for (std::size_t j = 0; j < p.groups; ++j) {
+                        StoreSplitKOutputRow(base_off + j * d, d, b.l[j], b.u + j * d,
+                                             use_avx2, out_bf16, out_fp32);
+                    }
+                }
+            };
+            const Bf16SplitKOps ops{sk_plan, q_agents_bf16, k_shared_bf16, v_shared_bf16,
+                                    k_suffix_per_agent, v_suffix_per_agent, suffix_lens,
+                                    out_bf16, out_fp32, scale, use_avx2};
+            return RunSplitK(sk_plan, arena_ptr, arena_cap, pool, ops);
+        }
+
         RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
             ScopedGqaScratch scratch_guard;
             GqaThreadScratch& scratch = scratch_guard.get();
@@ -1502,6 +1845,113 @@ bool ExecuteSharedPrefixGqaDecodeQ8_0(const SharedPrefixGqaGeometry& geom,
         const std::size_t blocks_per_tok = dim / 32u;
         const float scale = 1.0F / std::sqrt(static_cast<float>(dim));
         const bool use_avx2 = allow_avx2 && HasSharedPrefixAvx2FmaSupport();
+
+        const std::size_t n_threads = (pool != nullptr) ? pool->num_threads() : 1u;
+        SplitKPlan sk_plan{};
+        const bool try_splitk =
+            (n_threads > h_kv) && (geom.shared_len >= 512u) &&
+            MakeSplitKPlan(geom, n_threads, /*borrow_fp32=*/(out_fp32 != nullptr), sk_plan) &&
+            (sk_plan.splits > 1u);
+        if (try_splitk) {
+            ScopedGqaScratch arena_guard;
+            float* const arena_ptr = EnsureScratchFloats(arena_guard.get().splitk_arena, sk_plan.floats);
+            const std::size_t arena_cap = arena_guard.get().splitk_arena.size();
+            struct Q8SplitKOps {
+                const SplitKPlan& p;
+                const std::uint16_t* q;
+                const SharedKvBlockQ8_0* k8;
+                const SharedKvBlockQ8_0* v8;
+                std::span<const std::uint16_t* const> ks;
+                std::span<const std::uint16_t* const> vs;
+                std::span<const std::size_t> lens;
+                std::uint16_t* out_bf16;
+                float* out_fp32;
+                float scale;
+                bool hadamard32_rotated;
+                bool use_avx2;
+
+                [[nodiscard]] std::size_t offset(std::size_t h, std::size_t a) const noexcept {
+                    return (a * p.geom.num_q_heads + h * p.groups) * p.geom.head_dim;
+                }
+                [[nodiscard]] float* output(std::size_t h, std::size_t a) const noexcept {
+                    return (out_fp32 != nullptr) ? (out_fp32 + offset(h, a)) : nullptr;
+                }
+                [[nodiscard]] std::size_t suffix_len(std::size_t a) const noexcept { return lens[a]; }
+                void prefix(std::size_t h, SplitKRange span, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t blocks_tok = d / 32u;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_unrot = EnsureScratchFloats(sc.q_unrot, p.rows * d);
+                    float* const q_scan = hadamard32_rotated ? EnsureScratchFloats(sc.q_rot, p.rows * d) : nullptr;
+                    for (std::size_t a = 0; a < p.geom.num_agents; ++a) {
+                        const std::uint16_t* q_src = q + offset(h, a);
+                        float* q_dst = q_unrot + a * stride;
+                        if (use_avx2) {
+                            detail::Avx2UnpackBf16ToFp32(q_src, q_dst, stride);
+                            if (q_scan != nullptr) {
+                                detail::Avx2Fwht32Copy(q_dst, q_scan + a * stride, p.groups * blocks_tok);
+                            }
+                        } else {
+                            for (std::size_t i = 0; i < stride; ++i) {
+                                q_dst[i] = Bf16ToFp32(q_src[i]);
+                            }
+                        }
+                    }
+                    const float* q_for_shared = q_unrot;
+                    if (hadamard32_rotated) {
+                        if (!use_avx2) {
+                            std::memcpy(q_scan, q_unrot, p.rows * d * sizeof(float));
+                            ApplyNormalizedFwht32InPlace(q_scan, p.rows * d, /*allow_avx2=*/false);
+                        }
+                        q_for_shared = q_scan;
+                    }
+                    const std::size_t blk_start = (h * p.geom.shared_len + span.begin) * blocks_tok;
+                    const bool fused_inv_fwht = hadamard32_rotated && use_avx2 && (p.rows >= 8u);
+                    RunPackedSplitKPrefix(*this, h, b, sc, [&](SplitKBlock acc) {
+                        SweepQ8_0SpanOnlineSoftmax(q_for_shared, p.rows, k8 + blk_start, v8 + blk_start,
+                                                   span.count, d, p.geom.tile_tokens, scale, use_avx2,
+                                                   fused_inv_fwht, acc.m, acc.l, acc.u, sc);
+                        // Inverse-rotate once per partial numerator before MergeOnlineSoftmaxRow; never rotate suffix!
+                        if (hadamard32_rotated && !fused_inv_fwht) {
+                            ApplyNormalizedFwht32InPlace(acc.u, p.rows * d, use_avx2);
+                        }
+                    });
+                }
+                void suffix(std::size_t h, std::size_t a, SplitKBlock b) const {
+                    ScopedGqaScratch sc_guard;
+                    GqaThreadScratch& sc = sc_guard.get();
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t stride = p.groups * d;
+                    float* const q_unrot = EnsureScratchFloats(sc.q_unrot, stride);
+                    const std::uint16_t* q_src = q + offset(h, a);
+                    if (use_avx2) {
+                        detail::Avx2UnpackBf16ToFp32(q_src, q_unrot, stride);
+                    } else {
+                        for (std::size_t i = 0; i < stride; ++i) {
+                            q_unrot[i] = Bf16ToFp32(q_src[i]);
+                        }
+                    }
+                    const std::size_t start = h * lens[a] * d;
+                    SweepBf16SpanOnlineSoftmax(q_unrot, p.groups, ks[a] + start, vs[a] + start,
+                                               lens[a], d, p.geom.tile_tokens, scale, use_avx2,
+                                               b.m, b.l, b.u, sc);
+                }
+                void store(std::size_t h, std::size_t a, SplitKBlock b) const noexcept {
+                    const std::size_t d = p.geom.head_dim;
+                    const std::size_t base_off = offset(h, a);
+                    for (std::size_t j = 0; j < p.groups; ++j) {
+                        StoreSplitKOutputRow(base_off + j * d, d, b.l[j], b.u + j * d,
+                                             use_avx2, out_bf16, out_fp32);
+                    }
+                }
+            };
+            const Q8SplitKOps ops{sk_plan, q_agents_bf16, k_shared_q8, v_shared_q8,
+                                  k_suffix_per_agent, v_suffix_per_agent, suffix_lens,
+                                  out_bf16, out_fp32, scale, hadamard32_rotated, use_avx2};
+            return RunSplitK(sk_plan, arena_ptr, arena_cap, pool, ops);
+        }
 
         RunAcrossKvHeads(h_kv, pool, [&](std::size_t kv_idx) {
             ScopedGqaScratch scratch_guard;
@@ -2497,60 +2947,143 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
             const std::vector<std::int32_t>* const shared_cells_ptr = &shared_cells;
             const std::vector<std::vector<std::int32_t>>* const suffix_cells_ptr = &suffix_cells;
             const std::size_t m_total = grp.num_agents * g_ratio;
-            auto run_kv_head = [&, shared_cells_ptr, suffix_cells_ptr](std::size_t h_kv) {
-                ScopedGqaScratch scratch_guard;
-                GqaThreadScratch& sc = scratch_guard.get();
-                float* q_packed = EnsureScratchFloats(sc.q_unrot, m_total * dim);
-                float* m_acc = EnsureScratchFloats(sc.m_acc, m_total);
-                float* l_acc = EnsureScratchFloats(sc.l_acc, m_total);
-                float* o_acc = EnsureScratchFloats(sc.o_acc, m_total * dim);
-                std::fill(m_acc, m_acc + m_total, -std::numeric_limits<float>::infinity());
-                std::fill(l_acc, l_acc + m_total, 0.0F);
-                std::memset(o_acc, 0, m_total * dim * sizeof(float));
+            const std::size_t n_threads = (owner->pool != nullptr) ? owner->pool->num_threads() : 1u;
+            SplitKPlan sk_plan{};
+            const SharedPrefixGqaGeometry sk_geom{grp.num_agents, n_head, n_kv_head, dim, shared_cells.size(), 256u};
+            const bool use_splitk =
+                (n_threads > n_kv_head) && (shared_cells.size() >= 512u) &&
+                MakeSplitKPlan(sk_geom, n_threads, /*borrow_fp32=*/true, sk_plan) &&
+                (sk_plan.splits > 1u);
 
-                for (std::size_t a = 0; a < grp.num_agents; ++a) {
-                    const auto* q_tok_ptr = ReadQTokPtr(q_t, grp.tok_start + a, n_tok_per_slice);
-                    for (std::size_t g = 0; g < g_ratio; ++g) {
-                        const std::size_t h_q = h_kv * g_ratio + g;
-                        const auto* q_row = reinterpret_cast<const float*>(q_tok_ptr + h_q * q_t->nb[2]);
-                        std::memcpy(q_packed + (a * g_ratio + g) * dim, q_row, dim * sizeof(float));
+            if (use_splitk) {
+                float* const arena_ptr = EnsureScratchFloats(owner->splitk_arena, sk_plan.floats);
+                const std::size_t arena_cap = owner->splitk_arena.size();
+                struct LiveSplitKOps {
+                    const SplitKPlan& p;
+                    const ggml_tensor* q;
+                    const ggml_tensor* k;
+                    const ggml_tensor* v;
+                    ggml_tensor* dst;
+                    const std::vector<std::int32_t>* shared;
+                    const std::vector<std::vector<std::int32_t>>* tails;
+                    std::size_t tok_start;
+                    std::size_t per_slice;
+                    float scale;
+                    bool simd;
+
+                    [[nodiscard]] float* output(std::size_t h, std::size_t a) const noexcept {
+                        return WriteDstTokPtr(dst, tok_start + a, per_slice) + h * p.groups * p.geom.head_dim;
                     }
-                }
-
-                const auto* kh = k_base + h_kv * k_t->nb[2];
-                const auto* vh = v_base + h_kv * v_t->nb[2];
-                ComputeStridedKvBf16OnlineSoftmaxRow(q_packed, m_total, kh, k_t->nb[1], vh, v_t->nb[1],
-                                                    *shared_cells_ptr, dim, /*tile_tokens=*/256u, layer_state->kq_scale,
-                                                    use_avx2, m_acc, l_acc, o_acc, sc);
-                for (std::size_t a = 0; a < grp.num_agents; ++a) {
-                    const auto& sf_a = (*suffix_cells_ptr)[a];
-                    if (sf_a.empty()) continue;
-                    const std::size_t row_off = a * g_ratio;
-                    ComputeStridedKvBf16OnlineSoftmaxRow(q_packed + row_off * dim, g_ratio, kh, k_t->nb[1],
-                                                        vh, v_t->nb[1], sf_a, dim, /*tile_tokens=*/256u,
-                                                        layer_state->kq_scale, use_avx2,
-                                                        m_acc + row_off, l_acc + row_off, o_acc + row_off * dim, sc);
-                }
-                for (std::size_t a = 0; a < grp.num_agents; ++a) {
-                    float* dst_tok = WriteDstTokPtr(dst, grp.tok_start + a, n_tok_per_slice);
-                    for (std::size_t g = 0; g < g_ratio; ++g) {
-                        const std::size_t h_q = h_kv * g_ratio + g;
-                        const std::size_t r = a * g_ratio + g;
-                        const float inv_l = (l_acc[r] > 0.0F && std::isfinite(l_acc[r])) ? (1.0F / l_acc[r]) : 0.0F;
-                        float* out_row = dst_tok + h_q * dim;
-                        const float* acc_row = o_acc + r * dim;
-                        for (std::size_t d = 0; d < dim; ++d) {
-                            out_row[d] = acc_row[d] * inv_l;
+                    [[nodiscard]] std::size_t suffix_len(std::size_t a) const noexcept {
+                        return (*tails)[a].size();
+                    }
+                    void scan(std::size_t h, std::size_t a0, std::size_t agents,
+                              std::span<const std::int32_t> cells, SplitKBlock b, GqaThreadScratch& sc) const {
+                        const std::size_t d = p.geom.head_dim;
+                        const std::size_t rows = agents * p.groups;
+                        float* const queries = EnsureScratchFloats(sc.q_unrot, rows * d);
+                        for (std::size_t a = 0; a < agents; ++a) {
+                            const auto* tok = ReadQTokPtr(q, tok_start + a0 + a, per_slice);
+                            for (std::size_t j = 0; j < p.groups; ++j) {
+                                std::memcpy(queries + (a * p.groups + j) * d,
+                                            tok + (h * p.groups + j) * q->nb[2],
+                                            d * sizeof(float));
+                            }
+                        }
+                        const auto* kh = static_cast<const std::uint8_t*>(k->data) + h * k->nb[2];
+                        const auto* vh = static_cast<const std::uint8_t*>(v->data) + h * v->nb[2];
+                        ComputeStridedKvBf16OnlineSoftmaxRow(queries, rows, kh, k->nb[1], vh, v->nb[1],
+                                                            cells, d, p.geom.tile_tokens, scale, simd,
+                                                            b.m, b.l, b.u, sc);
+                    }
+                    void prefix(std::size_t h, SplitKRange span, SplitKBlock b) const {
+                        ScopedGqaScratch sc_guard;
+                        RunPackedSplitKPrefix(*this, h, b, sc_guard.get(), [&](SplitKBlock acc) {
+                            scan(h, 0u, p.geom.num_agents,
+                                 std::span<const std::int32_t>(*shared).subspan(span.begin, span.count),
+                                 acc, sc_guard.get());
+                        });
+                    }
+                    void suffix(std::size_t h, std::size_t a, SplitKBlock b) const {
+                        ScopedGqaScratch sc_guard;
+                        scan(h, a, 1u, (*tails)[a], b, sc_guard.get());
+                    }
+                    void store(std::size_t h, std::size_t a, SplitKBlock b) const noexcept {
+                        const std::size_t d = p.geom.head_dim;
+                        float* const row = output(h, a);
+                        for (std::size_t j = 0; j < p.groups; ++j) {
+                            const float inv_l = (b.l[j] > 0.0F && std::isfinite(b.l[j]))
+                                                    ? (1.0F / b.l[j])
+                                                    : (std::isnan(b.l[j]) ? std::numeric_limits<float>::quiet_NaN() : 0.0F);
+                            for (std::size_t di = 0; di < d; ++di) {
+                                row[j * d + di] = b.u[j * d + di] * inv_l;
+                            }
                         }
                     }
+                };
+                const LiveSplitKOps live_ops{sk_plan, q_t, k_t, v_t, dst, shared_cells_ptr, suffix_cells_ptr,
+                                             grp.tok_start, n_tok_per_slice, layer_state->kq_scale, use_avx2};
+                if (!RunSplitK(sk_plan, arena_ptr, arena_cap, owner->pool, live_ops)) {
+                    layer_state->ok = false;
+                    owner->failed_layers.fetch_add(1u, std::memory_order_relaxed);
+                    return;
                 }
-            };
-
-            if (owner->pool != nullptr && owner->pool->num_threads() > 1u && n_kv_head > 1u) {
-                owner->pool->ParallelFor(n_kv_head, run_kv_head);
             } else {
-                for (std::size_t h_kv = 0; h_kv < n_kv_head; ++h_kv) {
-                    run_kv_head(h_kv);
+                auto run_kv_head = [&, shared_cells_ptr, suffix_cells_ptr](std::size_t h_kv) {
+                    ScopedGqaScratch scratch_guard;
+                    GqaThreadScratch& sc = scratch_guard.get();
+                    float* q_packed = EnsureScratchFloats(sc.q_unrot, m_total * dim);
+                    float* m_acc = EnsureScratchFloats(sc.m_acc, m_total);
+                    float* l_acc = EnsureScratchFloats(sc.l_acc, m_total);
+                    float* o_acc = EnsureScratchFloats(sc.o_acc, m_total * dim);
+                    std::fill(m_acc, m_acc + m_total, -std::numeric_limits<float>::infinity());
+                    std::fill(l_acc, l_acc + m_total, 0.0F);
+                    std::memset(o_acc, 0, m_total * dim * sizeof(float));
+
+                    for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                        const auto* q_tok_ptr = ReadQTokPtr(q_t, grp.tok_start + a, n_tok_per_slice);
+                        for (std::size_t g = 0; g < g_ratio; ++g) {
+                            const std::size_t h_q = h_kv * g_ratio + g;
+                            const auto* q_row = reinterpret_cast<const float*>(q_tok_ptr + h_q * q_t->nb[2]);
+                            std::memcpy(q_packed + (a * g_ratio + g) * dim, q_row, dim * sizeof(float));
+                        }
+                    }
+
+                    const auto* kh = k_base + h_kv * k_t->nb[2];
+                    const auto* vh = v_base + h_kv * v_t->nb[2];
+                    ComputeStridedKvBf16OnlineSoftmaxRow(q_packed, m_total, kh, k_t->nb[1], vh, v_t->nb[1],
+                                                        *shared_cells_ptr, dim, /*tile_tokens=*/256u, layer_state->kq_scale,
+                                                        use_avx2, m_acc, l_acc, o_acc, sc);
+                    for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                        const auto& sf_a = (*suffix_cells_ptr)[a];
+                        if (sf_a.empty()) continue;
+                        const std::size_t row_off = a * g_ratio;
+                        ComputeStridedKvBf16OnlineSoftmaxRow(q_packed + row_off * dim, g_ratio, kh, k_t->nb[1],
+                                                            vh, v_t->nb[1], sf_a, dim, /*tile_tokens=*/256u,
+                                                            layer_state->kq_scale, use_avx2,
+                                                            m_acc + row_off, l_acc + row_off, o_acc + row_off * dim, sc);
+                    }
+                    for (std::size_t a = 0; a < grp.num_agents; ++a) {
+                        float* dst_tok = WriteDstTokPtr(dst, grp.tok_start + a, n_tok_per_slice);
+                        for (std::size_t g = 0; g < g_ratio; ++g) {
+                            const std::size_t h_q = h_kv * g_ratio + g;
+                            const std::size_t r = a * g_ratio + g;
+                            const float inv_l = (l_acc[r] > 0.0F && std::isfinite(l_acc[r])) ? (1.0F / l_acc[r]) : 0.0F;
+                            float* out_row = dst_tok + h_q * dim;
+                            const float* acc_row = o_acc + r * dim;
+                            for (std::size_t d = 0; d < dim; ++d) {
+                                out_row[d] = acc_row[d] * inv_l;
+                            }
+                        }
+                    }
+                };
+
+                if (owner->pool != nullptr && owner->pool->num_threads() > 1u && n_kv_head > 1u) {
+                    owner->pool->ParallelFor(n_kv_head, run_kv_head);
+                } else {
+                    for (std::size_t h_kv = 0; h_kv < n_kv_head; ++h_kv) {
+                        run_kv_head(h_kv);
+                    }
                 }
             }
 

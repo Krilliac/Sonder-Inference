@@ -11,6 +11,7 @@
 #define SONDER_CPLM_AVX2_TARGET __attribute__((target("avx2,fma")))
 #elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #include <immintrin.h>
+#include <intrin.h>
 #define SONDER_CPLM_HAS_AVX2 1
 #define SONDER_CPLM_AVX2_TARGET
 #else
@@ -472,6 +473,66 @@ SONDER_CPLM_AVX2_TARGET void Avx2CplmAddToUnseen(float* lp, std::size_t vocab_si
             lp[v] += add_unseen;
         }
     }
+#endif
+}
+
+SONDER_CPLM_AVX2_TARGET bool Avx2CplmCsrFindU16(const std::uint16_t* keys, std::size_t rows,
+                                                 std::size_t lo, std::size_t hi, std::uint16_t query,
+                                                 std::size_t* out_row) noexcept {
+    if (keys == nullptr || out_row == nullptr || lo >= hi || hi > rows || (hi - lo) > 32u) {
+        return false;
+    }
+    if (rows < 16u) {
+        for (std::size_t i = lo; i < hi; ++i) {
+            if (keys[i] == query) {
+                *out_row = i;
+                return true;
+            }
+        }
+        return false;
+    }
+#if SONDER_CPLM_HAS_AVX2
+    const __m256i q = _mm256_set1_epi16(static_cast<short>(query));
+    for (std::size_t start = lo; start < hi;) {
+        const std::size_t count = ((hi - start) < 16u) ? (hi - start) : 16u;
+        // Anchor the 32-byte load inside [0, rows) so short leading/trailing buckets never read OOB.
+        const std::size_t anchor = (start < rows - 16u) ? start : (rows - 16u);
+        const std::size_t skip = start - anchor;
+        const __m256i data = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(keys + anchor));
+        const std::uint32_t equal = static_cast<std::uint32_t>(
+            _mm256_movemask_epi8(_mm256_cmpeq_epi16(data, q)));
+        const std::uint32_t valid = static_cast<std::uint32_t>(
+            ((std::uint64_t{1} << (count * 2u)) - 1u) << (skip * 2u));
+        const std::uint32_t mask = equal & valid;
+        if (mask != 0u) {
+#if defined(_MSC_VER)
+            unsigned long bit = 0ul;
+            (void)_BitScanForward(&bit, static_cast<unsigned long>(mask));
+            *out_row = anchor + static_cast<std::size_t>(bit / 2ul);
+#elif defined(__GNUC__) || defined(__clang__)
+            *out_row = anchor + static_cast<std::size_t>(static_cast<unsigned int>(__builtin_ctz(mask)) / 2u);
+#else
+            std::uint32_t bits = mask;
+            std::size_t bit = 0u;
+            while ((bits & 1u) == 0u) {
+                bits >>= 1u;
+                ++bit;
+            }
+            *out_row = anchor + bit / 2u;
+#endif
+            return true;
+        }
+        start += count;
+    }
+    return false;
+#else
+    for (std::size_t i = lo; i < hi; ++i) {
+        if (keys[i] == query) {
+            *out_row = i;
+            return true;
+        }
+    }
+    return false;
 #endif
 }
 
