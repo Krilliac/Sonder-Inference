@@ -621,7 +621,13 @@ struct GgmlQ8SharedPrefixBatch {
 };
 
 struct GgmlQ8SharedPrefixWorkspace {
-    GgmlQ8ScanRow partial[kGgmlQ8MaxSplit][kGgmlQ8NumHkv][kGgmlQ8MaxRows]{};
+    GgmlQ8ScanRow partial[kGgmlQ8MaxSplit][kGgmlQ8NumHkv][kGgmlQ8MaxRows];
+    // Avoid expanding a 288 KiB aggregate initializer in every caller on MSVC.
+    GgmlQ8SharedPrefixWorkspace() noexcept {
+        for (auto& split : partial)
+            for (auto& head : split)
+                for (auto& row : head) row = {};
+    }
 };
 
 // Runtime CPUID+OSXSAVE+XGETBV check for AVX2+FMA+F16C (with default RNE rounding, FTZ/DAZ off).
@@ -633,6 +639,22 @@ struct GgmlQ8SharedPrefixWorkspace {
 // online-softmax reduction. Fails closed (`false`) on invalid views, overlaps, or out-of-range cell IDs.
 bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& batch,
                                           GgmlQ8SharedPrefixWorkspace& workspace,
+                                          GqaDecodeThreadPool* pool = nullptr,
+                                          int max_threads = 8,
+                                          bool allow_avx2 = true) noexcept;
+
+// Native Q4 uses the same borrowed view geometry and caller-owned workspace as Q8.
+// Calls are synchronous; callers serialize access to the workspace. No ownership transfer.
+using GgmlQ4KvView = GgmlQ8KvView;
+using GgmlQ4CellList = GgmlQ8CellList;
+using GgmlQ4SharedPrefixBatch = GgmlQ8SharedPrefixBatch;
+using GgmlQ4SharedPrefixWorkspace = GgmlQ8SharedPrefixWorkspace;
+
+// Raw-basis 18-byte GGML Q4_0 K AND V, Hq=16/Hkv=4/D=128; never FIR/Hadamard.
+// Query packing follows ggml's native Q8_0 CPU traits. Scratch stays in the caller workspace
+// and bounded task stacks; the scan allocates no heap memory and never repacks KV.
+bool ExecuteSharedPrefixGqaDecodeGgmlQ4_0(const GgmlQ4SharedPrefixBatch& batch,
+                                          GgmlQ4SharedPrefixWorkspace& workspace,
                                           GqaDecodeThreadPool* pool = nullptr,
                                           int max_threads = 8,
                                           bool allow_avx2 = true) noexcept;
@@ -659,6 +681,7 @@ struct LiveSharedPrefixFaHookState {
     std::size_t batch_n_tokens = 0;
     std::vector<LiveSharedPrefixFaGroupHint> groups;
     bool allow_avx2 = true;
+    bool enable_q4_native = false;  // Native raw-basis 18-byte Q4_0 K/V; separate from FIR Q4.
     bool enable_q8_native = false;  // Opt-in native ggml Q8_0 (34-B block_q8_0) callback handling.
     GqaDecodeThreadPool* pool = nullptr;
     // Deque guarantees stable element addresses across per-layer `emplace_back` until `llama_decode` returns.
@@ -676,7 +699,7 @@ struct LiveSharedPrefixFaHookState {
 };
 
 // `llama_sonder_shared_prefix_fa_hook_fn`-compatible entrypoint installed around eligible
-// CPU-only BF16 unified-KV decode steps inside `LlamaCppBackend`.
+// CPU-only BF16, Q8_0 or Q4_0 unified-KV decode steps inside `LlamaCppBackend`.
 ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
                                                  ggml_tensor* q,
                                                  ggml_tensor* k,

@@ -39,12 +39,16 @@ bool Prepare(Router& router, const float* rows, int experts,
     return true;
 }
 
+bool HasRoutedPredispatchAvx2() noexcept {
+    return detail::HasCompiledAvx2Leaves() && HasRoutedMoeAvx2Support();
+}
+
 static bool Valid(int e, int k, float eps, const float* x, const float* gamma,
                   const RoutedMoeQ8* dst, const RoutedMoeTeam* team) noexcept {
     const int n = team ? team->num_threads() : 1;
     return x && gamma && dst && (n == 1 || n == 2 || n == 4) &&
            e >= 3 && e <= 16 && (k == 1 || k == 2) &&
-           std::isfinite(eps) && eps >= 0.0F && HasRoutedMoeAvx2Support();
+           std::isfinite(eps) && eps >= 0.0F && HasRoutedPredispatchAvx2();
 }
 
 // Exceptional magnitudes can overflow an unnormalized dot even when its
@@ -52,7 +56,7 @@ static bool Valid(int e, int k, float eps, const float* x, const float* gamma,
 // packed weights. No allocation or second read on the ordinary path.
 static void Wide(const Router& router, const float* x, const float* gamma,
                  float eps, int k, RoutedMoeQ8* dst, Route& route, Hint mode) {
-    float y[width];
+    float y[width]{};
     route = {};
     route.inv_rms = detail::Normalize(x, gamma, eps, y);
     detail::QuantizeRowQ8_0(y, dst);

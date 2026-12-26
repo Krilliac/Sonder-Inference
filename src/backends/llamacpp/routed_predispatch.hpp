@@ -12,6 +12,10 @@ namespace sonder::backends::llamacpp::predispatch {
 [[nodiscard]] bool Prepare(Router& router, const float* rows, int experts,
                            const RoutedMoePair* const* first = nullptr) noexcept;
 
+// True iff working x86 AVX2 predispatch leaves were compiled into this binary
+// AND the host CPU/OS supports AVX2+FMA+F16C with default rounding.
+[[nodiscard]] bool HasRoutedPredispatchAvx2() noexcept;
+
 // Single token. Non-overlapping buffers: 2048 floats each for x/gamma,
 // 64 RoutedMoeQ8 for dst. k=1 or 2. IDs are zero based, smallest wins
 // exact ties. Unused ID = -1, unused logit/weight = 0. Epsilon finite >= 0.

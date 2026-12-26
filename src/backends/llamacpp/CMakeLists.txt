@@ -669,11 +669,14 @@ add_library(sonder_backend_llamacpp STATIC
     request_guards.cpp
     shared_prefix_gqa_decode.cpp
     shared_prefix_gqa_decode_avx2.cpp
+    shared_prefix_gqa_q4_avx2.cpp
     cplm_sidecar.cpp
     cplm_sidecar_avx2.cpp
     ocsr14_unpack.cpp
     ocsr14_unpack_avx2.cpp
     routed_moe_swiglu.cpp
+    gguf_q4_moe_load.cpp
+    gguf_q4_moe_pack.cpp
     routed_moe_swiglu_avx2.cpp
     routed_predispatch.cpp
     routed_predispatch_avx2.cpp
@@ -684,6 +687,7 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
    AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM64|aarch64|arm64")
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
+        shared_prefix_gqa_q4_avx2.cpp
         cplm_sidecar_avx2.cpp
         ocsr14_unpack_avx2.cpp
         routed_moe_swiglu_avx2.cpp

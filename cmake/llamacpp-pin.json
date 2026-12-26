@@ -60,8 +60,8 @@
         },
         {
           "file": "0009-shared-prefix-gqa-decode-hook.patch",
-          "sha256": "17070805bca01fb60634468c91ece29cbdfd0ce654d92a5db071755dfa154634",
-          "summary": "Optional CPU shared-prefix FlashAttention hook (llama_sonder_set_shared_prefix_fa_hook) in include/llama.h, src/llama-cparams.h, src/llama-context.{h,cpp}, and src/llama-graph.cpp (build_attn_mha). When installed by a caller for eligible single-stream or unified-KV multi-slice non-transposed BF16 or Q8_0 KV attention (n_stream==1 or (kv_rows!=NULL && k->ne[3]==1 && v->ne[3]==1), !v_trans, !bias, !sinks, !v_mla, !k_scale, !v_scale, n_kv_max==0, no ALiBi/softcap, q F32 with n_tokens>=2, k/v matching BF16 or Q8_0, matching head_dim and divisible GQA heads, F16/F32 kq_mask), build_attn_mha invokes the hook and skips upstream ggml_flash_attn_ext / ggml_flash_attn_ext_rows (plus graph reuse while active); returning NULL or leaving the hook unset preserves the exact upstream path unchanged.",
+          "sha256": "ae0f1a2140cc94c677abb307334b464673047beaf189f228562618179f8e8f3b",
+          "summary": "Optional CPU shared-prefix FlashAttention hook (llama_sonder_set_shared_prefix_fa_hook) in include/llama.h, src/llama-cparams.h, src/llama-context.{h,cpp}, and src/llama-graph.cpp (build_attn_mha). When installed by a caller for eligible single-stream or unified-KV multi-slice non-transposed BF16, Q8_0 or Q4_0 KV attention (n_stream==1 or (kv_rows!=NULL && k->ne[3]==1 && v->ne[3]==1), !v_trans, !bias, !sinks, !v_mla, !k_scale, !v_scale, n_kv_max==0, no ALiBi/softcap, q F32 with n_tokens>=2, k/v matching BF16, Q8_0 or Q4_0, matching head_dim and divisible GQA heads, F16/F32 kq_mask), build_attn_mha invokes the hook and skips upstream ggml_flash_attn_ext / ggml_flash_attn_ext_rows (plus graph reuse while active); returning NULL or leaving the hook unset preserves the exact upstream path unchanged.",
           "upstream": "sonder-owned"
         }
       ],

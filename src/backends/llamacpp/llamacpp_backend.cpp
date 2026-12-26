@@ -1242,6 +1242,10 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
     CplmScoreResult cplm_last_score{};
     bool cplm_tree_reserved = false;
+    std::vector<tree_spec::PriorRow> tree_prior;
+    std::vector<tree_spec::Anchor> tree_anchors;
+    std::vector<double> tree_target;
+    std::vector<std::uint8_t> tree_compact;
 #endif
     std::vector<float> cplm_lp_scratch;
     static constexpr std::size_t kNoCplmSlot = std::numeric_limits<std::size_t>::max();
@@ -1917,7 +1921,7 @@ struct LlamaCppBackend::Impl {
             return st;
         }
         active_sampler_out = local_sampler.get();
-        if (!grammar_sampler && !sp.compute_logprobs && sp.telemetry_top_k <= 0 &&
+        if (cplm_head == nullptr && !grammar_sampler && !sp.compute_logprobs && sp.telemetry_top_k <= 0 &&
             effective_spec_verification_mode != SpeculativeVerificationMode::StochasticRejection) {
             gpu_sampled_out = TrySetSampler(ctx, slot_id, local_sampler.get());
         }
@@ -2050,6 +2054,10 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
         cplm_last_score = {};
         cplm_tree_reserved = false;
+        tree_prior.clear();
+        tree_anchors.clear();
+        tree_target.clear();
+        tree_compact.clear();
 #endif
         cplm_lp_scratch.clear();
         last_cplm_error.clear();
@@ -2394,6 +2402,9 @@ struct LlamaCppBackend::Impl {
     }
     void StampSlotReleased(std::size_t idx) noexcept {
         if (idx >= slots.size() || !slots[idx].active) return;
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        if (idx < tree_prior.size()) tree_prior[idx] = {};
+#endif
         slots[idx].active = false;
         slots[idx].owner_tag.clear();  // an idle sequence names no request
         slots[idx].last_active_ms = KvNowMs();
@@ -2890,6 +2901,9 @@ struct LlamaCppBackend::Impl {
             }
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
             cplm_last_score = cplm_res;
+            if (cplm_slot_idx < tree_prior.size() && tree_prior[cplm_slot_idx].enabled) {
+                tree_prior[cplm_slot_idx].Save(cplm_sessions[cplm_slot_idx], cplm_ws, cplm_res, cplm_lp_scratch);
+            }
 #endif
             if (out_logprob != nullptr) {
                 out_logprob->has_cplm_copy_gate = true;
@@ -3187,6 +3201,313 @@ struct LlamaCppBackend::Impl {
         }
         return true;
     }
+
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    struct TreeJob {
+        const GenerateRequest& req;
+        GenerateResult& result;
+        std::mt19937_64& rng;
+        tree_spec::Controller& policy;
+        llama_sampler* sampler;
+        std::size_t index;
+        llama_seq_id id;
+        int64_t& pos;
+        Token& pending;
+        std::vector<Token>* history;
+        std::function<bool()> cancelled;
+        std::function<void()> invalidate;
+        std::function<Status(Token, TokenLogprobInfo&&, bool&)> publish;
+        std::optional<StopReason> stop{};
+        tree_spec::Plan plan{};
+        tree_spec::Result path{};
+        std::array<TokenLogprobInfo, tree_spec::K + 1> lp{};
+        int limit{};
+    };
+
+    // The linear verifier indexes a contiguous chain. Its TREE2 overload
+    // instead receives the actual children of each visited parent. Never
+    // submit two alternative siblings as two successive positions.
+    bool VerifySpeculativeBatch(TreeJob& job, tree_spec::LlamaMemory memory, int32_t n_vocab) {
+        const auto& sp = job.req.sampling;
+        auto& session = cplm_sessions[job.index];
+        const auto start = Clock::now();
+        int decisions = 0;
+        auto step = [&](const tree_spec::Row& row, std::span<const tree_spec::Proposal> raw,
+                        bool need, tree_spec::Draw& draw) {
+            if (!need || job.cancelled() || decisions >= static_cast<int>(job.lp.size())) return false;
+            auto& info = job.lp[static_cast<std::size_t>(decisions++)];
+            if (job.plan.count == 1) {
+                // Ordinary co-batched peer. Preserve its own sampler stream.
+                draw.token = SampleTokenAt(row.batch_index, sp, job.sampler, nullptr, false,
+                                           n_vocab, &info, false, job.index, row.token);
+                return draw.token != LLAMA_TOKEN_NULL;
+            }
+            std::array<tree_spec::Proposal, 2> proposal{};
+            if (!tree_spec::FilterSiblings(raw, sp.temperature, sp.top_p, proposal)) return false;
+            const std::span<const tree_spec::Proposal> q(proposal.data(), raw.size());
+            // Extract applies the actual target processor chain, omits the
+            // selector, and commits just this row to the selected session.
+            if (!ExtractPostProcessorTargetProbs(row.batch_index, sp, job.sampler, nullptr,
+                    n_vocab, tree_target, nullptr, false, job.index, row.token, &info)) return false;
+#if defined(SONDER_TREE2_PROBE)
+            if (tree_spec::observe_row) {
+                tree_spec::observe_row(job.id, row, cplm_lp_scratch, tree_target, raw, q);
+            }
+#endif
+            draw = tree_spec::DrawSibling(tree_target, q, sp.temperature == 0.0F, job.rng);
+            if (draw.token < 0 || !TryAcceptSampler(job.sampler, draw.token)) return false;
+            if (llama_vocab_is_eog(vocab, draw.token)) draw.accepted = false;
+            return true;
+        };
+        job.path = tree_spec::ResolveVerificationAndRollback(job.plan, memory, session, step);
+        if (!job.path.ok || job.path.consumed != decisions || job.path.pending < 0) return false;
+        if (job.plan.count > 1) {
+            job.result.spec_verify_overhead_us +=
+                std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+        }
+        if (slots.size() == 1u && job.path.switched) {
+            // Keep Wave-17 dense physical order for a sole public sequence.
+            // Never rewrite a shared prefix in a multi-owner context.
+            const auto n = llama_state_seq_get_size(ctx, job.id);
+            if (!n || n > tree_compact.size() || TryStateSeqGetData(ctx, tree_compact.data(), n, job.id) != n ||
+                TryStateSeqSetData(ctx, tree_compact.data(), n, job.id) != n ||
+                !memory.prefix(job.id, job.plan.base + decisions)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // On early stop the target may already have scored several selected
+    // rows. Keep exactly the inputs whose tokens were actually published.
+    void PublishTree(TreeJob& job, tree_spec::LlamaMemory memory, int64_t capacity) {
+        auto& session = cplm_sessions[job.index];
+        auto& out = job.result;
+        const auto& path = job.path;
+        if (job.plan.count > 1) {
+            out.spec_verifier_mode = job.req.sampling.temperature > 0.0F
+                ? SpeculativeVerificationMode::StochasticRejection
+                : SpeculativeVerificationMode::TargetMatch;
+            out.effective_spec_method = "cplm-tree2";
+            out.draft_identity = "cplm:pointer";
+            out.effective_draft_limit = job.limit;
+            out.spec_fallback_reason.clear();
+            out.draft_tokens += job.plan.count - 1;
+            job.policy.Observe(path.consumed - 1, job.plan.count - 1,
+                tree_spec::Cost{}(job.plan.count - 1, job.plan.branched()) / tree_spec::Cost::baseline());
+        }
+        auto commit = [&](Token tok) {
+            slots[job.index].tokens.push_back(tok);
+            if (job.history) job.history->push_back(tok);
+            ++job.pos;
+            AdvanceSwaSlot(job.index, memory.mem, job.id, static_cast<std::uint64_t>(job.pos));
+        };
+        commit(job.pending);
+        for (int i = 0; i < path.consumed; ++i) {
+            if (job.cancelled()) { job.stop = StopReason::kCancelled; break; }
+            const bool bonus = i + 1 == path.consumed;
+            const Token tok = bonus ? path.pending :
+                job.plan.rows[static_cast<std::size_t>(path.path[static_cast<std::size_t>(i + 1)])].token;
+            if (llama_vocab_is_eog(vocab, tok)) { job.stop = StopReason::kEndOfGeneration; break; }
+            bool keep = true;
+            if (auto status = job.publish(tok, std::move(job.lp[static_cast<std::size_t>(i)]), keep);
+                !status.ok()) {
+                out.status = std::move(status);
+                job.stop = StopReason::kError;
+                break;
+            }
+            if (bonus) job.pending = tok;
+            else { commit(tok); ++out.draft_accepted_tokens; }
+            if (!keep || job.cancelled()) { job.stop = StopReason::kCancelled; break; }
+            if (out.generated_tokens >= job.req.max_new_tokens) { job.stop = StopReason::kMaxTokens; break; }
+            if (job.pos >= capacity) { job.stop = StopReason::kContextFull; break; }
+        }
+        if (session.size() != static_cast<std::size_t>(job.pos)) {
+            if (job.index < tree_prior.size()) tree_prior[job.index].length = 0;
+            session.Truncate(static_cast<std::size_t>(job.pos));
+            if (!memory.rm(job.id, static_cast<int>(job.pos), -1) ||
+                !memory.prefix(job.id, static_cast<int>(job.pos))) {
+                job.invalidate();
+                job.stop = StopReason::kError;
+                out.status = Status::Error(ErrorCode::kDecodeFailed, "CPLM unpublished tail cleanup failed");
+            }
+        }
+    }
+
+    // Owner thread only. Reserve one ordinary row for every peer before
+    // assigning any speculative rows. False means the original sampler
+    // and ordinary decode can still run with untouched history and RNG.
+    bool TryTreeBatch(std::span<TreeJob> jobs, int32_t n_vocab, int64_t capacity) {
+        const int count = static_cast<int>(slots.size());
+        tree_spec::LlamaMemory memory{llama_get_memory(ctx)};
+        if (jobs.empty() || jobs.size() > 4u || !memory.mem || capacity <= 1 || capacity > 65536 ||
+            tree_prior.size() != slots.size() || !cplm_head || llama_n_seq_max(ctx) < 2u * slots.size() ||
+            architecture != sonder::inference::ModelArchitecture::attention_only || swa_window || swa_compact_active) {
+            return false;
+        }
+        const int width = static_cast<int>(jobs.size());
+        int max_rows = std::min({batch_cap, static_cast<int>(llama_n_ubatch(ctx)), ctx_outputs_max});
+        if (width > 1) {
+            if (!options.spec_batch_enabled || jobs.size() > static_cast<std::size_t>(options.spec_batch_max_slots)) {
+                return false;
+            }
+            const int extra = options.spec_batch_max_aggregate_draft_tokens;
+            max_rows = std::min(max_rows, width + std::min(extra > 0 ? extra : 16, 2 * width * tree_spec::K));
+        }
+        if (max_rows <= width || ctx_outputs_max_per_seq < 2) return false;
+        BatchClear(batch);
+        const tree_spec::Stops stop{cplm_head->config().bos_token_id, LLAMA_TOKEN_NULL};
+        const tree_spec::Capacity cap{max_rows, 2, 2 * count, static_cast<int>(capacity), true};
+        int left = width;
+        for (auto& job : jobs) {
+            const auto& req = job.req;
+            const auto& sp = req.sampling;
+            const int scratch = tree_spec::ScratchId(count, job.id);
+            if (scratch < 0 || job.index != static_cast<std::size_t>(job.id) || !job.sampler ||
+                job.pos < 1 || job.pos >= capacity || job.result.generated_tokens >= req.max_new_tokens ||
+                !memory.prefix(job.id, static_cast<int>(job.pos)) ||
+                slots[job.index].tokens.size() != static_cast<std::size_t>(job.pos) ||
+                cplm_sessions[job.index].size() != static_cast<std::size_t>(job.pos) ||
+                req.on_safe_point || req.enable_stage_profiling || req.no_cache_retain ||
+                !req.media_blobs.empty() || !req.restore_state.empty() || req.capture_at_tokens ||
+                sp.compute_logprobs || sp.telemetry_top_k > 0) {
+                return false;
+            }
+            const int room = std::min(ctx_outputs_max_per_seq - 1, (max_rows - batch.n_tokens - left) / left);
+            --left;
+            tree_spec::Draft draft{};
+            job.limit = std::clamp(req.spec_draft_max_override.value_or(active_draft_max), 0, tree_spec::K);
+            if (req.spec_override == SpeculativeType::kAuto && job.limit > 0 && room > 0 &&
+                memory.prefix(scratch, 0) && sp.repeat_penalty == 1.0F && sp.presence_penalty == 0.0F &&
+                sp.frequency_penalty == 0.0F && sp.logit_bias.empty() && sp.typical_p == 1.0F &&
+                sp.min_p == 0.0F && sp.top_k != 1 && sp.top_p > 0.0F && sp.top_p <= 1.0F &&
+                (sp.temperature == 0.0F || (sp.temperature > 0.0F &&
+                 requested_spec_verification_mode == SpeculativeVerificationMode::StochasticRejection))) {
+                const int depth = std::min({job.limit, room, req.max_new_tokens - job.result.generated_tokens - 1,
+                                            static_cast<int>(capacity - job.pos - 1)});
+                draft = tree_prior[job.index].Propose(cplm_sessions[job.index], job.pending,
+                                                      stop, depth, room, job.policy, tree_anchors);
+            }
+            if (!tree_spec::EmitLlamaBatchTreePlan(batch, cap, job.id, scratch, static_cast<int>(job.pos),
+                                                  job.pending, draft, stop, job.plan)) {
+                return false;
+            }
+        }
+        if (batch.n_tokens == width) return false;
+        if (count == 1 && jobs.front().plan.branched()) {
+            const auto& one = jobs.front();
+            const auto bytes = llama_state_seq_get_size(ctx, one.id);
+            constexpr std::size_t limit = 16u * 1024u * 1024u;
+            if (!bytes || bytes > limit) return false;
+            const auto per_row = 1u + (bytes - 1u) / static_cast<std::size_t>(one.pos);
+            if (per_row > (limit - bytes) / (tree_spec::K + 1u)) return false;
+            try { tree_compact.resize(bytes + (tree_spec::K + 1u) * per_row); }
+            catch (...) { return false; }
+        }
+        for (auto& job : jobs) {
+            const auto reserve = static_cast<std::size_t>(job.pos) + tree_spec::K + 1;
+            slots[job.index].tokens.reserve(reserve);
+            if (job.history) job.history->reserve(reserve);
+        }
+
+        auto abort_all = [&]() noexcept {
+            bool clean = true;
+            for (auto& job : jobs) {
+                if (job.plan.phase == tree_spec::Phase::staged) {
+                    tree_spec::Abort(job.plan, memory, cplm_sessions[job.index]);
+                }
+                if (job.plan.is_poisoned()) {
+                    // This lease was staged by this transaction. Do not clear
+                    // any other ID, or downgrade a failed abort to cancellation.
+                    (void)tree_spec::ReleaseScratch(job.plan, memory);
+                    clean = false;
+                }
+            }
+            return clean;
+        };
+        auto all_cancelled = [&] {
+            return worker_stop.load(std::memory_order_relaxed) ||
+                std::all_of(jobs.begin(), jobs.end(), [](const TreeJob& job) { return job.cancelled(); });
+        };
+        const auto started = Clock::now();
+        int32_t rc = 0;
+        Status error;
+        try {
+            for (auto& job : jobs) {
+                if (!tree_spec::Stage(job.plan, memory)) {
+                    if (abort_all()) return false;
+                    rc = -1;
+                    break;
+                }
+            }
+            if (rc == 0) {
+                DecodeAwareAuxGate::DecodeStepScope step;
+                DecodeAwareAuxGate::AuxSliceScope slice;
+                if (aux_gate && options.aux_gate.enabled) {
+                    if (options.workload_role == WorkloadRole::kAuxiliary) {
+                        slice = aux_gate->AcquireAuxSlice(aux_domain, all_cancelled);
+                        if (!slice.acquired()) rc = 2;
+                    } else {
+                        step = aux_gate->EnterDecodeStep(aux_domain_handle);
+                    }
+                }
+                if (rc == 0) {
+                    rc = DecodeMainContext(batch, width == 1 ? GraphEvalKind::kDecode : GraphEvalKind::kBatch, &error);
+                    llama_synchronize(ctx);
+                    RecordContextAlreadySyncedForAuxGate(&step, &slice);
+                }
+                step.Release();
+                slice.Release();
+            }
+            if (rc != 0) {
+                const bool clean = abort_all();
+                if (rc == 1 && clean) return false;  // retry via the ordinary pressure handler
+                for (auto& job : jobs) {
+                    if (job.plan.is_poisoned()) job.invalidate();
+                    job.stop = (rc == 2 && !job.plan.is_poisoned()) ? StopReason::kCancelled : StopReason::kError;
+                    if (*job.stop == StopReason::kError) {
+                        job.result.status = error.ok()
+                            ? Status::Error(ErrorCode::kDecodeFailed, "CPLM tree decode failed")
+                            : error;
+                    }
+                }
+                return true;
+            }
+            for (auto& job : jobs) {
+                if (!VerifySpeculativeBatch(job, memory, n_vocab)) {
+                    if (job.index < tree_prior.size()) tree_prior[job.index].length = 0;
+                    if (job.plan.is_poisoned()) (void)tree_spec::ReleaseScratch(job.plan, memory);
+                    if (job.plan.phase != tree_spec::Phase::aborted) job.invalidate();
+                    if (job.cancelled() && !job.plan.is_poisoned()) {
+                        job.stop = StopReason::kCancelled;
+                    } else {
+                        job.result.status = Status::Error(ErrorCode::kDecodeFailed, "CPLM tree verification failed");
+                        job.stop = StopReason::kError;
+                    }
+                }
+            }
+            // No application callback until every private lease is released.
+            for (auto& job : jobs) {
+                if (job.stop) continue;
+                const int before = job.result.generated_tokens;
+                PublishTree(job, memory, capacity);
+#if defined(SONDER_TREE2_PROBE)
+                if (tree_spec::observe_plan) {
+                    tree_spec::observe_plan(count, width, job.plan, job.path, cplm_sessions[job.index], memory);
+                }
+#endif
+                Emit(TelemetryKind::kTokenDecoded, job.result.generated_tokens - before, MsSince(started));
+            }
+        } catch (...) {
+            abort_all();
+            for (auto& job : jobs) {
+                if (job.plan.phase == tree_spec::Phase::committed || job.plan.is_poisoned()) job.invalidate();
+            }
+            throw;
+        }
+        return true;
+    }
+#endif
 
     // Verifies a speculative draft batch of length `k >= 1` using either the
     // default `TargetMatch` reference path (always used for deterministic
@@ -4674,18 +4995,20 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                 cp.embeddings = true;
                 cp.pooling_type = LLAMA_POOLING_TYPE_NONE;
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
-                // Lease 1 is private to GenerateSingleLocked. It is never a public slot.
+                // Only public IDs 0..n_slots-1 are scheduling targets. Each public slot
+                // exclusively owns private scratch ID n_slots + slot in the same unified KV.
                 // Note: MakeContextParams leaves cp.offload_kqv/op_offload=true as upstream defaults;
                 // gate on CPU-only (!llama_supports_gpu_offload && n_gpu_layers == 0) and clear both
-                // offload flags when reserving the TREE2 scratch sequence.
+                // offload flags when reserving TREE2 scratch sequences.
                 impl_->cplm_tree_reserved = !llama_supports_gpu_offload() && options.n_gpu_layers == 0 &&
-                    cp.n_seq_max == 1 &&
+                    cp.n_seq_max >= 1 && cp.n_seq_max <= 4 &&
                     cp.kv_unified && cp.type_k == GGML_TYPE_Q8_0 && cp.type_v == GGML_TYPE_Q8_0 &&
                     cp.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_ENABLED &&
                     impl_->cplm_head->config().use_induction &&
                     impl_->cplm_head->config().bos_token_id >= 0;
                 if (impl_->cplm_tree_reserved) {
-                    cp.n_seq_max = 2;
+                    impl_->tree_prior.resize(cp.n_seq_max);
+                    cp.n_seq_max *= 2;
                     cp.offload_kqv = false;
 #if defined(SONDER_LLAMACPP_HAS_OP_OFFLOAD)
                     cp.op_offload = false;
@@ -4944,9 +5267,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->SyncSharedPrefixDecodeStats();
         if (options.enable_shared_prefix_gqa_cpu_hook) {
             RouteLog(LogLevel::kInfo,
-                     "shared_prefix_gqa_cpu_hook: enabled (Patch 0009 live llama_decode CPU BF16 "
+                     "shared_prefix_gqa_cpu_hook: enabled (Patch 0009 live llama_decode CPU BF16/Q8_0/Q4_0 "
                      "shared-prefix FlashAttention hook active for verified seq_cp unified-KV groups; "
-                     "non-BF16/non-CPU/ineligible calls fall back to upstream ggml)\n");
+                     "ineligible calls fall back to upstream ggml)\n");
         }
 
 #if defined(SONDER_LLAMACPP_HAS_MTMD)
@@ -5087,6 +5410,12 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     impl_->requested_spec_verification_mode = options.spec_verification_mode;
     impl_->effective_spec_verification_mode = ResolveSpeculativeVerificationMode(
         options.spec_verification_mode, impl_->active_spec, /*proposer_has_probabilities=*/false);
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    if (!impl_->tree_prior.empty() && impl_->swa_window == 0 &&
+        impl_->architecture == sonder::inference::ModelArchitecture::attention_only) {
+        impl_->effective_spec_verification_mode = options.spec_verification_mode;
+    }
+#endif
     impl_->spec_verifier.set_mode(impl_->requested_spec_verification_mode);
     impl_->spec_verifier.reset_metrics();
 
@@ -6927,6 +7256,12 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         StampSlotActive(slot_idx, request.owner_tag);
         ObserveAfterOwnerChange();
     }
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    if (slot_idx < tree_prior.size()) {
+        tree_prior[slot_idx] = {};
+        tree_prior[slot_idx].enabled = !request.no_cache_retain && request.spec_override == SpeculativeType::kAuto;
+    }
+#endif
 
     if (Status s = ValidateSeqId(slot_id, std::max<std::uint32_t>(1u, static_cast<std::uint32_t>(slots.size())));
         !s.ok()) {
@@ -7647,24 +7982,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         request.sampling.seed == 0xFFFFFFFFU ? std::random_device{}() : static_cast<std::uint64_t>(request.sampling.seed);
     std::mt19937_64 verify_rng(verify_seed ^ 0x517CC1B727220A95ULL);
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
-    // Explicit per-request opt-in in a prototype build. Do not reinterpret kNone.
-    std::optional<tree_spec::TreeDriver> cplm_tree;
-    if (cplm_tree_reserved && cplm_head && slot_valid && slot_id == 0 && slot_idx == 0 &&
-        slots.size() == 1 && llama_n_seq_max(ctx) >= 2 && !has_media && !request.on_safe_point &&
-        !request.no_cache_retain && !result.state_restored && !restored_from_l2 &&
-        architecture == sonder::inference::ModelArchitecture::attention_only &&
-        !swa_compact_active && swa_window == 0 && !stage_prof && !target_gpu_sampled &&
-        !grammar_sampler && request.sampling.temperature == 0.0F &&
-        request.sampling.repeat_penalty == 1.0F && request.sampling.presence_penalty == 0.0F &&
-        request.sampling.frequency_penalty == 0.0F && request.sampling.logit_bias.empty() &&
-        !request.sampling.compute_logprobs && request.sampling.telemetry_top_k == 0 &&
-        request.spec_override == SpeculativeType::kAuto && req_draft_max > 0 &&
-        pos >= 1 && pos < n_ctx && n_ctx <= 65536 && mem != nullptr) {
-        cplm_tree.emplace(static_cast<std::size_t>(n_ctx));
-        slots[slot_idx].tokens.reserve(static_cast<std::size_t>(n_ctx));
-        cplm_sessions[slot_idx].Reserve(static_cast<std::size_t>(n_ctx));
-        cplm_ws.EnsureDocLen(static_cast<std::size_t>(n_ctx));
-    }
+    tree_spec::Controller tree_policy{};
 #endif
 
     while (true) {
@@ -7675,6 +7993,18 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         const int64_t rem_gen =
             static_cast<int64_t>(request.max_new_tokens) - static_cast<int64_t>(result.generated_tokens);
         const int64_t max_k = std::min<int64_t>({rem_gen - 1, n_ctx - pos - 1, n_batch - 1, n_ubatch - 1});
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        if (!tree_prior.empty() && slot_valid && !has_media && !restored_from_l2 &&
+            !target_gpu_sampled && !grammar_sampler && !stage_prof && max_k > 0 &&
+            request.spec_override == SpeculativeType::kAuto && req_draft_max > 0) {
+            TreeJob job{request, result, verify_rng, tree_policy, active_sampler, slot_idx, slot_id,
+                        pos, cur_tok, nullptr, cancelled, invalidate_slot, emit_token};
+            if (TryTreeBatch({&job, 1}, n_vocab, n_ctx)) {
+                if (job.stop) return finish(*job.stop);
+                continue;
+            }
+        }
+#endif
 
         DecodeAwareAuxGate::DecodeStepScope step_gpu_guard;
         DecodeAwareAuxGate::AuxSliceScope step_aux_guard;
@@ -7814,117 +8144,6 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             draft_tokens.clear();
             step_used_suffix = false;
         }
-#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
-        if (cplm_tree && max_k > 0 && cplm_sessions[slot_idx].size() == static_cast<std::size_t>(pos) &&
-            slots[slot_idx].tokens.size() == static_cast<std::size_t>(pos)) {
-            auto& session = cplm_sessions[slot_idx];
-            const int depth = static_cast<int>(std::min<int64_t>({max_k, req_draft_max, tree_spec::K}));
-            const int rows = static_cast<int>(std::min<int64_t>(
-                {n_batch, n_ubatch, ctx_outputs_max, ctx_outputs_max_per_seq, n_ctx - pos, tree_spec::MaxRows}));
-            const tree_spec::Capacity capacity{rows, 2, 2, static_cast<int>(n_ctx), true};
-            const tree_spec::Stops stop{cplm_head->config().bos_token_id, LLAMA_TOKEN_NULL};
-            tree_spec::Plan plan{};
-            BatchClear(batch);
-            // Unavailable or empty plans take the original one-row route, before Stage.
-            if (cplm_tree->Prepare(batch, capacity, slot_id, 1, cur_tok, session, cplm_ws,
-                                   cplm_last_score, cplm_lp_scratch, stop, depth + 1, false, plan) &&
-                plan.count > 1 && tree_spec::LlamaMemory{mem}.prefix(1, 0) &&
-                tree_spec::LlamaMemory{mem}.prefix(slot_id, plan.base) &&
-                (!plan.branched() || cplm_tree->ReservePromotion(
-                    llama_state_seq_get_size(ctx, slot_id), session.size(), 16u * 1024u * 1024u))) {
-                Status tree_error;
-                int32_t tree_rc = 0;
-                std::array<TokenLogprobInfo, tree_spec::K + 1> info{};
-                int decisions = 0;
-                auto decode = [&] {
-                    tree_rc = DecodeMainContext(batch, GraphEvalKind::kDecode, &tree_error);
-                    llama_synchronize(ctx);
-                    RecordContextAlreadySyncedForAuxGate(&step_gpu_guard, &step_aux_guard);
-                    return tree_rc == 0 && !cancelled();
-                };
-                auto verify_row = [&](const tree_spec::Row& row, std::span<const tree_spec::Proposal> kids,
-                                      bool need, tree_spec::Draw& draw) {
-                    if (!need || cancelled() || decisions >= static_cast<int>(info.size())) return false;
-                    // SampleTokenAt already appends the CPLM row. Never call CplmStep a second time.
-                    const Token tok = sample_target(row.batch_index, &info[static_cast<std::size_t>(decisions++)],
-                                                    row.token);
-                    if (tok == LLAMA_TOKEN_NULL) return false;
-                    draw.token = tok;
-                    draw.accepted = !llama_vocab_is_eog(vocab, tok) &&
-                        std::any_of(kids.begin(), kids.end(), [tok](const auto& x) { return x.token == tok; });
-                    return true;
-                };
-                // cur_tok is already emitted. Always draw one next token even at the deepest leaf.
-                const auto path = cplm_tree->Verify(plan, tree_spec::LlamaMemory{mem}, session,
-                                                    depth + 2, decode, verify_row);
-                step_prio_guard.reset();
-                step_gpu_guard.Release();
-                step_aux_guard.Release();
-                if (!path.ok || decisions != path.consumed || path.pending == LLAMA_TOKEN_NULL ||
-                    !cplm_tree->CompactWinner(ctx, plan, path)) {
-                    if (plan.is_poisoned()) {
-                        // Single-public-slot context, no peer leases. Discard all state.
-                        llama_memory_clear(mem, true);
-                        ClearHostPrefixCaches();
-                        ResetAllSlots();
-                        invalidate_slot();
-                    } else if (tree_rc != 0) {
-                        if (!RecoverOrInvalidateAfterDecodeFailure(owner.load(std::memory_order_acquire), tree_rc,
-                                [&] { return plan.phase == tree_spec::Phase::aborted; },
-                                [&] { ClearHostPrefixCaches(); })) invalidate_slot();
-                    } else if (plan.phase != tree_spec::Phase::aborted) {
-                        invalidate_slot();
-                    }
-                    if (tree_rc == 2 || cancelled()) return finish(StopReason::kCancelled);
-                    if (tree_rc == 1) return finish(StopReason::kContextFull);
-                    result.status = tree_error.ok() ? Status::Error(ErrorCode::kDecodeFailed, "CPLM TREE2 failed")
-                                                    : std::move(tree_error);
-                    return finish(StopReason::kError);
-                }
-                result.effective_spec_method = "cplm-tree2";
-                result.draft_identity = "cplm:pointer";
-                result.effective_draft_limit = std::min(req_draft_max, tree_spec::K);
-                result.spec_fallback_reason.clear();
-                result.draft_tokens += plan.count - 1;
-                auto commit = [&](Token tok) {
-                    slots[slot_idx].tokens.push_back(tok);
-                    ++pos;
-                    AdvanceSwaSlot(slot_idx, mem, slot_id, static_cast<std::uint64_t>(pos));
-                };
-                auto trim_unpublished = [&] {
-                    if (static_cast<std::size_t>(pos) == session.size()) return;
-                    if (!llama_memory_seq_rm(mem, slot_id, static_cast<llama_pos>(pos), -1) ||
-                        !tree_spec::LlamaMemory{mem}.prefix(slot_id, static_cast<int>(pos))) {
-                        invalidate_slot();
-                    } else {
-                        session.Truncate(static_cast<std::size_t>(pos));
-                    }
-                };
-                commit(cur_tok);
-                for (int i = 0; i < path.consumed; ++i) {
-                    const bool bonus = i + 1 == path.consumed;
-                    const Token token = bonus ? path.pending :
-                        plan.rows[static_cast<std::size_t>(path.path[static_cast<std::size_t>(i + 1)])].token;
-                    if (llama_vocab_is_eog(vocab, token)) return finish(StopReason::kEndOfGeneration);
-                    if (cancelled()) { trim_unpublished(); return finish(StopReason::kCancelled); }
-                    bool keep = true;
-                    if (auto status = emit_token(token, std::move(info[static_cast<std::size_t>(i)]), keep);
-                        !status.ok()) {
-                        trim_unpublished();
-                        result.status = std::move(status);
-                        return finish(StopReason::kError);
-                    }
-                    if (!bonus) { commit(token); ++result.draft_accepted_tokens; }
-                    else cur_tok = token;
-                    if (!keep || cancelled()) { trim_unpublished(); return finish(StopReason::kCancelled); }
-                }
-                Emit(TelemetryKind::kTokenDecoded, path.consumed, MsSince(step_start));
-                if (result.generated_tokens >= request.max_new_tokens) return finish(StopReason::kMaxTokens);
-                if (pos >= n_ctx) return finish(StopReason::kContextFull);
-                continue;
-            }
-        }
-#endif
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
         if (!draft_tokens.empty() && architecture == sonder::inference::ModelArchitecture::hybrid &&
             draft_tokens.size() > static_cast<std::size_t>(rs_cap)) {
@@ -8300,6 +8519,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         int32_t effective_draft_max = 0;
         AdaptiveDraftController adaptive_ctrl{0};
         std::mt19937_64 verify_rng{};
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        tree_spec::Controller tree_policy{};
+#endif
         std::size_t ngram_indexed = 0;
         int32_t batch_logit_idx = -1;
         // Per-request isolated speculation transition state, exact committed
@@ -8885,6 +9107,12 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const bool prev_no_cache =
             (s->slot_idx < slot_no_cache_retain.size() && slot_no_cache_retain[s->slot_idx] != 0u);
         s->no_cache_retain = req.no_cache_retain;
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        if (s->slot_idx < tree_prior.size()) {
+            tree_prior[s->slot_idx] = {};
+            tree_prior[s->slot_idx].enabled = !req.no_cache_retain && req.spec_override == SpeculativeType::kAuto;
+        }
+#endif
         if (s->slot_idx < slot_no_cache_retain.size()) {
             slot_no_cache_retain[s->slot_idx] = req.no_cache_retain ? 1u : 0u;
         }
@@ -9425,6 +9653,24 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
     const StreamPriority exec_stream_prio = EffectiveMainStreamPriority(
         options.workload_role, options.main_stream_priority, options.aux_stream_priority);
     DecodeAwareAuxGate::DecodeSessionScope worker_decode_session;
+    // Track monotonic queue-cancellation count so self-pruning arrivals between
+    // iterations still reset sustained low-concurrency cooldown timers.
+    std::uint64_t seen_queue_cancelled = stat_queue_cancelled.load(std::memory_order_acquire);
+    auto note_pending_disruption = [&](bool before_prune) noexcept {
+        const std::uint64_t cur_qc = stat_queue_cancelled.load(std::memory_order_acquire);
+        const bool saw_qc = (cur_qc != seen_queue_cancelled);
+        if (saw_qc) seen_queue_cancelled = cur_qc;
+        if (active.empty()) return;
+        const bool has_pending = before_prune && (pending_count.load(std::memory_order_acquire) > 0);
+        if (!has_pending && !saw_qc) return;
+        const SpecSuspendReason reason =
+            (has_pending && pending_exclusive_count.load(std::memory_order_acquire) > 0)
+                ? SpecSuspendReason::kExclusivePending
+                : SpecSuspendReason::kPendingRequest;
+        for (auto& sp : active) {
+            sp->spec_transition.NoteConcurrencyDisruption(reason);
+        }
+    };
 
     try {
     while (true) {
@@ -9445,9 +9691,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         }
 
         // 0b. Prune cancelled pending requests independently of slot availability.
+        note_pending_disruption(/*before_prune=*/true);
         if (pending_count.load(std::memory_order_acquire) > 0) {
             PruneCancelledPending();
         }
+        note_pending_disruption(/*before_prune=*/false);
 
         // 1. Sleep cleanly when no active requests are in flight.
         if (active.empty()) {
@@ -9479,7 +9727,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // 2. Admit pending requests into free slots (zero lock overhead when queue is empty).
         if (pending_count.load(std::memory_order_acquire) > 0) {
             while (true) {
+                note_pending_disruption(/*before_prune=*/true);
                 PruneCancelledPending();
+                note_pending_disruption(/*before_prune=*/false);
                 PendingRequest* exclusive_task = nullptr;
                 PendingRequest* admitted_task = nullptr;
                 SlotSelection sel{};
@@ -9556,6 +9806,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // 3. Evict cancelled or selectively suspended slots before running the next batch step.
         for (auto it = active.begin(); it != active.end();) {
             if ((*it)->IsCancelled()) {
+                (*it)->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
                 finish_slot(**it, StopReason::kCancelled);
                 it = active.erase(it);
             } else if (poll_slot_safe_point(**it)) {
@@ -9574,6 +9825,59 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (!is_aux_workload && gate_active && !worker_decode_session.active()) {
             worker_decode_session = aux_gate->EnterDecodeSession(aux_domain);
         }
+
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+        // Use the same owner transaction before either the single remaining
+        // worker fast path or the multi-request continuous-batching path.
+        if (!tree_prior.empty() && active.size() <= 4u && prefix_coalescer.HeldFollowerCount() == 0u &&
+            std::all_of(active.begin(), active.end(), [](const auto& ptr) {
+                return ptr->phase == BatchSlotPhase::kDecode && ptr->slot_valid &&
+                       !ptr->target_gpu_sampled && !ptr->grammar_sampler && !ptr->result.stage_timings.enabled;
+            }) && std::any_of(active.begin(), active.end(), [](const auto& ptr) {
+                return ptr->task->req->spec_override == SpeculativeType::kAuto;
+            })) {
+            std::vector<TreeJob> jobs;
+            jobs.reserve(active.size());
+            for (auto& ptr : active) {
+                auto& s = *ptr;
+                jobs.push_back(TreeJob{*s.task->req, s.result, s.verify_rng, s.tree_policy, s.active_sampler,
+                    s.slot_idx, s.slot_id, s.pos, s.cur_tok, &s.committed_tokens,
+                    [&, item = ptr.get()] { return worker_stop.load(std::memory_order_relaxed) || item->IsCancelled(); },
+                    [&, item = ptr.get()] { invalidate_slot(*item); },
+                    [&, item = ptr.get()](Token t, TokenLogprobInfo&& lp, bool& keep) {
+                        return emit_slot_token(*item, t, std::move(lp), keep);
+                    }});
+            }
+            abort_requested.store(false, std::memory_order_relaxed);
+            active_cancel = nullptr;
+            batch_abort_fn = [&] {
+                return worker_stop.load(std::memory_order_relaxed) ||
+                    std::all_of(active.begin(), active.end(), [](const auto& p) { return p->IsCancelled(); });
+            };
+            const bool handled = TryTreeBatch(jobs, n_vocab, n_ctx);
+            batch_abort_fn = nullptr;
+            if (handled) {
+                for (std::size_t j = 0; j < jobs.size(); ++j) {
+                    if (jobs[j].stop) {
+                        if (*jobs[j].stop == StopReason::kCancelled) {
+                            active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+                        } else if (jobs.size() > 1u) {
+                            active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
+                        }
+                        finish_slot(*active[j], *jobs[j].stop);
+                    } else {
+                        if (jobs.size() > 1u) {
+                            active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
+                        }
+                        active[j]->last_service_time_us = NowUs();
+                    }
+                }
+                active.erase(std::remove_if(active.begin(), active.end(),
+                                            [](const auto& p) { return p->task == nullptr; }), active.end());
+                continue;
+            }
+        }
+#endif
 
         // 4. Case A: Zero-overhead single-request fast path when exactly 1
         // request is active and no other request is waiting in the queue.
@@ -9815,6 +10119,13 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
                 const SpeculationTransitionDecision dec =
                     s.spec_transition.EvaluateSingleRequestStep(rin, reactivation_policy);
+                if (!dec.should_reactivate &&
+                    (dec.block_reason == SpecSuspendReason::kMultiRequestBatch ||
+                     dec.block_reason == SpecSuspendReason::kPendingRequest ||
+                     dec.block_reason == SpecSuspendReason::kExclusivePending ||
+                     dec.block_reason == SpecSuspendReason::kCancelled)) {
+                    s.spec_transition.NoteConcurrencyDisruption(dec.block_reason);
+                }
                 if (dec.should_reactivate) {
                     bool ready_ok = true;
                     if (dec.requires_history_rebuild) {
@@ -9883,6 +10194,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     fast_dec_slice_guard = aux_gate->AcquireAuxSlice(aux_domain, batch_abort_fn);
                     if (!fast_dec_slice_guard.acquired()) {
                         batch_abort_fn = nullptr;
+                        s.spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
                         finish_slot(s, StopReason::kCancelled);
                         active.clear();
                         continue;
@@ -10744,6 +11056,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         if (s->spec_transition.configured_mode() == SlotSpecMode::kDraftMtp) {
                             s->spec_transition.SuspendForBatch(SpecSuspendReason::kMultiRequestBatch);
                             sync_slot_flags_from_transition(*s);
+                        } else if (s->spec_transition.suspended_for_batch()) {
+                            s->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
                         }
 
                         if (s->step_sample_deadlock) {
@@ -10933,7 +11247,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         for (auto& sp : active) {
             const bool had_spec_enabled =
                 sp->mtp_enabled || sp->suffix_enabled || sp->ngram_mod_enabled || sp->ngram_short_enabled;
+            const bool slot_cancelled = sp->IsCancelled();
             suspend_slot_for_batch(*sp, batch_suspend_reason);
+            if (slot_cancelled) {
+                sp->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+            }
             if (had_spec_enabled) {
                 sp->result.spec_transitioned_during_request = true;
                 sp->result.effective_spec_method = "none";
@@ -11114,16 +11432,17 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         const auto step_start = Clock::now();
         auto decode_start = step_start;
         Status decode_err;
-        // Opt-in live CPU BF16 / Q8_0 shared-prefix FlashAttention hook (Patch 0009):
-        // attaches `ggml_custom_4d` only when CPU-only, BF16 or Q8_0 KV cache, and at least one
+        // Opt-in live CPU BF16 / Q8_0 / Q4_0 shared-prefix FlashAttention hook (Patch 0009):
+        // attaches `ggml_custom_4d` only when CPU-only, BF16, Q8_0 or Q4_0 KV cache, and at least one
         // `SlotSharedKvLineageTable`-verified `seq_cp` decode group is packed in `plan`.
         LiveSharedPrefixFaHookState live_fa_hook_state;
         const bool kv_pair_bf16 = (options.type_k == KvCacheType::kBF16 && options.type_v == KvCacheType::kBF16);
         const bool kv_pair_q8_0 = (options.type_k == KvCacheType::kQ8_0 && options.type_v == KvCacheType::kQ8_0);
+        const bool kv_pair_q4_0 = (options.type_k == KvCacheType::kQ4_0 && options.type_v == KvCacheType::kQ4_0);
         const bool can_install_live_fa_hook =
             options.enable_shared_prefix_gqa_cpu_hook &&
             (options.n_gpu_layers == 0) &&
-            (kv_pair_bf16 || kv_pair_q8_0) &&
+            (kv_pair_bf16 || kv_pair_q8_0 || kv_pair_q4_0) &&
             (decode_group_plan.fused_groups > 0u) &&
             (!is_aux_workload || !gate_active || batch_slice_guard.acquired());
         auto build_live_fa_hook_state = [&](const PlannedBatchStep& step_plan,
@@ -11133,6 +11452,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             live_fa_hook_state.batch_n_tokens = static_cast<std::size_t>(std::max<int32_t>(0, batch.n_tokens));
             live_fa_hook_state.allow_avx2 = true;
             live_fa_hook_state.enable_q8_native = kv_pair_q8_0;
+            live_fa_hook_state.enable_q4_native = kv_pair_q4_0;
             live_fa_hook_state.pool = shared_prefix_gqa_pool.get();
             live_fa_hook_state.callback_invocations.store(0u, std::memory_order_relaxed);
             live_fa_hook_state.failed_layers.store(0u, std::memory_order_relaxed);
@@ -11230,7 +11550,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     recompute_decode_group_plan(step_plan);
                     pack_plan(step_plan);
                     if (options.enable_shared_prefix_gqa_cpu_hook &&
-                        options.n_gpu_layers == 0 && (kv_pair_bf16 || kv_pair_q8_0)) {
+                        options.n_gpu_layers == 0 && (kv_pair_bf16 || kv_pair_q8_0 || kv_pair_q4_0)) {
                         build_live_fa_hook_state(step_plan, decode_group_plan);
                         live_fa_hook_guard.Install(ctx, live_fa_hook_state);
                     }

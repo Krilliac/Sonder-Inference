@@ -21,6 +21,7 @@
 
 #if (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
 #include <cpuid.h>
+#include <immintrin.h>
 #define SONDER_RMOE_X86_GCC 1
 #else
 #define SONDER_RMOE_X86_GCC 0
@@ -82,7 +83,9 @@ thread_local bool t_force_routed_moe_scalar = false;
     __asm__ __volatile__("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
     if ((xcr0_lo & 6u) != 6u) return false;
     if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) return false;
-    return (ebx & (1u << 5)) != 0u;
+    if ((ebx & (1u << 5)) == 0u) return false;
+    if ((_mm_getcsr() & 0xE040u) != 0u) return false;
+    return true;
 #else
     return false;
 #endif
@@ -1294,7 +1297,7 @@ bool EvaluateRoutedMoeLayerWithPredispatch(const RoutedMoeLayerPacked& layer,
     // when explicitly requested and compatible with predispatch::Fused.
     predispatch::Route route{};
     const bool use_avx2 = UseRoutedMoeAvx2(allow_avx2);
-    if (use_avx2) {
+    if (use_avx2 && predispatch::HasRoutedPredispatchAvx2()) {
         RoutedMoeTeam* pd_team = nullptr;
         if (team != nullptr && num_threads > 1 &&
             (team->num_threads() == 2 || team->num_threads() == 4)) {

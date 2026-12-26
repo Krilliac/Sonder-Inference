@@ -225,8 +225,8 @@ struct LoadOptions {
     // (when n_slots > 1 and prefix_cache is enabled). Explicitly bypassed on
     // hybrid/recurrent models without a valid checkpoint.
     bool prefix_coalesce = true;
-    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16 GQA execution hook (Patch 0009,
-    // default off). When enabled on CPU-only unified-KV BF16 contexts, `llama_decode`
+    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16/Q8_0/Q4_0 GQA execution hook (Patch 0009,
+    // default off). When enabled on eligible CPU-only unified-KV contexts, `llama_decode`
     // invokes the hook for verified `seq_cp` decode groups and records callback-measured
     // `executed_saved_kv_bytes` separately from `planned_saved_kv_bytes`.
     bool enable_shared_prefix_gqa_cpu_hook = false;

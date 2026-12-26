@@ -6,9 +6,66 @@
 #define CPLM_TREE_SPEC_NATIVE
 #endif
 #include "cplm_tree_spec_engine.hpp"
+#include "cplm_tree_sampling.hpp"
 #include <vector>
 
 namespace sonder::backends::llamacpp::tree_spec {
+
+// Private scratch sequence ID for public slot `slot` when reserving `1..4` public slots
+// (`n_seq_max = 2 * public_count`). Public IDs stay `0 .. public_count - 1`.
+[[nodiscard]] constexpr Id ScratchId(int public_count, Id slot) noexcept {
+    return public_count >= 1 && public_count <= 4 && slot >= 0 && slot < public_count
+               ? public_count + slot
+               : -1;
+}
+
+// Single owner. Persist only the active slices of a successful score. Do not
+// point into the worker's recycled workspace or another slot's vocabulary.
+struct PriorRow {
+    std::vector<float> ind, sym, lp;
+    bool enabled{};
+    std::size_t length{};
+    CplmScoreResult score{};
+
+    void Save(const CplmSession& session, const CplmWorkspace& ws,
+              const CplmScoreResult& res, std::span<const float> log_probs) noexcept {
+        length = 0;
+        const auto n = session.size() - session.current_doc_start();
+        if (!n || n > 65536 || ws.sc_sym.size() < n || ws.sc_ind.size() < n - 1) return;
+        try {
+            lp.assign(log_probs.begin(), log_probs.end());
+            ind.resize(n - 1);
+            sym.resize(n);
+        } catch (...) { return; }  // Losing a snapshot disables drafting for this step.
+        for (std::size_t i = 0; i < n; ++i) sym[i] = ws.sc_sym[i] - res.lse_sym_all;
+        for (std::size_t i = 0; i + 1 < n; ++i) ind[i] = ws.sc_ind[i] - res.lse_ind_all;
+        score = res;
+        length = session.size();
+    }
+
+    [[nodiscard]] Draft Propose(const CplmSession& session, Id pending, Stops stop, int depth,
+                                int max_nodes, Controller& policy, std::vector<Anchor>& anchors) const {
+        Draft d{};
+        if (depth <= 0 || max_nodes <= 0 || !length || session.size() != length ||
+            pending < 0 || static_cast<std::size_t>(pending) >= lp.size() || stop.end(pending)) return {};
+        const auto doc = session.tokens().subspan(session.current_doc_start());
+        if (doc.size() != sym.size()) return {};
+        try { anchors.resize(doc.size()); } catch (...) { return {}; }
+        const PointerRow<float> ptr{ind, sym, score.log_w_ind,
+                                    lp[static_cast<std::size_t>(pending)], score.copy_gate};
+        if (!BuildDraftTree(doc, pending, depth, stop, ptr, anchors, d, true)) return {};
+        d.Limit(policy.Select(d.f));
+        if (d.Nodes() > max_nodes) d.Limit({Mode::CHAIN, std::min(depth, max_nodes)});
+        return d;
+    }
+};
+
+#if defined(SONDER_TREE2_PROBE)
+// Observation only. Conformance tests may install these before loading.
+inline void (*observe_row)(Id, const Row&, std::span<const float>, std::span<const double>,
+                           std::span<const Proposal>, std::span<const Proposal>) = nullptr;
+inline void (*observe_plan)(int, int, const Plan&, const Result&, const CplmSession&, LlamaMemory) = nullptr;
+#endif
 
 struct TreeDriver {
     Controller controller{};

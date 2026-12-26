@@ -4,50 +4,74 @@
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86)) && !defined(_M_ARM64) && !defined(_M_ARM64EC)
 #include <immintrin.h>
+#include <intrin.h>
 #define SONDER_RPRED_HAS_AVX2 1
+#define SONDER_RPRED_TARGET
+#define LEAF static __forceinline
+#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__x86_64__) || defined(__i386__))
+#include <immintrin.h>
+#define SONDER_RPRED_HAS_AVX2 1
+#define SONDER_RPRED_TARGET __attribute__((target("avx2,fma")))
+#define LEAF static inline __attribute__((always_inline))
 #else
 #define SONDER_RPRED_HAS_AVX2 0
+#define SONDER_RPRED_TARGET
 #endif
 
 namespace sonder::backends::llamacpp::predispatch::detail {
-#if SONDER_RPRED_HAS_AVX2
-#define LEAF static __forceinline
 
-LEAF __m256 splat(float v) noexcept { return _mm256_set1_ps(v); }
-LEAF __m256 magnitude(__m256 v) noexcept {
+bool HasCompiledAvx2Leaves() noexcept {
+    return SONDER_RPRED_HAS_AVX2 != 0;
+}
+
+#if SONDER_RPRED_HAS_AVX2
+
+LEAF SONDER_RPRED_TARGET int FindFirstSetBit(unsigned mask) noexcept {
+    if (mask == 0u) return 0;
+#if defined(_MSC_VER)
+    unsigned long id = 0;
+    _BitScanForward(&id, static_cast<unsigned long>(mask));
+    return static_cast<int>(id);
+#else
+    return __builtin_ctz(mask);
+#endif
+}
+
+LEAF SONDER_RPRED_TARGET __m256 splat(float v) noexcept { return _mm256_set1_ps(v); }
+LEAF SONDER_RPRED_TARGET __m256 magnitude(__m256 v) noexcept {
     return _mm256_andnot_ps(splat(g_routed_moe_constants.sign), v);
 }
-LEAF __m256 finite(__m256 v) noexcept {
+LEAF SONDER_RPRED_TARGET __m256 finite(__m256 v) noexcept {
     const __m256i mask = _mm256_set1_epi32(g_routed_moe_constants.exp_mask);
     const __m256i exponent = _mm256_and_si256(mask, _mm256_castps_si256(v));
     return _mm256_and_ps(v, _mm256_castsi256_ps(_mm256_cmpgt_epi32(mask, exponent)));
 }
-LEAF __m256d squares(__m256 x, __m256d sum) noexcept {
+LEAF SONDER_RPRED_TARGET __m256d squares(__m256 x, __m256d sum) noexcept {
     // Widen before squaring so that even finite FLT_MAX inputs have finite energy.
     const __m256d a = _mm256_cvtps_pd(_mm256_castps256_ps128(x));
     const __m256d b = _mm256_cvtps_pd(_mm256_extractf128_ps(x, 1));
     return _mm256_add_pd(sum, _mm256_fmadd_pd(a, a, _mm256_mul_pd(b, b)));
 }
-LEAF double sum4(__m256d v) noexcept {
+LEAF SONDER_RPRED_TARGET double sum4(__m256d v) noexcept {
     const __m128d t = _mm_add_pd(_mm256_castpd256_pd128(v), _mm256_extractf128_pd(v, 1));
     return _mm_cvtsd_f64(_mm_add_sd(t, _mm_unpackhi_pd(t, t)));
 }
-LEAF double inverse(double energy, float eps) noexcept {
+LEAF SONDER_RPRED_TARGET double inverse(double energy, float eps) noexcept {
     const double mean = energy * constants.inv_width + eps;
     if (mean == 0.0) return 0.0F;
     const __m128d m = _mm_set_sd(mean);
     return constants.one / _mm_cvtsd_f64(_mm_sqrt_sd(m, m));
 }
-LEAF float reported_inverse(double r) noexcept {
+LEAF SONDER_RPRED_TARGET float reported_inverse(double r) noexcept {
     return static_cast<float>(r < constants.max_float ? r : constants.max_float);
 }
-LEAF __m128 max8(__m256 v) noexcept {
+LEAF SONDER_RPRED_TARGET __m128 max8(__m256 v) noexcept {
     __m128 t = _mm_max_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     t = _mm_max_ps(t, _mm_permute_ps(t, 0x4e));
     return _mm_max_ps(t, _mm_permute_ps(t, 0xb1));
 }
 
-LEAF bool codes(__m256 a, __m256 b, __m256 c, __m256 d,
+LEAF SONDER_RPRED_TARGET bool codes(__m256 a, __m256 b, __m256 c, __m256 d,
                 RoutedMoeQ8& dst, float& peak) noexcept {
     const __m256 ab = _mm256_max_ps(magnitude(a), magnitude(b));
     const __m256 cd = _mm256_max_ps(magnitude(c), magnitude(d));
@@ -73,7 +97,7 @@ LEAF bool codes(__m256 a, __m256 b, __m256 c, __m256 d,
 // Four experts per YMM, two independent channel lanes each. These are
 // value arguments to allow MSVC to keep loop-carried sums in registers.
 template<int groups, int chain>
-LEAF __m256 update(__m256 sum, __m256 v, const float* row) noexcept {
+LEAF SONDER_RPRED_TARGET __m256 update(__m256 sum, __m256 v, const float* row) noexcept {
     constexpr int i = chain % groups;
     const float* w = row + 8 * i;
     constexpr bool all_pairs = groups >= 3 && chain < groups;
@@ -92,13 +116,13 @@ LEAF __m256 update(__m256 sum, __m256 v, const float* row) noexcept {
     return sum;
 }
 
-LEAF __m256 merge(__m256 a, __m256 b) noexcept {
+LEAF SONDER_RPRED_TARGET __m256 merge(__m256 a, __m256 b) noexcept {
     const __m256 sums = _mm256_hadd_ps(a, b);
     return _mm256_castpd_ps(_mm256_permute4x64_pd(_mm256_castps_pd(sums), 0xd8));
 }
 
 template<int groups>
-LEAF void accumulate_group(const float* row, const float* x, const float* gamma,
+LEAF SONDER_RPRED_TARGET void accumulate_group(const float* row, const float* x, const float* gamma,
                            RoutedMoeQ8* dst, Partial& partial) noexcept {
     const __m256 zero = _mm256_setzero_ps();
     __m256 za = zero, zb = zero, zc = zero, zd = zero;
@@ -138,7 +162,7 @@ LEAF void accumulate_group(const float* row, const float* x, const float* gamma,
     partial.energy = sum4(energy);
 }
 
-void Accumulate(const Router& router, int shard, const float* x, const float* gamma,
+SONDER_RPRED_TARGET void Accumulate(const Router& router, int shard, const float* x, const float* gamma,
                 RoutedMoeQ8* dst, Partial& partial) noexcept {
     const int off = shard * (width / shards);
     const int groups = (router.experts + 3) / 4;
@@ -152,7 +176,7 @@ void Accumulate(const Router& router, int shard, const float* x, const float* ga
     else accumulate_group<4>(row, x, gamma, dst, partial);
 }
 
-LEAF __m256 reduce(const Partial* parts, int offset, float inv) noexcept {
+LEAF SONDER_RPRED_TARGET __m256 reduce(const Partial* parts, int offset, float inv) noexcept {
     const __m256 a = _mm256_add_ps(_mm256_loadu_ps(parts[0].dots + offset),
                                     _mm256_loadu_ps(parts[1].dots + offset));
     const __m256 b = _mm256_add_ps(_mm256_loadu_ps(parts[2].dots + offset),
@@ -160,20 +184,18 @@ LEAF __m256 reduce(const Partial* parts, int offset, float inv) noexcept {
     return finite(_mm256_mul_ps(_mm256_add_ps(a, b), splat(inv)));
 }
 
-LEAF int winner(__m256 lo, __m256 hi, __m128& score) noexcept {
+LEAF SONDER_RPRED_TARGET int winner(__m256 lo, __m256 hi, __m128& score) noexcept {
     score = max8(_mm256_max_ps(lo, hi));
     const __m256 m = _mm256_broadcastss_ps(score);
     const int low = _mm256_movemask_ps(_mm256_cmp_ps(lo, m, _CMP_EQ_OQ));
     const int high = _mm256_movemask_ps(_mm256_cmp_ps(hi, m, _CMP_EQ_OQ));
-    unsigned long id;
-    // At least two finite candidates before removal. BSF selects the lowest tied ID.
-    _BitScanForward(&id, static_cast<unsigned long>(low | (high << 8)));
-    return static_cast<int>(id);
+    // At least two finite candidates before removal. Lowest tied ID wins.
+    return FindFirstSetBit(static_cast<unsigned>(low | (high << 8)));
 }
 
 // exp(-gap) via the same base-2 polynomial and gradual underflow shift as
 // routed_moe_swiglu_avx2.cpp. Clamp BEFORE conversion to integer exponents.
-LEAF __m128 relative(__m128 gap) noexcept {
+LEAF SONDER_RPRED_TARGET __m128 relative(__m128 gap) noexcept {
     const auto& lut = g_routed_moe_constants;
     const __m128 x = _mm_max_ps(_mm_mul_ps(gap, _mm_set1_ps(lut.neg_log2e)),
                                 _mm_set1_ps(lut.floor_val));
@@ -192,7 +214,7 @@ LEAF __m128 relative(__m128 gap) noexcept {
     return _mm_mul_ps(v, _mm_blendv_ps(one, _mm_set1_ps(lut.tiny), low));
 }
 
-LEAF void hint(const RoutedMoePair* base, Hint mode) noexcept {
+LEAF SONDER_RPRED_TARGET void hint(const RoutedMoePair* base, Hint mode) noexcept {
     if (mode == Hint::None) return;
     // First K-block in each of the four 8-row panels of hidden tile 0.
     // At +0 both scales, at +64 gate and up stripe data.
@@ -208,7 +230,7 @@ LEAF void hint(const RoutedMoePair* base, Hint mode) noexcept {
     }
 }
 
-bool Finish(const Router& router, const Partial* part, float eps, int k,
+SONDER_RPRED_TARGET bool Finish(const Router& router, const Partial* part, float eps, int k,
             RoutedMoeQ8* dst, Route& route, Hint mode) noexcept {
     if (router.extreme_weights || part[0].energy < 0.0 || part[1].energy < 0.0 ||
         part[2].energy < 0.0 || part[3].energy < 0.0) return false;
@@ -232,7 +254,7 @@ bool Finish(const Router& router, const Partial* part, float eps, int k,
     return true;
 }
 
-void Rank(const Router& router, int k, Route& route, Hint mode) noexcept {
+SONDER_RPRED_TARGET void Rank(const Router& router, int k, Route& route, Hint mode) noexcept {
     __m256 lo = _mm256_loadu_ps(route.logits), hi = _mm256_loadu_ps(route.logits + 8);
     const __m256i i0 = _mm256_load_si256(reinterpret_cast<const __m256i*>(constants.index));
     const __m256i i1 = _mm256_load_si256(reinterpret_cast<const __m256i*>(constants.index + 8));
@@ -263,7 +285,7 @@ void Rank(const Router& router, int k, Route& route, Hint mode) noexcept {
 }
 
 // K0 materializes the normalized row and uses ordinary row-major GEMV.
-float Normalize(const float* x, const float* gamma, float eps, float* y) noexcept {
+SONDER_RPRED_TARGET float Normalize(const float* x, const float* gamma, float eps, float* y) noexcept {
     __m256d energy = _mm256_setzero_pd();
     for (int i = 0; i < width; i += 8)
         energy = squares(finite(_mm256_loadu_ps(x + i)), energy);
@@ -284,7 +306,7 @@ float Normalize(const float* x, const float* gamma, float eps, float* y) noexcep
     return inv;
 }
 
-float Dot(const float* row, const float* y) noexcept {
+SONDER_RPRED_TARGET float Dot(const float* row, const float* y) noexcept {
     __m256 a = _mm256_setzero_ps(), b = a, c = a, d = a;
     for (int i = 0; i < width; i += 32) {
         a = _mm256_fmadd_ps(_mm256_loadu_ps(row + i), _mm256_loadu_ps(y + i), a);

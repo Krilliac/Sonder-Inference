@@ -3466,7 +3466,7 @@ void ComputeSingleRowExactStridedKvBf16(const ggml_tensor* q_t,
     }
 }
 
-void ComputeSingleRowExactStridedKvGgmlQ8(const ggml_tensor* q_t,
+void ComputeSingleRowExactStridedKvNative(const ggml_tensor* q_t,
                                           const ggml_tensor* k_t,
                                           const ggml_tensor* v_t,
                                           const ggml_tensor* mask_t,
@@ -3535,17 +3535,18 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
             cur_cell_gen = 0u;
         }
 
+        const bool is_q4_native = (k_t->type == GGML_TYPE_Q4_0 && v_t->type == GGML_TYPE_Q4_0);
         const bool is_q8_native = (k_t->type == GGML_TYPE_Q8_0 && v_t->type == GGML_TYPE_Q8_0);
         const bool is_bf16 = (k_t->type == GGML_TYPE_BF16 && v_t->type == GGML_TYPE_BF16);
-        if (!is_q8_native && !is_bf16) {
+        if (!is_q8_native && !is_q4_native && !is_bf16) {
             owner->failed_layers.fetch_add(1u, std::memory_order_relaxed);
             return;
         }
         std::uint64_t layer_saved_reads = 0u;
         std::uint64_t layer_saved_bytes = 0u;
         const std::uint64_t bytes_per_tok_layer =
-            is_q8_native
-                ? (static_cast<std::uint64_t>(n_kv_head) * static_cast<std::uint64_t>(dim / 32u) * 2u * 34u)
+            (is_q8_native || is_q4_native)
+                ? (static_cast<std::uint64_t>(n_kv_head) * static_cast<std::uint64_t>(dim / 32u) * 2u * (is_q4_native ? 18u : 34u))
                 : (static_cast<std::uint64_t>(n_kv_head) * static_cast<std::uint64_t>(dim) * 2u * sizeof(std::uint16_t));
 
         const auto* k_base = static_cast<const std::uint8_t*>(k_t->data);
@@ -3653,7 +3654,7 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
                 }
             }
 
-            if (is_q8_native) {
+            if (is_q8_native || is_q4_native) {
                 bool has_dup_id = false;
                 if (grp.num_agents <= static_cast<std::size_t>(kGgmlQ8MaxAgents) &&
                     dim == static_cast<std::size_t>(kGgmlQ8HeadDim) &&
@@ -3696,11 +3697,11 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
                             CheckedMul(n_kv - 1u, k_t->nb[1], &k_nb1_span) &&
                             CheckedMul(n_kv_head - 1u, k_t->nb[2], &k_nb2_span) &&
                             CheckedAdd(k_nb1_span, k_nb2_span, &k_req_sz) &&
-                            CheckedAdd(k_req_sz, 136u, &k_req_sz) &&
+                            CheckedAdd(k_req_sz, is_q4_native ? 72u : 136u, &k_req_sz) &&
                             CheckedMul(n_kv - 1u, v_t->nb[1], &v_nb1_span) &&
                             CheckedMul(n_kv_head - 1u, v_t->nb[2], &v_nb2_span) &&
                             CheckedAdd(v_nb1_span, v_nb2_span, &v_req_sz) &&
-                            CheckedAdd(v_req_sz, 136u, &v_req_sz);
+                            CheckedAdd(v_req_sz, is_q4_native ? 72u : 136u, &v_req_sz);
                         if (!bytes_ok) {
                             continue;
                         }
@@ -3717,8 +3718,8 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
                         for (std::size_t a = 0u; a < grp.num_agents; ++a) {
                             qb.suffix[a] = {suffix_cells[a].data(), static_cast<int>(suffix_cells[a].size())};
                         }
-                        if (ExecuteSharedPrefixGqaDecodeGgmlQ8_0(qb, owner->native_q8_ws, owner->pool, 8,
-                                                                  owner->allow_avx2)) {
+                        if ((is_q4_native ? ExecuteSharedPrefixGqaDecodeGgmlQ4_0 : ExecuteSharedPrefixGqaDecodeGgmlQ8_0)(
+                                qb, owner->native_q8_ws, owner->pool, 8, owner->allow_avx2)) {
                             for (std::size_t a = 0u; a < grp.num_agents; ++a) {
                                 float* dst_tok = WriteDstTokPtr(dst, grp.tok_start + a, n_tok_per_slice);
                                 std::memcpy(dst_tok,
@@ -3898,8 +3899,8 @@ void LiveSharedPrefixFaCustom4dCallback(ggml_tensor* dst, int ith, int nth, void
         ScopedGqaScratch sc_guard;
         for (std::size_t t = 0; t < n_tokens; ++t) {
             if (handled[t] != 0u) continue;
-            if (is_q8_native) {
-                ComputeSingleRowExactStridedKvGgmlQ8(q_t, k_t, v_t, mask_t, kv_rows_t, t, n_tok_per_slice,
+            if (is_q8_native || is_q4_native) {
+                ComputeSingleRowExactStridedKvNative(q_t, k_t, v_t, mask_t, kv_rows_t, t, n_tok_per_slice,
                                                      layer_state->kq_scale, dst, sc_guard.get());
             } else {
                 ComputeSingleRowExactStridedKvBf16(q_t, k_t, v_t, mask_t, kv_rows_t, t, n_tok_per_slice,
@@ -3932,6 +3933,8 @@ const GgmlQ8SharedPrefixMath g_ggml_q8_shared_prefix_math = {
     -2139062144,
     0x10001,
     0x400000,
+    0x0f0f0f0f,
+    0x08080808,
 };
 }  // extern "C"
 
@@ -3991,7 +3994,36 @@ void GgmlQ8QuantizeQuery(GgmlQ8WorkingQuery& q, const float* f) noexcept {
     }
 }
 
-void GgmlQ8ScalarScan(const GgmlQ8ScanDesc& s) noexcept {
+// Borrowed FP32 input; writes only this task's working query. No allocation or TLS.
+void GgmlQ4QuantizeQuery(GgmlQ8WorkingQuery& q, const float* f) noexcept {
+    q.f32 = f;
+    q.nan = 0.0F;
+    for (int i = 0; i < kGgmlQ8HeadDim; ++i) {
+        if (!std::isfinite(f[i])) {
+            GgmlQ8QuantizeQuery(q, f);  // Propagate NaNs without converting them to integers.
+            return;
+        }
+    }
+    alignas(32) GgmlBlockQ8_0 packed[4]{};
+    ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float(f, packed, kGgmlQ8HeadDim);
+    for (int b = 0; b < 4; ++b) {
+        q.d[b] = GgmlQ8FromHalf(packed[b].d_f16);
+        q.s[b] = 0;
+        for (int j = 0; j < 32; ++j) {
+            q.qs[b * 32 + j] = packed[b].qs[j];
+            q.s[b] += packed[b].qs[j];
+        }
+    }
+}
+
+[[nodiscard]] inline int NativeKvCode(const std::int8_t* payload, std::size_t j, bool q4) noexcept {
+    if (!q4) return payload[j];
+    const unsigned byte = static_cast<unsigned char>(payload[j % 16u]);
+    return static_cast<int>((byte >> (j < 16u ? 0u : 4u)) & 15u) - 8;
+}
+
+void GgmlNativeScalarScan(const GgmlQ8ScanDesc& s, bool native_q4) noexcept {
+    const int stride = native_q4 ? 18 : 34;
     for (int t = 0; t < s.count; ++t) {
         const int idx = s.first + t;
         const int c = s.ids ? s.ids[idx] : idx;
@@ -3999,10 +4031,10 @@ void GgmlQ8ScalarScan(const GgmlQ8ScanDesc& s) noexcept {
         const std::uint8_t* v = s.vh + s.vs * static_cast<std::uint64_t>(c);
         float values[kGgmlQ8HeadDim];
         for (int b = 0; b < 4; ++b) {
-            const float vd = GgmlQ8ScaleAt(v + b * 34);
-            const auto* p = reinterpret_cast<const std::int8_t*>(v + (b + 1) * 34 - 32);
+            const float vd = GgmlQ8ScaleAt(v + b * stride);
+            const auto* p = reinterpret_cast<const std::int8_t*>(v + b * stride + 2);
             for (int j = 0; j < 32; ++j) {
-                values[32 * b + j] = vd * static_cast<float>(p[j]);
+                values[32 * b + j] = vd * static_cast<float>(NativeKvCode(p, j, native_q4));
             }
         }
         for (int r = 0; r < s.nr; ++r) {
@@ -4010,12 +4042,12 @@ void GgmlQ8ScalarScan(const GgmlQ8ScanDesc& s) noexcept {
             GgmlQ8ScanRow& row = s.rows[r];
             float blocks[4];
             for (int b = 0; b < 4; ++b) {
-                const auto* p = reinterpret_cast<const std::int8_t*>(k + (b + 1) * 34 - 32);
+                const auto* p = reinterpret_cast<const std::int8_t*>(k + b * stride + 2);
                 int dot = 0;
                 for (int j = 0; j < 32; ++j) {
-                    dot += static_cast<int>(p[j]) * static_cast<int>(q.qs[b * 32 + j]);
+                    dot += NativeKvCode(p, j, native_q4) * static_cast<int>(q.qs[b * 32 + j]);
                 }
-                blocks[b] = (GgmlQ8ScaleAt(k + b * 34) * q.d[b]) * static_cast<float>(dot);
+                blocks[b] = (GgmlQ8ScaleAt(k + b * stride) * q.d[b]) * static_cast<float>(dot);
             }
             float z = (blocks[0] + blocks[2]) + (blocks[1] + blocks[3]);
             z = std::isnan(q.nan) ? q.nan : (z * s.scale);
@@ -4043,9 +4075,8 @@ void GgmlQ8ScalarScan(const GgmlQ8ScanDesc& s) noexcept {
     return true;
 }
 
-[[nodiscard]] bool GgmlQ8ValidView(const GgmlQ8KvView& x) noexcept {
-    constexpr std::uint64_t kWidth = 136u;
-    if (x.data == nullptr || x.bytes < kWidth ||
+[[nodiscard]] bool ValidNativeKvLayout(const GgmlQ8KvView& x, std::uint64_t kWidth) noexcept {
+    if (x.bytes < kWidth ||
         x.bytes > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) ||
         x.nb1 < kWidth || x.nb2 < kWidth) {
         return false;
@@ -4082,24 +4113,34 @@ void GgmlQ8ScalarScan(const GgmlQ8ScanDesc& s) noexcept {
 }
 
 void GgmlQ8FinishRow(float* dst, const GgmlQ8ScanRow& x, const GgmlQ8ScanRow* y) noexcept {
+    constexpr float kNegInf = -std::numeric_limits<float>::infinity();
     if (std::isnan(x.m) || (y != nullptr && std::isnan(y->m))) {
         const float nan = std::isnan(x.m) ? x.m : y->m;
         for (int i = 0; i < kGgmlQ8HeadDim; ++i) dst[i] = nan;
     } else if (y == nullptr) {
+        if (x.m == kNegInf || !(x.l > 0.0F)) {
+            for (int i = 0; i < kGgmlQ8HeadDim; ++i) dst[i] = 0.0F;
+            return;
+        }
         const float inv = 1.0F / x.l;
         for (int i = 0; i < kGgmlQ8HeadDim; ++i) dst[i] = x.u[i] * inv;
     } else {
         const float m = (x.m > y->m) ? x.m : y->m;
-        const float a = std::exp(x.m - m);
-        const float b = std::exp(y->m - m);
-        const float inv = 1.0F / (a * x.l + b * y->l);
+        const float a = (x.m == kNegInf || !(x.l > 0.0F)) ? 0.0F : std::exp(x.m - m);
+        const float b = (y->m == kNegInf || !(y->l > 0.0F)) ? 0.0F : std::exp(y->m - m);
+        const float denom = a * x.l + b * y->l;
+        if (!(denom > 0.0F)) {
+            for (int i = 0; i < kGgmlQ8HeadDim; ++i) dst[i] = 0.0F;
+            return;
+        }
+        const float inv = 1.0F / denom;
         for (int i = 0; i < kGgmlQ8HeadDim; ++i) {
             dst[i] = (a * x.u[i] + b * y->u[i]) * inv;
         }
     }
 }
 
-void ComputeSingleRowExactStridedKvGgmlQ8(const ggml_tensor* q_t,
+void ComputeSingleRowExactStridedKvNative(const ggml_tensor* q_t,
                                           const ggml_tensor* k_t,
                                           const ggml_tensor* v_t,
                                           const ggml_tensor* mask_t,
@@ -4117,6 +4158,8 @@ void ComputeSingleRowExactStridedKvGgmlQ8(const ggml_tensor* q_t,
     const std::size_t n_kv = static_cast<std::size_t>(k_t->ne[1]);
     const std::size_t g_ratio = n_head / n_kv_head;
     const std::size_t n_blocks = dim / 32u;
+    const bool q4 = k_t->type == GGML_TYPE_Q4_0;
+    const std::size_t block_bytes = q4 ? 18u : 34u;
     const std::size_t n_kv_cols = kv_rows_t ? static_cast<std::size_t>(kv_rows_t->ne[0]) : n_kv;
     const std::int32_t* rows = ReadKvRowsSlice(kv_rows_t, slice);
 
@@ -4150,20 +4193,23 @@ void ComputeSingleRowExactStridedKvGgmlQ8(const ggml_tensor* q_t,
         for (std::size_t g = 0; g < g_ratio; ++g) {
             const std::size_t h_q = h_kv * g_ratio + g;
             const auto* q_ptr = reinterpret_cast<const float*>(q_base + h_q * q_t->nb[2]);
+            GgmlQ8WorkingQuery query{};
+            if (q4) GgmlQ4QuantizeQuery(query, q_ptr);
             float max_s = -std::numeric_limits<float>::infinity();
             for (std::size_t t = 0; t < active_cells.size(); ++t) {
                 const auto* kr = kh + static_cast<std::size_t>(active_cells[t]) * k_t->nb[1];
                 float dot = 0.0F;
                 for (std::size_t b = 0; b < n_blocks; ++b) {
-                    const float kd = GgmlQ8ScaleAt(kr + b * 34u);
-                    const auto* kp = reinterpret_cast<const std::int8_t*>(kr + b * 34u + 2u);
+                    const float kd = GgmlQ8ScaleAt(kr + b * block_bytes);
+                    const auto* kp = reinterpret_cast<const std::int8_t*>(kr + b * block_bytes + 2u);
                     float bd = 0.0F;
                     for (std::size_t j = 0; j < 32u; ++j) {
-                        bd += static_cast<float>(kp[j]) * q_ptr[b * 32u + j];
+                        const int code = NativeKvCode(kp, j, q4);
+                        bd += static_cast<float>(code) * (q4 ? static_cast<float>(query.qs[b * 32u + j]) : q_ptr[b * 32u + j]);
                     }
-                    dot += kd * bd;
+                    dot += kd * (q4 ? query.d[b] : 1.0F) * bd;
                 }
-                const float s = dot * kq_scale + active_biases[t];
+                const float s = (q4 && std::isnan(query.nan)) ? query.nan : dot * kq_scale + active_biases[t];
                 sc[t] = s;
                 max_s = MaxPreservingNan(max_s, s);
             }
@@ -4175,11 +4221,11 @@ void ComputeSingleRowExactStridedKvGgmlQ8(const ggml_tensor* q_t,
                 sum_w += w;
                 const auto* vr = vh + static_cast<std::size_t>(active_cells[t]) * v_t->nb[1];
                 for (std::size_t b = 0; b < n_blocks; ++b) {
-                    const float vd = GgmlQ8ScaleAt(vr + b * 34u);
-                    const auto* vp = reinterpret_cast<const std::int8_t*>(vr + b * 34u + 2u);
+                    const float vd = GgmlQ8ScaleAt(vr + b * block_bytes);
+                    const auto* vp = reinterpret_cast<const std::int8_t*>(vr + b * block_bytes + 2u);
                     const float wv = w * vd;
                     for (std::size_t j = 0; j < 32u; ++j) {
-                        out_row[b * 32u + j] += wv * static_cast<float>(vp[j]);
+                        out_row[b * 32u + j] += wv * static_cast<float>(NativeKvCode(vp, j, q4));
                     }
                 }
             }
@@ -4226,14 +4272,19 @@ bool HasGgmlQ8Avx2FmaF16cSupport() noexcept {
     return kSupported;
 }
 
-bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
+// Borrows immutable batch spans for this synchronous call; owns only bounded stack queries.
+// Worker tasks touch disjoint workspace partials; the caller serializes workspace reuse.
+// No KV allocation/repack. The format branch is uniform per scan; AVX2 is runtime-gated.
+static bool ExecuteSharedPrefixGqaDecodeGgmlNative(const GgmlQ8SharedPrefixBatch& b,
                                           GgmlQ8SharedPrefixWorkspace& w,
                                           GqaDecodeThreadPool* pool,
                                           int max_threads,
-                                          bool allow_avx2) noexcept {
+                                          bool allow_avx2, bool native_q4) noexcept {
     if (b.n_agents < 1 || b.n_agents > kGgmlQ8MaxAgents ||
         b.query == nullptr || b.output == nullptr || !std::isfinite(b.scale) ||
-        !GgmlQ8ValidView(b.k) || !GgmlQ8ValidView(b.v) || b.k.cells != b.v.cells ||
+        !b.k.data || !b.v.data || b.k.cells != b.v.cells ||
+        !ValidNativeKvLayout(b.k, native_q4 ? 72u : 136u) ||
+        !ValidNativeKvLayout(b.v, native_q4 ? 72u : 136u) ||
         b.slice < 0 || b.slice > b.k.slices - 1 || b.slice > b.v.slices - 1 ||
         !GgmlQ8ValidCells(b.prefix, b.k.cells)) {
         return false;
@@ -4259,7 +4310,7 @@ bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
     GgmlQ8WorkingQuery queries[kGgmlQ8NumHkv][kGgmlQ8MaxRows]{};
     for (int a = 0; a < b.n_agents; ++a) {
         for (int h = 0; h < kGgmlQ8NumHq; ++h) {
-            GgmlQ8QuantizeQuery(queries[h / kGgmlQ8Group][a * kGgmlQ8Group + (h % kGgmlQ8Group)],
+            (native_q4 ? GgmlQ4QuantizeQuery : GgmlQ8QuantizeQuery)(queries[h / kGgmlQ8Group][a * kGgmlQ8Group + (h % kGgmlQ8Group)],
                                 b.query + static_cast<std::size_t>(a * kGgmlQ8NumHq + h) * kGgmlQ8HeadDim);
         }
     }
@@ -4301,9 +4352,9 @@ bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
         s.nr = nr;
         if (s.count > 0) {
             if (use_avx2) {
-                detail::Avx2GgmlQ8SharedPrefixScan(s);
+                (native_q4 ? detail::Avx2GgmlQ4SharedPrefixScan : detail::Avx2GgmlQ8SharedPrefixScan)(s);
             } else {
-                GgmlQ8ScalarScan(s);
+                GgmlNativeScalarScan(s, native_q4);
             }
         }
         if (split + 1 != splits) return;
@@ -4317,9 +4368,9 @@ bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
             s.nr = kGgmlQ8Group;
             if (s.count > 0) {
                 if (use_avx2) {
-                    detail::Avx2GgmlQ8SharedPrefixScan(s);
+                    (native_q4 ? detail::Avx2GgmlQ4SharedPrefixScan : detail::Avx2GgmlQ8SharedPrefixScan)(s);
                 } else {
-                    GgmlQ8ScalarScan(s);
+                    GgmlNativeScalarScan(s, native_q4);
                 }
             }
         }
@@ -4353,6 +4404,18 @@ bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
     return true;
 }
 
+bool ExecuteSharedPrefixGqaDecodeGgmlQ8_0(const GgmlQ8SharedPrefixBatch& b,
+                                          GgmlQ8SharedPrefixWorkspace& w,
+                                          GqaDecodeThreadPool* pool, int threads, bool avx2) noexcept {
+    return ExecuteSharedPrefixGqaDecodeGgmlNative(b, w, pool, threads, avx2, false);
+}
+
+bool ExecuteSharedPrefixGqaDecodeGgmlQ4_0(const GgmlQ4SharedPrefixBatch& b,
+                                          GgmlQ4SharedPrefixWorkspace& w,
+                                          GqaDecodeThreadPool* pool, int threads, bool avx2) noexcept {
+    return ExecuteSharedPrefixGqaDecodeGgmlNative(b, w, pool, threads, avx2, true);
+}
+
 ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
                                                  ggml_tensor* q,
                                                  ggml_tensor* k,
@@ -4375,7 +4438,12 @@ ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
                         k->ne[2] == kGgmlQ8NumHkv && v->ne[2] == kGgmlQ8NumHkv &&
                         k->nb[0] == 34 && v->nb[0] == 34 && k->ne[1] > 0 &&
                         k->ne[1] <= std::numeric_limits<int>::max());
-    if (q->type != GGML_TYPE_F32 || (!is_bf16 && !is_q8)) {
+    const bool is_q4 = (state->enable_q4_native && k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0 &&
+                        q->ne[0] == kGgmlQ8HeadDim && q->ne[2] == kGgmlQ8NumHq &&
+                        k->ne[2] == kGgmlQ8NumHkv && v->ne[2] == kGgmlQ8NumHkv &&
+                        k->nb[0] == 18 && v->nb[0] == 18 && k->ne[1] > 0 &&
+                        k->ne[1] <= std::numeric_limits<int>::max());
+    if (q->type != GGML_TYPE_F32 || (!is_bf16 && !is_q8 && !is_q4)) {
         return nullptr;
     }
     if (q->nb[0] != sizeof(float) ||
@@ -4410,6 +4478,21 @@ ggml_tensor* BuildLiveSharedPrefixFaCustom4dNode(ggml_context* ctx,
     const std::int64_t expected_cols = kv_rows ? kv_rows->ne[0] : k->ne[1];
     if (kq_mask->ne[0] != expected_cols || (kv_rows != nullptr && kv_rows->ne[1] != n_slices)) {
         return nullptr;
+    }
+
+    if (is_q4) {
+        const auto valid = [](const ggml_tensor* t) noexcept {
+            // Graph construction can precede storage allocation. Validate shape and strides only.
+            const GgmlQ8KvView view{nullptr, ggml_nbytes(t),
+                t->nb[1], t->nb[2], t->nb[3], static_cast<int>(t->ne[1]), 1};
+            return ValidNativeKvLayout(view, 72u);
+        };
+        if (expected_cols <= 0 || expected_cols > std::numeric_limits<int>::max() ||
+            !valid(k) || !valid(v) || !std::isfinite(kq_scale) ||
+            kq_mask->nb[1] % mask_elem_sz != 0 || kq_mask->nb[3] % mask_elem_sz != 0 ||
+            (kv_rows && kv_rows->nb[1] % alignof(std::int32_t) != 0) ||
+            q->nb[1] % alignof(float) != 0 || q->nb[2] % alignof(float) != 0 ||
+            q->nb[3] % alignof(float) != 0) return nullptr;
     }
 
     try {

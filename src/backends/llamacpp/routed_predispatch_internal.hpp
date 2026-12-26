@@ -47,6 +47,7 @@ struct alignas(32) Constants {
 };
 extern const Constants constants;
 
+bool HasCompiledAvx2Leaves() noexcept;
 void Accumulate(const Router& router, int shard, const float* x, const float* gamma,
                 RoutedMoeQ8* dst, Partial& partial) noexcept;
 bool Finish(const Router& router, const Partial* partial, float eps, int k,

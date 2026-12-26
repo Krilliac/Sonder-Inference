@@ -65,12 +65,14 @@ struct alignas(32) GgmlQ8WorkingQuery {
     std::uint8_t pad[20]{};
 };
 
+// Keep the row trivial. The owning workspace value-initializes the entire
+// array, avoiding per-element constructor expansion for 512 rows on MSVC.
 struct alignas(64) GgmlQ8ScanRow {
-    float u[kGgmlQ8HeadDim]{};
-    float m = 0.0F;
-    float l = 0.0F;
-    float* logits = nullptr;
-    std::uint8_t pad[48]{};
+    float u[kGgmlQ8HeadDim];
+    float m;
+    float l;
+    float* logits;
+    std::uint8_t pad[48];
 };
 
 struct GgmlQ8ScanDesc {
@@ -99,6 +101,8 @@ struct GgmlQ8SharedPrefixMath {
     int sign;
     int ones;
     int quiet;
+    int nibble_mask;
+    int nibble_bias;
 };
 
 extern "C" {
@@ -106,6 +110,8 @@ extern const GgmlQ8SharedPrefixMath g_ggml_q8_shared_prefix_math;
 }
 
 namespace detail {
+
+void Avx2GgmlQ4SharedPrefixScan(const GgmlQ8ScanDesc& s) noexcept;
 
 // In-register 4-YMM normalized orthogonal 32-point Fast Walsh-Hadamard Transform (`y = H_32 * x / sqrt(32)`).
 void Avx2Fwht32InPlace(float* data, std::size_t num_blocks32) noexcept;
