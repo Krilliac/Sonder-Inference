@@ -50,6 +50,7 @@
 #include "llama_batch_compat.hpp"
 #include "llguidance_sampler.hpp"
 #include "lora_registry.hpp"
+#include "pq2_reblock.hpp"
 #include "prefix_checkpoints.hpp"
 #include "prefix_coalescer.hpp"
 #include "radix_cache.hpp"
@@ -4903,6 +4904,19 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     // Pure metadata check, run before Unload() so a refused load keeps the
     // model that is already loaded.
     if (!options.vocab_only) {
+        // Fail fast with exact remediation when loading an un-reblocked PQ2_0 (type 142) GGUF.
+        // Checked before ReadGgufKeys so llama.cpp does not emit invalid-type reader noise.
+        // Only a positively identified pq2_tensor_count > 0 blocks Load; read/parse failures
+        // fall through so llama.cpp reports its own diagnostic unchanged.
+        Pq2GgufInspection pq2_insp;
+        if (InspectPq2Gguf(fs_path, pq2_insp).ok() && pq2_insp.pq2_tensor_count > 0u) {
+            return Status::Error(
+                ErrorCode::kUnsupported,
+                "model contains " + std::to_string(pq2_insp.pq2_tensor_count) +
+                    " un-reblocked PQ2_0 (type 142) tensor(s) unsupported by pinned llama.cpp v1.1.1; "
+                    "re-block losslessly to stock Q2_0 (group 64) with: sonder-infer reblock-pq2 --input \"" +
+                    options.model_path + "\" --output <out-q2.gguf>");
+        }
         std::vector<std::string> gguf_keys;
         // A metadata read failure is not fatal here: llama.cpp reports its own
         // load error below. Only a positive Hadamard marker blocks the load.
@@ -12043,6 +12057,25 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         //   2. On a mixed prefill+decode batch, defer prefill and retry decode-only BEFORE
         //      preempting any active slot so active decoders complete and free KV naturally.
         //   3. Only if `rc == 1` still persists, selectively preempt lowest-priority active victims.
+        PhysicalPreemptionCostParams cost_params;
+        cost_params.max_requeue_count = options.preempt_max_requeue_count;
+        cost_params.anti_starvation_cap = options.preempt_anti_starvation_cap;
+        if (step_cost_estimator.HasPrefillSamples() &&
+            std::isfinite(step_cost_estimator.ms_per_prefill_token()) &&
+            step_cost_estimator.ms_per_prefill_token() > 0.0) {
+            cost_params.prefill_tokens_per_sec = 1000.0 / step_cost_estimator.ms_per_prefill_token();
+        }
+        if (radix_cache.enabled()) {
+            const std::size_t radix_avail = radix_cache.max_bytes() > radix_cache.used_bytes()
+                                                ? (radix_cache.max_bytes() - radix_cache.used_bytes())
+                                                : 0u;
+            const std::size_t total_cap = radix_cache.max_bytes() + checkpoint_host_tier.max_bytes();
+            const std::size_t total_used = radix_cache.used_bytes() + checkpoint_host_tier.bytes();
+            const std::size_t total_avail = total_cap > total_used ? (total_cap - total_used) : 0u;
+            cost_params.available_spill_bytes = std::min(radix_avail, total_avail);
+            cost_params.has_spill_budget = true;
+        }
+        std::vector<PhysicalPreemptionChoice> executed_preemptions;
         rc = RecoverBatchStepFromKvFull(
             rc, plan, evict_one_idle_slot,
             [&](PlannedBatchStep& step_plan, bool plan_mutated) -> int32_t {
@@ -12069,11 +12102,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 decode_start = Clock::now();
                 return DecodeMainContext(batch, GraphEvalKind::kBatch, &decode_err);
             },
-            [&](std::size_t& out_victim_slot_idx) -> bool {
-                if (active.size() <= 1u) {
-                    return false;
-                }
+            [&]() -> std::vector<PreemptionVictimView> {
                 std::vector<PreemptionVictimView> victim_views;
+                if (active.size() <= 1u) {
+                    return victim_views;
+                }
                 victim_views.reserve(active.size());
                 for (const auto& sp : active) {
                     if (!sp || sp->task == nullptr) continue;
@@ -12090,40 +12123,49 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     vv.allow_spill = sp->task->req->allow_preempt_spill;
                     victim_views.push_back(vv);
                 }
-                PhysicalPreemptionCostParams cost_params;
-                cost_params.max_requeue_count = options.preempt_max_requeue_count;
-                cost_params.anti_starvation_cap = options.preempt_anti_starvation_cap;
-                if (radix_cache.enabled()) {
-                    const std::size_t radix_avail = radix_cache.max_bytes() > radix_cache.used_bytes()
-                                                        ? (radix_cache.max_bytes() - radix_cache.used_bytes())
-                                                        : 0u;
-                    const std::size_t total_cap = radix_cache.max_bytes() + checkpoint_host_tier.max_bytes();
-                    const std::size_t total_used = radix_cache.used_bytes() + checkpoint_host_tier.bytes();
-                    const std::size_t total_avail = total_cap > total_used ? (total_cap - total_used) : 0u;
-                    cost_params.available_spill_bytes = std::min(radix_avail, total_avail);
-                }
-                const auto choice =
-                    SelectSelectivePreemptionVictim(victim_views, cost_params, /*allow_last_slot=*/false);
-                if (!choice.has_value()) {
-                    return false;
-                }
-                ActiveBatchSlot* victim_slot = find_active_by_slot(choice->victim_slot_index);
+                return victim_views;
+            },
+            cost_params,
+            [&](const PhysicalPreemptionChoice& choice) -> bool {
+                ActiveBatchSlot* victim_slot = find_active_by_slot(choice.victim_slot_index);
                 if (victim_slot == nullptr || victim_slot->task == nullptr) {
                     return false;
                 }
-                const SuspendAction act = choice->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint
-                                              ? SuspendAction::kYieldSpill
-                                              : SuspendAction::kYieldRecompute;
+                const bool use_spill = choice.policy == PhysicalPreemptionPolicy::kSpillToCheckpoint;
+                const SuspendAction act = use_spill ? SuspendAction::kYieldSpill
+                                                    : SuspendAction::kYieldRecompute;
                 suspend_slot(*victim_slot, act, kMaxSequenceStateBytes);
                 active.erase(std::remove_if(active.begin(), active.end(),
                                             [](const auto& sp) { return sp->task == nullptr; }),
                              active.end());
-                out_victim_slot_idx = choice->victim_slot_index;
+                {
+                    std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                    ++batch_planner_diag.active_preemptions;
+                    if (use_spill) {
+                        ++batch_planner_diag.preemption_spills;
+                    } else {
+                        ++batch_planner_diag.preemption_recomputes;
+                    }
+                    if (choice.budget_exceeded) {
+                        ++batch_planner_diag.preemption_budget_exceeded;
+                    }
+                    if (choice.hit_requeue_limit) {
+                        ++batch_planner_diag.preemption_requeue_limit_hits;
+                    }
+                    if (choice.bypassed_protected_peer) {
+                        ++batch_planner_diag.preemption_protected_bypasses;
+                    }
+                    batch_planner_diag.last_preemption_recompute_cost_us = choice.recompute_cost_us;
+                    batch_planner_diag.last_preemption_spill_cost_us = choice.spill_restore_cost_us;
+                    batch_planner_diag.last_preemption_used_spill = use_spill;
+                }
                 if (plan.items.size() <= 1u) {
                     decode_group_plan = {};
                 }
                 return true;
-            });
+            },
+            &executed_preemptions,
+            /*allow_last_slot=*/false);
         outcomes.clear();
         bool batch_sampled_any = false;
         if (rc == 0) {

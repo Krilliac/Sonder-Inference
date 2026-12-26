@@ -3335,4 +3335,53 @@ std::string_view windows_aspm_policy_name(std::uint32_t power_index) noexcept {
     }
 }
 
+std::string_view to_string(DeviceSelectionPolicy policy) noexcept {
+    switch (policy) {
+        case DeviceSelectionPolicy::kAuto: return "auto";
+        case DeviceSelectionPolicy::kDiscreteGpuPreferred: return "dgpu-preferred";
+        case DeviceSelectionPolicy::kIntegratedGpuOnly: return "igpu-only";
+        case DeviceSelectionPolicy::kCpuOnly: return "cpu-only";
+    }
+    return "auto";
+}
+
+std::optional<DeviceSelectionPolicy> parse_device_selection_policy(std::string_view text) noexcept {
+    const std::string_view trimmed = trim_view(text);
+    if (trimmed.empty()) return std::nullopt;
+    std::string lower;
+    lower.reserve(trimmed.size());
+    for (const char c : trimmed) {
+        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c);
+    }
+    if (lower == "auto") return DeviceSelectionPolicy::kAuto;
+    if (lower == "dgpu-preferred" || lower == "dgpu_preferred" || lower == "discrete-preferred") {
+        return DeviceSelectionPolicy::kDiscreteGpuPreferred;
+    }
+    if (lower == "igpu-only" || lower == "igpu_only" || lower == "integrated-only" || lower == "uma-only") {
+        return DeviceSelectionPolicy::kIntegratedGpuOnly;
+    }
+    if (lower == "cpu-only" || lower == "cpu_only" || lower == "cpu") {
+        return DeviceSelectionPolicy::kCpuOnly;
+    }
+    return std::nullopt;
+}
+
+std::vector<GpuDeviceInfo> filter_devices_by_policy(const std::vector<GpuDeviceInfo>& gpus,
+                                                    DeviceSelectionPolicy policy) {
+    if (policy == DeviceSelectionPolicy::kCpuOnly) {
+        return {};
+    }
+    if (policy == DeviceSelectionPolicy::kIntegratedGpuOnly) {
+        std::vector<GpuDeviceInfo> filtered;
+        filtered.reserve(gpus.size());
+        for (const auto& gpu : gpus) {
+            if (gpu.is_integrated_uma) {
+                filtered.push_back(gpu);
+            }
+        }
+        return filtered;
+    }
+    return gpus;
+}
+
 }  // namespace sonder::inference

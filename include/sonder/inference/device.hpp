@@ -402,6 +402,25 @@ GpuPoolSummary summarize_gpu_pools(const std::vector<GpuDeviceInfo>& gpus, const
 std::uint64_t combined_gpu_vram_mib(const std::vector<GpuDeviceInfo>& gpus, bool prefer_free = false,
                                     const HostMemory& host = {}) noexcept;
 
+// Policy governing which discovered GPU classes placement and runtime may bind.
+enum class DeviceSelectionPolicy : std::uint8_t {
+    kAuto = 0,
+    kDiscreteGpuPreferred = 1,
+    kIntegratedGpuOnly = 2,
+    kCpuOnly = 3,
+};
+
+[[nodiscard]] std::string_view to_string(DeviceSelectionPolicy policy) noexcept;
+[[nodiscard]] std::optional<DeviceSelectionPolicy> parse_device_selection_policy(
+    std::string_view text) noexcept;
+
+// Pure device-list filter enforcing `policy` without touching live GPU drivers.
+// Under kIntegratedGpuOnly, strictly removes all discrete (!is_integrated_uma)
+// adapters so background/sidecar workloads allocate 0.0 MiB on discrete GPUs.
+// Under kCpuOnly, returns an empty vector.
+[[nodiscard]] std::vector<GpuDeviceInfo> filter_devices_by_policy(
+    const std::vector<GpuDeviceInfo>& gpus, DeviceSelectionPolicy policy);
+
 // Current OS/arch label, e.g. "windows-x86_64".
 std::string host_platform();
 // Host name used as the telemetry producer node_id default.

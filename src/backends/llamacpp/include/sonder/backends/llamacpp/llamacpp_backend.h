@@ -997,13 +997,22 @@ struct BatchPlannerDiagnostics {
     std::uint64_t min_chunk_floor_steps = 0;
     std::uint64_t retry_steps = 0;
     std::uint64_t aborted_plans = 0;
+    std::uint64_t active_preemptions = 0;
+    std::uint64_t preemption_spills = 0;
+    std::uint64_t preemption_recomputes = 0;
+    std::uint64_t preemption_budget_exceeded = 0;
+    std::uint64_t preemption_requeue_limit_hits = 0;
+    std::uint64_t preemption_protected_bypasses = 0;
     double last_predicted_step_ms = 0.0;
     double last_observed_step_ms = 0.0;
     double last_target_itl_ms = 0.0;
+    double last_preemption_recompute_cost_us = 0.0;
+    double last_preemption_spill_cost_us = 0.0;
     std::int32_t last_effective_budget = 0;
     std::int32_t last_prefill_budget = 0;
     bool last_used_cost_estimator = false;
     bool last_used_fallback_default = false;
+    bool last_preemption_used_spill = false;
 };
 
 // Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
@@ -1141,6 +1150,17 @@ struct ModelBackendStatsSnapshot {
         agg.batch_planner.min_chunk_floor_steps += s.batch_planner.min_chunk_floor_steps;
         agg.batch_planner.retry_steps += s.batch_planner.retry_steps;
         agg.batch_planner.aborted_plans += s.batch_planner.aborted_plans;
+        agg.batch_planner.active_preemptions += s.batch_planner.active_preemptions;
+        agg.batch_planner.preemption_spills += s.batch_planner.preemption_spills;
+        agg.batch_planner.preemption_recomputes += s.batch_planner.preemption_recomputes;
+        agg.batch_planner.preemption_budget_exceeded += s.batch_planner.preemption_budget_exceeded;
+        agg.batch_planner.preemption_requeue_limit_hits += s.batch_planner.preemption_requeue_limit_hits;
+        agg.batch_planner.preemption_protected_bypasses += s.batch_planner.preemption_protected_bypasses;
+        if (s.batch_planner.active_preemptions > 0u) {
+            agg.batch_planner.last_preemption_recompute_cost_us = s.batch_planner.last_preemption_recompute_cost_us;
+            agg.batch_planner.last_preemption_spill_cost_us = s.batch_planner.last_preemption_spill_cost_us;
+            agg.batch_planner.last_preemption_used_spill = s.batch_planner.last_preemption_used_spill;
+        }
         if (s.batch_planner.observed_steps > 0u) {
             agg.batch_planner.last_predicted_step_ms = s.batch_planner.last_predicted_step_ms;
             agg.batch_planner.last_observed_step_ms = s.batch_planner.last_observed_step_ms;

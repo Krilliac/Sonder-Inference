@@ -80,7 +80,8 @@ struct PhysicalPreemptionCostParams {
     double fixed_spill_overhead_us = 250.0;
     double fixed_recompute_overhead_us = 50.0;
     std::size_t min_spill_tokens = 256;
-    std::uint64_t available_spill_bytes = 0;  // 0 = unbounded / caller cap
+    std::uint64_t available_spill_bytes = 0;  // 0 = unbounded when !has_spill_budget; 0 bytes free when has_spill_budget
+    bool has_spill_budget = false;            // true => enforce available_spill_bytes even when 0
     double spill_margin = 1.05;
     std::uint32_t max_requeue_count = 8;
     std::uint32_t anti_starvation_cap = 3;
@@ -141,7 +142,8 @@ struct PhysicalPreemptionChoice {
         out.estimated_spill_bytes == 0) {
         return out;
     }
-    if (params.available_spill_bytes > 0 && out.estimated_spill_bytes > params.available_spill_bytes) {
+    const bool enforce_budget = params.has_spill_budget || params.available_spill_bytes > 0;
+    if (enforce_budget && out.estimated_spill_bytes > params.available_spill_bytes) {
         out.budget_exceeded = true;
         return out;
     }
@@ -152,11 +154,24 @@ struct PhysicalPreemptionChoice {
     return out;
 }
 
+// Effective physical recovery cost (microseconds) for the policy selected by
+// `EvaluatePhysicalPreemptionCost` (lower = cheaper to recover).
+[[nodiscard]] inline double EffectivePhysicalPreemptionCostUs(
+    const PhysicalPreemptionChoice& choice) noexcept {
+    if (choice.policy == PhysicalPreemptionPolicy::kSpillToCheckpoint &&
+        std::isfinite(choice.spill_restore_cost_us)) {
+        return choice.spill_restore_cost_us;
+    }
+    return std::isfinite(choice.recompute_cost_us) ? choice.recompute_cost_us
+                                                   : std::numeric_limits<double>::infinity();
+}
+
 // Picks one active slot to selectively preempt under physical KV pressure:
 //   - Prefers unprotected slots (requeue_count < anti_starvation_cap) over
 //     anti-starvation-protected slots when an unprotected peer exists.
 //   - Within the eligible set, picks the least urgent (highest priority_rank),
-//     breaking ties by newest admit_order, then largest kv_tokens.
+//     breaking ties by lower physical recovery cost (EvaluatePhysicalPreemptionCost),
+//     then newest admit_order, then largest kv_tokens.
 //   - Never evicts the sole live slot unless `allow_last_slot` is true.
 [[nodiscard]] inline std::optional<PhysicalPreemptionChoice> SelectSelectivePreemptionVictim(
     std::span<const PreemptionVictimView> active_slots, const PhysicalPreemptionCostParams& params,
@@ -169,7 +184,8 @@ struct PhysicalPreemptionChoice {
         return std::nullopt;
     }
 
-    auto pick_from = [&](bool skip_protected, bool& saw_protected) -> std::optional<std::size_t> {
+    auto pick_from = [&](bool skip_protected, bool& saw_protected,
+                         PhysicalPreemptionChoice& out_best_choice) -> std::optional<std::size_t> {
         std::optional<std::size_t> best;
         for (std::size_t i = 0; i < active_slots.size(); ++i) {
             const auto& s = active_slots[i];
@@ -179,36 +195,61 @@ struct PhysicalPreemptionChoice {
                 saw_protected = true;
                 continue;
             }
+            const PhysicalPreemptionChoice cand_choice =
+                EvaluatePhysicalPreemptionCost(s.kv_tokens, s.allow_spill, s.requeue_count, params);
             if (!best.has_value()) {
                 best = i;
+                out_best_choice = cand_choice;
                 continue;
             }
             const auto& cur = active_slots[*best];
             if (s.priority_rank != cur.priority_rank) {
-                if (s.priority_rank > cur.priority_rank) best = i;
-            } else if (s.admit_order != cur.admit_order) {
-                if (s.admit_order > cur.admit_order) best = i;
-            } else if (s.kv_tokens > cur.kv_tokens) {
-                best = i;
+                if (s.priority_rank > cur.priority_rank) {
+                    best = i;
+                    out_best_choice = cand_choice;
+                }
+            } else {
+                const double cand_cost = EffectivePhysicalPreemptionCostUs(cand_choice);
+                const double cur_cost = EffectivePhysicalPreemptionCostUs(out_best_choice);
+                const bool cand_fin = std::isfinite(cand_cost);
+                const bool cur_fin = std::isfinite(cur_cost);
+                constexpr double kCostTieEpsUs = 1.0e-6;
+                if (cand_fin && !cur_fin) {
+                    best = i;
+                    out_best_choice = cand_choice;
+                } else if (!cand_fin && cur_fin) {
+                    // Keep finite-cost current best over non-finite candidate.
+                } else if (cand_fin && cur_fin && std::fabs(cand_cost - cur_cost) > kCostTieEpsUs) {
+                    if (cand_cost < cur_cost) {
+                        best = i;
+                        out_best_choice = cand_choice;
+                    }
+                } else if (s.admit_order != cur.admit_order) {
+                    if (s.admit_order > cur.admit_order) {
+                        best = i;
+                        out_best_choice = cand_choice;
+                    }
+                } else if (s.kv_tokens > cur.kv_tokens) {
+                    best = i;
+                    out_best_choice = cand_choice;
+                }
             }
         }
         return best;
     };
 
     bool saw_protected = false;
-    auto chosen_idx = pick_from(/*skip_protected=*/true, saw_protected);
+    PhysicalPreemptionChoice choice{};
+    auto chosen_idx = pick_from(/*skip_protected=*/true, saw_protected, choice);
     bool bypassed = saw_protected && chosen_idx.has_value();
     if (!chosen_idx.has_value()) {
-        chosen_idx = pick_from(/*skip_protected=*/false, saw_protected);
+        chosen_idx = pick_from(/*skip_protected=*/false, saw_protected, choice);
         bypassed = false;
     }
     if (!chosen_idx.has_value()) {
         return std::nullopt;
     }
-    const auto& v = active_slots[*chosen_idx];
-    PhysicalPreemptionChoice choice =
-        EvaluatePhysicalPreemptionCost(v.kv_tokens, v.allow_spill, v.requeue_count, params);
-    choice.victim_slot_index = v.slot_index;
+    choice.victim_slot_index = active_slots[*chosen_idx].slot_index;
     choice.bypassed_protected_peer = bypassed;
     return choice;
 }
@@ -941,6 +982,60 @@ inline std::int32_t RecoverBatchStepFromKvFull(std::int32_t rc, PlannedBatchStep
             break;
         }
         plan = RemoveSlotFromPlannedBatchStep(plan, victim_slot_index);
+        if (plan.items.empty()) {
+            rc = 0;
+            break;
+        }
+        rc = replan_and_decode(plan, /*plan_mutated=*/true);
+    }
+    return rc;
+}
+
+// Cost-aware overload of `RecoverBatchStepFromKvFull`:
+//   - Selects each active victim via `SelectSelectivePreemptionVictim` (which calls
+//     `EvaluatePhysicalPreemptionCost` and breaks priority ties by lower physical recovery cost).
+//   - Passes the full `PhysicalPreemptionChoice` to `preempt_choice` so callers honor
+//     `PhysicalPreemptionPolicy::kSpillToCheckpoint` vs `kRecompute`.
+//   - Optionally records every executed choice into `out_choices`.
+template <typename EvictIdleFn, typename ReplanAndDecodeFn, typename CollectVictimsFn, typename PreemptChoiceFn>
+inline std::int32_t RecoverBatchStepFromKvFull(std::int32_t rc, PlannedBatchStep& plan,
+                                               EvictIdleFn&& evict_one_idle_slot,
+                                               ReplanAndDecodeFn&& replan_and_decode,
+                                               CollectVictimsFn&& collect_victims,
+                                               const PhysicalPreemptionCostParams& cost_params,
+                                               PreemptChoiceFn&& preempt_choice,
+                                               std::vector<PhysicalPreemptionChoice>* out_choices = nullptr,
+                                               bool allow_last_slot = false) {
+    while (rc == 1 && evict_one_idle_slot()) {
+        rc = replan_and_decode(plan, /*plan_mutated=*/false);
+    }
+    if (rc == 1 && plan.prefill_slots > 0 && plan.decode_slots > 0) {
+        plan = ExtractDecodeOnlyBatchStep(plan);
+        rc = replan_and_decode(plan, /*plan_mutated=*/true);
+    }
+    PhysicalPreemptionCostParams remaining_params = cost_params;
+    while (rc == 1) {
+        const std::vector<PreemptionVictimView> victims = collect_victims();
+        const auto choice = SelectSelectivePreemptionVictim(victims, remaining_params, allow_last_slot);
+        if (!choice.has_value()) {
+            break;
+        }
+        if (!preempt_choice(*choice)) {
+            break;
+        }
+        if (choice->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint &&
+            (remaining_params.has_spill_budget || remaining_params.available_spill_bytes > 0)) {
+            remaining_params.has_spill_budget = true;
+            if (choice->estimated_spill_bytes >= remaining_params.available_spill_bytes) {
+                remaining_params.available_spill_bytes = 0;
+            } else {
+                remaining_params.available_spill_bytes -= choice->estimated_spill_bytes;
+            }
+        }
+        if (out_choices != nullptr) {
+            out_choices->push_back(*choice);
+        }
+        plan = RemoveSlotFromPlannedBatchStep(plan, choice->victim_slot_index);
         if (plan.items.empty()) {
             rc = 0;
             break;

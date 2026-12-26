@@ -389,6 +389,14 @@ int cmd_plan(const Args& a) {
         }
     }
     if (const auto device = a.get("device")) base_req.device_hint = *device;
+    if (const auto policy_raw = a.get("device-policy")) {
+        const auto parsed_policy = si::parse_device_selection_policy(*policy_raw);
+        if (!parsed_policy) {
+            return usage_error("plan", "invalid value '" + *policy_raw +
+                                           "' for --device-policy (expected auto|dgpu-preferred|igpu-only|cpu-only)");
+        }
+        base_req.device_policy = *parsed_policy;
+    }
     if (a.has("total-vram")) base_req.prefer_free_vram = false;
     if (a.has("no-quantized-kv")) base_req.allow_quantized_kv = false;
     if (a.has("no-speculative")) base_req.allow_speculative = false;
@@ -426,6 +434,7 @@ int cmd_plan(const Args& a) {
         std::cout << "profile=" << plan.profile.name << "  vendor=" << si::to_string(plan.selected_vendor)
                   << "  backend_hint=" << plan.recommended_backend_hint
                   << "  uma=" << (plan.uma_mode ? "true" : "false")
+                  << "  device_policy=" << si::to_string(plan.device_policy)
                   << "  prism_runtime=" << (plan.requires_prism_runtime ? "true" : "false") << "\n";
         std::cout << "fits_vram=" << (plan.fits_in_vram ? "true" : "false")
                   << "  fits_host_ram=" << (plan.fits_in_host_ram ? "true" : "false")
@@ -1149,7 +1158,40 @@ int cmd_reblock_pq2(const Args& a) {
         return usage_error("reblock-pq2", "--input is required");
     }
     const bool inspect_only = a.has("inspect");
+    const auto verify_opt = a.get("verify");
     const auto out_opt = a.get("output");
+    if (inspect_only && verify_opt.has_value()) {
+        return usage_error("reblock-pq2", "--verify cannot be combined with --inspect");
+    }
+    if (verify_opt.has_value()) {
+        if (out_opt.has_value()) {
+            return usage_error("reblock-pq2", "--output cannot be combined with --verify");
+        }
+        if (verify_opt->empty()) {
+            return usage_error("reblock-pq2", "--verify path must not be empty");
+        }
+        const std::filesystem::path in_path = si::pq2_path_from_utf8(*in_opt);
+        const std::filesystem::path q2_path = si::pq2_path_from_utf8(*verify_opt);
+        const si::Status ver_st = si::verify_pq2_to_q2_gguf(in_path, q2_path);
+        if (a.has("json")) {
+            si::json::Object doc{
+                {"schema", "sonder.inference.pq2_reblock/1"},
+                {"mode", "verify"},
+                {"verified", ver_st.ok()},
+                {"input", *in_opt},
+                {"verify", *verify_opt},
+            };
+            if (!ver_st.ok()) {
+                doc.set("error", ver_st.to_string());
+            }
+            std::cout << si::json::Value(doc).dump() << "\n";
+        } else if (ver_st.ok()) {
+            std::cout << "verified=true  input=" << *in_opt << "  q2=" << *verify_opt << "\n";
+        } else {
+            err() << "error: reblock-pq2: parity verification failed: " << ver_st.to_string() << "\n";
+        }
+        return ver_st.ok() ? cli::kExitOk : cli::kExitFailure;
+    }
     if (inspect_only) {
         if (out_opt.has_value()) {
             return usage_error("reblock-pq2", "--output cannot be combined with --inspect");
@@ -1187,7 +1229,7 @@ int cmd_reblock_pq2(const Args& a) {
     }
 
     if (!out_opt || out_opt->empty()) {
-        return usage_error("reblock-pq2", "--output is required (or pass --inspect)");
+        return usage_error("reblock-pq2", "--output is required (or pass --inspect or --verify)");
     }
 
     const std::filesystem::path in_path = si::pq2_path_from_utf8(*in_opt);

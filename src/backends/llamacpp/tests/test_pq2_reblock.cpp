@@ -595,3 +595,36 @@ TEST_CASE("pq2_reblock: hostile and unsupported GGUFs fail closed without partia
         REQUIRE_MESSAGE(VerifyPq2ToQ2Gguf(utf8_in, utf8_out).ok(), "non-ASCII re-blocked GGUF must verify");
     }
 }
+
+TEST_CASE("wave15h: LlamaCppBackend::Load fails fast on un-reblocked PQ2_0 GGUF with reblock-pq2 remediation") {
+    TempDir tmp;
+    const std::filesystem::path pq2_path = tmp.file("bonsai_unreblocked_pq2.gguf");
+    WriteBytes(pq2_path, BuildSyntheticBonsaiPq2Gguf());
+
+    LlamaCppBackend backend;
+    LoadOptions opts;
+    opts.model_path = pq2_path.string();
+    opts.n_gpu_layers = 0;
+    opts.devices = {"CPU"};
+    opts.vocab_only = false;
+
+    const Status st = backend.Load(opts);
+    CHECK_FALSE(st.ok());
+    CHECK(st.code == ErrorCode::kUnsupported);
+    CHECK(st.message.find("PQ2_0") != std::string::npos);
+    CHECK(st.message.find("v1.1.1") != std::string::npos);
+    CHECK(st.message.find("sonder-infer reblock-pq2 --input") != std::string::npos);
+    CHECK(st.message.find("--output") != std::string::npos);
+    CHECK_FALSE(backend.IsLoaded());
+
+    // Non-ASCII UTF-8 path must also fail fast cleanly (not silently fail open via ACP narrowing).
+    const std::filesystem::path utf8_pq2 = tmp.path() / std::filesystem::path(u8"bonsai-\u65E5\u672C\u8A9E-pq2.gguf");
+    WriteBytes(utf8_pq2, BuildSyntheticBonsaiPq2Gguf());
+    LoadOptions utf8_opts = opts;
+    const auto u8s = utf8_pq2.u8string();
+    utf8_opts.model_path.assign(u8s.begin(), u8s.end());
+    const Status utf8_st = backend.Load(utf8_opts);
+    CHECK_FALSE(utf8_st.ok());
+    CHECK(utf8_st.code == ErrorCode::kUnsupported);
+    CHECK(utf8_st.message.find("sonder-infer reblock-pq2 --input") != std::string::npos);
+}

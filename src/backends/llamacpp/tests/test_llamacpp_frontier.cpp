@@ -3497,3 +3497,121 @@ TEST_CASE("llamacpp frontier: Item 8 and 9 execution checkpoint capabilities and
         CHECK(lat_step.items[1].slot_index == 2u);
     }
 }
+
+TEST_CASE("wave15h: RecoverBatchStepFromKvFull cost-aware overload breaks priority ties by recovery cost") {
+    PhysicalPreemptionCostParams params;
+    params.bytes_per_token = 4096;
+    params.prefill_tokens_per_sec = 2000.0;
+    params.spill_bytes_per_sec = 4.0 * 1024.0 * 1024.0 * 1024.0;
+    params.restore_bytes_per_sec = 4.0 * 1024.0 * 1024.0 * 1024.0;
+    params.min_spill_tokens = 256;
+    params.anti_starvation_cap = 3;
+    params.max_requeue_count = 4;
+
+    // Equal priority_rank=5: slot 1 has 4096 tokens (allow_spill=false -> expensive recompute),
+    // slot 2 has 4096 tokens (allow_spill=true -> cheap checkpoint spill), even though slot 1 is newer!
+    std::vector<PreemptionVictimView> victims{
+        PreemptionVictimView{0, 0, /*priority_rank=*/0, 512, 1, 0, false, false, false},   // interactive
+        PreemptionVictimView{1, 1, /*priority_rank=*/5, 4096, 10, 0, false, false, false}, // newer, recompute only
+        PreemptionVictimView{2, 2, /*priority_rank=*/5, 4096, 5, 0, false, false, true},   // older, cheap spill!
+    };
+    const auto picked = SelectSelectivePreemptionVictim(victims, params, /*allow_last_slot=*/false);
+    REQUIRE(picked.has_value());
+    CHECK(picked->victim_slot_index == 2u);
+    CHECK(picked->policy == PhysicalPreemptionPolicy::kSpillToCheckpoint);
+    CHECK(picked->spill_restore_cost_us < picked->recompute_cost_us);
+
+    // End-to-end cost-aware RecoverBatchStepFromKvFull: idle eviction fails -> mixed strips prefill ->
+    // still rc==1 -> preempts slot 2 with kSpillToCheckpoint and records choice into out_choices.
+    PlannedBatchStep plan;
+    plan.items = {
+        PlannedBatchItem{0u, 0, /*is_prefill=*/false, 0u, 1, 512, true},
+        PlannedBatchItem{1u, 1, /*is_prefill=*/false, 0u, 1, 4096, true},
+        PlannedBatchItem{2u, 2, /*is_prefill=*/false, 0u, 1, 4096, true},
+    };
+    plan.total_tokens = 3;
+    plan.total_outputs = 3;
+    plan.decode_slots = 3;
+
+    std::vector<PhysicalPreemptionChoice> recorded;
+    std::vector<PhysicalPreemptionPolicy> applied_policies;
+    const std::int32_t rc = RecoverBatchStepFromKvFull(
+        /*rc=*/1, plan,
+        []() -> bool { return false; },
+        [](PlannedBatchStep& step, bool mutated) -> std::int32_t {
+            if (mutated && step.items.size() == 2u) return 0;
+            return 1;
+        },
+        [&]() -> std::vector<PreemptionVictimView> { return victims; },
+        params,
+        [&](const PhysicalPreemptionChoice& ch) -> bool {
+            applied_policies.push_back(ch.policy);
+            victims.erase(std::remove_if(victims.begin(), victims.end(),
+                                         [&](const PreemptionVictimView& v) { return v.slot_index == ch.victim_slot_index; }),
+                          victims.end());
+            return true;
+        },
+        &recorded,
+        /*allow_last_slot=*/false);
+
+    CHECK(rc == 0);
+    REQUIRE(recorded.size() == 1u);
+    CHECK(recorded[0].victim_slot_index == 2u);
+    CHECK(recorded[0].policy == PhysicalPreemptionPolicy::kSpillToCheckpoint);
+    REQUIRE(applied_policies.size() == 1u);
+    CHECK(applied_policies[0] == PhysicalPreemptionPolicy::kSpillToCheckpoint);
+    CHECK(plan.items.size() == 2u);
+    CHECK(plan.items[0].slot_index == 0u);
+    CHECK(plan.items[1].slot_index == 1u);
+
+    // R1 Blocker 5 regression: has_spill_budget=true with available_spill_bytes=0 enforces budget_exceeded -> kRecompute.
+    PhysicalPreemptionCostParams zero_budget = params;
+    zero_budget.has_spill_budget = true;
+    zero_budget.available_spill_bytes = 0u;
+    const auto zb_choice = EvaluatePhysicalPreemptionCost(1024, /*allow_spill=*/true, 0, zero_budget);
+    CHECK(zb_choice.policy == PhysicalPreemptionPolicy::kRecompute);
+    CHECK(zb_choice.budget_exceeded);
+
+    // Multi-victim budget decrement: 6 MiB budget covers ONE 1024-token (4 MiB) spill;
+    // the second 1024-token victim sees remaining 2 MiB and MUST fall back to kRecompute!
+    PhysicalPreemptionCostParams finite_budget = params;
+    finite_budget.has_spill_budget = true;
+    finite_budget.available_spill_bytes = 6u * 1024u * 1024u;
+    std::vector<PreemptionVictimView> mv_victims{
+        PreemptionVictimView{0, 0, /*priority_rank=*/0, 512, 1, 0, false, false, false},
+        PreemptionVictimView{1, 1, /*priority_rank=*/5, 1024, 2, 0, false, false, true},
+        PreemptionVictimView{2, 2, /*priority_rank=*/5, 1024, 3, 0, false, false, true},
+    };
+    PlannedBatchStep mv_plan;
+    mv_plan.items = {
+        PlannedBatchItem{0u, 0, false, 0u, 1, 512, true},
+        PlannedBatchItem{1u, 1, false, 0u, 1, 1024, true},
+        PlannedBatchItem{2u, 2, false, 0u, 1, 1024, true},
+    };
+    mv_plan.total_tokens = 3;
+    mv_plan.total_outputs = 3;
+    mv_plan.decode_slots = 3;
+    std::vector<PhysicalPreemptionChoice> mv_recorded;
+    const std::int32_t mv_rc = RecoverBatchStepFromKvFull(
+        /*rc=*/1, mv_plan,
+        []() -> bool { return false; },
+        [](PlannedBatchStep& step, bool mutated) -> std::int32_t {
+            return (mutated && step.items.size() == 1u) ? 0 : 1;
+        },
+        [&]() -> std::vector<PreemptionVictimView> { return mv_victims; },
+        finite_budget,
+        [&](const PhysicalPreemptionChoice& ch) -> bool {
+            mv_victims.erase(std::remove_if(mv_victims.begin(), mv_victims.end(),
+                                            [&](const PreemptionVictimView& v) { return v.slot_index == ch.victim_slot_index; }),
+                             mv_victims.end());
+            return true;
+        },
+        &mv_recorded,
+        /*allow_last_slot=*/false);
+    CHECK(mv_rc == 0);
+    REQUIRE(mv_recorded.size() == 2u);
+    CHECK(mv_recorded[0].policy == PhysicalPreemptionPolicy::kSpillToCheckpoint);
+    CHECK_FALSE(mv_recorded[0].budget_exceeded);
+    CHECK(mv_recorded[1].policy == PhysicalPreemptionPolicy::kRecompute);
+    CHECK(mv_recorded[1].budget_exceeded);
+}

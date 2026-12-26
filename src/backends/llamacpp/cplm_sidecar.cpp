@@ -3,8 +3,11 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -2035,6 +2038,12 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     std::string resolved_lex_format = "none";
     bool morph_loaded_from_rans = false;
     if (cfg.use_novel_lexical_mem) {
+        if (const auto rj_it = meta.find("orrery_cplm_lex_receipt_json"); rj_it != meta.end()) {
+            if (!ParseContextualRichgate6FFromReceiptJson(rj_it->second, w.contextual_richgate_6f, err_out)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
+        }
         const std::uint64_t expected_lex_feats = static_cast<std::uint64_t>(ExpectedNovelLexGateWidth(cfg));
         if (!require_tensor("cplm_head.novel_lex_gate_proj.weight", {1u, expected_lex_feats}, w.novel_lex_gate_w) ||
             !require_scalar("cplm_head.novel_lex_gate_proj.bias", true, w.novel_lex_gate_b)) {
@@ -2945,6 +2954,25 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
             !check_all_finite(weights.lm_delta_bias, "lm_delta_bias")) {
             if (err_out.empty()) err_out = "CplmHead non-finite PMI prior_scale";
             return false;
+        }
+    }
+    if (weights.contextual_richgate_6f.enabled) {
+        for (std::size_t i = 0u; i < kCplmContextualRichgateWeights; ++i) {
+            if (!std::isfinite(weights.contextual_richgate_6f.weights[i])) {
+                err_out = "CplmHead contextual_richgate_6f weight is non-finite";
+                return false;
+            }
+        }
+        for (std::size_t i = 0u; i < kCplmContextualRichgateFeatures; ++i) {
+            if (!std::isfinite(weights.contextual_richgate_6f.feature_mean[i])) {
+                err_out = "CplmHead contextual_richgate_6f feature_mean is non-finite";
+                return false;
+            }
+            const float sd = weights.contextual_richgate_6f.feature_std[i];
+            if (!std::isfinite(sd) || sd <= 0.0F) {
+                err_out = "CplmHead contextual_richgate_6f feature_std must be finite and > 0";
+                return false;
+            }
         }
     }
     if (cfg.use_support_tilt) {
@@ -4308,6 +4336,9 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     float support_tilt_delta = 0.0F;
     float novel_lex_alpha = 0.0F;
     float dirichlet_lam_bi = 0.0F;
+    bool last_has_bigram_hit = false;
+    bool last_has_skip_hit = false;
+    bool last_used_contextual_richgate = false;
     std::size_t lex_touched = 0u;
     if (need_support) {
         const bool has_outside = (stats.has_unseen != 0) && (stats.unseen_sum_exp > 0.0F);
@@ -4378,7 +4409,10 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                                                 ? static_cast<std::size_t>(tbl.ids_u16[idx])
                                                 : static_cast<std::size_t>(tbl.ids_u32[idx]);
                     if (cid < v && ws.seen_gen[cid] != cur_seen) {
-                        s += static_cast<double>(csr_val(tbl, idx));
+                        const float val = csr_val(tbl, idx);
+                        if (std::isfinite(val) && val > 0.0F) {
+                            s += static_cast<double>(val);
+                        }
                     }
                 }
                 out_unseen_sum = static_cast<float>(s);
@@ -4406,6 +4440,11 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                                   (q_tok >= 0) && (static_cast<std::size_t>(q_tok) < v);
             const bool sk_ok = sk_valid && lookup_csr(w_.lex_skip_csr, true, q_prev2_tok, q_tok,
                                                       sk_beg, sk_end, sk_unseen_sum);
+            // Single-pass causal hit flags (0 extra table lookups, 0 extra bytes).
+            const bool has_bigram_hit = bi_ok && (bi_unseen_sum > 0.0F);
+            const bool has_skip_hit = sk_ok && (sk_unseen_sum > 0.0F);
+            last_has_bigram_hit = has_bigram_hit;
+            last_has_skip_hit = has_skip_hit;
 
             auto gather_raw_unmasked = [&](const CplmCsrLexTable& tbl,
                                            bool ok,
@@ -4434,21 +4473,62 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
             };
 
             auto commit_lex_mix = [&](std::span<const float> gate_feats,
-                                      double count_tot_d) noexcept {
+                                      double count_tot_d,
+                                      float lex_max_prob) noexcept {
                 if (!std::isfinite(count_tot_d) || count_tot_d <= 0.0 ||
                     !has_outside || !std::isfinite(lu)) {
                     return;
                 }
-                float lex_dot = w_.novel_lex_gate_b;
-                for (std::size_t i = 0u; i < gate_feats.size() && i < w_.novel_lex_gate_w.size(); ++i) {
-                    lex_dot += w_.novel_lex_gate_w[i] * gate_feats[i];
+                float log_keep = 0.0F;
+                float log_mem_w = 0.0F;
+                float cand_alpha = 0.0F;
+                if (w_.contextual_richgate_6f.enabled) {
+                    // Exact causal Shannon entropy (nats) of base distribution renormalized on the unseen partition.
+                    double novel_sum_d_exp = 0.0;
+                    double novel_sum_exp = 0.0;
+                    const double um = static_cast<double>(stats.unseen_max);
+                    if (std::isfinite(um)) {
+                        for (std::size_t uid = 0u; uid < v; ++uid) {
+                            if (ws.seen_gen[uid] == cur_seen) continue;
+                            const double dx = static_cast<double>(eff_logits[uid]) - um;
+                            if (!std::isfinite(dx)) continue;
+                            const double ex = std::exp(dx);
+                            if (ex > 0.0 && std::isfinite(ex)) {
+                                novel_sum_exp += ex;
+                                novel_sum_d_exp += dx * ex;
+                            }
+                        }
+                    }
+                    const float base_novel_entropy =
+                        (novel_sum_exp > 1.0e-30 && std::isfinite(novel_sum_exp) && std::isfinite(novel_sum_d_exp))
+                            ? static_cast<float>(std::max(0.0, std::log(novel_sum_exp) - (novel_sum_d_exp / novel_sum_exp)))
+                            : 0.0F;
+                    const float pointer_seen_mass = std::clamp(1.0F - u_prob, 0.0F, 1.0F);
+                    const float raw_alpha = EvaluateContextualRichgate6F(
+                        w_.contextual_richgate_6f,
+                        base_novel_entropy,
+                        lex_max_prob,
+                        has_bigram_hit,
+                        has_skip_hit,
+                        pointer_seen_mass);
+                    cand_alpha = std::clamp(raw_alpha, 1.0e-7F, 1.0F - 1.0e-7F);
+                    log_keep = std::log(1.0F - cand_alpha);
+                    log_mem_w = lu + std::log(cand_alpha);
+                    last_used_contextual_richgate = true;
+                } else {
+                    float lex_dot = w_.novel_lex_gate_b;
+                    for (std::size_t i = 0u; i < gate_feats.size() && i < w_.novel_lex_gate_w.size(); ++i) {
+                        lex_dot += w_.novel_lex_gate_w[i] * gate_feats[i];
+                    }
+                    const float raw_b = lex_dot + kCplmNovelLexPriorBias;
+                    log_keep = LogSigmoid(-raw_b);
+                    log_mem_w = lu + LogSigmoid(raw_b);
+                    cand_alpha = Sigmoid(raw_b);
+                    if (!std::isfinite(raw_b)) {
+                        return;
+                    }
                 }
-                const float raw_b = lex_dot + kCplmNovelLexPriorBias;
-                const float log_keep = LogSigmoid(-raw_b);
-                const float log_mem_w = lu + LogSigmoid(raw_b);
-                const float cand_alpha = Sigmoid(raw_b);
-                if (std::isfinite(raw_b) && std::isfinite(log_keep) &&
-                    std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
+                if (std::isfinite(log_keep) && std::isfinite(log_mem_w) && std::isfinite(cand_alpha)) {
                     novel_lex_alpha = cand_alpha;
                     DispatchCplmAddToUnseen(out_log_probs, v, ws.seen_gen.data(), cur_seen, log_keep);
                     lex_touched = ws.touched_ids.size();
@@ -4560,7 +4640,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                             feats_buf[n_feats++] = std::log1p(static_cast<float>(sk_n)) / 4.0F;
                         }
                     }
-                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot);
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot, max_w_norm);
                 }
             } else if (cfg_.use_mkn_backoff || cfg_.use_skip_bigram) {
                 std::size_t bi_ids[256], uni_ids[256], sk_ids[256];
@@ -4630,7 +4710,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                         feats_buf[n_feats++] = static_cast<float>(std::log1p(ssk) / 8.0);
                         feats_buf[n_feats++] = max_w_norm;
                     }
-                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot);
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), count_tot, max_w_norm);
                 }
             } else {
                 const bool use2 = bi_ok && (bi_unseen_sum > 0.0F);
@@ -4691,7 +4771,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                         feats_buf[n_feats++] = std::log1p(count_tot) / 8.0F;
                         feats_buf[n_feats++] = max_w_norm;
                     }
-                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), static_cast<double>(count_tot));
+                    commit_lex_mix(std::span<const float>(feats_buf.data(), n_feats), static_cast<double>(count_tot), max_w_norm);
                 }
             }
         }
@@ -4831,6 +4911,9 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     out_result.support_tilt_delta = support_tilt_delta;
     out_result.novel_lex_alpha = novel_lex_alpha;
     out_result.dirichlet_lam_bi = dirichlet_lam_bi;
+    out_result.last_has_bigram_hit = last_has_bigram_hit;
+    out_result.last_has_skip_hit = last_has_skip_hit;
+    out_result.last_used_contextual_richgate = last_used_contextual_richgate;
     out_result.touched_vocab = sym_ind_touched + lex_touched;
     return true;
 }
@@ -4985,6 +5068,472 @@ void PointerDotsCplmQ8_0(const float* q_fp32, const CplmPointerBlockQ8_0* keys, 
         ScalarPackCplmQ8_0(q_fp32, num_blocks32, q_blocks);
         ScalarPointerDotsCplmQ8_0(q_blocks, keys, n_keys, num_blocks32, scale, out_scores);
     }
+}
+
+namespace {
+
+struct ReceiptJsonValue {
+    enum class Kind { Null, Bool, Number, String, Array, Object };
+    Kind kind = Kind::Null;
+    bool bool_val = false;
+    bool is_int_token = false;
+    double num_val = 0.0;
+    std::string str_val;
+    std::vector<ReceiptJsonValue> arr_val;
+    std::map<std::string, ReceiptJsonValue> obj_val;
+};
+
+class StrictReceiptJsonParser {
+public:
+    StrictReceiptJsonParser(const char* data, std::size_t size) : data_(data), size_(size) {}
+
+    bool Parse(ReceiptJsonValue& out, std::string& err) {
+        SkipWs();
+        if (!ParseValue(out, 0, err)) return false;
+        SkipWs();
+        if (pos_ != size_) {
+            err = "trailing bytes after receipt JSON";
+            return false;
+        }
+        return true;
+    }
+
+private:
+    static constexpr int kMaxDepth = 16;
+
+    void SkipWs() noexcept {
+        while (pos_ < size_) {
+            const char c = data_[pos_];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+                ++pos_;
+            } else {
+                break;
+            }
+        }
+    }
+
+    static bool ParseHex4(const char* p, std::uint32_t& out) noexcept {
+        std::uint32_t v = 0u;
+        for (int i = 0; i < 4; ++i) {
+            const char c = p[i];
+            std::uint32_t d = 0u;
+            if (c >= '0' && c <= '9') d = static_cast<std::uint32_t>(c - '0');
+            else if (c >= 'a' && c <= 'f') d = static_cast<std::uint32_t>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') d = static_cast<std::uint32_t>(c - 'A' + 10);
+            else return false;
+            v = (v << 4u) | d;
+        }
+        out = v;
+        return true;
+    }
+
+    static void AppendUtf8(std::string& s, std::uint32_t cp) {
+        if (cp <= 0x7Fu) {
+            s.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            s.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            s.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            s.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            s.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    bool ParseString(std::string& out, std::string& err) {
+        if (pos_ >= size_ || data_[pos_] != '"') {
+            err = "expected JSON string";
+            return false;
+        }
+        ++pos_;
+        out.clear();
+        while (pos_ < size_) {
+            const unsigned char uc = static_cast<unsigned char>(data_[pos_++]);
+            if (uc == '"') return true;
+            if (uc < 0x20u) {
+                err = "unescaped control character in receipt JSON string";
+                return false;
+            }
+            if (uc == '\\') {
+                if (pos_ >= size_) {
+                    err = "truncated escape in receipt JSON";
+                    return false;
+                }
+                const char esc = data_[pos_++];
+                switch (esc) {
+                    case '"': out.push_back('"'); break;
+                    case '\\': out.push_back('\\'); break;
+                    case '/': out.push_back('/'); break;
+                    case 'b': out.push_back('\b'); break;
+                    case 'f': out.push_back('\f'); break;
+                    case 'n': out.push_back('\n'); break;
+                    case 'r': out.push_back('\r'); break;
+                    case 't': out.push_back('\t'); break;
+                    case 'u': {
+                        if (size_ - pos_ < 4u) {
+                            err = "truncated \\u escape in receipt JSON";
+                            return false;
+                        }
+                        std::uint32_t cp = 0u;
+                        if (!ParseHex4(data_ + pos_, cp)) {
+                            err = "invalid \\u escape in receipt JSON";
+                            return false;
+                        }
+                        pos_ += 4u;
+                        if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                            err = "unexpected low surrogate in receipt JSON";
+                            return false;
+                        }
+                        if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                            if (size_ - pos_ < 6u || data_[pos_] != '\\' || data_[pos_ + 1u] != 'u') {
+                                err = "lone high surrogate in receipt JSON";
+                                return false;
+                            }
+                            std::uint32_t low = 0u;
+                            if (!ParseHex4(data_ + pos_ + 2u, low) || low < 0xDC00u || low > 0xDFFFu) {
+                                err = "invalid low surrogate in receipt JSON";
+                                return false;
+                            }
+                            pos_ += 6u;
+                            cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+                        }
+                        AppendUtf8(out, cp);
+                        break;
+                    }
+                    default:
+                        err = "invalid escape in receipt JSON";
+                        return false;
+                }
+            } else {
+                out.push_back(static_cast<char>(uc));
+            }
+        }
+        err = "unterminated string in receipt JSON";
+        return false;
+    }
+
+    bool ParseNumber(double& out, bool& out_is_int_token, std::string& err) {
+        const std::size_t start = pos_;
+        bool has_frac_or_exp = false;
+        bool exp_is_negative = false;
+        if (pos_ < size_ && data_[pos_] == '-') ++pos_;
+        if (pos_ >= size_) {
+            err = "invalid number in receipt JSON";
+            return false;
+        }
+        if (data_[pos_] == '0') {
+            ++pos_;
+        } else if (data_[pos_] >= '1' && data_[pos_] <= '9') {
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        } else {
+            err = "invalid number in receipt JSON";
+            return false;
+        }
+        if (pos_ < size_ && data_[pos_] == '.') {
+            has_frac_or_exp = true;
+            ++pos_;
+            if (pos_ >= size_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                err = "invalid fractional number in receipt JSON";
+                return false;
+            }
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+        if (pos_ < size_ && (data_[pos_] == 'e' || data_[pos_] == 'E')) {
+            has_frac_or_exp = true;
+            ++pos_;
+            if (pos_ < size_ && (data_[pos_] == '+' || data_[pos_] == '-')) {
+                exp_is_negative = (data_[pos_] == '-');
+                ++pos_;
+            }
+            if (pos_ >= size_ || data_[pos_] < '0' || data_[pos_] > '9') {
+                err = "invalid exponent in receipt JSON";
+                return false;
+            }
+            while (pos_ < size_ && data_[pos_] >= '0' && data_[pos_] <= '9') ++pos_;
+        }
+        double val = 0.0;
+        const char* const beg = data_ + start;
+        const char* const end = data_ + pos_;
+        const auto res = std::from_chars(beg, end, val);
+        if (res.ptr != end) {
+            err = "invalid number in receipt JSON";
+            return false;
+        }
+        if (res.ec == std::errc::result_out_of_range) {
+            // Distinguish clean subnormal underflow (e.g. 1e-500 -> 0.0) from overflow (1e500 or huge mantissa -> reject).
+            const std::string_view tok(beg, static_cast<std::size_t>(end - beg));
+            const std::size_t epos = tok.find_first_of("eE");
+            if (exp_is_negative && epos != std::string_view::npos && epos <= 32u) {
+                const std::string_view exp_str = tok.substr(epos + 2u);
+                int exp_mag = 0;
+                const auto eres = std::from_chars(exp_str.data(), exp_str.data() + exp_str.size(), exp_mag);
+                if (eres.ec == std::errc{} && exp_mag > 308) {
+                    out = 0.0;
+                    out_is_int_token = false;
+                    return true;
+                }
+            }
+            err = "non-finite or out-of-range number in receipt JSON";
+            return false;
+        }
+        if (res.ec != std::errc{} || !std::isfinite(val)) {
+            err = "non-finite or out-of-range number in receipt JSON";
+            return false;
+        }
+        out = val;
+        out_is_int_token = !has_frac_or_exp;
+        return true;
+    }
+
+    bool ParseValue(ReceiptJsonValue& out, int depth, std::string& err) {
+        if (depth > kMaxDepth) {
+            err = "receipt JSON nesting depth exceeded";
+            return false;
+        }
+        if (pos_ >= size_) {
+            err = "unexpected end of receipt JSON";
+            return false;
+        }
+        const char c = data_[pos_];
+        if (c == '{') {
+            ++pos_;
+            out.kind = ReceiptJsonValue::Kind::Object;
+            SkipWs();
+            if (pos_ < size_ && data_[pos_] == '}') {
+                ++pos_;
+                return true;
+            }
+            while (true) {
+                SkipWs();
+                std::string key;
+                if (!ParseString(key, err)) return false;
+                SkipWs();
+                if (pos_ >= size_ || data_[pos_] != ':') {
+                    err = "expected ':' in receipt JSON object";
+                    return false;
+                }
+                ++pos_;
+                SkipWs();
+                ReceiptJsonValue child;
+                if (!ParseValue(child, depth + 1, err)) return false;
+                if (!out.obj_val.emplace(std::move(key), std::move(child)).second) {
+                    err = "duplicate key in receipt JSON object";
+                    return false;
+                }
+                SkipWs();
+                if (pos_ >= size_) {
+                    err = "unterminated object in receipt JSON";
+                    return false;
+                }
+                if (data_[pos_] == '}') {
+                    ++pos_;
+                    return true;
+                }
+                if (data_[pos_] != ',') {
+                    err = "expected ',' or '}' in receipt JSON object";
+                    return false;
+                }
+                ++pos_;
+            }
+        }
+        if (c == '[') {
+            ++pos_;
+            out.kind = ReceiptJsonValue::Kind::Array;
+            SkipWs();
+            if (pos_ < size_ && data_[pos_] == ']') {
+                ++pos_;
+                return true;
+            }
+            while (true) {
+                SkipWs();
+                ReceiptJsonValue child;
+                if (!ParseValue(child, depth + 1, err)) return false;
+                out.arr_val.push_back(std::move(child));
+                SkipWs();
+                if (pos_ >= size_) {
+                    err = "unterminated array in receipt JSON";
+                    return false;
+                }
+                if (data_[pos_] == ']') {
+                    ++pos_;
+                    return true;
+                }
+                if (data_[pos_] != ',') {
+                    err = "expected ',' or ']' in receipt JSON array";
+                    return false;
+                }
+                ++pos_;
+            }
+        }
+        if (c == '"') {
+            out.kind = ReceiptJsonValue::Kind::String;
+            return ParseString(out.str_val, err);
+        }
+        if (c == '-' || (c >= '0' && c <= '9')) {
+            out.kind = ReceiptJsonValue::Kind::Number;
+            return ParseNumber(out.num_val, out.is_int_token, err);
+        }
+        if (size_ - pos_ >= 4u && std::memcmp(data_ + pos_, "true", 4u) == 0) {
+            pos_ += 4u;
+            out.kind = ReceiptJsonValue::Kind::Bool;
+            out.bool_val = true;
+            return true;
+        }
+        if (size_ - pos_ >= 5u && std::memcmp(data_ + pos_, "false", 5u) == 0) {
+            pos_ += 5u;
+            out.kind = ReceiptJsonValue::Kind::Bool;
+            out.bool_val = false;
+            return true;
+        }
+        if (size_ - pos_ >= 4u && std::memcmp(data_ + pos_, "null", 4u) == 0) {
+            pos_ += 4u;
+            out.kind = ReceiptJsonValue::Kind::Null;
+            return true;
+        }
+        err = "unexpected token in receipt JSON";
+        return false;
+    }
+
+    const char* data_ = nullptr;
+    std::size_t size_ = 0u;
+    std::size_t pos_ = 0u;
+};
+
+template <std::size_t N>
+bool ExtractFiniteFloatArray(const std::map<std::string, ReceiptJsonValue>& obj,
+                             const char* key,
+                             bool require_positive,
+                             std::array<float, N>& out,
+                             std::string& err_out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || it->second.kind != ReceiptJsonValue::Kind::Array) {
+        err_out = std::string("contextual_richgate_6f missing array '") + key + "'";
+        return false;
+    }
+    if (it->second.arr_val.size() != N) {
+        err_out = std::string("contextual_richgate_6f '") + key + "' must have length " + std::to_string(N);
+        return false;
+    }
+    for (std::size_t i = 0u; i < N; ++i) {
+        const auto& elem = it->second.arr_val[i];
+        if (elem.kind != ReceiptJsonValue::Kind::Number || !std::isfinite(elem.num_val)) {
+            err_out = std::string("contextual_richgate_6f '") + key + "' contains non-finite or non-numeric element";
+            return false;
+        }
+        const float f = static_cast<float>(elem.num_val);
+        if (!std::isfinite(f)) {
+            err_out = std::string("contextual_richgate_6f '") + key + "' overflows float32";
+            return false;
+        }
+        if (require_positive && f <= 0.0F) {
+            err_out = std::string("contextual_richgate_6f '") + key + "' elements must be strictly > 0";
+            return false;
+        }
+        out[i] = f;
+    }
+    return true;
+}
+
+}  // namespace
+
+float EvaluateContextualRichgate6F(
+    const ContextualRichgate6F& gate,
+    float base_novel_entropy,
+    float lex_max_prob,
+    bool has_bigram_hit,
+    bool has_skip_hit,
+    float pointer_seen_mass) noexcept {
+    if (!gate.enabled) {
+        return kCplmLegacyRichgateCap;
+    }
+    if (!std::isfinite(base_novel_entropy) || !std::isfinite(lex_max_prob) ||
+        !std::isfinite(pointer_seen_mass) || !std::isfinite(gate.weights[0])) {
+        return 0.0F;
+    }
+    const double x[kCplmContextualRichgateFeatures] = {
+        static_cast<double>(base_novel_entropy),
+        std::log1p(std::max(0.0, static_cast<double>(lex_max_prob))),
+        has_bigram_hit ? 1.0 : 0.0,
+        has_skip_hit ? 1.0 : 0.0,
+        static_cast<double>(pointer_seen_mass),
+    };
+    double z = static_cast<double>(gate.weights[0]);
+    for (std::size_t j = 0u; j < kCplmContextualRichgateFeatures; ++j) {
+        const double w = static_cast<double>(gate.weights[j + 1u]);
+        const double mu = static_cast<double>(gate.feature_mean[j]);
+        const double sd = static_cast<double>(gate.feature_std[j]);
+        if (!std::isfinite(w) || !std::isfinite(mu) || !std::isfinite(sd) || sd <= 0.0) {
+            return 0.0F;
+        }
+        z += w * ((x[j] - mu) / sd);
+    }
+    if (!std::isfinite(z)) {
+        return (z > 0.0) ? 1.0F : 0.0F;
+    }
+    const double z_clamped = std::clamp(z, -30.0, 30.0);
+    const double alpha = 1.0 / (1.0 + std::exp(-z_clamped));
+    if (!std::isfinite(alpha)) {
+        return (z_clamped >= 0.0) ? 1.0F : 0.0F;
+    }
+    return static_cast<float>(std::clamp(alpha, 0.0, 1.0));
+}
+
+bool ParseContextualRichgate6FFromReceiptJson(
+    std::string_view json_text,
+    ContextualRichgate6F& out_gate,
+    std::string& err_out) {
+    out_gate = ContextualRichgate6F{};
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    const auto it = root.obj_val.find("contextual_richgate_6f");
+    if (it == root.obj_val.end() || it->second.kind == ReceiptJsonValue::Kind::Null) {
+        return true;  // Absent => disabled legacy behavior.
+    }
+    if (it->second.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "contextual_richgate_6f must be a JSON object";
+        return false;
+    }
+    const auto& obj = it->second.obj_val;
+    const auto sv_it = obj.find("schema_version");
+    if (sv_it == obj.end() || sv_it->second.kind != ReceiptJsonValue::Kind::String ||
+        sv_it->second.str_val != "contextual_richgate_6f_v1") {
+        err_out = "contextual_richgate_6f requires schema_version=='contextual_richgate_6f_v1'";
+        return false;
+    }
+    if (const auto pb_it = obj.find("param_bytes"); pb_it != obj.end()) {
+        if (pb_it->second.kind != ReceiptJsonValue::Kind::Number ||
+            !pb_it->second.is_int_token ||
+            pb_it->second.num_val != 128.0) {
+            err_out = "contextual_richgate_6f 'param_bytes' must be integer 128";
+            return false;
+        }
+    }
+    ContextualRichgate6F parsed;
+    if (!ExtractFiniteFloatArray(obj, "weights", /*require_positive=*/false, parsed.weights, err_out) ||
+        !ExtractFiniteFloatArray(obj, "feature_mean", /*require_positive=*/false, parsed.feature_mean, err_out) ||
+        !ExtractFiniteFloatArray(obj, "feature_std", /*require_positive=*/true, parsed.feature_std, err_out)) {
+        return false;
+    }
+    parsed.enabled = true;
+    out_gate = parsed;
+    return true;
 }
 
 }  // namespace sonder::backends::llamacpp

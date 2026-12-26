@@ -3467,4 +3467,270 @@ TEST_CASE("cplm sidecar: Wave-13B MKN_U16, skip-bigram isolation, rich gate, and
     }
 }
 
+TEST_CASE("wave15h: L4c 6-feature contextual richgate receipt parsing, safety, and single-pass bi/skip hits") {
+    // 1. Receipt JSON parsing: absent => disabled legacy; valid v1 => enabled exact params.
+    ContextualRichgate6F gate;
+    std::string err;
+    REQUIRE(ParseContextualRichgate6FFromReceiptJson(R"({"receipt_version":1})", gate, err));
+    CHECK_FALSE(gate.enabled);
+    CHECK(EvaluateContextualRichgate6F(gate, 2.0F, 0.5F, true, false, 0.2F) == doctest::Approx(0.70F));
+
+    const std::string valid_receipt = R"({
+        "contextual_richgate_6f": {
+            "schema_version": "contextual_richgate_6f_v1",
+            "weights": [-0.462, -0.403, 0.211, 0.620, 0.523, -0.324],
+            "feature_mean": [3.5, 0.25, 0.4, 0.2, 0.3],
+            "feature_std": [1.2, 0.15, 0.49, 0.4, 0.25]
+        }
+    })";
+    REQUIRE_MESSAGE(ParseContextualRichgate6FFromReceiptJson(valid_receipt, gate, err), err);
+    CHECK(gate.enabled);
+    CHECK(gate.weights[0] == doctest::Approx(-0.462F));
+    CHECK(gate.weights[3] == doctest::Approx(0.620F));
+    CHECK(gate.feature_std[4] == doctest::Approx(0.25F));
+
+    // Monotonicity checks matching Track A L4c learned signs:
+    //   - bigram hit (+0.620) & skip hit (+0.523) raise alpha
+    //   - higher pointer_seen_mass (-0.324) lowers alpha
+    //   - higher base_novel_entropy (-0.403) lowers alpha
+    const float a_none = EvaluateContextualRichgate6F(gate, 3.5F, 0.2F, false, false, 0.3F);
+    const float a_bi = EvaluateContextualRichgate6F(gate, 3.5F, 0.2F, true, false, 0.3F);
+    const float a_skip = EvaluateContextualRichgate6F(gate, 3.5F, 0.2F, false, true, 0.3F);
+    const float a_both = EvaluateContextualRichgate6F(gate, 3.5F, 0.2F, true, true, 0.3F);
+    const float a_high_ptr = EvaluateContextualRichgate6F(gate, 3.5F, 0.2F, true, true, 0.9F);
+    const float a_high_ent = EvaluateContextualRichgate6F(gate, 6.0F, 0.2F, true, true, 0.3F);
+    CHECK(a_bi > a_none);
+    CHECK(a_skip > a_none);
+    CHECK(a_both > a_bi);
+    CHECK(a_both > a_skip);
+    CHECK(a_high_ptr < a_both);
+    CHECK(a_high_ent < a_both);
+
+    // Extreme/NaN/Inf safety: always finite in [0, 1].
+    const float a_nan = EvaluateContextualRichgate6F(gate, std::numeric_limits<float>::quiet_NaN(), 0.2F, true, false, 0.1F);
+    const float a_inf = EvaluateContextualRichgate6F(gate, 1.0F, std::numeric_limits<float>::infinity(), true, false, 0.1F);
+    CHECK(std::isfinite(a_nan));
+    CHECK(a_nan == 0.0F);
+    CHECK(std::isfinite(a_inf));
+    CHECK(a_inf == 0.0F);
+
+    // Extreme logit clamping does not overflow.
+    ContextualRichgate6F extreme = gate;
+    extreme.weights[0] = 1000.0F;
+    CHECK(EvaluateContextualRichgate6F(extreme, 1.0F, 0.1F, false, false, 0.0F) == doctest::Approx(1.0F));
+    extreme.weights[0] = -1000.0F;
+    CHECK(EvaluateContextualRichgate6F(extreme, 1.0F, 0.1F, false, false, 0.0F) == doctest::Approx(0.0F));
+
+    // Malformed receipts fail closed.
+    for (const char* bad : {
+             "",
+             "not json",
+             R"({"contextual_richgate_6f": 123})",
+             R"({"contextual_richgate_6f": {"schema_version": "wrong_v0", "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "weights":[0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,0,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,-0.5,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "weights":[0,0,0,0,0,0], "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "param_bytes": 127, "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "param_bytes": 128.0, "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "param_bytes": true, "weights":[0,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"contextual_richgate_6f": {"schema_version": "contextual_richgate_6f_v1", "weights":[1e500,0,0,0,0,0], "feature_mean":[0,0,0,0,0], "feature_std":[1,1,1,1,1]}})",
+             R"({"note":"\uD800"})",
+         }) {
+        ContextualRichgate6F bad_gate;
+        CHECK_FALSE(ParseContextualRichgate6FFromReceiptJson(bad, bad_gate, err));
+        CHECK_FALSE(bad_gate.enabled);
+    }
+
+    // Valid param_bytes==128, clean underflow 1e-500 -> 0.0, and valid UTF-16 surrogate pair pass.
+    const std::string valid_extra = R"({
+        "note": "\uD83D\uDE00",
+        "contextual_richgate_6f": {
+            "schema_version": "contextual_richgate_6f_v1",
+            "param_bytes": 128,
+            "weights": [0, 1e-500, 0, 0, 0, 0],
+            "feature_mean": [0, 0, 0, 0, 0],
+            "feature_std": [1, 1, 1, 1, 1]
+        }
+    })";
+    ContextualRichgate6F extra_gate;
+    REQUIRE_MESSAGE(ParseContextualRichgate6FFromReceiptJson(valid_extra, extra_gate, err), err);
+    CHECK(extra_gate.enabled);
+    CHECK(extra_gate.weights[1] == 0.0F);
+
+    // 2. Live CplmHead::Score single-pass has_bigram_hit / has_skip_hit + L4c richgate wiring.
+    CplmConfig cfg;
+    cfg.dim = 4u;
+    cfg.hidden_size = 4u;
+    cfg.vocab_size = 32u;
+    cfg.use_induction = true;
+    cfg.use_uncertainty_gate = true;
+    cfg.use_novel_lexical_mem = true;
+    cfg.use_skip_bigram = true;
+    cfg.lex_score_encoding = "raw_counts_v1";
+    cfg.bos_token_id = 1;
+
+    CplmWeights w;
+    w.q_sym_proj.assign(16u, 0.0F);
+    w.k_sym_proj.assign(16u, 0.0F);
+    w.q_sym_norm.assign(4u, 1.0F);
+    w.k_sym_norm.assign(4u, 1.0F);
+    w.w_copy_sym.assign(4u, 0.0F);
+    w.k_sym_sink.assign(4u, 0.0F);
+    w.q_ind_proj.assign(16u, 0.0F);
+    w.k_ind_proj.assign(16u, 0.0F);
+    w.q_ind_norm.assign(4u, 1.0F);
+    w.k_ind_norm.assign(4u, 1.0F);
+    w.w_copy_ind.assign(4u, 0.0F);
+    w.k_ind_sink.assign(4u, 0.0F);
+    w.router_gate_prior.assign(kCplmNumGateFeatures * 2u, 0.0F);
+    w.router_gate_fc1_w.assign(kCplmGateHiddenDim * kCplmNumGateFeatures, 0.0F);
+    w.router_gate_fc1_b.assign(kCplmGateHiddenDim, 0.0F);
+    w.router_gate_fc2_w.assign(2u * kCplmGateHiddenDim, 0.0F);
+    w.novel_lex_gate_w.assign(15u, 0.0F);
+    w.novel_lex_gate_b = 0.0F;
+    w.raw_beta_skip = 0.0F;
+    w.contextual_richgate_6f = gate;
+
+    // Unigram key 11 -> unseen token 20; bigram (10, 11) -> unseen token 21; skip (9, 11) -> unseen token 22.
+    auto& uni = w.lex_uni_csr;
+    uni.rows = 1u; uni.nnz = 1u; uni.compact_u16_vocab = true; uni.cnts_is_u16 = true;
+    uni.keys_uni_u16 = {11u}; uni.indptr = {0u, 1u}; uni.ids_u16 = {20u}; uni.cnts_u16 = {5u};
+
+    auto& bi = w.lex_bi_csr;
+    bi.rows = 1u; bi.nnz = 1u; bi.is_bigram = true; bi.compact_u16_vocab = true; bi.cnts_is_u16 = true;
+    bi.keys_bi_u32 = {(10u << 16u) | 11u}; bi.indptr = {0u, 1u}; bi.ids_u16 = {21u}; bi.cnts_u16 = {7u};
+    REQUIRE(bi.build_bigram_directory(32u));
+
+    auto& sk = w.lex_skip_csr;
+    sk.rows = 1u; sk.nnz = 1u; sk.is_bigram = true; sk.compact_u16_vocab = true; sk.cnts_is_u16 = true;
+    sk.keys_bi_u32 = {(9u << 16u) | 11u}; sk.indptr = {0u, 1u}; sk.ids_u16 = {22u}; sk.cnts_u16 = {6u};
+    REQUIRE(sk.build_bigram_directory(32u));
+
+    CplmHead head;
+    REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err), err);
+    CHECK(head.contextual_richgate_6f().enabled);
+
+    CplmSession sess;
+    sess.Init(&head);
+    CplmWorkspace ws;
+    const std::vector<float> h(4u, 0.25F);
+    const std::vector<float> logits(32u, 0.0F);
+    std::vector<float> out_lp(32u, 0.0F);
+    CplmScoreResult r;
+
+    // Context: [9, 10, 11] => BOTH bigram (10, 11) and skip (9, 11) hit unseen candidates!
+    REQUIRE(head.Score(sess, ws, h.data(), 9, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    REQUIRE(head.Score(sess, ws, h.data(), 10, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    REQUIRE(head.Score(sess, ws, h.data(), 11, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    CHECK(r.last_has_bigram_hit);
+    CHECK(r.last_has_skip_hit);
+    CHECK(r.last_used_contextual_richgate);
+    CHECK(std::isfinite(r.novel_lex_alpha));
+    CHECK(r.novel_lex_alpha > 0.0F);
+    CHECK(r.novel_lex_alpha < 1.0F);
+
+    // Probability distribution must stay properly normalized (~1.0).
+    double prob_sum = 0.0;
+    for (float lp : out_lp) prob_sum += std::exp(static_cast<double>(lp));
+    CHECK(prob_sum == doctest::Approx(1.0).epsilon(1.0e-4));
+
+    // When token 21 (only bi candidate) is already seen, has_bigram_hit flips false while has_skip_hit stays true!
+    sess.Reset();
+    REQUIRE(head.Score(sess, ws, h.data(), 21, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    REQUIRE(head.Score(sess, ws, h.data(), 9, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    REQUIRE(head.Score(sess, ws, h.data(), 10, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    REQUIRE(head.Score(sess, ws, h.data(), 11, logits.data(), nullptr, 0.0F, out_lp.data(), r, true, &err));
+    CHECK_FALSE(r.last_has_bigram_hit);
+    CHECK(r.last_has_skip_hit);
+    CHECK(r.last_used_contextual_richgate);
+
+    // Invalid BuildFromWeights with non-positive std fails closed.
+    CplmWeights bad_w;
+    bad_w.contextual_richgate_6f.enabled = true;
+    bad_w.contextual_richgate_6f.feature_std = {1.0F, 0.0F, 1.0F, 1.0F, 1.0F};
+    CplmHead bad_head;
+    CHECK_FALSE(CplmHead::BuildFromWeights(cfg, std::move(bad_w), bad_head, err));
+
+    // R1 Blocker 3 regression: -inf grammar-masked unseen tokens must NOT poison base_novel_entropy via (-inf)*0=NaN.
+    {
+        CplmWeights ew;
+        ew.q_sym_proj.assign(16u, 0.0F); ew.k_sym_proj.assign(16u, 0.0F);
+        ew.q_sym_norm.assign(4u, 1.0F); ew.k_sym_norm.assign(4u, 1.0F);
+        ew.w_copy_sym.assign(4u, 0.0F); ew.k_sym_sink.assign(4u, 0.0F);
+        ew.q_ind_proj.assign(16u, 0.0F); ew.k_ind_proj.assign(16u, 0.0F);
+        ew.q_ind_norm.assign(4u, 1.0F); ew.k_ind_norm.assign(4u, 1.0F);
+        ew.w_copy_ind.assign(4u, 0.0F); ew.k_ind_sink.assign(4u, 0.0F);
+        ew.router_gate_prior.assign(kCplmNumGateFeatures * 2u, 0.0F);
+        ew.router_gate_fc1_w.assign(kCplmGateHiddenDim * kCplmNumGateFeatures, 0.0F);
+        ew.router_gate_fc1_b.assign(kCplmGateHiddenDim, 0.0F);
+        ew.router_gate_fc2_w.assign(2u * kCplmGateHiddenDim, 0.0F);
+        ew.novel_lex_gate_w.assign(15u, 0.0F);
+        ew.novel_lex_gate_b = 0.0F;
+        ew.raw_beta_skip = 0.0F;
+        // Weight strictly on base_novel_entropy (feature 0): alpha = sigmoid(base_novel_entropy).
+        ew.contextual_richgate_6f.enabled = true;
+        ew.contextual_richgate_6f.weights = {0.0F, 1.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+        ew.contextual_richgate_6f.feature_mean = {0.0F, 0.0F, 0.0F, 0.0F, 0.0F};
+        ew.contextual_richgate_6f.feature_std = {1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+        auto& u = ew.lex_uni_csr;
+        u.rows = 1u; u.nnz = 1u; u.compact_u16_vocab = true; u.cnts_is_u16 = true;
+        u.keys_uni_u16 = {11u}; u.indptr = {0u, 1u}; u.ids_u16 = {20u}; u.cnts_u16 = {5u};
+
+        CplmHead ehead;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(cfg, std::move(ew), ehead, err), err);
+        CplmSession esess;
+        esess.Init(&ehead);
+        std::vector<float> masked_logits(32u, -std::numeric_limits<float>::infinity());
+        // Exactly 4 finite equal-probability unseen tokens -> entropy = ln(4) ≈ 1.3863 -> sigmoid(ln 4) = 0.8.
+        masked_logits[20] = 0.0F;
+        masked_logits[21] = 0.0F;
+        masked_logits[22] = 0.0F;
+        masked_logits[23] = 0.0F;
+        CplmScoreResult er;
+        REQUIRE(ehead.Score(esess, ws, h.data(), 11, masked_logits.data(), nullptr, 0.0F, out_lp.data(), er, true, &err));
+        CHECK(er.last_used_contextual_richgate);
+        CHECK(std::isfinite(er.novel_lex_alpha));
+        CHECK(er.novel_lex_alpha == doctest::Approx(0.8F).epsilon(1.0e-3));
+    }
+
+    // R1/R3 BOS isolation regression: bos_token_id at q_prev blocks skip-bigram across an intervening BOS
+    // while preserving adjacent start-of-document (BOS, first_token) bigram matching PyTorch P7 golden.
+    {
+        CplmConfig bcfg = cfg;
+        bcfg.bos_token_id = 10;
+        CplmWeights bw;
+        bw.q_sym_proj.assign(16u, 0.0F); bw.k_sym_proj.assign(16u, 0.0F);
+        bw.q_sym_norm.assign(4u, 1.0F); bw.k_sym_norm.assign(4u, 1.0F);
+        bw.w_copy_sym.assign(4u, 0.0F); bw.k_sym_sink.assign(4u, 0.0F);
+        bw.q_ind_proj.assign(16u, 0.0F); bw.k_ind_proj.assign(16u, 0.0F);
+        bw.q_ind_norm.assign(4u, 1.0F); bw.k_ind_norm.assign(4u, 1.0F);
+        bw.w_copy_ind.assign(4u, 0.0F); bw.k_ind_sink.assign(4u, 0.0F);
+        bw.router_gate_prior.assign(kCplmNumGateFeatures * 2u, 0.0F);
+        bw.router_gate_fc1_w.assign(kCplmGateHiddenDim * kCplmNumGateFeatures, 0.0F);
+        bw.router_gate_fc1_b.assign(kCplmGateHiddenDim, 0.0F);
+        bw.router_gate_fc2_w.assign(2u * kCplmGateHiddenDim, 0.0F);
+        bw.novel_lex_gate_w.assign(15u, 0.0F);
+        bw.contextual_richgate_6f = gate;
+        auto& b = bw.lex_bi_csr;
+        b.rows = 1u; b.nnz = 1u; b.is_bigram = true; b.compact_u16_vocab = true; b.cnts_is_u16 = true;
+        b.keys_bi_u32 = {(10u << 16u) | 11u}; b.indptr = {0u, 1u}; b.ids_u16 = {21u}; b.cnts_u16 = {7u};
+        REQUIRE(b.build_bigram_directory(32u));
+        auto& s = bw.lex_skip_csr;
+        s.rows = 1u; s.nnz = 1u; s.is_bigram = true; s.compact_u16_vocab = true; s.cnts_is_u16 = true;
+        s.keys_bi_u32 = {(9u << 16u) | 11u}; s.indptr = {0u, 1u}; s.ids_u16 = {22u}; s.cnts_u16 = {6u};
+        REQUIRE(s.build_bigram_directory(32u));
+        CplmHead bhead;
+        REQUIRE_MESSAGE(CplmHead::BuildFromWeights(bcfg, std::move(bw), bhead, err), err);
+        CplmSession bsess;
+        bsess.Init(&bhead);
+        CplmScoreResult br;
+        REQUIRE(bhead.Score(bsess, ws, h.data(), 9, logits.data(), nullptr, 0.0F, out_lp.data(), br, true, &err));
+        REQUIRE(bhead.Score(bsess, ws, h.data(), 10, logits.data(), nullptr, 0.0F, out_lp.data(), br, true, &err));
+        REQUIRE(bhead.Score(bsess, ws, h.data(), 11, logits.data(), nullptr, 0.0F, out_lp.data(), br, true, &err));
+        CHECK(br.last_has_bigram_hit);   // Start-of-doc (BOS=10, 11) bigram stays valid per PyTorch P7 golden.
+        CHECK_FALSE(br.last_has_skip_hit);  // Skip (9, 11) across BOS=10 MUST be blocked.
+    }
+}
+
 }  // namespace sonder::backends::llamacpp

@@ -14,6 +14,8 @@
 //   - Generation-stamped sparse `LogAddExp` vocabulary fusion (`O(|S_t|)` nonlinear log-adds).
 #pragma once
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -23,6 +25,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -42,8 +45,45 @@ inline constexpr std::size_t kCplmMknSkipCardLexGateFeatures = 15u;
 inline constexpr std::size_t kCplmMknRichLexGateFeatures = 18u;
 inline constexpr std::size_t kCplmMknSkipRichLexGateFeatures = 21u;
 inline constexpr std::size_t kCplmMorphGateFeatures = 14u;
+inline constexpr std::size_t kCplmContextualRichgateFeatures = 5u;
+inline constexpr std::size_t kCplmContextualRichgateWeights = 6u;
 inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
 inline constexpr float kCplmMorphPriorShift = -3.5F;
+inline constexpr float kCplmLegacyRichgateCap = 0.70F;
+
+// Wave-15H Track A (L4c) calibrated 6-feature contextual logistic lexical gate:
+//   x = [base_novel_entropy, log1p(max(0, lex_max_prob)),
+//        has_bigram_hit ? 1 : 0, has_skip_hit ? 1 : 0, pointer_seen_mass]
+//   z = clamp(w[0] + sum_{j=1..5} w[j] * ((x[j-1] - mean[j-1]) / std[j-1]), -30, 30)
+//   alpha = sigmoid(z)
+// Zero extra disk/resident bytes on the OCSR14 lexical archive. When `enabled == false`,
+// legacy fixed/learned scalar gating is preserved unchanged.
+struct ContextualRichgate6F {
+    bool enabled = false;
+    std::array<float, kCplmContextualRichgateWeights> weights{};
+    std::array<float, kCplmContextualRichgateFeatures> feature_mean{};
+    std::array<float, kCplmContextualRichgateFeatures> feature_std{1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+};
+
+// Pure evaluator for ContextualRichgate6F (overflow/NaN/Inf-safe; returns value in [0, 1]).
+// When `!gate.enabled`, returns `kCplmLegacyRichgateCap` (0.70).
+[[nodiscard]] float EvaluateContextualRichgate6F(
+    const ContextualRichgate6F& gate,
+    float base_novel_entropy,
+    float lex_max_prob,
+    bool has_bigram_hit,
+    bool has_skip_hit,
+    float pointer_seen_mass) noexcept;
+
+// Parses optional `"contextual_richgate_6f"` object (`schema_version == "contextual_richgate_6f_v1"`)
+// from a lexical sidecar receipt JSON string.
+//   - Missing key: sets `out_gate = {}` (`enabled = false`) and returns true.
+//   - Present key: validates schema_version, finite weights[6], finite feature_mean[5], and
+//     finite strictly-positive feature_std[5]; rejects malformed input fail-closed.
+[[nodiscard]] bool ParseContextualRichgate6FFromReceiptJson(
+    std::string_view json_text,
+    ContextualRichgate6F& out_gate,
+    std::string& err_out);
 
 // RAII test hook: forces baseline scalar execution across all CPLM sidecar kernels on the
 // calling thread (ProjectSymQK, ProjectIndQK, dots, vocab stats, fill, tilt, CSR lookup).
@@ -258,6 +298,8 @@ struct CplmWeights {
     std::vector<std::int64_t> lex_bi_keys;    // [M_bi], strictly sorted ascending
     std::vector<std::int32_t> lex_bi_ids;     // [M_bi * K_lex]
     std::vector<float> lex_bi_cnts;           // [M_bi * K_lex]
+    // Optional Wave-15H L4c 6-feature contextual logistic lexical gate (disabled by default).
+    ContextualRichgate6F contextual_richgate_6f{};
 };
 
 struct CplmScoreResult {
@@ -274,6 +316,9 @@ struct CplmScoreResult {
     std::size_t touched_vocab = 0;
     float lse_ind_all = 0.0F;
     float lse_sym_all = 0.0F;
+    bool last_has_bigram_hit = false;
+    bool last_has_skip_hit = false;
+    bool last_used_contextual_richgate = false;
 };
 
 // Reusable scratch buffers for zero-allocation steady-state `CplmHead::Score`.
@@ -437,6 +482,9 @@ public:
     [[nodiscard]] const CplmWeights& weights() const noexcept { return w_; }
     [[nodiscard]] const std::string& lex_receipt_sha256() const noexcept { return lex_receipt_sha256_; }
     [[nodiscard]] const std::string& lex_format() const noexcept { return lex_format_; }
+    [[nodiscard]] const ContextualRichgate6F& contextual_richgate_6f() const noexcept {
+        return w_.contextual_richgate_6f;
+    }
     [[nodiscard]] std::size_t LexicalResidentBytes() const noexcept;
     [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
     // Wave-15B lane10 Q2 fused Q8_0 4-projection toggle (`[q_sym; k_sym; q_ind; k_ind]`).

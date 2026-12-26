@@ -751,19 +751,34 @@ struct DeviceSelection {
 DeviceSelection resolve_device_selection(const std::vector<GpuDeviceInfo>& gpus, const HostMemory& host,
                                          const PlacementPlanRequest& request) {
     DeviceSelection sel;
+    const bool igpu_only = request.device_policy == DeviceSelectionPolicy::kIntegratedGpuOnly;
     const std::string_view hint = trim_view(request.device_hint);
+    if (request.device_policy == DeviceSelectionPolicy::kCpuOnly || iequals(hint, "cpu")) {
+        sel.explicit_cpu = true;
+        return sel;
+    }
     if (hint.empty()) {
-        if (const auto best = select_best_gpu(gpus, host, request, [](const GpuDeviceInfo&) noexcept { return true; })) {
+        if (igpu_only) {
+            if (const auto best =
+                    select_best_gpu(gpus, host, request, [](const GpuDeviceInfo& g) noexcept { return g.is_integrated_uma; })) {
+                sel.indices.push_back(*best);
+            }
+        } else if (const auto best =
+                       select_best_gpu(gpus, host, request, [](const GpuDeviceInfo&) noexcept { return true; })) {
             sel.indices.push_back(*best);
         }
         return sel;
     }
-    if (iequals(hint, "cpu")) {
-        sel.explicit_cpu = true;
-        return sel;
-    }
     if (iequals(hint, "multi")) {
         sel.explicit_multi = true;
+        if (igpu_only) {
+            sel.multi_unavailable = true;
+            if (const auto best =
+                    select_best_gpu(gpus, host, request, [](const GpuDeviceInfo& g) noexcept { return g.is_integrated_uma; })) {
+                sel.indices.push_back(*best);
+            }
+            return sel;
+        }
         sel.indices = select_best_multi_gpu_group(gpus, host, request);
         if (sel.indices.size() < 2 && request.allow_hybrid_gpu_spread) {
             const auto hybrid = collect_hybrid_vulkan_group(gpus, host, request, {});
@@ -804,7 +819,7 @@ DeviceSelection resolve_device_selection(const std::vector<GpuDeviceInfo>& gpus,
         if (token.empty()) continue;
 
         const TokenMatch m = match_single_hint(gpus, host, request, token);
-        if (!m.index) {
+        if (!m.index || (igpu_only && !gpus[*m.index].is_integrated_uma)) {
             sel.indices.clear();
             sel.hint_unmatched = true;
             return sel;
@@ -964,9 +979,49 @@ std::string format_mib_list(const std::vector<std::uint64_t>& values) {
 }  // namespace
 
 PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector<GpuDeviceInfo>& gpus,
-                                   const HostMemory& host, const PlacementPlanRequest& request) {
+                                   const HostMemory& host, const PlacementPlanRequest& request_in) {
     PlacementPlan plan;
-    plan.combined_gpu_vram_mib = combined_gpu_vram_mib(gpus, request.prefer_free_vram, host);
+    plan.device_policy = request_in.device_policy;
+
+    // Keep `gpus` uncompacted so per-backend ggml ordinals (e.g. Vulkan1, ROCm1)
+    // always match the real host enumeration! Use `filter_devices_by_policy` only
+    // for policy-scoped VRAM accounting and eligibility checks.
+    const std::vector<GpuDeviceInfo> policy_gpus = filter_devices_by_policy(gpus, request_in.device_policy);
+    PlacementPlanRequest request = request_in;
+    if (request.device_policy == DeviceSelectionPolicy::kIntegratedGpuOnly) {
+        request.allow_hybrid_gpu_spread = false;
+        const std::string_view hint = trim_view(request.device_hint);
+        if (!hint.empty() && !iequals(hint, "uma") && !iequals(hint, "igpu") && !iequals(hint, "apu") &&
+            !iequals(hint, "cpu")) {
+            const bool had_discrete = std::any_of(gpus.begin(), gpus.end(),
+                                                  [](const GpuDeviceInfo& g) noexcept { return !g.is_integrated_uma; });
+            if (had_discrete && policy_gpus.size() < gpus.size()) {
+                plan.warnings.push_back(
+                    "device_policy 'igpu-only' excludes discrete GPUs; rejecting discrete candidates for device_hint '" +
+                    sanitize_for_warning(request.device_hint) + "'");
+            }
+        }
+        if (policy_gpus.empty()) {
+            plan.warnings.emplace_back(
+                "device_policy 'igpu-only' found no integrated UMA GPU; falling back to CPU-only execution (0.0 MiB discrete GPU VRAM)");
+        } else {
+            plan.reasons.emplace_back(
+                "device_policy 'igpu-only' filtered out discrete GPUs (0.0 MiB discrete GPU VRAM allocated)");
+        }
+    } else if (request.device_policy == DeviceSelectionPolicy::kCpuOnly) {
+        request.device_hint = "cpu";
+        request.allow_hybrid_gpu_spread = false;
+        plan.reasons.emplace_back(
+            "device_policy 'cpu-only' forced CPU-only execution (0.0 MiB GPU VRAM allocated)");
+    } else if (request.device_policy == DeviceSelectionPolicy::kDiscreteGpuPreferred) {
+        const bool has_discrete = std::any_of(gpus.begin(), gpus.end(),
+                                              [](const GpuDeviceInfo& g) noexcept { return !g.is_integrated_uma; });
+        if (has_discrete) {
+            plan.reasons.emplace_back("device_policy 'dgpu-preferred' prefers discrete GPU adapter(s)");
+        }
+    }
+
+    plan.combined_gpu_vram_mib = combined_gpu_vram_mib(policy_gpus, request.prefer_free_vram, host);
 
     // --------------------------------------------------------- 1. Base profile
     LaunchProfile profile;
@@ -2521,6 +2576,7 @@ json::Object placement_plan_to_json(const PlacementPlan& plan) {
     out.set("fits_in_vram", plan.fits_in_vram);
     out.set("fits_in_host_ram", plan.fits_in_host_ram);
     out.set("uma_mode", plan.uma_mode);
+    out.set("device_policy", to_string(plan.device_policy));
     out.set("zero_cpu_spill", plan.zero_cpu_spill);
     out.set("requires_prism_runtime", plan.requires_prism_runtime);
     out.set("selected_vendor", to_string(plan.selected_vendor));
