@@ -65,7 +65,15 @@
 #include "suffix_matcher.hpp"
 #if defined(SONDER_WAVE15K)
 #include "pq2_dispatch.hpp"
+#include "sonder_w2_repack_avx2.h"
+#include "vcache_topology.hpp"
 #include "wave15k_head.hpp"
+#include "wave15n_lazy_tree2.hpp"
+#endif
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
 #endif
 #if defined(SONDER_WAVE15M)
 #include "si_kv_prefix_receiver.hpp"
@@ -1643,6 +1651,25 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_max{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_last{0};
 
+    // Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack counters.
+    std::atomic<std::uint64_t> stat_w2_repack_calls{0};
+    std::atomic<std::uint64_t> stat_w2_repack_pq2_groups{0};
+    std::atomic<std::uint64_t> stat_w2_repack_q4_groups{0};
+    std::atomic<bool> stat_w2_repack_ccd1_pinned{false};
+    std::atomic<std::uint64_t> stat_w2_repack_last_elapsed_us{0};
+
+    // Wave-15O Group B: opt-in live wave15n_lazy_tree2 policy & dispatch counters.
+    std::atomic<bool> enable_wave15n_lazy_tree2{false};
+    std::atomic<bool> has_tree2_lazy_pregate{false};
+    std::atomic<std::uint64_t> stat_tree2_lazy_calls{0};
+    std::atomic<std::uint64_t> stat_tree2_lazy_ordinary_b1{0};
+    std::atomic<std::uint64_t> stat_tree2_lazy_root_b2{0};
+    std::atomic<std::uint64_t> stat_tree2_lazy_preview_evals{0};
+    std::atomic<std::uint64_t> stat_tree2_lazy_fallback_uncalibrated{0};
+    mutable std::mutex tree2_lazy_meta_mu;
+    std::string tree2_lazy_schema;
+    std::string tree2_lazy_sha256;
+
     void RecordCommittedCplmTouchedVocab(std::uint64_t touched) noexcept {
         stat_cplm_scored_tokens.fetch_add(1u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_total.fetch_add(touched, std::memory_order_relaxed);
@@ -2411,6 +2438,23 @@ struct LlamaCppBackend::Impl {
         stat_cplm_touched_vocab_total.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_max.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_last.store(0u, std::memory_order_relaxed);
+        stat_w2_repack_calls.store(0u, std::memory_order_relaxed);
+        stat_w2_repack_pq2_groups.store(0u, std::memory_order_relaxed);
+        stat_w2_repack_q4_groups.store(0u, std::memory_order_relaxed);
+        stat_w2_repack_ccd1_pinned.store(false, std::memory_order_relaxed);
+        stat_w2_repack_last_elapsed_us.store(0u, std::memory_order_relaxed);
+        enable_wave15n_lazy_tree2.store(false, std::memory_order_relaxed);
+        has_tree2_lazy_pregate.store(false, std::memory_order_relaxed);
+        stat_tree2_lazy_calls.store(0u, std::memory_order_relaxed);
+        stat_tree2_lazy_ordinary_b1.store(0u, std::memory_order_relaxed);
+        stat_tree2_lazy_root_b2.store(0u, std::memory_order_relaxed);
+        stat_tree2_lazy_preview_evals.store(0u, std::memory_order_relaxed);
+        stat_tree2_lazy_fallback_uncalibrated.store(0u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(tree2_lazy_meta_mu);
+            tree2_lazy_schema.clear();
+            tree2_lazy_sha256.clear();
+        }
         total_checkpoint_bytes = 0;
         checkpoint_clock = 0;
         spec_ckpt_buf.clear();
@@ -3888,12 +3932,79 @@ struct LlamaCppBackend::Impl {
                         for (std::size_t ri = 0u; ri < htake; ++ri) {
                             if (win[ri] == job.pending) { repeated = true; break; }
                         }
-                        const std::size_t lazy_slot =
-                            cplm_head->ComputeTree2LazyBucket(prev_tok, job.pending, repeated);
-                        LazyTree2Action lazy_action{};
-                        used_tree2_routed = tree_spec::ProposeTree2LazyRouted(
-                            cplm_head->tree2_lazy_pregate(), lazy_slot, preview, job.pending, stop,
-                            depth, std::min(room, depth + 1), sp.temperature, draft, &lazy_action, &deliberate_b1);
+#if defined(SONDER_WAVE15K)
+                        if (enable_wave15n_lazy_tree2.load(std::memory_order_relaxed)) {
+                            const auto& pg = cplm_head->tree2_lazy_pregate();
+                            if (sp.temperature == 0.0F && !pg.greedy_dynamic_opt_in) {
+                                const int fixed_b = std::clamp(pg.greedy_fixed_budget, 1, 4);
+                                stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+                                if (fixed_b == 1) {
+                                    stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+                                } else if (fixed_b == 2) {
+                                    stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+                                } else {
+                                    stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+                                }
+                                used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
+                                    preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
+                                    /*budget_controller_active=*/true, fixed_b, draft, &deliberate_b1);
+                            } else {
+                                const std::size_t mode_idx = (sp.temperature <= 0.0F) ? 0u : 1u;
+                                int uni_code = 0;
+                                int bi_code = 0;
+                                cplm_head->ComputeTree2LazyDeciles(prev_tok, job.pending, uni_code, bi_code);
+                                const int slot_w15n = wave15n::bucket(
+                                    std::span<const std::int32_t>(win, htake + 1u), uni_code, bi_code);
+                                wave15n::Policy pol{};
+                                for (std::size_t s = 0u; s < kCplmTree2LazyPreGateSlots; ++s) {
+                                    pol.gate.table[s] = {pg.survival[mode_idx][s][0], pg.survival[mode_idx][s][1]};
+                                }
+                                pol.gate.root_cut = pg.root_cut[mode_idx];
+                                pol.gate.child_cut = pg.child_cut[mode_idx];
+                                pol.cost = pg.price_profile;
+                                pol.preview_cost = pg.preview_us;
+                                stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+                                if (slot_w15n < 0 || !pol.calibrated_stable()) {
+                                    stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+                                    deliberate_b1 = true;
+                                } else {
+                                    const wave15n::Action act = pol.gate.choose(slot_w15n);
+                                    wave15n::Draft wd{};
+                                    const int budget_b = wave15n::dispatch(
+                                        act, wd,
+                                        [&](wave15n::Draft& d_out) {
+                                            d_out.primary = preview.root_id[0];
+                                            d_out.sibling = preview.root_id[1];
+                                            d_out.first_weight = preview.root_weight[0];
+                                            d_out.second_weight = preview.root_weight[1];
+                                        },
+                                        [&](wave15n::Draft& d_out) {
+                                            d_out.child = preview.child_id[0];
+                                            const Tree2LazyPreviewProbs probs = ExtractWave15nPreviewProbs(preview);
+                                            return pol.preview(probs.primary, probs.sibling, probs.child_given_primary);
+                                        });
+                                    if (act == wave15n::Action::ordinary) {
+                                        stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+                                    } else if (act == wave15n::Action::root) {
+                                        stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+                                    } else {
+                                        stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+                                    }
+                                    used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
+                                        preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
+                                        /*budget_controller_active=*/true, budget_b, draft, &deliberate_b1);
+                                }
+                            }
+                        } else
+#endif
+                        {
+                            const std::size_t lazy_slot =
+                                cplm_head->ComputeTree2LazyBucket(prev_tok, job.pending, repeated);
+                            LazyTree2Action lazy_action{};
+                            used_tree2_routed = tree_spec::ProposeTree2LazyRouted(
+                                cplm_head->tree2_lazy_pregate(), lazy_slot, preview, job.pending, stop,
+                                depth, std::min(room, depth + 1), sp.temperature, draft, &lazy_action, &deliberate_b1);
+                        }
                     } else if (have_preview) {
                         used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
                             preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
@@ -6051,6 +6162,15 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     impl_->spec_verifier.set_mode(impl_->requested_spec_verification_mode);
     impl_->spec_verifier.set_observe_distributions(options.spec_observe_distributions);
     impl_->spec_verifier.reset_metrics();
+    impl_->enable_wave15n_lazy_tree2.store(options.enable_wave15n_lazy_tree2, std::memory_order_release);
+    const bool loaded_lazy_pregate =
+        (impl_->cplm_head != nullptr && impl_->cplm_head->tree2_lazy_pregate_active());
+    impl_->has_tree2_lazy_pregate.store(loaded_lazy_pregate, std::memory_order_release);
+    if (loaded_lazy_pregate) {
+        std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+        impl_->tree2_lazy_schema = std::string(impl_->cplm_head->tree2_lazy_pregate_schema());
+        impl_->tree2_lazy_sha256 = impl_->cplm_head->tree2_lazy_pregate_sha256();
+    }
     {
         std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
 #if defined(SONDER_WAVE15L)
@@ -6145,6 +6265,9 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
         info.cplm_tree2_budget_active = impl_->cplm_head->tree2_budget_active();
         info.cplm_tree2_budget_schema = std::string(impl_->cplm_head->tree2_budget_schema());
         info.cplm_tree2_budget_sha256 = impl_->cplm_head->tree2_budget_sha256();
+        info.cplm_tree2_lazy_active = impl_->cplm_head->tree2_lazy_pregate_active();
+        info.cplm_tree2_lazy_schema = std::string(impl_->cplm_head->tree2_lazy_pregate_schema());
+        info.cplm_tree2_lazy_sha256 = impl_->cplm_head->tree2_lazy_pregate_sha256();
     }
     {
         std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
@@ -6740,6 +6863,318 @@ std::string LlamaCppBackend::FormatSpeculativeDistributionDiagnosticsJson() cons
     return impl_->spec_verifier.format_distribution_diagnostics_json();
 }
 
+void LlamaCppBackend::ResetSpeculativeDistributionWindow() noexcept {
+    if (!impl_) return;
+    impl_->spec_verifier.reset_distribution_observations();
+}
+
+namespace {
+
+[[nodiscard]] bool HasW2RepackRuntimeSupport() noexcept {
+    if (!HasRoutedMoeAvx2Support()) {
+        return false;
+    }
+#if (defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))) || defined(__x86_64__) || defined(__i386__)
+    // Verify calling thread MXCSR has nearest-even rounding (RC=00, bits 14:13) and FTZ/DAZ off (bits 15, 6).
+    if ((_mm_getcsr() & 0xE040u) != 0u) {
+        return false;
+    }
+#endif
+    return true;
+}
+
+[[nodiscard]] Status ValidateW2RepackInput(std::span<const float> input,
+                                           std::span<std::uint8_t> output,
+                                           std::size_t elems_per_block,
+                                           std::size_t bytes_per_block,
+                                           std::size_t& out_blocks) {
+    out_blocks = 0u;
+    if (input.empty() || input.data() == nullptr || output.data() == nullptr) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack requires non-empty valid input and output spans");
+    }
+    if ((input.size() % elems_per_block) != 0u) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack input size is not block-aligned");
+    }
+    const std::size_t blocks = input.size() / elems_per_block;
+    if (blocks > std::numeric_limits<std::size_t>::max() / bytes_per_block) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack output byte size overflow");
+    }
+    const std::size_t needed_bytes = blocks * bytes_per_block;
+    if (output.size() < needed_bytes) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack output span too small");
+    }
+    if (input.size() > std::numeric_limits<std::size_t>::max() / sizeof(float)) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack input byte size overflow");
+    }
+    const std::size_t in_bytes = input.size() * sizeof(float);
+    const auto in_begin = reinterpret_cast<std::uintptr_t>(input.data());
+    const auto out_begin = reinterpret_cast<std::uintptr_t>(output.data());
+    if (in_begin > std::numeric_limits<std::uintptr_t>::max() - in_bytes ||
+        out_begin > std::numeric_limits<std::uintptr_t>::max() - needed_bytes) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack span address range overflow");
+    }
+    const auto in_end = in_begin + in_bytes;
+    const auto out_end = out_begin + needed_bytes;
+    if (in_begin < out_end && out_begin < in_end) {
+        return Status::Error(ErrorCode::kInvalidArgument, "w2_repack input and output spans must not overlap");
+    }
+    for (const float x : input) {
+        if (!std::isfinite(x) || std::fabs(x) > 4096.0F) {
+            return Status::Error(ErrorCode::kInvalidArgument,
+                                 "w2_repack input values must be finite with |x| <= 4096");
+        }
+    }
+    out_blocks = blocks;
+    return Status::Ok();
+}
+
+}  // namespace
+
+Status LlamaCppBackend::CalibrateW2RepackPq2(std::span<const float> input,
+                                            std::span<std::uint8_t> output,
+                                            bool pin_background_ccd1) {
+#if !defined(SONDER_WAVE15K)
+    (void)input; (void)output; (void)pin_background_ccd1;
+    return Status::Error(ErrorCode::kUnsupported, "sonder_w2_repack_avx2 not compiled in this build");
+#else
+    if (!impl_) {
+        return Status::Error(ErrorCode::kInvalidArgument, "backend not initialized");
+    }
+    if (!HasW2RepackRuntimeSupport()) {
+        return Status::Error(ErrorCode::kUnsupported,
+                             "w2_repack requires AVX2/FMA/F16C, OS-YMM, and nearest-even MXCSR with FTZ/DAZ off");
+    }
+    std::size_t blocks = 0u;
+    if (Status s = ValidateW2RepackInput(input, output, W2_PQ2_ELEMENTS, W2_PQ2_BYTES, blocks); !s.ok()) {
+        return s;
+    }
+    bool want_pin = false;
+    std::uint16_t pin_group = 0u;
+    std::uint16_t pin_cpu = 0u;
+    if (pin_background_ccd1) {
+        static const VcacheTopologySummary kVcacheTopo = QueryVcacheTopology();
+        const auto bg = SelectBackgroundNonVcacheGroupCpus(kVcacheTopo, VcachePinConfig{true}, 1u);
+        if (!bg.empty()) {
+            pin_group = bg[0].group;
+            pin_cpu = bg[0].logical_cpu;
+            want_pin = true;
+        }
+    }
+    ScopedVcacheThreadPin pin(want_pin, pin_group, pin_cpu);
+    const auto t0 = Clock::now();
+    w2_repack_pq2(input.data(), output.data(), blocks);
+    const auto elapsed_us = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()));
+    const bool pinned = pin.active();
+    impl_->stat_w2_repack_calls.fetch_add(1u, std::memory_order_relaxed);
+    // Each 128-element PQ2_0 wire block executes 4 Had32 32-element groups.
+    impl_->stat_w2_repack_pq2_groups.fetch_add(static_cast<std::uint64_t>(blocks) * 4u, std::memory_order_relaxed);
+    impl_->stat_w2_repack_ccd1_pinned.store(pinned, std::memory_order_relaxed);
+    impl_->stat_w2_repack_last_elapsed_us.store(elapsed_us, std::memory_order_relaxed);
+    return Status::Ok();
+#endif
+}
+
+Status LlamaCppBackend::CalibrateW2RepackQ4(std::span<const float> input,
+                                           std::span<std::uint8_t> output,
+                                           bool pin_background_ccd1) {
+#if !defined(SONDER_WAVE15K)
+    (void)input; (void)output; (void)pin_background_ccd1;
+    return Status::Error(ErrorCode::kUnsupported, "sonder_w2_repack_avx2 not compiled in this build");
+#else
+    if (!impl_) {
+        return Status::Error(ErrorCode::kInvalidArgument, "backend not initialized");
+    }
+    if (!HasW2RepackRuntimeSupport()) {
+        return Status::Error(ErrorCode::kUnsupported,
+                             "w2_repack requires AVX2/FMA/F16C, OS-YMM, and nearest-even MXCSR with FTZ/DAZ off");
+    }
+    std::size_t blocks = 0u;
+    if (Status s = ValidateW2RepackInput(input, output, W2_Q4_ELEMENTS, W2_Q4_BYTES, blocks); !s.ok()) {
+        return s;
+    }
+    bool want_pin = false;
+    std::uint16_t pin_group = 0u;
+    std::uint16_t pin_cpu = 0u;
+    if (pin_background_ccd1) {
+        static const VcacheTopologySummary kVcacheTopo = QueryVcacheTopology();
+        const auto bg = SelectBackgroundNonVcacheGroupCpus(kVcacheTopo, VcachePinConfig{true}, 1u);
+        if (!bg.empty()) {
+            pin_group = bg[0].group;
+            pin_cpu = bg[0].logical_cpu;
+            want_pin = true;
+        }
+    }
+    ScopedVcacheThreadPin pin(want_pin, pin_group, pin_cpu);
+    const auto t0 = Clock::now();
+    w2_repack_q4(input.data(), output.data(), blocks);
+    const auto elapsed_us = static_cast<std::uint64_t>(
+        std::max<std::int64_t>(0, std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - t0).count()));
+    const bool pinned = pin.active();
+    impl_->stat_w2_repack_calls.fetch_add(1u, std::memory_order_relaxed);
+    // Each 32-element Q4_0 wire block executes 1 Had32 32-element group.
+    impl_->stat_w2_repack_q4_groups.fetch_add(static_cast<std::uint64_t>(blocks), std::memory_order_relaxed);
+    impl_->stat_w2_repack_ccd1_pinned.store(pinned, std::memory_order_relaxed);
+    impl_->stat_w2_repack_last_elapsed_us.store(elapsed_us, std::memory_order_relaxed);
+    return Status::Ok();
+#endif
+}
+
+W2RepackDiagnostics LlamaCppBackend::GetW2RepackDiagnostics() const noexcept {
+    W2RepackDiagnostics out{};
+    if (!impl_) return out;
+    out.calls = impl_->stat_w2_repack_calls.load(std::memory_order_relaxed);
+    out.pq2_groups = impl_->stat_w2_repack_pq2_groups.load(std::memory_order_relaxed);
+    out.q4_groups = impl_->stat_w2_repack_q4_groups.load(std::memory_order_relaxed);
+    out.ccd1_pinned = impl_->stat_w2_repack_ccd1_pinned.load(std::memory_order_relaxed);
+    out.last_elapsed_us = impl_->stat_w2_repack_last_elapsed_us.load(std::memory_order_relaxed);
+    return out;
+}
+
+void LlamaCppBackend::SetWave15nLazyTree2Enabled(bool enabled) noexcept {
+    if (!impl_) return;
+    impl_->enable_wave15n_lazy_tree2.store(enabled, std::memory_order_release);
+}
+
+bool LlamaCppBackend::IsWave15nLazyTree2Enabled() const noexcept {
+    if (!impl_) return false;
+    return impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire);
+}
+
+Tree2LazyDiagnostics LlamaCppBackend::GetTree2LazyDiagnostics() const {
+    Tree2LazyDiagnostics out{};
+    if (!impl_) return out;
+    out.calls = impl_->stat_tree2_lazy_calls.load(std::memory_order_relaxed);
+    out.ordinary_b1 = impl_->stat_tree2_lazy_ordinary_b1.load(std::memory_order_relaxed);
+    out.root_b2 = impl_->stat_tree2_lazy_root_b2.load(std::memory_order_relaxed);
+    out.preview_evals = impl_->stat_tree2_lazy_preview_evals.load(std::memory_order_relaxed);
+    out.fallback_uncalibrated = impl_->stat_tree2_lazy_fallback_uncalibrated.load(std::memory_order_relaxed);
+    const std::uint64_t valid_evals = out.ordinary_b1 + out.root_b2 + out.preview_evals;
+    out.active = impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire) &&
+                 (impl_->has_tree2_lazy_pregate.load(std::memory_order_acquire) || valid_evals > 0u);
+    std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+    out.schema = impl_->tree2_lazy_schema;
+    out.sha256 = impl_->tree2_lazy_sha256;
+    return out;
+}
+
+Wave15nLazyEvalResult LlamaCppBackend::EvaluateWave15nLazyTree2(
+    const Wave15nLazyEvalRequest& req,
+    const std::function<void(Wave15nLazyDraft&)>& fill_root,
+    const std::function<void(Wave15nLazyDraft&)>& fill_preview) {
+    Wave15nLazyEvalResult out{};
+#if !defined(SONDER_WAVE15K)
+    (void)req; (void)fill_root; (void)fill_preview;
+    return out;
+#else
+    if (!impl_ || !impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire)) {
+        return out;
+    }
+    out.used_lazy_policy = true;
+    impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+
+    wave15n::Policy pol{};
+    for (std::size_t s = 0u; s < 66u; ++s) {
+        pol.gate.table[s] = {req.survival_pairs[s * 2u], req.survival_pairs[s * 2u + 1u]};
+    }
+    pol.gate.root_cut = req.root_cut;
+    pol.gate.child_cut = req.child_cut;
+    pol.cost = req.head_batch_costs;
+    pol.preview_cost = req.preview_cost;
+
+    const int slot = wave15n::bucket(req.history, req.uni_decile, req.bi_decile);
+    if (slot < 0 || !pol.calibrated_stable()) {
+        impl_->stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+        out.fallback_uncalibrated = true;
+        out.action = static_cast<std::uint8_t>(wave15n::Action::ordinary);
+        out.selected_budget = 1;
+        return out;
+    }
+
+    if (!req.schema.empty() || !req.sha256.empty()) {
+        std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+        if (!req.schema.empty()) impl_->tree2_lazy_schema = std::string(req.schema);
+        if (!req.sha256.empty()) impl_->tree2_lazy_sha256 = std::string(req.sha256);
+    }
+
+    const wave15n::Action action = pol.gate.choose(slot);
+    out.action = static_cast<std::uint8_t>(action);
+    wave15n::Draft draft{};
+    Wave15nLazyDraft ext_draft{};
+    out.selected_budget = wave15n::dispatch(
+        action, draft,
+        [&](wave15n::Draft& d) {
+            if (fill_root) fill_root(ext_draft);
+            d.primary = ext_draft.primary;
+            d.sibling = ext_draft.sibling;
+            d.first_weight = ext_draft.first_weight;
+            d.second_weight = ext_draft.second_weight;
+        },
+        [&](wave15n::Draft& d) {
+            if (fill_preview) fill_preview(ext_draft);
+            d.child = ext_draft.child;
+            return pol.preview(ext_draft.prob_primary, ext_draft.prob_sibling,
+                               ext_draft.prob_child_given_primary);
+        });
+    if (action == wave15n::Action::ordinary) {
+        impl_->stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+    } else if (action == wave15n::Action::root) {
+        impl_->stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+    } else {
+        impl_->stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    if (req.w15k_weights != nullptr && req.w15k_acts != nullptr &&
+        req.vocab >= 8 && (req.vocab % 8) == 0 && req.blocks >= 1 &&
+        out.selected_budget >= 1 && out.selected_budget <= 4 &&
+        HasW2RepackRuntimeSupport()) {
+        W15KPlan plan{};
+        plan.vocab = req.vocab;
+        plan.blocks = req.blocks;
+        plan.batch = out.selected_budget;
+        plan.k = 4;
+        plan.temperature = req.temperature;
+        for (int r = 0; r < plan.batch; ++r) {
+            plan.row[r].seed = req.rng_seed + static_cast<std::uint64_t>(r) * 0x9e3779b97f4a7c15ULL;
+        }
+        out.configured_ok = wave15n::configure(plan, draft);
+        const std::size_t needed_acts =
+            static_cast<std::size_t>(plan.batch) * static_cast<std::size_t>(plan.blocks);
+        if (out.configured_ok &&
+            req.w15k_act_count >= needed_acts &&
+            w15k_validate(&plan, req.w15k_weights, req.w15k_weight_count,
+                          req.w15k_acts, needed_acts) == 1) {
+            W15KPart part{};
+            W15KResult results[4]{};
+            const int tiles = plan.vocab / 8;
+            if (w15k_run(&plan, req.w15k_weights, req.w15k_acts, 0, tiles, &part) == 1 &&
+                w15k_merge(&plan, &part, 1, results) == 1) {
+                const auto em = wave15n::resolve(
+                    plan, draft,
+                    std::span<const W15KResult>(results, static_cast<std::size_t>(plan.batch)),
+                    std::max(1, req.remaining),
+                    tree_spec::Stops{req.eos_token_id, req.sep_token_id},
+                    [&](int row, int j) noexcept -> double {
+                        const std::size_t idx = static_cast<std::size_t>(row) * 5u + static_cast<std::size_t>(j);
+                        return idx < req.accept_uniforms.size() ? req.accept_uniforms[idx] : 0.5;
+                    });
+                if (em.count > 0) {
+                    out.resolved_ok = true;
+                    out.emitted_count = em.count;
+                    for (int i = 0; i < em.count && i < 3; ++i) {
+                        out.emitted_tokens[static_cast<std::size_t>(i)] = em.tokens[i];
+                    }
+                    out.attempts = em.attempts;
+                    out.accepted = em.accepted;
+                    out.retries = em.retries;
+                }
+            }
+        }
+    }
+    return out;
+#endif
+}
+
 BatchPlannerDiagnostics LlamaCppBackend::GetBatchPlannerDiagnostics() const {
     BatchPlannerDiagnostics out{};
     if (!impl_) return out;
@@ -7101,6 +7536,74 @@ void LlamaCppBackend::NotifyKvPrefixHintForegroundStart() noexcept {
 void LlamaCppBackend::NotifyKvPrefixHintForegroundEnd() {
 #if defined(SONDER_WAVE15M)
     if (impl_) impl_->kv_hint_receiver.OnForegroundRequestEnd();
+#endif
+}
+
+bool LlamaCppBackend::RevokeKvPrefixHintGeneration(
+    const KvPrefixHintIdentity& auth,
+    std::uint64_t minimum_generation) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return false;
+    kv_hint::Identity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+    const bool ok = impl_->kv_hint_receiver.RevokeKvPrefixGeneration(id, minimum_generation);
+    if (ok) {
+        impl_->DrainPendingL2HintRevokes();
+    }
+    return ok;
+#else
+    (void)auth; (void)minimum_generation;
+    return false;
+#endif
+}
+
+bool LlamaCppBackend::RevokeKvPrefixHintJson(
+    const KvPrefixHintIdentity& auth,
+    std::string_view json) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return false;
+    kv_hint::RevokeHint rh;
+    if (!kv_hint::ParseCanonicalRevoke(json, rh)) {
+        return false;
+    }
+    if (rh.principal_sha256 != auth.principal || rh.scope_sha256 != auth.scope) {
+        return false;
+    }
+    return RevokeKvPrefixHintGeneration(auth, rh.minimum_generation);
+#else
+    (void)auth; (void)json;
+    return false;
+#endif
+}
+
+bool LlamaCppBackend::PublishVerifiedForegroundPrefix(
+    const KvPrefixHintBinding& verified_binding,
+    std::span<const std::uint8_t> state_blob,
+    double estimated_recompute_ms) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_ || state_blob.empty() || !std::isfinite(estimated_recompute_ms) ||
+        estimated_recompute_ms < 0.0) {
+        return false;
+    }
+    kv_hint::Binding b;
+    b.owner = {verified_binding.owner.principal, verified_binding.owner.scope,
+               verified_binding.owner.model, verified_binding.owner.tokenizer,
+               verified_binding.owner.chat_template};
+    b.calibration = verified_binding.calibration_sha256;
+    b.prefix = verified_binding.prefix_sha256;
+    b.bytes = verified_binding.shared_bytes;
+    b.selection = verified_binding.selection_epoch;
+    b.policy = verified_binding.policy_epoch;
+    b.revision = verified_binding.revision;
+    b.generation = verified_binding.generation;
+    b.tokens = verified_binding.tokens;
+    RadixCacheEntry entry;
+    entry.state_blob.assign(state_blob.begin(), state_blob.end());
+    entry.request_soft_lease = false;
+    entry.estimated_recompute_ms = estimated_recompute_ms;
+    return impl_->kv_hint_receiver.StoreResident(b, std::move(entry));
+#else
+    (void)verified_binding; (void)state_blob; (void)estimated_recompute_ms;
+    return false;
 #endif
 }
 
@@ -7711,6 +8214,7 @@ Status LlamaCppBackend::ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std
             impl_->shared_kv_lineage.ClearSlot(idx);
             if (idx < impl_->cplm_sessions.size()) impl_->cplm_sessions[idx].Reset();
             impl_->ResetSwaSlot(idx);
+            impl_->spec_verifier.reset_distribution_observations();
             const int64_t new_pos_max = llama_memory_seq_pos_max(mem, sid);
             const std::uint64_t new_kv_len =
                 (new_pos_max >= 0) ? (static_cast<std::uint64_t>(new_pos_max) + 1u) : 0u;

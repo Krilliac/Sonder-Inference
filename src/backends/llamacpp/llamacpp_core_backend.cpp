@@ -448,6 +448,41 @@ void ApplyCplmTree2BudgetFields(json::Object& cplm_obj,
     }
 }
 
+void ApplyCplmTree2LazyFields(json::Object& cplm_obj,
+                              bool active,
+                              const std::string& schema,
+                              const std::string& sha256) {
+    if (active) {
+        cplm_obj.set("tree2_lazy_active", true);
+        cplm_obj.set("tree2_lazy_schema",
+                     schema.empty() ? std::string("cplm_tree2_lazy_pregate_v1") : schema);
+    } else if (!schema.empty()) {
+        cplm_obj.set("tree2_lazy_schema", schema);
+    }
+    if (!sha256.empty()) {
+        cplm_obj.set("tree2_lazy_sha256", sha256);
+    }
+}
+
+json::Object BuildW2RepackObject(const lc::W2RepackDiagnostics& wr) {
+    return json::Object{
+        {"calls", wr.calls},
+        {"pq2_groups", wr.pq2_groups},
+        {"q4_groups", wr.q4_groups},
+        {"groups", wr.pq2_groups + wr.q4_groups},
+        {"ccd1_pinned", wr.ccd1_pinned},
+        {"last_elapsed_us", wr.last_elapsed_us}};
+}
+
+json::Object BuildLazyTree2CountersObject(const lc::Tree2LazyDiagnostics& tl) {
+    return json::Object{
+        {"calls", tl.calls},
+        {"ordinary_b1", tl.ordinary_b1},
+        {"root_b2", tl.root_b2},
+        {"preview_evals", tl.preview_evals},
+        {"fallback_uncalibrated", tl.fallback_uncalibrated}};
+}
+
 [[nodiscard]] std::uint64_t ComputeObservedRamWorkspaceBytes(
     std::uint64_t q4_bytes,
     std::uint64_t pq2_bytes) noexcept {
@@ -510,6 +545,9 @@ struct ActiveModelEntry {
     bool cplm_tree2_budget_active = false;
     std::string cplm_tree2_budget_schema;
     std::string cplm_tree2_budget_sha256;
+    bool cplm_tree2_lazy_active = false;
+    std::string cplm_tree2_lazy_schema;
+    std::string cplm_tree2_lazy_sha256;
     std::string kv_rotation_support{"unknown"};
     std::string kv_rotation_reason;
     std::vector<std::string> gpu_devices;
@@ -648,7 +686,10 @@ struct RuntimeState {
                                 std::string cplm_tree2_budget_sha256 = {},
                                 std::string kv_rotation_support = "unknown",
                                 std::string kv_rotation_reason = {},
-                                std::vector<std::string> gpu_devices = {}) {
+                                std::vector<std::string> gpu_devices = {},
+                                bool cplm_tree2_lazy_active = false,
+                                std::string cplm_tree2_lazy_schema = {},
+                                std::string cplm_tree2_lazy_sha256 = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -665,6 +706,9 @@ struct RuntimeState {
                                                      cplm_tree2_budget_active,
                                                      std::move(cplm_tree2_budget_schema),
                                                      std::move(cplm_tree2_budget_sha256),
+                                                     cplm_tree2_lazy_active,
+                                                     std::move(cplm_tree2_lazy_schema),
+                                                     std::move(cplm_tree2_lazy_sha256),
                                                      std::move(kv_rotation_support),
                                                      std::move(kv_rotation_reason),
                                                      std::move(gpu_devices)});
@@ -735,6 +779,8 @@ struct RuntimeState {
         snap.swa_rollback = runtime.GetSwaRollbackDiagnostics();
         snap.suffix_cost = runtime.GetSuffixCostDiagnostics();
         snap.ngram_mod = runtime.GetNgramModDiagnostics();
+        snap.w2_repack = runtime.GetW2RepackDiagnostics();
+        snap.tree2_lazy = runtime.GetTree2LazyDiagnostics();
         std::lock_guard<std::mutex> lock(mutex);
         const bool is_active = std::any_of(active_models.begin(), active_models.end(),
                                            [model_id](const ActiveModelEntry& e) noexcept {
@@ -1213,6 +1259,7 @@ struct RuntimeState {
         bool has_any_richgate = false;
         bool has_any_tree2_draft = false;
         bool has_any_tree2_budget = false;
+        bool has_any_tree2_lazy = false;
         bool has_any_kv_rotation = !active_models.empty();
         for (const ActiveModelEntry& e : active_models) {
             if (!e.cplm_lex_receipt_sha256.empty()) {
@@ -1227,9 +1274,12 @@ struct RuntimeState {
             if (e.cplm_tree2_budget_active || !e.cplm_tree2_budget_sha256.empty()) {
                 has_any_tree2_budget = true;
             }
+            if (e.cplm_tree2_lazy_active || !e.cplm_tree2_lazy_sha256.empty()) {
+                has_any_tree2_lazy = true;
+            }
         }
         if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt ||
-            has_any_richgate || has_any_tree2_draft || has_any_tree2_budget ||
+            has_any_richgate || has_any_tree2_draft || has_any_tree2_budget || has_any_tree2_lazy ||
             has_any_kv_rotation || last_prefix_checkpoint.present) {
             json::Object diag;
             if (configured_chat_template_override) {
@@ -1339,6 +1389,9 @@ struct RuntimeState {
                     diag.set("speculative_distribution",
                              BuildSpeculativeDistributionObject(agg.spec_dist));
                 }
+                if (agg.w2_repack.calls > 0u) {
+                    diag.set("w2_repack", BuildW2RepackObject(agg.w2_repack));
+                }
 #if defined(SONDER_HAS_SERVER)
                 if (moe_telemetry) {
                     const MoeRoutingSnapshot moe_snap = moe_telemetry->snapshot();
@@ -1355,7 +1408,8 @@ struct RuntimeState {
                     {"last_touched_vocab", cplm.last_touched_vocab},
                     {"richgate_active", false},
                     {"tree2_draft_active", false},
-                    {"tree2_budget_active", false}};
+                    {"tree2_budget_active", false},
+                    {"tree2_lazy_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
                     if (!e.cplm_lex_receipt_sha256.empty()) {
                         cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
@@ -1383,6 +1437,17 @@ struct RuntimeState {
                     ApplyCplmTree2BudgetFields(
                         cplm_obj, e.cplm_tree2_budget_active,
                         e.cplm_tree2_budget_schema, e.cplm_tree2_budget_sha256);
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, e.cplm_tree2_lazy_active,
+                        e.cplm_tree2_lazy_schema, e.cplm_tree2_lazy_sha256);
+                }
+                if (agg.tree2_lazy.active || agg.tree2_lazy.calls > 0u) {
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, agg.tree2_lazy.active,
+                        agg.tree2_lazy.schema, agg.tree2_lazy.sha256);
+                }
+                if (agg.tree2_lazy.calls > 0u) {
+                    cplm_obj.set("lazy_tree2", BuildLazyTree2CountersObject(agg.tree2_lazy));
                 }
                 diag.set("cplm", std::move(cplm_obj));
                 if (agg.ngram_mod.active) {
@@ -1403,11 +1468,13 @@ struct RuntimeState {
                         {"regression_count", static_cast<std::uint64_t>(agg.suffix_cost.regression_count)},
                         {"cost_paused", agg.suffix_cost.cost_paused}});
                 }
-            } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft || has_any_tree2_budget) {
+            } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft ||
+                       has_any_tree2_budget || has_any_tree2_lazy) {
                 json::Object cplm_obj{
                     {"richgate_active", false},
                     {"tree2_draft_active", false},
-                    {"tree2_budget_active", false}};
+                    {"tree2_budget_active", false},
+                    {"tree2_lazy_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
                     if (!e.cplm_lex_receipt_sha256.empty()) {
                         cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
@@ -1435,6 +1502,9 @@ struct RuntimeState {
                     ApplyCplmTree2BudgetFields(
                         cplm_obj, e.cplm_tree2_budget_active,
                         e.cplm_tree2_budget_schema, e.cplm_tree2_budget_sha256);
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, e.cplm_tree2_lazy_active,
+                        e.cplm_tree2_lazy_schema, e.cplm_tree2_lazy_sha256);
                 }
                 diag.set("cplm", std::move(cplm_obj));
             }
@@ -1524,6 +1594,7 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.enable_shared_prefix_gqa_cpu_hook = o.enable_shared_prefix_gqa_cpu_hook;
     lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
     lo.enable_cplm_q8_projections = o.enable_cplm_q8_projections;
+    lo.enable_wave15n_lazy_tree2 = o.enable_wave15n_lazy_tree2;
     lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
     if (o.cpu_moe_down_encoding.empty() || o.cpu_moe_down_encoding == "auto") {
         lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAuto;
@@ -3492,7 +3563,8 @@ public:
             info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256,
             info.cplm_tree2_draft_active, info.cplm_tree2_draft_schema, info.cplm_tree2_draft_sha256,
             info.cplm_tree2_budget_active, info.cplm_tree2_budget_schema, info.cplm_tree2_budget_sha256,
-            rot_support, rot_reason, active_gpu_devices);
+            rot_support, rot_reason, active_gpu_devices,
+            info.cplm_tree2_lazy_active, info.cplm_tree2_lazy_schema, info.cplm_tree2_lazy_sha256);
         model_id_slot->store(model_id, std::memory_order_release);
         runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {
@@ -3581,6 +3653,23 @@ public:
         return LlamaCppKvPrefixHintOutcome::kDenied;
     }
 
+    bool RevokeKvPrefixHintJson(
+        const LlamaCppKvPrefixHintIdentity& auth,
+        std::string_view json) {
+        if (!runtime_state_) return false;
+        lc::KvPrefixHintIdentity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+        bool any_ok = false;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            if (rt->RevokeKvPrefixHintJson(id, json)) {
+                any_ok = true;
+            }
+        }
+        return any_ok;
+    }
+
     LlamaCppRadixPolicySnapshot UpdateRadixCachePolicy(const LlamaCppRadixPolicyUpdate& update) {
         LlamaCppRadixPolicySnapshot out{};
         if (!runtime_state_) return out;
@@ -3663,6 +3752,53 @@ std::string BuildCplmTree2BudgetDiagnosticsJsonForTest(
     return json::Value(std::move(cplm_obj)).dump();
 }
 
+std::string BuildW2RepackDiagnosticsJsonForTest(
+    std::uint64_t calls,
+    std::uint64_t pq2_groups,
+    std::uint64_t q4_groups,
+    bool ccd1_pinned,
+    std::uint64_t last_elapsed_us) {
+    lc::W2RepackDiagnostics wr{};
+    wr.calls = calls;
+    wr.pq2_groups = pq2_groups;
+    wr.q4_groups = q4_groups;
+    wr.ccd1_pinned = ccd1_pinned;
+    wr.last_elapsed_us = last_elapsed_us;
+    return json::Value(BuildW2RepackObject(wr)).dump();
+}
+
+std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256,
+    std::uint64_t calls,
+    std::uint64_t ordinary_b1,
+    std::uint64_t root_b2,
+    std::uint64_t preview_evals,
+    std::uint64_t fallback_uncalibrated) {
+    json::Object cplm_obj{
+        {"richgate_active", false},
+        {"tree2_draft_active", false},
+        {"tree2_budget_active", false},
+        {"tree2_lazy_active", false}};
+    if (has_backend_stats) {
+        cplm_obj.set("scored_tokens", static_cast<std::uint64_t>(0));
+    }
+    ApplyCplmTree2LazyFields(cplm_obj, active, schema, sha256);
+    if (calls > 0u) {
+        lc::Tree2LazyDiagnostics tl{};
+        tl.active = active;
+        tl.calls = calls;
+        tl.ordinary_b1 = ordinary_b1;
+        tl.root_b2 = root_b2;
+        tl.preview_evals = preview_evals;
+        tl.fallback_uncalibrated = fallback_uncalibrated;
+        cplm_obj.set("lazy_tree2", BuildLazyTree2CountersObject(tl));
+    }
+    return json::Value(std::move(cplm_obj)).dump();
+}
+
 std::string BuildSpeculativeDistributionJsonForTest(
     SpeculativeVerificationMode mode,
     std::uint64_t sample_count,
@@ -3734,6 +3870,15 @@ LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
         return LlamaCppKvPrefixHintOutcome::kDenied;
     }
     return core->ApplyKvPrefixHintJson(auth, json);
+}
+
+bool revoke_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->RevokeKvPrefixHintJson(auth, json);
 }
 
 LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(

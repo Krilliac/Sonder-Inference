@@ -127,6 +127,8 @@ struct LlamaCppBackendOptions {
     // a stochastic proposer supplies real post-processor proposal probabilities;
     // greedy MTP and deterministic suffix/n-gram proposers stay on TargetMatch.
     SpeculativeVerificationMode spec_verification_mode = SpeculativeVerificationMode::TargetMatch;
+    // Opt-in Wave-15N lazy TREE2 policy dispatch using wave15n_lazy_tree2.hpp (default off).
+    bool enable_wave15n_lazy_tree2 = false;
     // Bounded L2 host-RAM prefix state cache budget in MiB (0 = disabled, max 65536).
     std::uint32_t cache_ram_mib = 0;
     // Context checkpoint spacing in tokens (normal / dense for hybrid & recurrent models) and per-slot cap.
@@ -284,6 +286,8 @@ struct LlamaCppKvPrefixHintIdentity {
 };
 [[nodiscard]] LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
     Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
+[[nodiscard]] bool revoke_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
 
 struct LlamaCppRadixPolicyUpdate {
     std::uint64_t default_soft_lease_ttl_ms = 30'000;
@@ -320,6 +324,22 @@ namespace llamacpp_detail {
     bool active,
     const std::string& schema,
     const std::string& sha256);
+[[nodiscard]] std::string BuildW2RepackDiagnosticsJsonForTest(
+    std::uint64_t calls,
+    std::uint64_t pq2_groups,
+    std::uint64_t q4_groups,
+    bool ccd1_pinned,
+    std::uint64_t last_elapsed_us);
+[[nodiscard]] std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256,
+    std::uint64_t calls,
+    std::uint64_t ordinary_b1,
+    std::uint64_t root_b2,
+    std::uint64_t preview_evals,
+    std::uint64_t fallback_uncalibrated);
 [[nodiscard]] std::string BuildSpeculativeDistributionJsonForTest(
     SpeculativeVerificationMode mode,
     std::uint64_t sample_count,

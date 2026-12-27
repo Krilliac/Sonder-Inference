@@ -155,6 +155,30 @@ inline bool ParseCanonical(std::string_view input, Hint& output) noexcept {
     return true;
 }
 
+struct RevokeHint {
+    std::string_view principal_sha256;
+    std::string_view scope_sha256;
+    std::uint64_t minimum_generation = 0;
+};
+
+// Accepts exact sorted-keys canonical JSON for `sonder.runtime.kv_prefix_revoke/1`:
+// {"minimum_generation":<uint64>,"principal_sha256":"<64hex>","schema":"sonder.runtime.kv_prefix_revoke/1","scope_sha256":"<64hex>"}
+// Allocation free; fails closed on whitespace, unknown fields, overflow, or invalid hex.
+inline bool ParseCanonicalRevoke(std::string_view input, RevokeHint& output) noexcept {
+    if (input.size() > 512) return false;
+    wire_detail::Cursor c(input);
+    RevokeHint r;
+    if (!(c.Take("{\"minimum_generation\":") && c.Number(r.minimum_generation)
+        && c.Take(",\"principal_sha256\":") && c.Digest(r.principal_sha256)
+        && c.Take(",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":")
+        && c.Digest(r.scope_sha256)
+        && c.Take("}") && c.Empty()
+        && wire_detail::IsHex(r.principal_sha256) && wire_detail::IsHex(r.scope_sha256)
+        && r.minimum_generation >= 1 && r.minimum_generation <= wire_detail::kMaxInteger)) return false;
+    output = r;
+    return true;
+}
+
 template <class Hash>
 inline bool ValidIdentity(const Hint& h, std::uint64_t slot_count, Hash&& hash) noexcept {
     using namespace wire_detail;

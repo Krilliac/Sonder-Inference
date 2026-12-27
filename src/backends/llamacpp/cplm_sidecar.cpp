@@ -2003,6 +2003,15 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     }
 
     // Parse and validate metadata flags.
+    bool is_deployable_companion = false;
+    if (const auto ck_it = meta.find("cplm_companion_kind"); ck_it != meta.end()) {
+        if (ck_it->second != "deployable") {
+            err_out = "CPLM metadata 'cplm_companion_kind' must be 'deployable', got '" +
+                      ck_it->second + "'";
+            return false;
+        }
+        is_deployable_companion = true;
+    }
     CplmConfig cfg{};
     cfg.hidden_size = expected_hidden_size;
     cfg.vocab_size = expected_vocab_size;
@@ -2941,6 +2950,24 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             }
             if (!cfg.use_mkn_backoff || !cfg.use_skip_bigram) {
                 err_out = "CPLM rans_v1 (OCSR14) requires use_mkn_backoff=1 and use_skip_bigram=1";
+                return false;
+            }
+            if (is_deployable_companion) {
+                const auto enc_it = meta.find("orrery_cplm_lex_score_encoding");
+                if (enc_it == meta.end() || enc_it->second != "mkn_u16_v1") {
+                    err_out = "CPLM deployable rans_v1 sidecar requires explicit orrery_cplm_lex_score_encoding='mkn_u16_v1'";
+                    return false;
+                }
+            }
+            if (const auto lv_it = meta.find("orrery_cplm_lex_vocab_size"); lv_it != meta.end()) {
+                std::uint64_t meta_vocab = 0u;
+                if (!ParseU64Strict(lv_it->second, meta_vocab) || meta_vocab == 0u ||
+                    meta_vocab != static_cast<std::uint64_t>(kOcsr14VocabSize)) {
+                    err_out = "CPLM rans_v1 metadata 'orrery_cplm_lex_vocab_size' must equal 32768";
+                    return false;
+                }
+            } else if (is_deployable_companion) {
+                err_out = "CPLM deployable rans_v1 sidecar missing required metadata key 'orrery_cplm_lex_vocab_size'";
                 return false;
             }
             std::array<std::uint8_t, 32> expected_blob_sha{};
@@ -6977,6 +7004,10 @@ bool ParseTree2LazyPreGateFromReceiptJson(
                 err_out = "tree2_lazy_pregate 'price_profile' entries must be finite and > 0";
                 return false;
             }
+            if (i > 0u && e.num_val < parsed.price_profile[i - 1u]) {
+                err_out = "tree2_lazy_pregate 'price_profile' must be monotonically non-decreasing";
+                return false;
+            }
             parsed.price_profile[i] = e.num_val;
         }
     }
@@ -7116,12 +7147,15 @@ void CplmHead::BindDeclarationKeywordVocab(std::span<const std::string_view> voc
     }
 }
 
-std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
-                                             std::int32_t last_tok,
-                                             bool repeated_in_tile) const noexcept {
+void CplmHead::ComputeTree2LazyDeciles(std::int32_t prev_tok,
+                                       std::int32_t last_tok,
+                                       int& out_uni_code,
+                                       int& out_bi_code) const noexcept {
+    out_uni_code = 0;
+    out_bi_code = 0;
     auto concentration_decile = [](const CplmCsrLexTable& tbl, std::uint32_t beg,
-                                   std::uint32_t end) noexcept -> std::size_t {
-        if (end <= beg) return 0u;
+                                   std::uint32_t end) noexcept -> int {
+        if (end <= beg) return 0;
         double sum = 0.0;
         double mx = 0.0;
         for (std::uint32_t i = beg; i < end; ++i) {
@@ -7135,10 +7169,10 @@ std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
                 if (val > mx) mx = val;
             }
         }
-        if (sum <= 0.0 || mx <= 0.0) return 0u;
+        if (sum <= 0.0 || mx <= 0.0) return 0;
         const double top_p = std::clamp(mx / sum, 0.0, 1.0);
-        const std::size_t dec = static_cast<std::size_t>(std::floor(top_p * 10.0));
-        return 1u + std::min<std::size_t>(dec, 9u);
+        const int dec = static_cast<int>(std::floor(top_p * 10.0));
+        return 1 + std::min(dec, 9);
     };
     auto find_csr_range = [](const CplmCsrLexTable& tbl, bool is_bi,
                              std::int32_t p, std::int32_t cur,
@@ -7192,17 +7226,28 @@ std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
         return true;
     };
 
-    if (last_tok < 0 || last_tok >= 32768) return 0u;
+    if (last_tok < 0 || last_tok >= 32768) return;
     std::uint32_t ub = 0u, ue = 0u;
-    const std::size_t uni_code = find_csr_range(w_.lex_uni_csr, false, -1, last_tok, ub, ue)
-                                     ? concentration_decile(w_.lex_uni_csr, ub, ue)
-                                     : 0u;
-    if (prev_tok < 0 || prev_tok >= 32768) return uni_code;
+    out_uni_code = find_csr_range(w_.lex_uni_csr, false, -1, last_tok, ub, ue)
+                       ? concentration_decile(w_.lex_uni_csr, ub, ue)
+                       : 0;
+    if (prev_tok < 0 || prev_tok >= 32768) return;
     std::uint32_t bb = 0u, be = 0u;
-    const std::size_t bi_code = find_csr_range(w_.lex_bi_csr, true, prev_tok, last_tok, bb, be)
-                                    ? concentration_decile(w_.lex_bi_csr, bb, be)
-                                    : 0u;
-    const std::size_t base = (bi_code != 0u) ? (bi_code + 11u) : uni_code;
+    out_bi_code = find_csr_range(w_.lex_bi_csr, true, prev_tok, last_tok, bb, be)
+                      ? concentration_decile(w_.lex_bi_csr, bb, be)
+                      : 0;
+}
+
+std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
+                                             std::int32_t last_tok,
+                                             bool repeated_in_tile) const noexcept {
+    int uni_code = 0;
+    int bi_code = 0;
+    ComputeTree2LazyDeciles(prev_tok, last_tok, uni_code, bi_code);
+    if (last_tok < 0 || last_tok >= 32768) return 0u;
+    if (prev_tok < 0 || prev_tok >= 32768) return static_cast<std::size_t>(uni_code);
+    const std::size_t base = (bi_code != 0) ? (static_cast<std::size_t>(bi_code) + 11u)
+                                            : static_cast<std::size_t>(uni_code);
     return base + (repeated_in_tile ? 44u : 22u);
 }
 

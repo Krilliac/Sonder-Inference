@@ -408,6 +408,38 @@ struct Tree2DraftProposal {
     double child_suffix_len_over_sqrt_lag = 0.0;
 };
 
+struct Tree2LazyPreviewProbs {
+    double primary = 0.0;
+    double sibling = 0.0;
+    double child_given_primary = 0.0;
+};
+
+// Maps a `Tree2DraftProposal` (where `confidence[0]`/`[1]` are fixed [pointer, lexical]
+// expert slots and `child_pointer_prob`/`child_lexical_prob` are fixed expert slots) to
+// routed (primary, sibling, child_given_primary) probabilities for `wave15n::Policy::preview`.
+[[nodiscard]] inline Tree2LazyPreviewProbs ExtractWave15nPreviewProbs(
+    const Tree2DraftProposal& preview) noexcept {
+    auto safe01 = [](double x, double hi) noexcept -> double {
+        if (!std::isfinite(x) || hi <= 0.0) return 0.0;
+        return std::clamp(x, 0.0, hi);
+    };
+    const std::size_t pri_idx = preview.routed_lexical_primary ? 1u : 0u;
+    const std::size_t sib_idx = 1u - pri_idx;
+    // `root_id[0]` is always the selected primary token and `root_id[1]` is the optional sibling.
+    const double raw_p0 = (preview.root_id[0] >= 0) ? preview.confidence[pri_idx] : 0.0;
+    const double raw_p1 = (preview.root_id[1] >= 0 && preview.root_id[1] != preview.root_id[0])
+                              ? preview.confidence[sib_idx]
+                              : 0.0;
+    const double p0 = safe01(raw_p0, 1.0);
+    const double p1 = safe01(raw_p1, 1.0 - p0);
+    const double raw_pc = preview.has_child_features
+                              ? (preview.child_routed_lexical_primary ? preview.child_lexical_prob
+                                                                      : preview.child_pointer_prob)
+                              : 0.0;
+    const double pc = safe01(raw_pc, 1.0);
+    return {p0, p1, pc};
+}
+
 // Wave-24 lane04 positive B1..B4 verification price profile for the 96 B TREE2 budget controller.
 struct Tree2BudgetPrices {
     double b1 = 1.0;
@@ -984,8 +1016,19 @@ public:
     [[nodiscard]] bool tree2_lazy_pregate_active() const noexcept {
         return w_.tree2_lazy_pregate.enabled;
     }
+    [[nodiscard]] std::string_view tree2_lazy_pregate_schema() const noexcept {
+        return w_.tree2_lazy_pregate.enabled ? kCplmTree2LazyPreGateSchema : std::string_view{};
+    }
+    [[nodiscard]] const std::string& tree2_lazy_pregate_sha256() const noexcept {
+        return w_.tree2_lazy_pregate.sha256;
+    }
     // Binds vocabulary pieces to resolve `contextual_richgate_12f_decl.ring_config.keywords` token IDs.
     void BindDeclarationKeywordVocab(std::span<const std::string_view> vocab_pieces);
+    // Extracts unigram and bigram concentration deciles [0..10] from the loaded CSR archive.
+    void ComputeTree2LazyDeciles(std::int32_t prev_tok,
+                                 std::int32_t last_tok,
+                                 int& out_uni_code,
+                                 int& out_bi_code) const noexcept;
     // Computes real lexical-concentration bucket [0..65] from the loaded unigram/bigram CSR archive.
     [[nodiscard]] std::size_t ComputeTree2LazyBucket(std::int32_t prev_tok,
                                                      std::int32_t last_tok,

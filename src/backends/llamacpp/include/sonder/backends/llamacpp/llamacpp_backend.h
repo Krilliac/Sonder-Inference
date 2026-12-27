@@ -7,6 +7,7 @@
 // No llama.cpp header is included here; all llama.cpp types stay in the .cpp.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -257,6 +258,8 @@ struct LoadOptions {
     bool enable_fused_q4_cpu_moe_swiglu = false;
     // Opt-in Wave-15L V-Cache capacity tier: PQ2_0 x Q8_0 grouped routed MoE (default off; Q4_0 stays default).
     bool enable_pq2_routed_cpu_moe = false;
+    // Opt-in Wave-15N lazy TREE2 policy dispatch using wave15n_lazy_tree2.hpp (default off).
+    bool enable_wave15n_lazy_tree2 = false;
     // Opt-in speculative verifier distribution observation (expected acceptance + TV distance).
     bool spec_observe_distributions = false;
     // Load-time down-projection encoding for fused Q4_0 CPU MoE (default kAuto).
@@ -902,6 +905,9 @@ struct ModelInfo {
     bool cplm_tree2_budget_active = false;
     std::string cplm_tree2_budget_schema{};
     std::string cplm_tree2_budget_sha256{};
+    bool cplm_tree2_lazy_active = false;
+    std::string cplm_tree2_lazy_schema{};
+    std::string cplm_tree2_lazy_sha256{};
     std::uint64_t pq2_routed_moe_resident_bytes = 0;
     std::string kv_rotation_support{"unknown"};
     std::string kv_rotation_reason{};
@@ -1035,6 +1041,88 @@ struct KvPrefixHintIdentity {
     std::string model;
     std::string tokenizer;
     std::string chat_template;
+};
+struct KvPrefixHintBinding {
+    KvPrefixHintIdentity owner;
+    std::string calibration_sha256;
+    std::string prefix_sha256;
+    std::uint64_t shared_bytes = 0;
+    std::uint64_t selection_epoch = 0;
+    std::uint64_t policy_epoch = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t generation = 0;
+    std::vector<Token> tokens;
+};
+
+// Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack diagnostics.
+struct W2RepackDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t pq2_groups = 0;  // 4 Had32 32-element groups per 128-element PQ2_0 wire block
+    std::uint64_t q4_groups = 0;   // 1 Had32 32-element group per 32-element Q4_0 wire block
+    bool ccd1_pinned = false;
+    std::uint64_t last_elapsed_us = 0;
+};
+
+// Wave-15O Group B: bounded opt-in wave15n_lazy_tree2 policy & dispatch diagnostics.
+struct Tree2LazyDiagnostics {
+    bool active = false;
+    std::uint64_t calls = 0;
+    std::uint64_t ordinary_b1 = 0;
+    std::uint64_t root_b2 = 0;
+    std::uint64_t preview_evals = 0;
+    std::uint64_t fallback_uncalibrated = 0;
+    std::string schema{};
+    std::string sha256{};
+};
+
+struct Wave15nLazyDraft {
+    std::int32_t primary = -1;
+    std::int32_t sibling = -1;
+    std::int32_t child = -1;
+    double first_weight = 0.0;
+    double second_weight = 0.0;
+    double prob_primary = 0.0;
+    double prob_sibling = 0.0;
+    double prob_child_given_primary = 0.0;
+};
+
+struct Wave15nLazyEvalRequest {
+    std::span<const std::int32_t> history{};
+    int uni_decile = 0;  // 0..10
+    int bi_decile = 0;   // 0..10
+    int vocab = 0;
+    int blocks = 1;
+    int remaining = 1;
+    float temperature = 0.0F;
+    std::int32_t eos_token_id = -1;
+    std::int32_t sep_token_id = -1;
+    std::array<double, 4> head_batch_costs{};
+    double preview_cost = 0.0;
+    std::array<float, 66u * 2u> survival_pairs{};  // flattened [primary, joint] per slot
+    double root_cut = 0.0;
+    double child_cut = 0.0;
+    std::string_view schema{};
+    std::string_view sha256{};
+    const void* w15k_weights = nullptr;
+    std::size_t w15k_weight_count = 0;
+    const void* w15k_acts = nullptr;
+    std::size_t w15k_act_count = 0;
+    std::uint64_t rng_seed = 0x12345678ULL;
+    std::array<double, 20> accept_uniforms{};
+};
+
+struct Wave15nLazyEvalResult {
+    bool used_lazy_policy = false;
+    bool fallback_uncalibrated = false;
+    std::uint8_t action = 0;  // 0=ordinary, 1=root, 2=preview
+    int selected_budget = 1;  // 1..4
+    bool configured_ok = false;
+    bool resolved_ok = false;
+    int emitted_count = 0;
+    std::array<std::int32_t, 3> emitted_tokens{};
+    int attempts = 0;
+    int accepted = 0;
+    int retries = 0;
 };
 
 // Wave-15M Rank #2: bounded Radix soft-lease renewal counters (no session/prefix text).
@@ -1245,6 +1333,8 @@ struct ModelBackendStatsSnapshot {
     SwaRollbackDiagnostics swa_rollback{};
     SuffixCostDiagnostics suffix_cost{};
     NgramModDiagnostics ngram_mod{};
+    W2RepackDiagnostics w2_repack{};
+    Tree2LazyDiagnostics tree2_lazy{};
 };
 
 // Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
@@ -1415,6 +1505,31 @@ struct ModelBackendStatsSnapshot {
         }
         if (s.cplm.scored_tokens > 0u) {
             agg.cplm.last_touched_vocab = s.cplm.last_touched_vocab;
+        }
+
+        if (s.w2_repack.calls > 0u) {
+            agg.w2_repack.calls += s.w2_repack.calls;
+            agg.w2_repack.pq2_groups += s.w2_repack.pq2_groups;
+            agg.w2_repack.q4_groups += s.w2_repack.q4_groups;
+            agg.w2_repack.ccd1_pinned = s.w2_repack.ccd1_pinned;
+            if (s.w2_repack.last_elapsed_us > 0u) {
+                agg.w2_repack.last_elapsed_us = s.w2_repack.last_elapsed_us;
+            }
+        }
+
+        if (s.tree2_lazy.active || s.tree2_lazy.calls > 0u) {
+            agg.tree2_lazy.active = agg.tree2_lazy.active || s.tree2_lazy.active;
+            agg.tree2_lazy.calls += s.tree2_lazy.calls;
+            agg.tree2_lazy.ordinary_b1 += s.tree2_lazy.ordinary_b1;
+            agg.tree2_lazy.root_b2 += s.tree2_lazy.root_b2;
+            agg.tree2_lazy.preview_evals += s.tree2_lazy.preview_evals;
+            agg.tree2_lazy.fallback_uncalibrated += s.tree2_lazy.fallback_uncalibrated;
+            if (!s.tree2_lazy.schema.empty()) {
+                agg.tree2_lazy.schema = s.tree2_lazy.schema;
+            }
+            if (!s.tree2_lazy.sha256.empty()) {
+                agg.tree2_lazy.sha256 = s.tree2_lazy.sha256;
+            }
         }
     }
     return agg;
@@ -1731,6 +1846,24 @@ public:
     [[nodiscard]] sonder::inference::SpeculativeDistributionDiagnostics
     GetSpeculativeDistributionDiagnostics() const noexcept;
     [[nodiscard]] std::string FormatSpeculativeDistributionDiagnosticsJson() const;
+    // Wave-15O Orphan #3: resets windowed speculative TV/acceptance observations without wiping cumulative metrics.
+    void ResetSpeculativeDistributionWindow() noexcept;
+    // Wave-15O Group A: strictly opt-in background CCD1-pinned W2 Had32 scale-repack calibration API.
+    Status CalibrateW2RepackPq2(std::span<const float> input,
+                                std::span<std::uint8_t> output,
+                                bool pin_background_ccd1 = true);
+    Status CalibrateW2RepackQ4(std::span<const float> input,
+                               std::span<std::uint8_t> output,
+                               bool pin_background_ccd1 = true);
+    [[nodiscard]] W2RepackDiagnostics GetW2RepackDiagnostics() const noexcept;
+    // Wave-15O Group B: strictly opt-in live wave15n_lazy_tree2 policy dispatch & verification API.
+    void SetWave15nLazyTree2Enabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsWave15nLazyTree2Enabled() const noexcept;
+    [[nodiscard]] Tree2LazyDiagnostics GetTree2LazyDiagnostics() const;
+    [[nodiscard]] Wave15nLazyEvalResult EvaluateWave15nLazyTree2(
+        const Wave15nLazyEvalRequest& req,
+        const std::function<void(Wave15nLazyDraft&)>& fill_root,
+        const std::function<void(Wave15nLazyDraft&)>& fill_preview);
     [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
     // Wave-15K production hooks for Rank #2 (single-slot scoped LoRA override)
     // and Rank #10 (CPU-only single-flight offline STT slice job).
@@ -1820,6 +1953,18 @@ public:
     [[nodiscard]] KvPrefixHintOutcome ApplyKvPrefixHintJson(
         const KvPrefixHintIdentity& auth,
         std::string_view json);
+    // Wave-15O Orphan #1: advance floor and revoke active soft leases in L1 & linked L2.
+    [[nodiscard]] bool RevokeKvPrefixHintGeneration(
+        const KvPrefixHintIdentity& auth,
+        std::uint64_t minimum_generation);
+    [[nodiscard]] bool RevokeKvPrefixHintJson(
+        const KvPrefixHintIdentity& auth,
+        std::string_view json);
+    // Wave-15O Orphan #2: authenticated foreground prefix-checkpoint publication (request_soft_lease=false).
+    [[nodiscard]] bool PublishVerifiedForegroundPrefix(
+        const KvPrefixHintBinding& verified_binding,
+        std::span<const std::uint8_t> state_blob,
+        double estimated_recompute_ms = 0.0);
     void NotifyKvPrefixHintForegroundStart() noexcept;
     void NotifyKvPrefixHintForegroundEnd();
     // Wave-15M Rank #6: live cache-policy reconfiguration (`RadixPrefixCache::SetPolicy`).
