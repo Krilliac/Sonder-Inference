@@ -187,21 +187,45 @@ public:
 
     // Registers an already-inserted L2 Radix checkpoint with any matching authorized row.
     // Returns true if a matching authorized row was synced.
+    // When `require_scope_match` is true, requires `!cache_scope.empty() && r.binding.owner.scope == cache_scope`
+    // so one tenant/scope's L2 snapshot cannot hijack another tenant/scope's row sharing identical tokens.
     bool RegisterResidentFromL2(std::span<const Token> tokens, std::string_view session_key,
-                                std::string_view cache_scope, std::size_t bytes) noexcept {
-        if (tokens.empty() || bytes == 0u) return false;
+                                std::string_view cache_scope, std::size_t bytes,
+                                bool require_scope_match = false) noexcept {
+        if (tokens.empty() || session_key.empty() || bytes == 0u) return false;
         try {
             std::lock_guard<std::mutex> lock(mu_);
             bool synced = false;
             for (std::size_t i = 0; i < count_; ++i) {
                 auto& r = rows_[i];
+                if (r.floor != r.binding.generation) {
+                    continue;
+                }
+                if (r.needs_l2_revoke) {
+                    continue;
+                }
+                if (require_scope_match &&
+                    (cache_scope.empty() || r.binding.owner.scope != cache_scope)) {
+                    continue;
+                }
                 if (r.binding.tokens.size() != tokens.size() ||
                     !std::equal(tokens.begin(), tokens.end(), r.binding.tokens.begin())) {
                     continue;
                 }
-                r.l2_session_key.assign(session_key);
-                r.l2_cache_scope.assign(cache_scope);
-                r.has_l2_link = !r.l2_session_key.empty();
+                std::string next_sk(session_key);
+                std::string next_cs(cache_scope);
+                const bool link_changed = !r.has_l2_link ||
+                                          r.l2_session_key != next_sk ||
+                                          r.l2_cache_scope != next_cs;
+                r.l2_session_key = std::move(next_sk);
+                r.l2_cache_scope = std::move(next_cs);
+                r.has_l2_link = true;
+                if (link_changed) {
+                    // Advance accept_seq only when the L2 link state actually changed so any
+                    // in-flight RollbackUnpreemptedAccept from before this link sees a stale
+                    // sequence, while duplicate no-op registrations leave rollback sequences intact.
+                    ++r.accept_seq;
+                }
                 if (!r.consumed) {
                     RadixCacheEntry marker;
                     marker.state_blob.assign(std::min<std::size_t>(bytes, 16u), 1u);
@@ -328,6 +352,8 @@ public:
         }
         (void)cache_.RevokeHintSoftLease(r->binding.tokens, r->key, r->key);
         r->deadline = 0;
+        r->l2_session_key.clear();
+        r->l2_cache_scope.clear();
         r->has_l2_link = false;
         r->needs_l2_revoke = false;
         r->consumed = false;
@@ -441,11 +467,25 @@ public:
         clock_failed_ = false;
     }
 
-    [[nodiscard]] std::optional<RadixEntryMetrics> Inspect(const Identity& auth) const {
+    [[nodiscard]] std::optional<RadixEntryMetrics> Inspect(
+        const Identity& auth,
+        std::size_t* out_session_bytes = nullptr,
+        std::string* out_l2_session_key = nullptr) const {
+        if (out_session_bytes != nullptr) *out_session_bytes = 0u;
+        if (out_l2_session_key != nullptr) out_l2_session_key->clear();
         std::lock_guard<std::mutex> lock(mu_);
         const auto* r = Find(auth.scope);
         if (!r || r->binding.owner != auth) return std::nullopt;
-        return cache_.InspectEntry(r->binding.tokens, r->key);
+        auto metrics = cache_.InspectEntry(r->binding.tokens, r->key);
+        if (metrics.has_value()) {
+            if (out_session_bytes != nullptr) {
+                *out_session_bytes = cache_.session_bytes(r->key);
+            }
+            if (out_l2_session_key != nullptr && r->has_l2_link) {
+                *out_l2_session_key = r->l2_session_key;
+            }
+        }
+        return metrics;
     }
 
     [[nodiscard]] std::optional<RadixEntryMetrics> InspectByPrincipalScope(
@@ -453,7 +493,11 @@ public:
         std::string_view scope,
         std::string_view model_filter = {},
         std::string_view tokenizer_filter = {},
-        std::string_view chat_template_filter = {}) const {
+        std::string_view chat_template_filter = {},
+        std::size_t* out_session_bytes = nullptr,
+        std::string* out_l2_session_key = nullptr) const {
+        if (out_session_bytes != nullptr) *out_session_bytes = 0u;
+        if (out_l2_session_key != nullptr) out_l2_session_key->clear();
         if (!wire_detail::IsHex(principal) || !wire_detail::IsHex(scope)) {
             return std::nullopt;
         }
@@ -471,7 +515,16 @@ public:
         if (!chat_template_filter.empty() && r->binding.owner.chat_template != chat_template_filter) {
             return std::nullopt;
         }
-        return cache_.InspectEntry(r->binding.tokens, r->key);
+        auto metrics = cache_.InspectEntry(r->binding.tokens, r->key);
+        if (metrics.has_value()) {
+            if (out_session_bytes != nullptr) {
+                *out_session_bytes = cache_.session_bytes(r->key);
+            }
+            if (out_l2_session_key != nullptr && r->has_l2_link) {
+                *out_l2_session_key = r->l2_session_key;
+            }
+        }
+        return metrics;
     }
 
     [[nodiscard]] std::size_t PendingL2RevokeCount() const noexcept {

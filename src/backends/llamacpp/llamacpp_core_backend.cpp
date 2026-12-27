@@ -1491,7 +1491,9 @@ struct RuntimeState {
                     {"coalesce_fallbacks_producer_failed",
                      prefix_coalescer_stats.coalesce_fallbacks_producer_failed},
                     {"coalescer_active_groups", prefix_coalescer_stats.active_groups},
-                    {"active_slots", prefix_coalescer_stats.active_slots}});
+                    {"active_slots", prefix_coalescer_stats.active_slots},
+                    {"producer_slots", prefix_coalescer_stats.producer_slots},
+                    {"held_follower_slots", prefix_coalescer_stats.held_follower_slots}});
                 diag.set("shared_prefix_decode", json::Object{
                     {"fused_decode_steps", shared_prefix_decode_stats.fused_decode_steps},
                     {"fused_decode_groups", shared_prefix_decode_stats.fused_decode_groups},
@@ -1601,6 +1603,7 @@ struct RuntimeState {
                     {"total_touched_vocab", cplm.total_touched_vocab},
                     {"max_touched_vocab", cplm.max_touched_vocab},
                     {"last_touched_vocab", cplm.last_touched_vocab},
+                    {"q8_projection_bytes", cplm.q8_projection_bytes},
                     {"richgate_active", false},
                     {"tree2_draft_active", false},
                     {"tree2_budget_active", false},
@@ -2051,6 +2054,7 @@ public:
                        : bpt * ctx);
         const auto moe_diag = runtime_.GetFusedQ4CpuMoeDiagnostics();
         const auto pq2_diag = runtime_.GetPq2RoutedCpuMoeDiagnostics();
+        const auto cplm_diag = runtime_.GetCplmDiagnostics();
         const auto split = lc::ComputePartialOffloadWeightBytes(desc_.size_bytes, offload_);
         fp.ram_weights_bytes = split.ram_weights_bytes;
         fp.vram_weights_bytes = split.vram_weights_bytes;
@@ -2059,8 +2063,12 @@ public:
         } else {
             fp.ram_kv_cache_bytes = kv_bytes;
         }
-        fp.ram_workspace_bytes = ComputeObservedRamWorkspaceBytes(
+        const std::uint64_t base_workspace = ComputeObservedRamWorkspaceBytes(
             moe_diag.resident_bytes, pq2_diag.resident_bytes);
+        fp.ram_workspace_bytes =
+            (base_workspace > std::numeric_limits<std::uint64_t>::max() - cplm_diag.q8_projection_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (base_workspace + cplm_diag.q8_projection_bytes);
         return fp;
     }
 
@@ -4072,6 +4080,7 @@ public:
                     out.dft_state_blob_bytes = m->dft_state_blob_bytes;
                     out.mtp_pending_h_len = m->mtp_pending_h_len;
                     out.pinned_entries = m->pinned_entries;
+                    out.session_total_bytes = m->session_total_bytes;
                     return out;
                 }
             }

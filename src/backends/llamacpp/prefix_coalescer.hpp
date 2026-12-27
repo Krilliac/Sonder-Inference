@@ -547,11 +547,20 @@ public:
         return count;
     }
 
+    [[nodiscard]] std::size_t ProducerSlotCount() const noexcept {
+        std::size_t count = 0;
+        for (const auto& [idx, entry] : slots_) {
+            (void)entry;
+            if (RoleOf(idx) == CoalesceRole::kProducer) ++count;
+        }
+        return count;
+    }
+
     [[nodiscard]] std::size_t HeldFollowerCount() const noexcept {
         std::size_t count = 0;
         for (const auto& [idx, entry] : slots_) {
-            (void)idx;
-            if (entry.role == CoalesceRole::kHeldFollower) ++count;
+            (void)entry;
+            if (RoleOf(idx) == CoalesceRole::kHeldFollower) ++count;
         }
         return count;
     }

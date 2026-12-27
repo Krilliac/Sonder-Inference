@@ -1527,6 +1527,8 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_coalesce_fallbacks_producer_failed{0};
     std::atomic<std::size_t> stat_coalescer_active_groups{0};
     std::atomic<std::size_t> stat_coalescer_active_slots{0};
+    std::atomic<std::size_t> stat_coalescer_producer_slots{0};
+    std::atomic<std::size_t> stat_coalescer_held_follower_slots{0};
 
     void SyncCoalescerStats() noexcept {
         const PrefixCoalescerStats st = prefix_coalescer.stats();
@@ -1538,6 +1540,8 @@ struct LlamaCppBackend::Impl {
                                                       std::memory_order_relaxed);
         stat_coalescer_active_groups.store(prefix_coalescer.ActiveGroupCount(), std::memory_order_relaxed);
         stat_coalescer_active_slots.store(prefix_coalescer.ActiveSlotCount(), std::memory_order_relaxed);
+        stat_coalescer_producer_slots.store(prefix_coalescer.ProducerSlotCount(), std::memory_order_relaxed);
+        stat_coalescer_held_follower_slots.store(prefix_coalescer.HeldFollowerCount(), std::memory_order_relaxed);
     }
 
     SharedPrefixDecodePlanner shared_prefix_decode_planner;
@@ -1684,6 +1688,7 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_total{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_max{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_last{0};
+    std::atomic<std::uint64_t> stat_cplm_q8_projection_bytes{0};
 
     // Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack counters.
     std::atomic<std::uint64_t> stat_w2_repack_calls{0};
@@ -2582,6 +2587,7 @@ struct LlamaCppBackend::Impl {
         stat_cplm_touched_vocab_total.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_max.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_last.store(0u, std::memory_order_relaxed);
+        stat_cplm_q8_projection_bytes.store(0u, std::memory_order_relaxed);
         stat_w2_repack_calls.store(0u, std::memory_order_relaxed);
         stat_w2_repack_pq2_groups.store(0u, std::memory_order_relaxed);
         stat_w2_repack_q4_groups.store(0u, std::memory_order_relaxed);
@@ -3137,8 +3143,10 @@ struct LlamaCppBackend::Impl {
         const bool inserted = radix_cache.Insert(stoks, std::move(entry), cache_scope);
 #if defined(SONDER_WAVE15M)
         if (inserted) {
-            if (!published_verified_fg) {
-                (void)kv_hint_receiver.RegisterResidentFromL2(stoks, session_key, cache_scope, inserted_bytes);
+            if (!published_verified_fg && !session_key.empty() && !cache_scope.empty()) {
+                DrainPendingL2HintRevokes();
+                (void)kv_hint_receiver.RegisterResidentFromL2(
+                    stoks, session_key, cache_scope, inserted_bytes, /*require_scope_match=*/true);
             }
             if (!evicted_for_space) {
                 kv_hint_receiver.OnMemoryPressure(false);
@@ -5995,6 +6003,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                                   "CPLM FP32 fallback did not disable packed projections");
                 }
             }
+            impl_->stat_cplm_q8_projection_bytes.store(
+                static_cast<std::uint64_t>(impl_->cplm_head->q8_projection_bytes()),
+                std::memory_order_relaxed);
             if (options.enable_cplm_q8_pointer_keys &&
                 (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
                 impl_->Release();
@@ -6467,6 +6478,7 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
     if (impl_->cplm_head != nullptr) {
         info.cplm_lexical_resident_bytes = impl_->cplm_head->LexicalResidentBytes();
         info.cplm_lexical_allocated_bytes = impl_->cplm_head->LexicalAllocatedBytes();
+        info.cplm_q8_projection_bytes = impl_->cplm_head->q8_projection_bytes();
         info.cplm_lex_receipt_sha256 = impl_->cplm_head->lex_receipt_sha256();
         info.cplm_richgate_active = impl_->cplm_head->richgate_active();
         info.cplm_richgate_schema = std::string(impl_->cplm_head->richgate_schema());
@@ -6823,6 +6835,10 @@ PrefixCoalescerStats LlamaCppBackend::GetPrefixCoalescerStats() const noexcept {
         impl_->stat_coalescer_active_groups.load(std::memory_order_relaxed));
     out.active_slots = static_cast<std::uint64_t>(
         impl_->stat_coalescer_active_slots.load(std::memory_order_relaxed));
+    out.producer_slots = static_cast<std::uint64_t>(
+        impl_->stat_coalescer_producer_slots.load(std::memory_order_relaxed));
+    out.held_follower_slots = static_cast<std::uint64_t>(
+        impl_->stat_coalescer_held_follower_slots.load(std::memory_order_relaxed));
     return out;
 }
 
@@ -7276,6 +7292,64 @@ void LlamaCppBackend::WithPinnedRadixEntryForTest(std::string_view cache_scope,
         std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
         pin = RadixPrefixCache::PinnedLookup{};
     }
+}
+
+void LlamaCppBackend::WithCoalescerGroupForTest(std::string_view cache_scope,
+                                                std::span<const Token> prefix,
+                                                std::size_t follower_count,
+                                                const std::function<void()>& fn) {
+    if (!impl_ || prefix.size() < 2u || !fn) return;
+    const std::size_t bounded_followers = std::min<std::size_t>(follower_count, 32u);
+    const PrefixCoalescerConfig prev_cfg = impl_->prefix_coalescer.config();
+    PrefixCoalescerConfig test_cfg{};
+    test_cfg.enabled = true;
+    test_cfg.architecture = sonder::inference::ModelArchitecture::attention_only;
+    test_cfg.min_coalesce_prefix_tokens = std::min<std::size_t>(4u, prefix.size() - 1u);
+    test_cfg.max_followers_per_producer = std::max<std::size_t>(4u, bounded_followers);
+    test_cfg.max_coalesce_wait_ms = 5000u;
+    impl_->prefix_coalescer.Configure(test_cfg);
+    struct CleanupGuard {
+        Impl* impl = nullptr;
+        std::size_t followers = 0u;
+        PrefixCoalescerConfig restore_cfg{};
+        ~CleanupGuard() noexcept {
+            if (impl == nullptr) return;
+            for (std::size_t i = followers; i > 0u; --i) {
+                (void)impl->prefix_coalescer.OnSlotRemoved(i);
+            }
+            (void)impl->prefix_coalescer.OnSlotRemoved(0u);
+            impl->prefix_coalescer.Configure(restore_cfg);
+            impl->SyncCoalescerStats();
+        }
+    } guard{impl_.get(), bounded_followers, prev_cfg};
+    (void)impl_->prefix_coalescer.OnAdmit(0u, prefix, 0u, 0u, cache_scope);
+    for (std::size_t i = 0u; i < bounded_followers; ++i) {
+        (void)impl_->prefix_coalescer.OnAdmit(i + 1u, prefix, 0u, i + 1u, cache_scope);
+    }
+    impl_->SyncCoalescerStats();
+    fn();
+}
+
+std::size_t LlamaCppBackend::GetRadixSessionBytes(std::string_view session_id) const noexcept {
+    if (!impl_) return 0u;
+    return impl_->radix_cache.session_bytes(session_id);
+}
+
+bool LlamaCppBackend::RegisterKvPrefixResidentFromL2(
+    std::span<const Token> tokens,
+    std::string_view session_key,
+    std::string_view cache_scope,
+    std::size_t bytes,
+    bool require_scope_match) noexcept {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return false;
+    impl_->DrainPendingL2HintRevokes();
+    return impl_->kv_hint_receiver.RegisterResidentFromL2(
+        tokens, session_key, cache_scope, bytes, require_scope_match);
+#else
+    (void)tokens; (void)session_key; (void)cache_scope; (void)bytes; (void)require_scope_match;
+    return false;
+#endif
 }
 
 bool LlamaCppBackend::ValidateProposalDistributionPair(std::span<const double> target_probs,
@@ -7773,6 +7847,7 @@ CplmDiagnostics LlamaCppBackend::GetCplmDiagnostics() const noexcept {
     out.total_touched_vocab = impl_->stat_cplm_touched_vocab_total.load(std::memory_order_relaxed);
     out.max_touched_vocab = impl_->stat_cplm_touched_vocab_max.load(std::memory_order_relaxed);
     out.last_touched_vocab = impl_->stat_cplm_touched_vocab_last.load(std::memory_order_relaxed);
+    out.q8_projection_bytes = impl_->stat_cplm_q8_projection_bytes.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -8506,7 +8581,9 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
     const kv_hint::Identity auth{
         owner_identity.principal, owner_identity.scope, owner_identity.model,
         owner_identity.tokenizer, owner_identity.chat_template};
-    const auto m = impl_->kv_hint_receiver.Inspect(auth);
+    std::size_t l1_session_bytes = 0u;
+    std::string l2_session_key;
+    const auto m = impl_->kv_hint_receiver.Inspect(auth, &l1_session_bytes, &l2_session_key);
     if (!m.has_value()) {
         return std::nullopt;
     }
@@ -8529,6 +8606,9 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
     out.mtp_pending_h_len = m->mtp_pending_h_len;
     const auto sl = GetRadixSoftLeaseDiagnostics();
     out.pinned_entries = sl.hint_pinned_entries + sl.pinned_entries;
+    const std::size_t l2_session_bytes =
+        l2_session_key.empty() ? 0u : impl_->radix_cache.session_bytes(l2_session_key);
+    out.session_total_bytes = l2_session_bytes > 0u ? l2_session_bytes : l1_session_bytes;
     return out;
 #else
     (void)owner_identity;
@@ -8544,8 +8624,11 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHintBy
     std::string_view chat_template_filter) const {
 #if defined(SONDER_WAVE15M)
     if (!impl_) return std::nullopt;
+    std::size_t l1_session_bytes = 0u;
+    std::string l2_session_key;
     const auto m = impl_->kv_hint_receiver.InspectByPrincipalScope(
-        principal, scope, model_filter, tokenizer_filter, chat_template_filter);
+        principal, scope, model_filter, tokenizer_filter, chat_template_filter,
+        &l1_session_bytes, &l2_session_key);
     if (!m.has_value()) {
         return std::nullopt;
     }
@@ -8568,6 +8651,9 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHintBy
     out.mtp_pending_h_len = m->mtp_pending_h_len;
     const auto sl = GetRadixSoftLeaseDiagnostics();
     out.pinned_entries = sl.hint_pinned_entries + sl.pinned_entries;
+    const std::size_t l2_session_bytes =
+        l2_session_key.empty() ? 0u : impl_->radix_cache.session_bytes(l2_session_key);
+    out.session_total_bytes = l2_session_bytes > 0u ? l2_session_bytes : l1_session_bytes;
     return out;
 #else
     (void)principal; (void)scope; (void)model_filter; (void)tokenizer_filter; (void)chat_template_filter;

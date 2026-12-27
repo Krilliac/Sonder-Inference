@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -897,6 +898,7 @@ struct ModelInfo {
     std::uint32_t n_ctx = 0;  // context actually allocated (0 when vocab_only)
     std::uint64_t cplm_lexical_resident_bytes = 0;
     std::uint64_t cplm_lexical_allocated_bytes = 0;
+    std::uint64_t cplm_q8_projection_bytes = 0;
     std::string cplm_lex_receipt_sha256{};
     bool cplm_richgate_active = false;
     std::string cplm_richgate_schema{};
@@ -948,6 +950,8 @@ struct PrefixCoalescerStats {
     std::uint64_t coalesce_fallbacks_producer_failed = 0;
     std::uint64_t active_groups = 0;
     std::uint64_t active_slots = 0;
+    std::uint64_t producer_slots = 0;
+    std::uint64_t held_follower_slots = 0;
 };
 
 // Telemetry counters for shared-prefix multi-agent GQA decode group scheduling.
@@ -1094,6 +1098,7 @@ struct KvPrefixHintInspectMetrics {
     std::size_t dft_state_blob_bytes = 0;
     std::size_t mtp_pending_h_len = 0;
     std::uint64_t pinned_entries = 0;
+    std::size_t session_total_bytes = 0;
 };
 
 // Layout-verified public POD mirrors for Wave-15I Q8_0 lm_head and CPLM tree row verification.
@@ -1363,6 +1368,7 @@ struct CplmDiagnostics {
     std::uint64_t total_touched_vocab = 0;
     std::uint64_t max_touched_vocab = 0;
     std::uint64_t last_touched_vocab = 0;
+    std::uint64_t q8_projection_bytes = 0;
 };
 
 // Cumulative per-loaded-context compact sliding-window rollback diagnostics (W19-N04).
@@ -1465,6 +1471,8 @@ struct ModelBackendStatsSnapshot {
             s.prefix_coalescer_stats.coalesce_fallbacks_producer_failed;
         agg.prefix_coalescer_stats.active_groups += s.prefix_coalescer_stats.active_groups;
         agg.prefix_coalescer_stats.active_slots += s.prefix_coalescer_stats.active_slots;
+        agg.prefix_coalescer_stats.producer_slots += s.prefix_coalescer_stats.producer_slots;
+        agg.prefix_coalescer_stats.held_follower_slots += s.prefix_coalescer_stats.held_follower_slots;
 
         agg.shared_prefix_decode_stats.fused_decode_steps += s.shared_prefix_decode_stats.fused_decode_steps;
         agg.shared_prefix_decode_stats.fused_decode_groups += s.shared_prefix_decode_stats.fused_decode_groups;
@@ -1629,6 +1637,10 @@ struct ModelBackendStatsSnapshot {
         if (s.cplm.scored_tokens > 0u) {
             agg.cplm.last_touched_vocab = s.cplm.last_touched_vocab;
         }
+        agg.cplm.q8_projection_bytes =
+            (agg.cplm.q8_projection_bytes > std::numeric_limits<std::uint64_t>::max() - s.cplm.q8_projection_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (agg.cplm.q8_projection_bytes + s.cplm.q8_projection_bytes);
 
         if (s.w2_repack.calls > 0u) {
             agg.w2_repack.calls += s.w2_repack.calls;
@@ -1982,6 +1994,23 @@ public:
                                      std::span<const Token> prefix,
                                      std::size_t blob_bytes,
                                      const std::function<void()>& fn);
+    // Wave-15T: exercises prefix_coalescer admission + SyncCoalescerStats() -> teardown
+    // so tests verify non-zero backend active_slots, active_groups, and RoleOf counts.
+    void WithCoalescerGroupForTest(std::string_view cache_scope,
+                                   std::span<const Token> prefix,
+                                   std::size_t follower_count,
+                                   const std::function<void()>& fn);
+    // Wave-15T: returns total L2 Radix bytes accounted to `session_id` (0 when absent/unloaded).
+    [[nodiscard]] std::size_t GetRadixSessionBytes(std::string_view session_id) const noexcept;
+    // Wave-15T: links an already-inserted L2 Radix checkpoint with matching authorized
+    // kv_hint_receiver rows without nesting radix_control_mu and kv_hint_receiver.mu_.
+    // Drains pending L2 hint revokes first so previously revoked links are retired cleanly.
+    [[nodiscard]] bool RegisterKvPrefixResidentFromL2(
+        std::span<const Token> tokens,
+        std::string_view session_key,
+        std::string_view cache_scope,
+        std::size_t bytes,
+        bool require_scope_match = false) noexcept;
     [[nodiscard]] bool ValidateProposalDistributionPair(std::span<const double> target_probs,
                                                         std::span<const double> proposal_probs,
                                                         double& out_expected_accept,
