@@ -106,7 +106,11 @@ struct PartialOffloadWeightSplit {
         {"last_effective_budget", static_cast<std::int64_t>(batch_planner.last_effective_budget)},
         {"last_prefill_budget", static_cast<std::int64_t>(batch_planner.last_prefill_budget)},
         {"last_used_cost_estimator", batch_planner.last_used_cost_estimator},
-        {"last_used_fallback_default", batch_planner.last_used_fallback_default}};
+        {"last_used_fallback_default", batch_planner.last_used_fallback_default},
+        {"estimator_total_samples", batch_planner.estimator_total_samples},
+        {"estimator_decode_samples", batch_planner.estimator_decode_samples},
+        {"estimator_mixed_samples", batch_planner.estimator_mixed_samples},
+        {"estimator_last_observed_ms", batch_planner.estimator_last_observed_ms}};
 }
 
 }  // namespace sonder::backends::llamacpp

@@ -1360,6 +1360,10 @@ struct BatchPlannerDiagnostics {
     bool last_used_fallback_default = false;
     bool has_last_preemption_choice = false;
     bool last_preemption_used_spill = false;
+    double estimator_last_observed_ms = 0.0;
+    std::uint64_t estimator_total_samples = 0;
+    std::uint64_t estimator_decode_samples = 0;
+    std::uint64_t estimator_mixed_samples = 0;
 };
 
 // Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
@@ -1627,6 +1631,12 @@ struct ModelBackendStatsSnapshot {
             agg.batch_planner.last_prefill_budget = s.batch_planner.last_prefill_budget;
             agg.batch_planner.last_used_cost_estimator = s.batch_planner.last_used_cost_estimator;
             agg.batch_planner.last_used_fallback_default = s.batch_planner.last_used_fallback_default;
+        }
+        agg.batch_planner.estimator_total_samples += s.batch_planner.estimator_total_samples;
+        agg.batch_planner.estimator_decode_samples += s.batch_planner.estimator_decode_samples;
+        agg.batch_planner.estimator_mixed_samples += s.batch_planner.estimator_mixed_samples;
+        if (s.batch_planner.estimator_total_samples > 0u) {
+            agg.batch_planner.estimator_last_observed_ms = s.batch_planner.estimator_last_observed_ms;
         }
 
         agg.cplm.scored_tokens += s.cplm.scored_tokens;

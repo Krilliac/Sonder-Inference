@@ -1379,15 +1379,36 @@ struct LlamaCppBackend::Impl {
     std::size_t spec_ckpt_size = 0;
     std::uint64_t slot_clock = 0;
 
-    // Lock-ordering helper: always releases kv_hint_receiver.mu_ before acquiring radix_control_mu.
+    // Strict lock hierarchy (never nest kv_hint_receiver.mu_ and radix_control_mu in either direction):
+    //   kv_hint_l2_drain_mu -> (kv_hint_receiver.mu_ OR radix_control_mu).
 #if defined(SONDER_WAVE15M)
-    void DrainPendingL2HintRevokes() noexcept {
+    std::mutex kv_hint_l2_drain_mu;
+
+    // Caller must hold kv_hint_l2_drain_mu (and neither kv_hint_receiver.mu_ nor radix_control_mu).
+    void DrainPendingL2HintRevokesLocked() noexcept {
         kv_hint::LinkedHintTarget rev;
         while (kv_hint_receiver.PopPendingL2Revoke(rev)) {
             std::lock_guard<std::mutex> lk(radix_control_mu);
             kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
             (void)radix_cache.RevokeHintSoftLease(rev.tokens, rev.session_key, rev.cache_scope);
         }
+    }
+
+    void DrainPendingL2HintRevokes() noexcept {
+        std::lock_guard<std::mutex> drain_lk(kv_hint_l2_drain_mu);
+        DrainPendingL2HintRevokesLocked();
+    }
+
+    [[nodiscard]] bool DrainAndRegisterResidentFromL2(
+        std::span<const Token> tokens,
+        std::string_view session_key,
+        std::string_view cache_scope,
+        std::size_t bytes,
+        bool require_scope_match) noexcept {
+        std::lock_guard<std::mutex> drain_lk(kv_hint_l2_drain_mu);
+        DrainPendingL2HintRevokesLocked();
+        return kv_hint_receiver.RegisterResidentFromL2(
+            tokens, session_key, cache_scope, bytes, require_scope_match);
     }
 #endif
 
@@ -1654,6 +1675,13 @@ struct LlamaCppBackend::Impl {
     // Wave-16 lane07 Rank 6: AdaptiveBudgetDecision physical batch planner diagnostics.
     mutable std::mutex batch_planner_diag_mu;
     BatchPlannerDiagnostics batch_planner_diag{};
+
+    void RecordStepCostEstimatorSnapshotLocked() noexcept {
+        batch_planner_diag.estimator_total_samples = step_cost_estimator.total_samples();
+        batch_planner_diag.estimator_decode_samples = step_cost_estimator.decode_samples();
+        batch_planner_diag.estimator_mixed_samples = step_cost_estimator.mixed_samples();
+        batch_planner_diag.estimator_last_observed_ms = step_cost_estimator.last_observed_ms();
+    }
 
     // Wave-15K Rank #10: single-flight permit for opt-in CPU-only offline STT jobs.
     CpuSttSingleFlightPermit cpu_stt_permit;
@@ -3144,8 +3172,7 @@ struct LlamaCppBackend::Impl {
 #if defined(SONDER_WAVE15M)
         if (inserted) {
             if (!published_verified_fg && !session_key.empty() && !cache_scope.empty()) {
-                DrainPendingL2HintRevokes();
-                (void)kv_hint_receiver.RegisterResidentFromL2(
+                (void)DrainAndRegisterResidentFromL2(
                     stoks, session_key, cache_scope, inserted_bytes, /*require_scope_match=*/true);
             }
             if (!evicted_for_space) {
@@ -6331,6 +6358,10 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 
         impl_->clock_origin = Clock::now();
         impl_->step_cost_estimator.Reset();
+        {
+            std::lock_guard<std::mutex> lk(impl_->batch_planner_diag_mu);
+            impl_->RecordStepCostEstimatorSnapshotLocked();
+        }
         impl_->batch_planner_config = BatchPlannerConfig{};
         impl_->batch_planner_config.default_foreground_itl_ms = options.default_foreground_itl_ms;
         // Busy-time prefill budget (validated <= kMaxPrefillBudgetBusy, so it fits int32).
@@ -7343,8 +7374,7 @@ bool LlamaCppBackend::RegisterKvPrefixResidentFromL2(
     bool require_scope_match) noexcept {
 #if defined(SONDER_WAVE15M)
     if (!impl_) return false;
-    impl_->DrainPendingL2HintRevokes();
-    return impl_->kv_hint_receiver.RegisterResidentFromL2(
+    return impl_->DrainAndRegisterResidentFromL2(
         tokens, session_key, cache_scope, bytes, require_scope_match);
 #else
     (void)tokens; (void)session_key; (void)cache_scope; (void)bytes; (void)require_scope_match;
@@ -13446,6 +13476,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 }
                 step_cost_estimator.Observe(
                     StepCostObservation{0, n, std::max<std::int64_t>(0, s.pos), prefill_decode_ms});
+                {
+                    std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                    RecordStepCostEstimatorSnapshotLocked();
+                }
                 s.last_service_time_us = NowUs();
 #if defined(SONDER_LLAMACPP_HAS_MTP)
                 if (!mtp_prefill_ok) {
@@ -13901,6 +13935,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (draft_tokens.empty()) {
                 step_cost_estimator.Observe(
                     StepCostObservation{1, 0, std::max<std::int64_t>(0, s.pos), decode_call_ms});
+                {
+                    std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+                    RecordStepCostEstimatorSnapshotLocked();
+                }
             }
             s.last_service_time_us = NowUs();
 
@@ -15253,6 +15291,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 batch_planner_diag.last_prefill_budget = budget_decision.prefill_token_budget;
                 batch_planner_diag.last_used_cost_estimator = budget_decision.used_cost_estimator;
                 batch_planner_diag.last_used_fallback_default = budget_decision.used_fallback_default;
+                RecordStepCostEstimatorSnapshotLocked();
             }
             const std::uint64_t hook_calls =
                 live_fa_hook_state.callback_invocations.load(std::memory_order_relaxed);

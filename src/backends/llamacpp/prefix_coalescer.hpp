@@ -80,7 +80,7 @@ class PrefixCoalescer {
 public:
     explicit PrefixCoalescer(PrefixCoalescerConfig config = {}) noexcept : config_(config) {}
 
-    void Configure(PrefixCoalescerConfig config) {
+    void Configure(PrefixCoalescerConfig config) noexcept {
         config_ = config;
         slots_.clear();
         stats_ = {};
