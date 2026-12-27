@@ -696,10 +696,13 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
             COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
     endif()
     option(SONDER_WAVE15J "Group shared and routed experts across winner ranks for 2-4 tokens on MSVC x64" ON)
-    if(SONDER_WAVE15J)
+    option(SONDER_WAVE15M "Build Wave-15M hybrid Q4_0+PQ2_0 post-routing C API for B=1..4" ON)
+    if(SONDER_WAVE15J OR SONDER_WAVE15M)
         target_sources(sonder_backend_llamacpp PRIVATE routed_moe_batch_avx2.c)
         set_source_files_properties(routed_moe_batch_avx2.c PROPERTIES
             COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
+    if(SONDER_WAVE15J)
         set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_DEFINITIONS SONDER_WAVE15J=1)
         set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
     endif()
@@ -720,19 +723,35 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
             PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
     endif()
     option(SONDER_WAVE15L "Build opt-in post-routing PQ2_0 x Q8_0 expert API for 1-4 tokens" ON)
-    if(SONDER_WAVE15L)
+    if(SONDER_WAVE15L OR SONDER_WAVE15M)
         target_sources(sonder_backend_llamacpp PRIVATE
             sonder_pq2_routed_moe_avx2.c
             sonder_pq2_routed_moe.h
-            sonder_pq2_routed_group.c
-            sonder_pq2_routed_group.h
             sonder_pq2_fp32.h
             routed_moe_epilogue.h)
         set_source_files_properties(
             sonder_pq2_routed_moe_avx2.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
+    if(SONDER_WAVE15L)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_pq2_routed_group.c
+            sonder_pq2_routed_group.h)
+        set_source_files_properties(
             sonder_pq2_routed_group.c
             PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
         target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15L=1)
+    endif()
+    if(SONDER_WAVE15M)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_hybrid_routed_group.c
+            sonder_hybrid_routed_group.h
+            si_hint_wire.hpp
+            si_kv_prefix_receiver.hpp)
+        set_source_files_properties(
+            sonder_hybrid_routed_group.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/Gw-;/GF-;/Zc:inline;/W4;/WX")
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15M=1)
     endif()
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp

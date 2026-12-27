@@ -267,4 +267,44 @@ struct LlamaCppPrefixEraseSummary {
 [[nodiscard]] std::string explain_llamacpp_prefix_json(
     const Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix);
 
+// Wave-15M native kv_prefix_hint/1 receiver and live Radix cache-policy control helpers.
+enum class LlamaCppKvPrefixHintOutcome : std::uint8_t {
+    kAccepted = 0,
+    kDuplicate = 1,
+    kDenied = 2,
+    kMiss = 3,
+    kBusy = 4,
+};
+struct LlamaCppKvPrefixHintIdentity {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+};
+[[nodiscard]] LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
+
+struct LlamaCppRadixPolicyUpdate {
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+struct LlamaCppRadixPolicySnapshot {
+    std::uint64_t revision = 0;
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+[[nodiscard]] LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(
+    Backend& backend, const LlamaCppRadixPolicyUpdate& update);
+
 }  // namespace sonder::inference

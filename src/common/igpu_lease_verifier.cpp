@@ -577,7 +577,27 @@ IgpuLeaseVerifyResult IgpuLeaseVerifier::verify_live_admission(
     return canary_receipt_allows_live(receipt_json, trusted_sha);
 }
 
-IgpuLeaseVerifyResult IgpuLeaseVerifier::verify_file(const std::filesystem::path& lease_file) const {
+IgpuLeaseVerifyResult IgpuLeaseVerifier::verify_file(const std::filesystem::path&) const {
+    return fail("trusted_admission_provider_required");
+}
+
+IgpuLeaseVerifyResult IgpuLeaseVerifier::verify_file(
+    const std::filesystem::path& lease_file,
+    std::span<const std::uint8_t> trusted_key,
+    std::string_view trusted_context_json,
+    const IgpuLeaseClockReader& read_current_clocks) const {
+    if (trusted_key.size() != 32u) return fail("invalid_key_length");
+    if (!read_current_clocks) return fail("trusted_clock_required");
+    Object context;
+    if (!parse_strict_canonical_object(trusted_context_json, context)) {
+        return fail("noncanonical_context");
+    }
+    auto wall = context.find("now_wall_ms");
+    auto mono = context.find("now_mono_ms");
+    if (wall == context.end() || mono == context.end() ||
+        wall->second.kind != 'n' || mono->second.kind != 'n') {
+        return fail("invalid_context_schema");
+    }
     if (lease_file.empty()) return fail("missing_lease_file");
     std::error_code ec;
     if (!std::filesystem::exists(lease_file, ec) || ec ||
@@ -605,21 +625,26 @@ IgpuLeaseVerifyResult IgpuLeaseVerifier::verify_file(const std::filesystem::path
         }
     }
     if (!current.empty()) lines.push_back(std::move(current));
-    if (lines.size() != 4u) {
+    if (lines.size() != 2u) {
         for (auto& l : lines) secure_zero(l.data(), l.size());
         secure_zero(content.data(), content.size());
         return fail("lease_bundle_invalid_line_count");
     }
 
-    std::vector<std::uint8_t> key;
-    if (!hex_to_bytes(lines[0], key) || key.size() != 32u) {
-        secure_zero(key.data(), key.size());
-        for (auto& l : lines) secure_zero(l.data(), l.size());
-        secure_zero(content.data(), content.size());
-        return fail("invalid_key_length");
+    std::uint64_t now_wall_ms = 0u;
+    std::uint64_t now_mono_ms = 0u;
+    bool clocks_ok = false;
+    try {
+        clocks_ok = read_current_clocks(now_wall_ms, now_mono_ms);
+    } catch (...) {
+        clocks_ok = false;
     }
-    IgpuLeaseVerifyResult res = verify_live_admission(lines[2], lines[1], key, lines[3]);
-    secure_zero(key.data(), key.size());
+    IgpuLeaseVerifyResult res = fail("trusted_clock_unavailable");
+    if (clocks_ok && now_wall_ms <= kMaxSafeInteger && now_mono_ms <= kMaxSafeInteger) {
+        wall->second.number = now_wall_ms;
+        mono->second.number = now_mono_ms;
+        res = verify_live_admission(lines[0], canonical_json(context), trusted_key, lines[1]);
+    }
     for (auto& l : lines) secure_zero(l.data(), l.size());
     secure_zero(content.data(), content.size());
     return res;

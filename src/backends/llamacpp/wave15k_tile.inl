@@ -135,14 +135,16 @@ KINLINE __m256 centered_log2(__m256 x) {
     p=_mm256_fmadd_ps(p,ss,_mm256_set1_ps(m->c1));
     return _mm256_fmadd_ps(p,s,e);
 }
-KINLINE __m256 perturb(__m256 z,float t,uint64_t seed,int tile) {
+KINLINE __m256 perturb(__m256 z,float t,uint64_t seed,int tile,__m256 *log2_noise) {
     seed^=(uint64_t)(tile+1)*0xD2B74407B1CE6E93ULL;
     const __m256i a=first4(seed), b=first4(seed+16*0x9e3779b97f4a7c15ULL);
     const __m256i q=_mm256_blend_epi32(a,_mm256_slli_epi64(b,32),0xaa);
     const __m256 u=_mm256_mul_ps(_mm256_add_ps(_mm256_cvtepi32_ps(q),
         _mm256_set1_ps(w15k_math.half)),_mm256_set1_ps(w15k_math.inv));
     const __m256 e=_mm256_sub_ps(_mm256_setzero_ps(),centered_log2(u));
-    return _mm256_fnmadd_ps(_mm256_set1_ps(t*w15k_math.ln2),centered_log2(e),z);
+    const __m256 noise=centered_log2(e);
+    *log2_noise=noise;
+    return _mm256_fnmadd_ps(_mm256_set1_ps(t*w15k_math.ln2),noise,z);
 }
 KINLINE int invalid8(__m256 z) {
     const __m256i em=_mm256_set1_epi32(w15k_math.exp);
@@ -158,6 +160,30 @@ KINLINE void take_best(W15KItem *best,__m256 z,int first,int init) {
     if(init) { best->z=a[0]; best->id=first; }
     for(int j=0;j<8;++j) if(a[j]>best->z) { best->z=a[j]; best->id=first+j; }
 }
+// Compare differences before adding noise to an absolute FP32 logit.
+// Double arithmetic keeps every positive FP32 temperature (including
+// subnormals) effective for equal logits. These caller-owned terms are
+// immutable after publication and require no allocation or shared state.
+KINLINE int sample_better(float logit,float log2_noise,int id,
+                          const W15KResult *best,float temperature) {
+    const double delta=((double)logit-(double)best->sample_logit)-
+        (double)temperature*(double)w15k_math.ln2*
+        ((double)log2_noise-(double)best->sample_log2);
+    return delta>0 || (delta==0 && id<best->sample.id);
+}
+KINLINE void take_sample(W15KResult *h,__m256 z,__m256 log2_noise,
+                          __m256 shifted,int first,int init,float temperature) {
+    float logits[8],noise[8],scores[8];
+    _mm256_storeu_ps(logits,z);
+    _mm256_storeu_ps(noise,log2_noise);
+    _mm256_storeu_ps(scores,shifted);
+    for(int j=0;j<8;++j) {
+        if((init && j==0) || sample_better(logits[j],noise[j],first+j,h,temperature)) {
+            h->sample.z=scores[j]; h->sample.id=first+j;
+            h->sample_logit=logits[j]; h->sample_log2=noise[j];
+        }
+    }
+}
 KINLINE double divisor(const W15KPlan *p) {
     return p->temperature>0 ? (double)p->temperature : (double)w15k_math.one;
 }
@@ -168,10 +194,14 @@ KINLINE int consume8(const W15KPlan *p,int b,W15KResult *h,__m256 z,int tile,int
     const float old=h->greedy.z;
     take_best(&h->greedy,z,first,init);
     if(p->temperature>0) {
-        const __m256 s=perturb(z,p->temperature,r->seed,tile);
-        if(invalid8(s)) return 0;
-        take_best(&h->sample,s,first,init);
-    } else h->sample=h->greedy;
+        __m256 log2_noise;
+        const __m256 s=perturb(z,p->temperature,r->seed,tile,&log2_noise);
+        if(invalid8(s) || invalid8(log2_noise)) return 0;
+        take_sample(h,z,log2_noise,s,first,init,p->temperature);
+    } else {
+        h->sample=h->greedy;
+        h->sample_logit=h->greedy.z; h->sample_log2=0;
+    }
     for(int i=0;i<r->count;++i) {
         const int j=r->id[i]-first;
         if((unsigned)j<8u) {

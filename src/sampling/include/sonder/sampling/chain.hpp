@@ -58,6 +58,7 @@ public:
     /// before every stage added with add().
     void set_constraint(std::shared_ptr<Constraint> constraint);
     void set_selector(Selector selector) noexcept { selector_ = selector; }
+    [[nodiscard]] Selector selector() const noexcept { return selector_; }
     void set_stop_tokens(std::vector<TokenId> tokens);
 
     /// Sample one token from raw logits (index = token id). NaN logits are

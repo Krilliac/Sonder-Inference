@@ -416,13 +416,15 @@ private:
         std::uint64_t misses = 0;
         std::uint64_t soft_leases_expired = 0;
         std::uint64_t soft_leases_capped = 0;
+        std::uint64_t soft_lease_renewals_ok = 0;
+        std::uint64_t soft_lease_renewals_missed = 0;
         RadixCachePolicy policy{};
         RadixClockMsFn clock_ms;
         RestoreCostGate restore_gate{};
         SessionByteMap session_total_bytes;
         SessionByteMap session_soft_leased_bytes;
         std::unique_ptr<Node> root = std::make_unique<Node>();
-        std::unordered_map<std::string, std::unique_ptr<Node>> scoped_roots;
+        std::unordered_map<std::string, std::unique_ptr<Node>, TransparentStringHash, std::equal_to<>> scoped_roots;
         std::list<Node*> lru_list;
         std::vector<Node*> search_scratch;
     };
@@ -989,6 +991,14 @@ public:
         std::lock_guard<std::mutex> lock(state_->mu);
         return state_->active_soft_lease_count;
     }
+    [[nodiscard]] std::uint64_t soft_lease_renewals_ok() const noexcept {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        return state_->soft_lease_renewals_ok;
+    }
+    [[nodiscard]] std::uint64_t soft_lease_renewals_missed() const noexcept {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        return state_->soft_lease_renewals_missed;
+    }
     [[nodiscard]] std::uint64_t soft_leases_expired() const noexcept {
         std::lock_guard<std::mutex> lock(state_->mu);
         return state_->soft_leases_expired;
@@ -1162,15 +1172,42 @@ public:
     // Explicitly refreshes an exact entry's soft lease for its owning session.
     bool RefreshSoftLease(std::span<const Token> prefix, std::string_view session_id,
                           std::uint64_t ttl_ms = 0, std::string_view cache_scope = {}) {
-        if (prefix.empty() || session_id.empty()) return false;
         std::lock_guard<std::mutex> lock(state_->mu);
+        if (prefix.empty() || session_id.empty()) {
+            ++state_->soft_lease_renewals_missed;
+            return false;
+        }
         const std::uint64_t now_ms = NowMsFromState(*state_);
         PurgeExpiredSoftLeasesFromState(*state_, now_ms);
         Node* node = FindExactNodeLocked(prefix, cache_scope);
         if (node == nullptr || !node->has_entry() || node->record->session_id != session_id) {
+            ++state_->soft_lease_renewals_missed;
             return false;
         }
-        return GrantSoftLeaseFromState(*state_, node, now_ms, ttl_ms);
+        if (!GrantSoftLeaseFromState(*state_, node, now_ms, ttl_ms)) {
+            ++state_->soft_lease_renewals_missed;
+            return false;
+        }
+        ++state_->soft_lease_renewals_ok;
+        return true;
+    }
+
+    // Lease-only hint revocation under cache mutex: matches exact prefix, scope,
+    // and owning session_id without evicting the resident checkpoint or touching
+    // any unrelated foreground lease. Transparent scope lookup guarantees 0 heap
+    // allocations on misses.
+    bool RevokeHintSoftLease(std::span<const Token> prefix, std::string_view session_id,
+                             std::string_view cache_scope = {}) noexcept {
+        if (prefix.empty() || session_id.empty()) return false;
+        std::lock_guard<std::mutex> lock(state_->mu);
+        Node* node = FindExactNodeLocked(prefix, cache_scope);
+        if (node == nullptr || !node->has_entry() ||
+            node->record->session_id != session_id ||
+            !node->record->has_soft_lease) {
+            return false;
+        }
+        RevokeSoftLeaseFromState(*state_, node->record.get());
+        return true;
     }
 
     // Inspects retention metadata and live value score for an exact cached prefix.
@@ -1718,15 +1755,19 @@ private:
 
     [[nodiscard]] Node* FindRootLocked(std::string_view cache_scope) const noexcept {
         if (cache_scope.empty()) return state_->root.get();
-        const auto it = state_->scoped_roots.find(std::string(cache_scope));
+        const auto it = state_->scoped_roots.find(cache_scope);
         return (it != state_->scoped_roots.end()) ? it->second.get() : nullptr;
     }
 
     [[nodiscard]] Node* EnsureRootLocked(std::string_view cache_scope) {
         if (cache_scope.empty()) return state_->root.get();
+        const auto existing = state_->scoped_roots.find(cache_scope);
+        if (existing != state_->scoped_roots.end()) {
+            if (!existing->second) existing->second = std::make_unique<Node>();
+            return existing->second.get();
+        }
         // Bound tenant-root bookkeeping: sweep fully-emptied scoped roots before minting a new one.
-        if (state_->scoped_roots.size() >= 64u &&
-            state_->scoped_roots.find(std::string(cache_scope)) == state_->scoped_roots.end()) {
+        if (state_->scoped_roots.size() >= 64u) {
             for (auto it = state_->scoped_roots.begin(); it != state_->scoped_roots.end();) {
                 if (it->second && it->second->children.empty()) {
                     it = state_->scoped_roots.erase(it);
@@ -1735,9 +1776,8 @@ private:
                 }
             }
         }
-        auto& slot = state_->scoped_roots[std::string(cache_scope)];
-        if (!slot) slot = std::make_unique<Node>();
-        return slot.get();
+        auto [inserted, _] = state_->scoped_roots.emplace(std::string(cache_scope), std::make_unique<Node>());
+        return inserted->second.get();
     }
 
     [[nodiscard]] Node* FindExactNodeLocked(std::span<const Token> prefix,

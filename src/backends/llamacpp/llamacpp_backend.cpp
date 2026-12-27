@@ -64,7 +64,12 @@
 #include "speculation_transition.hpp"
 #include "suffix_matcher.hpp"
 #if defined(SONDER_WAVE15K)
+#include "pq2_dispatch.hpp"
 #include "wave15k_head.hpp"
+#endif
+#if defined(SONDER_WAVE15M)
+#include "si_kv_prefix_receiver.hpp"
+#include "sonder_hybrid_routed_group.h"
 #endif
 
 #include "ggml-backend.h"
@@ -1351,8 +1356,140 @@ struct LlamaCppBackend::Impl {
     std::size_t spec_ckpt_size = 0;
     std::uint64_t slot_clock = 0;
 
+    // Lock-ordering helper: always releases kv_hint_receiver.mu_ before acquiring radix_control_mu.
+#if defined(SONDER_WAVE15M)
+    void DrainPendingL2HintRevokes() noexcept {
+        kv_hint::LinkedHintTarget rev;
+        while (kv_hint_receiver.PopPendingL2Revoke(rev)) {
+            std::lock_guard<std::mutex> lk(radix_control_mu);
+            (void)radix_cache.RevokeHintSoftLease(rev.tokens, rev.session_key, rev.cache_scope);
+        }
+    }
+#endif
+
     // Bounded L2 host-RAM Radix prefix cache (`cache_ram_mib`).
     RadixPrefixCache radix_cache;
+#if defined(SONDER_WAVE15M)
+    kv_hint::KvPrefixHintReceiver kv_hint_receiver{16u * 1024u * 1024u};
+    mutable std::mutex hybrid_moe_mu;
+    std::vector<HybridExpert> hybrid_bank;
+    int hybrid_experts = 0;
+    int hybrid_width = 0;
+    int hybrid_ffn = 0;
+    int hybrid_had32 = 0;
+    bool hybrid_bound = false;
+#endif
+    // Optional owned immutable Q8_0 lm_head summary snapshot (Seam 3 live decode fast-path).
+    // Raw GGUF `output` tensor pointers are not exposed by the public llama.cpp C API;
+    // hosts explicitly bind validated weights/activations via `BindOwnedQ8LmHead`.
+    struct OwnedQ8LmHeadSnapshot {
+        std::vector<std::uint8_t> q8_weights;
+        std::size_t weight_blocks = 0;
+        std::vector<std::uint8_t> hidden_acts;
+        std::size_t act_blocks = 0;
+        int vocab = 0;
+        int blocks = 0;
+        int threads = 2;
+    };
+    mutable std::mutex owned_q8_lm_head_mu;
+    std::shared_ptr<const OwnedQ8LmHeadSnapshot> owned_q8_lm_head;
+
+    bool TryFusedQ8LmHeadSummaryImpl(
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int n_vocab_in,
+        int blocks,
+        int batch_size,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp) const {
+        stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+#if defined(SONDER_WAVE15K)
+        if (!q8_weights || !hidden_acts || !out_greedy_ids || batch_size < 1 || batch_size > 4 ||
+            n_vocab_in <= 0 || blocks <= 0 || !std::isfinite(temperature) || temperature < 0.0F ||
+            (threads != 1 && threads != 2 && threads != 4 && threads != 8)) {
+            stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        sonder::inference::sampling::SamplerConfig cfg{};
+        cfg.top_k = 0;
+        cfg.top_p = 1.0F;
+        cfg.min_p = 0.0F;
+        cfg.greedy = (temperature == 0.0F);
+        cfg.temperature = temperature;
+        W15KRow rows[4]{};
+        W15KResult results[4]{};
+        RoutedMoeTeam team(threads);
+        const bool ok = TryWave15kOrWave15iHead(
+            std::span<const Q8>(static_cast<const Q8*>(q8_weights), weight_blocks),
+            std::span<const Act>(static_cast<const Act*>(hidden_acts), act_blocks),
+            n_vocab_in, blocks, batch_size,
+            std::span<const W15KRow>(rows, static_cast<std::size_t>(batch_size)),
+            cfg, compute_lse, team,
+            std::span<W15KResult>(results, static_cast<std::size_t>(batch_size)));
+        if (!ok) {
+            stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        for (int b = 0; b < batch_size; ++b) {
+            out_greedy_ids[b] = cfg.greedy ? results[b].greedy.id : results[b].sample.id;
+            if (out_logsumexp != nullptr && compute_lse) {
+                out_logsumexp[b] = results[b].logsumexp;
+            }
+        }
+        stat_fused_q8_lm_head_hits.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+#else
+        (void)q8_weights; (void)weight_blocks; (void)hidden_acts; (void)act_blocks;
+        (void)n_vocab_in; (void)blocks; (void)batch_size; (void)temperature; (void)compute_lse;
+        (void)threads; (void)out_greedy_ids; (void)out_logsumexp;
+        stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+#endif
+    }
+
+    bool RunOwnedLogitsSummary(
+        bool is_q8_0_head,
+        bool wants_full_logits,
+        bool wants_logprobs,
+        bool has_unsupported_filter,
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int n_vocab_in,
+        int blocks,
+        int batch_size,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp,
+        const std::function<bool()>& standard_fallback,
+        bool* out_used_fused) const {
+        if (out_used_fused != nullptr) *out_used_fused = false;
+        const bool eligible = is_q8_0_head && !wants_full_logits && !wants_logprobs &&
+                              !has_unsupported_filter && batch_size >= 1 && batch_size <= 4 &&
+                              n_vocab_in > 0 && blocks > 0 && std::isfinite(temperature) &&
+                              temperature >= 0.0F;
+        if (eligible &&
+            TryFusedQ8LmHeadSummaryImpl(
+                q8_weights, weight_blocks, hidden_acts, act_blocks,
+                n_vocab_in, blocks, batch_size, temperature, compute_lse,
+                threads, out_greedy_ids, out_logsumexp)) {
+            if (out_used_fused != nullptr) *out_used_fused = true;
+            return true;
+        }
+        if (!eligible) {
+            stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+            stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return standard_fallback ? standard_fallback() : false;
+    }
 
     // Cold shared-prefix prefill coalescer (attention-only multi-slot admission)
     // and lock-free atomic telemetry mirrors for cross-thread inspection.
@@ -1397,6 +1534,13 @@ struct LlamaCppBackend::Impl {
     cpu_moe::Pq2Layer pq2_routed_layer{};
     std::atomic<std::uint64_t> stat_pq2_routed_moe_executed{0};
     mutable std::mutex radix_control_mu;
+    std::uint64_t radix_policy_revision = 0;
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_calls{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_hits{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_fallbacks{0};
+    mutable std::atomic<std::uint64_t> stat_hybrid_moe_executed{0};
+    mutable std::atomic<std::uint64_t> stat_hybrid_moe_hot_experts{0};
+    mutable std::atomic<std::uint64_t> stat_hybrid_moe_cold_experts{0};
     std::shared_ptr<LiveCpuMoe> live_cpu_moe;
     mutable std::mutex moe_route_observer_mu;
     MoeRoutingObserver moe_route_observer;
@@ -2641,9 +2785,23 @@ struct LlamaCppBackend::Impl {
         const std::string& session_key = slots[slot_idx].session_key;
         const std::string& cache_scope = slots[slot_idx].cache_scope;
         const std::size_t total_need = sz + dft_sz + pending_bytes;
+        const std::size_t used_before = radix_cache.used_bytes();
         if (!radix_cache.ReserveBeforeAlloc(total_need, stoks, session_key, !session_key.empty(), cache_scope)) {
+#if defined(SONDER_WAVE15M)
+            kv_hint_receiver.OnMemoryPressure(true);
+            DrainPendingL2HintRevokes();
+#endif
             return;
         }
+#if defined(SONDER_WAVE15M)
+        const bool evicted_for_space = radix_cache.used_bytes() < used_before;
+        if (evicted_for_space) {
+            kv_hint_receiver.OnMemoryPressure(true);
+            DrainPendingL2HintRevokes();
+        }
+#else
+        (void)used_before;
+#endif
 
         RadixCacheEntry entry;
         entry.state_blob.resize(sz);
@@ -2674,7 +2832,21 @@ struct LlamaCppBackend::Impl {
         entry.session_key = session_key;
         entry.request_soft_lease = !session_key.empty();
         entry.estimated_recompute_ms = radix_cache.restore_cost_gate().PredictRecomputeMs(stoks.size());
-        (void)radix_cache.Insert(stoks, std::move(entry), cache_scope);
+        const std::size_t inserted_bytes =
+            entry.state_blob.size() + entry.dft_state_blob.size() +
+            entry.mtp_pending_h.size() * sizeof(float);
+        const bool inserted = radix_cache.Insert(stoks, std::move(entry), cache_scope);
+#if defined(SONDER_WAVE15M)
+        if (inserted) {
+            (void)kv_hint_receiver.RegisterResidentFromL2(stoks, session_key, cache_scope, inserted_bytes);
+            if (!evicted_for_space) {
+                kv_hint_receiver.OnMemoryPressure(false);
+            }
+        }
+#else
+        (void)inserted;
+        (void)inserted_bytes;
+#endif
     }
 
     // Attempts to restore a longer matching prefix from the L2 Radix host-RAM
@@ -2746,6 +2918,11 @@ struct LlamaCppBackend::Impl {
         }
         const RadixCacheEntry* entry = hit.entry();
         if (!hit.found() || entry == nullptr) return false;
+        // Wave-15M Rank #2: renew active session's soft lease on live prefix-cache reuse.
+        if (!session_key.empty() && hit.matched_tokens() > 0u && hit.matched_tokens() <= prompt.size()) {
+            (void)radix_cache.RefreshSoftLease(prompt.subspan(0u, hit.matched_tokens()),
+                                               session_key, /*ttl_ms=*/0u, cache_scope);
+        }
         const std::size_t target_tokens = restore_plan.target_tokens;
 
         // Measured restore-vs-recompute cost gate: skip host L2 restore BEFORE
@@ -3132,6 +3309,62 @@ struct LlamaCppBackend::Impl {
                                                     sp.telemetry_top_k, *out_logprob, want_telemetry_candidates);
                     return tok;
                 }
+            }
+            // Wave-15M Seam 3: live owned Q8_0 lm_head summary fast-path (when eligible & bound).
+            const bool non_finite_sampler =
+                !std::isfinite(sp.temperature) ||
+                !std::isfinite(sp.top_p) ||
+                !std::isfinite(sp.min_p) ||
+                !std::isfinite(sp.typical_p) ||
+                !std::isfinite(sp.repeat_penalty) ||
+                !std::isfinite(sp.presence_penalty) ||
+                !std::isfinite(sp.frequency_penalty);
+            const bool unsupported_sampler_filter =
+                non_finite_sampler ||
+                grammar_sampler != nullptr ||
+                !sp.logit_bias.empty() ||
+                sp.repeat_penalty != 1.0F ||
+                sp.presence_penalty != 0.0F ||
+                sp.frequency_penalty != 0.0F ||
+                (sp.temperature > 0.0F &&
+                 (sp.top_k > 0 || sp.top_p < 1.0F || sp.min_p > 0.0F || sp.typical_p < 1.0F));
+            std::shared_ptr<const OwnedQ8LmHeadSnapshot> head_snap;
+            {
+                std::lock_guard<std::mutex> lk(owned_q8_lm_head_mu);
+                head_snap = owned_q8_lm_head;
+            }
+            if (head_snap && !want_telemetry && !sp.compute_logprobs && !unsupported_sampler_filter) {
+                std::int32_t fused_id = -1;
+                bool used_fused = false;
+                const bool ok_summary = RunOwnedLogitsSummary(
+                    /*is_q8_0_head=*/true,
+                    /*wants_full_logits=*/false,
+                    /*wants_logprobs=*/false,
+                    /*has_unsupported_filter=*/false,
+                    head_snap->q8_weights.data(), head_snap->weight_blocks,
+                    head_snap->hidden_acts.data(), head_snap->act_blocks,
+                    head_snap->vocab, head_snap->blocks,
+                    /*batch=*/1, sp.temperature, /*compute_lse=*/false,
+                    head_snap->threads, &fused_id, nullptr,
+                    [&]() -> bool {
+                        tok = TrySampleToken(sampler, ctx, batch_idx);
+                        return tok != LLAMA_TOKEN_NULL;
+                    },
+                    &used_fused);
+                if (ok_summary && used_fused) {
+                    if (fused_id >= 0 && fused_id < n_vocab) {
+                        if (sampler != nullptr && !TryAcceptSampler(sampler, fused_id)) {
+                            return LLAMA_TOKEN_NULL;
+                        }
+                        return fused_id;
+                    }
+                    // Fused path produced an out-of-range token ID: fall back to standard sampling.
+                    return TrySampleToken(sampler, ctx, batch_idx);
+                }
+                if (ok_summary) {
+                    return tok;
+                }
+                return LLAMA_TOKEN_NULL;
             }
             tok = TrySampleToken(sampler, ctx, batch_idx);
             if (tok != LLAMA_TOKEN_NULL && sp.compute_logprobs && out_logprob != nullptr) {
@@ -3551,6 +3784,18 @@ struct LlamaCppBackend::Impl {
                     }
                     if (budget_ctrl_active && tree_spec::IsTree2BudgetAbstention(true, selected_b)) {
                         deliberate_b1 = true;
+                    } else if (have_preview && cplm_head->tree2_lazy_pregate_active()) {
+                        const std::int32_t prev_tok = (htake > 0u) ? win[htake - 1u] : -1;
+                        bool repeated = false;
+                        for (std::size_t ri = 0u; ri < htake; ++ri) {
+                            if (win[ri] == job.pending) { repeated = true; break; }
+                        }
+                        const std::size_t lazy_slot =
+                            cplm_head->ComputeTree2LazyBucket(prev_tok, job.pending, repeated);
+                        LazyTree2Action lazy_action{};
+                        used_tree2_routed = tree_spec::ProposeTree2LazyRouted(
+                            cplm_head->tree2_lazy_pregate(), lazy_slot, preview, job.pending, stop,
+                            depth, std::min(room, depth + 1), sp.temperature, draft, &lazy_action, &deliberate_b1);
                     } else if (have_preview) {
                         used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
                             preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
@@ -5349,6 +5594,34 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                               "enable_cplm_q8_pointer_keys requires CPLM dim divisible by 32");
             }
             const std::size_t n_vocab_sz = static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)));
+            if (impl_->cplm_head->weights().contextual_richgate_12f_decl.enabled && impl_->vocab != nullptr) {
+                std::string piece_slab;
+                piece_slab.reserve(n_vocab_sz * 6u);
+                std::vector<std::pair<std::size_t, std::size_t>> spans;
+                spans.reserve(n_vocab_sz);
+                char stack_buf[64]{};
+                for (std::size_t tid = 0u; tid < n_vocab_sz; ++tid) {
+                    const std::size_t off = piece_slab.size();
+                    const int32_t n = llama_token_to_piece(
+                        impl_->vocab, static_cast<llama_token>(tid),
+                        stack_buf, static_cast<int32_t>(sizeof(stack_buf)), 0, /*special=*/false);
+                    if (n > 0) {
+                        piece_slab.append(stack_buf, static_cast<std::size_t>(n));
+                    } else {
+                        const char* txt = llama_vocab_get_text(impl_->vocab, static_cast<llama_token>(tid));
+                        if (txt != nullptr) {
+                            piece_slab.append(txt);
+                        }
+                    }
+                    spans.emplace_back(off, piece_slab.size() - off);
+                }
+                std::vector<std::string_view> vocab_pieces;
+                vocab_pieces.reserve(spans.size());
+                for (const auto& [off, len] : spans) {
+                    vocab_pieces.emplace_back(piece_slab.data() + off, len);
+                }
+                impl_->cplm_head->BindDeclarationKeywordVocab(vocab_pieces);
+            }
             impl_->cplm_ws.EnsureVocab(n_vocab_sz);
             impl_->cplm_ws.EnsureDim(impl_->cplm_head->config().dim);
             if (impl_->cplm_head->use_q8_projections()) {
@@ -6435,41 +6708,408 @@ bool LlamaCppBackend::TryFusedQ8LmHeadSummary(
     int threads,
     std::int32_t* out_greedy_ids,
     double* out_logsumexp) const {
-#if defined(SONDER_WAVE15K)
-    if (!q8_weights || !hidden_acts || !out_greedy_ids || batch < 1 || batch > 4 ||
+    if (!impl_) return false;
+    return impl_->TryFusedQ8LmHeadSummaryImpl(
+        q8_weights, weight_blocks, hidden_acts, act_blocks,
+        vocab, blocks, batch, temperature, compute_lse, threads,
+        out_greedy_ids, out_logsumexp);
+}
+
+bool LlamaCppBackend::BindOwnedQ8LmHead(
+    const void* q8_weights,
+    std::size_t weight_blocks,
+    const void* hidden_acts,
+    std::size_t act_blocks,
+    int n_vocab,
+    int n_embd,
+    int threads) noexcept {
+    if (!impl_) return false;
+    auto clear_binding = [&]() noexcept {
+        std::lock_guard<std::mutex> lk(impl_->owned_q8_lm_head_mu);
+        impl_->owned_q8_lm_head.reset();
+    };
+    if (!q8_weights || !hidden_acts || n_vocab <= 0 || n_embd <= 0 || (n_embd % 32) != 0 ||
         (threads != 1 && threads != 2 && threads != 4 && threads != 8)) {
+        clear_binding();
         return false;
     }
-    sonder::inference::sampling::SamplerConfig cfg{};
-    cfg.top_k = 0;
-    cfg.top_p = 1.0F;
-    cfg.min_p = 0.0F;
-    cfg.greedy = (temperature == 0.0F);
-    cfg.temperature = temperature;
-    W15KRow rows[4]{};
-    W15KResult results[4]{};
-    RoutedMoeTeam team(threads);
-    const bool ok = TryWave15kOrWave15iHead(
-        std::span<const Q8>(static_cast<const Q8*>(q8_weights), weight_blocks),
-        std::span<const Act>(static_cast<const Act*>(hidden_acts), act_blocks),
-        vocab, blocks, batch,
-        std::span<const W15KRow>(rows, static_cast<std::size_t>(batch)),
-        cfg, compute_lse, team,
-        std::span<W15KResult>(results, static_cast<std::size_t>(batch)));
-    if (!ok) return false;
-    for (int b = 0; b < batch; ++b) {
-        out_greedy_ids[b] = results[b].greedy.id;
-        if (out_logsumexp != nullptr && compute_lse) {
-            out_logsumexp[b] = results[b].logsumexp;
+    const int blocks = n_embd / 32;
+    const auto uv = static_cast<std::size_t>(n_vocab);
+    const auto ub = static_cast<std::size_t>(blocks);
+    if (ub > 0u && uv > (std::numeric_limits<std::size_t>::max() / ub)) {
+        clear_binding();
+        return false;
+    }
+    const std::size_t min_weight_blocks = uv * ub;
+    if (weight_blocks < min_weight_blocks || act_blocks < ub) {
+        clear_binding();
+        return false;
+    }
+#if defined(SONDER_WAVE15K)
+    static_assert(sizeof(Q8) == 34u, "Q8 block byte size mismatch");
+    static_assert(sizeof(Act) == 36u, "Act block byte size mismatch");
+    constexpr std::size_t kWeightBlockBytes = sizeof(Q8);
+    constexpr std::size_t kActBlockBytes = sizeof(Act);
+#else
+    constexpr std::size_t kWeightBlockBytes = 34u;
+    constexpr std::size_t kActBlockBytes = 36u;
+#endif
+    if (weight_blocks > (std::numeric_limits<std::size_t>::max() / kWeightBlockBytes) ||
+        act_blocks > (std::numeric_limits<std::size_t>::max() / kActBlockBytes)) {
+        clear_binding();
+        return false;
+    }
+    const std::size_t weight_bytes = weight_blocks * kWeightBlockBytes;
+    const std::size_t act_bytes = act_blocks * kActBlockBytes;
+    try {
+        auto snap = std::make_shared<Impl::OwnedQ8LmHeadSnapshot>();
+        snap->q8_weights.resize(weight_bytes);
+        snap->hidden_acts.resize(act_bytes);
+        std::memcpy(snap->q8_weights.data(), q8_weights, weight_bytes);
+        std::memcpy(snap->hidden_acts.data(), hidden_acts, act_bytes);
+        snap->weight_blocks = weight_blocks;
+        snap->act_blocks = act_blocks;
+        snap->vocab = n_vocab;
+        snap->blocks = blocks;
+        snap->threads = threads;
+        std::lock_guard<std::mutex> lk(impl_->owned_q8_lm_head_mu);
+        impl_->owned_q8_lm_head = std::move(snap);
+        return true;
+    } catch (...) {
+        clear_binding();
+        return false;
+    }
+}
+
+void LlamaCppBackend::ClearOwnedQ8LmHead() noexcept {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->owned_q8_lm_head_mu);
+    impl_->owned_q8_lm_head.reset();
+}
+
+bool LlamaCppBackend::RunOwnedLogitsSummary(
+    bool is_q8_0_head,
+    bool wants_full_logits,
+    bool wants_logprobs,
+    bool has_unsupported_filter,
+    const void* q8_weights,
+    std::size_t weight_blocks,
+    const void* hidden_acts,
+    std::size_t act_blocks,
+    int vocab,
+    int blocks,
+    int batch,
+    float temperature,
+    bool compute_lse,
+    int threads,
+    std::int32_t* out_greedy_ids,
+    double* out_logsumexp,
+    const std::function<bool()>& standard_fallback,
+    bool* out_used_fused) const {
+    if (!impl_) {
+        if (out_used_fused != nullptr) *out_used_fused = false;
+        return standard_fallback ? standard_fallback() : false;
+    }
+    return impl_->RunOwnedLogitsSummary(
+        is_q8_0_head, wants_full_logits, wants_logprobs, has_unsupported_filter,
+        q8_weights, weight_blocks, hidden_acts, act_blocks,
+        vocab, blocks, batch, temperature, compute_lse, threads,
+        out_greedy_ids, out_logsumexp, standard_fallback, out_used_fused);
+}
+
+FusedQ8LmHeadDiagnostics LlamaCppBackend::GetFusedQ8LmHeadDiagnostics() const noexcept {
+    FusedQ8LmHeadDiagnostics out{};
+    if (!impl_) return out;
+    out.calls = impl_->stat_fused_q8_lm_head_calls.load(std::memory_order_relaxed);
+    out.hits = impl_->stat_fused_q8_lm_head_hits.load(std::memory_order_relaxed);
+    out.fallbacks = impl_->stat_fused_q8_lm_head_fallbacks.load(std::memory_order_relaxed);
+    return out;
+}
+
+bool LlamaCppBackend::DispatchPq2PlacementRow(
+    const std::uint8_t* weights,
+    const std::uint8_t* activations,
+    float* output,
+    std::size_t rows,
+    std::size_t columns,
+    unsigned batch,
+    bool* out_used_avx2) const noexcept {
+#if defined(SONDER_WAVE15K)
+    return DispatchPq2Q8GemvB1B4(weights, activations, output, rows, columns, batch, out_used_avx2);
+#else
+    (void)weights; (void)activations; (void)output; (void)rows; (void)columns; (void)batch;
+    if (out_used_avx2 != nullptr) *out_used_avx2 = false;
+    return false;
+#endif
+}
+
+bool LlamaCppBackend::RefreshCachedPrefixSoftLease(std::string_view cache_scope,
+                                                   std::span<const Token> prefix,
+                                                   std::string_view session_id,
+                                                   std::uint64_t ttl_ms) {
+    if (!impl_) return false;
+    std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+    return impl_->radix_cache.RefreshSoftLease(prefix, session_id, ttl_ms, cache_scope);
+}
+
+RadixSoftLeaseDiagnostics LlamaCppBackend::GetRadixSoftLeaseDiagnostics() const noexcept {
+    RadixSoftLeaseDiagnostics out{};
+    if (!impl_) return out;
+    out.renewals_ok = impl_->radix_cache.soft_lease_renewals_ok();
+    out.renewals_missed = impl_->radix_cache.soft_lease_renewals_missed();
+    return out;
+}
+
+bool LlamaCppBackend::AuthorizeKvPrefixHintScope(
+    const KvPrefixHintIdentity& owner,
+    std::string_view calibration_sha256,
+    std::string_view prefix_sha256,
+    std::uint64_t shared_bytes,
+    std::uint64_t selection_epoch,
+    std::uint64_t policy_epoch,
+    std::uint64_t revision,
+    std::uint64_t generation,
+    std::span<const Token> tokens) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return false;
+    kv_hint::Binding b;
+    b.owner = {owner.principal, owner.scope, owner.model, owner.tokenizer, owner.chat_template};
+    b.calibration = std::string(calibration_sha256);
+    b.prefix = std::string(prefix_sha256);
+    b.bytes = shared_bytes;
+    b.selection = selection_epoch;
+    b.policy = policy_epoch;
+    b.revision = revision;
+    b.generation = generation;
+    b.tokens.assign(tokens.begin(), tokens.end());
+    return impl_->kv_hint_receiver.Authorize(std::move(b));
+#else
+    (void)owner; (void)calibration_sha256; (void)prefix_sha256; (void)shared_bytes;
+    (void)selection_epoch; (void)policy_epoch; (void)revision; (void)generation; (void)tokens;
+    return false;
+#endif
+}
+
+KvPrefixHintOutcome LlamaCppBackend::ApplyKvPrefixHintJson(
+    const KvPrefixHintIdentity& auth,
+    std::string_view json) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return KvPrefixHintOutcome::kDenied;
+    kv_hint::Identity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+    kv_hint::LinkedHintTarget linked;
+    const kv_hint::Result res = impl_->kv_hint_receiver.ApplyKvPrefixHintJson(id, json, &linked);
+    if (res == kv_hint::Result::accepted && !linked.tokens.empty() && !linked.session_key.empty()) {
+        // Release kv_hint_receiver.mu_ before acquiring radix_control_mu (strict lock ordering).
+        std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        (void)impl_->radix_cache.RefreshSoftLease(
+            linked.tokens, linked.session_key, linked.ttl_ms, linked.cache_scope);
+    }
+    switch (res) {
+        case kv_hint::Result::accepted: return KvPrefixHintOutcome::kAccepted;
+        case kv_hint::Result::duplicate: return KvPrefixHintOutcome::kDuplicate;
+        case kv_hint::Result::denied: return KvPrefixHintOutcome::kDenied;
+        case kv_hint::Result::miss: return KvPrefixHintOutcome::kMiss;
+        case kv_hint::Result::busy: return KvPrefixHintOutcome::kBusy;
+    }
+    return KvPrefixHintOutcome::kDenied;
+#else
+    (void)auth; (void)json;
+    return KvPrefixHintOutcome::kDenied;
+#endif
+}
+
+void LlamaCppBackend::NotifyKvPrefixHintForegroundStart() noexcept {
+#if defined(SONDER_WAVE15M)
+    if (impl_) impl_->kv_hint_receiver.OnForegroundRequestStart();
+#endif
+}
+
+void LlamaCppBackend::NotifyKvPrefixHintForegroundEnd() {
+#if defined(SONDER_WAVE15M)
+    if (impl_) impl_->kv_hint_receiver.OnForegroundRequestEnd();
+#endif
+}
+
+RadixCachePolicySnapshot LlamaCppBackend::UpdateRadixCachePolicy(const RadixCachePolicyUpdate& update) {
+    RadixCachePolicySnapshot out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+    RadixCachePolicy p = impl_->radix_cache.policy();
+    p.default_soft_lease_ttl_ms = update.default_soft_lease_ttl_ms;
+    p.max_soft_lease_ttl_ms = update.max_soft_lease_ttl_ms;
+    p.max_session_soft_lease_fraction = update.max_session_soft_lease_fraction;
+    p.max_session_soft_lease_bytes = update.max_session_soft_lease_bytes;
+    p.max_session_cache_fraction = update.max_session_cache_fraction;
+    p.soft_lease_boost = update.soft_lease_boost;
+    p.recency_half_life_ms = update.recency_half_life_ms;
+    impl_->radix_cache.SetPolicy(p);
+    ++impl_->radix_policy_revision;
+    const RadixCachePolicy eff = impl_->radix_cache.policy();
+    out.revision = impl_->radix_policy_revision;
+    out.default_soft_lease_ttl_ms = eff.default_soft_lease_ttl_ms;
+    out.max_soft_lease_ttl_ms = eff.max_soft_lease_ttl_ms;
+    out.max_session_soft_lease_fraction = eff.max_session_soft_lease_fraction;
+    out.max_session_soft_lease_bytes = eff.max_session_soft_lease_bytes;
+    out.max_session_cache_fraction = eff.max_session_cache_fraction;
+    out.soft_lease_boost = eff.soft_lease_boost;
+    out.recency_half_life_ms = eff.recency_half_life_ms;
+    return out;
+}
+
+RadixCachePolicySnapshot LlamaCppBackend::GetRadixCachePolicySnapshot() const noexcept {
+    RadixCachePolicySnapshot out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+    const RadixCachePolicy eff = impl_->radix_cache.policy();
+    out.revision = impl_->radix_policy_revision;
+    out.default_soft_lease_ttl_ms = eff.default_soft_lease_ttl_ms;
+    out.max_soft_lease_ttl_ms = eff.max_soft_lease_ttl_ms;
+    out.max_session_soft_lease_fraction = eff.max_session_soft_lease_fraction;
+    out.max_session_soft_lease_bytes = eff.max_session_soft_lease_bytes;
+    out.max_session_cache_fraction = eff.max_session_cache_fraction;
+    out.soft_lease_boost = eff.soft_lease_boost;
+    out.recency_half_life_ms = eff.recency_half_life_ms;
+    return out;
+}
+
+bool LlamaCppBackend::BindHybridRoutedBank(
+    const void* const* expert_ptrs,
+    const std::size_t* expert_bytes,
+    const std::uint64_t* expert_freq,
+    int num_experts,
+    int width,
+    int ffn,
+    std::size_t vcache_budget_bytes,
+    bool had32) {
+#if defined(SONDER_WAVE15M)
+    if (!impl_ || !expert_ptrs || !expert_bytes || !expert_freq || num_experts <= 0 ||
+        width <= 0 || width > 2048 || (width % 128) != 0 ||
+        ffn <= 0 || ffn > 65536 || (ffn % 32) != 0 || (ffn % 128) != 0) {
+        return false;
+    }
+    auto checked_mul = [](std::size_t a, std::size_t b, std::size_t& out) noexcept -> bool {
+        if (b != 0u && a > (std::numeric_limits<std::size_t>::max() / b)) return false;
+        out = a * b;
+        return true;
+    };
+    std::size_t base_units = 0u;
+    std::size_t q4_bytes = 0u;
+    std::size_t pq2_bytes = 0u;
+    if (!checked_mul(static_cast<std::size_t>(ffn), static_cast<std::size_t>(width / 128), base_units) ||
+        !checked_mul(base_units, 72u * 3u, q4_bytes) ||
+        !checked_mul(base_units, 34u * 3u, pq2_bytes)) {
+        return false;
+    }
+    std::vector<std::uint8_t> tiers(static_cast<std::size_t>(num_experts), TIER_PQ2_COLD);
+    if (!ComputeHybridMoeTierPlan(expert_freq, num_experts, q4_bytes, pq2_bytes,
+                                  vcache_budget_bytes, tiers.data())) {
+        return false;
+    }
+    std::vector<HybridExpert> bank(static_cast<std::size_t>(num_experts));
+    for (int i = 0; i < num_experts; ++i) {
+        const std::size_t expected_bytes =
+            (tiers[static_cast<std::size_t>(i)] == TIER_Q4_HOT) ? q4_bytes : pq2_bytes;
+        if (!expert_ptrs[i] || expert_bytes[i] != expected_bytes) return false;
+        bank[static_cast<std::size_t>(i)] = {
+            static_cast<const std::uint8_t*>(expert_ptrs[i]),
+            expert_bytes[i],
+            static_cast<int>(tiers[static_cast<std::size_t>(i)])};
+    }
+    std::lock_guard<std::mutex> lk(impl_->hybrid_moe_mu);
+    impl_->hybrid_bank = std::move(bank);
+    impl_->hybrid_experts = num_experts;
+    impl_->hybrid_width = width;
+    impl_->hybrid_ffn = ffn;
+    impl_->hybrid_had32 = had32 ? 1 : 0;
+    impl_->hybrid_bound = true;
+    return true;
+#else
+    (void)expert_ptrs; (void)expert_bytes; (void)expert_freq; (void)num_experts;
+    (void)width; (void)ffn; (void)vcache_budget_bytes; (void)had32;
+    return false;
+#endif
+}
+
+bool LlamaCppBackend::ExecuteHybridRoutedMoe(
+    int batch, int slots,
+    const int (&ids)[4][3],
+    const float (&weights)[4][3],
+    const void* x_jq8, std::size_t nx,
+    void* hidden_jq8, std::size_t nh,
+    float* y, std::size_t ny) noexcept {
+#if defined(SONDER_WAVE15M)
+    if (!impl_ || batch < 1 || batch > 4 || slots < 1 || slots > 3) return false;
+    std::lock_guard<std::mutex> lk(impl_->hybrid_moe_mu);
+    if (!impl_->hybrid_bound || impl_->hybrid_bank.empty()) return false;
+    HybridRoutes routes{};
+    routes.batch = batch;
+    routes.slots = slots;
+    routes.experts = impl_->hybrid_experts;
+    routes.width = impl_->hybrid_width;
+    routes.ffn = impl_->hybrid_ffn;
+    routes.had32 = impl_->hybrid_had32;
+    for (int t = 0; t < batch; ++t) {
+        for (int s = 0; s < slots; ++s) {
+            routes.id[t][s] = ids[t][s];
+            routes.weight[t][s] = weights[t][s];
         }
+    }
+    const bool ok = cpu_moe::EvaluateHybridRouted(
+        routes, impl_->hybrid_bank.data(), impl_->hybrid_bank.size(),
+        static_cast<const RoutedMoeQ8*>(x_jq8), nx,
+        static_cast<RoutedMoeQ8*>(hidden_jq8), nh, y, ny);
+    if (ok) {
+        impl_->stat_hybrid_moe_executed.fetch_add(1u, std::memory_order_relaxed);
+    }
+    return ok;
+#else
+    (void)batch; (void)slots; (void)ids; (void)weights;
+    (void)x_jq8; (void)nx; (void)hidden_jq8; (void)nh; (void)y; (void)ny;
+    return false;
+#endif
+}
+
+bool LlamaCppBackend::ComputeHybridMoeTierPlan(
+    const std::uint64_t* expert_freq,
+    int num_experts,
+    std::size_t q4_expert_bytes,
+    std::size_t pq2_expert_bytes,
+    std::size_t vcache_budget_bytes,
+    std::uint8_t* out_tier) const noexcept {
+#if defined(SONDER_WAVE15M)
+    if (!::ComputeOptimalHybridTierPlan(expert_freq, num_experts, q4_expert_bytes,
+                                        pq2_expert_bytes, vcache_budget_bytes, out_tier)) {
+        return false;
+    }
+    if (impl_) {
+        std::uint64_t hot = 0u, cold = 0u;
+        for (int i = 0; i < num_experts; ++i) {
+            if (out_tier[i] == TIER_Q4_HOT) ++hot;
+            else ++cold;
+        }
+        impl_->stat_hybrid_moe_hot_experts.store(hot, std::memory_order_relaxed);
+        impl_->stat_hybrid_moe_cold_experts.store(cold, std::memory_order_relaxed);
     }
     return true;
 #else
-    (void)q8_weights; (void)weight_blocks; (void)hidden_acts; (void)act_blocks;
-    (void)vocab; (void)blocks; (void)batch; (void)temperature; (void)compute_lse;
-    (void)threads; (void)out_greedy_ids; (void)out_logsumexp;
+    (void)expert_freq; (void)num_experts; (void)q4_expert_bytes;
+    (void)pq2_expert_bytes; (void)vcache_budget_bytes; (void)out_tier;
     return false;
 #endif
+}
+
+HybridMoeVcacheDiagnostics LlamaCppBackend::GetHybridMoeVcacheDiagnostics() const noexcept {
+    HybridMoeVcacheDiagnostics out{};
+#if defined(SONDER_WAVE15M)
+    out.compiled = true;
+#else
+    out.compiled = false;
+#endif
+    if (!impl_) return out;
+    out.executed = impl_->stat_hybrid_moe_executed.load(std::memory_order_relaxed);
+    out.hot_q4_experts = impl_->stat_hybrid_moe_hot_experts.load(std::memory_order_relaxed);
+    out.cold_pq2_experts = impl_->stat_hybrid_moe_cold_experts.load(std::memory_order_relaxed);
+    return out;
 }
 
 std::shared_ptr<DecodeAwareAuxGate> LlamaCppBackend::GetAuxGate() const noexcept {
@@ -7795,6 +8435,23 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
     if (const DeviceHealthError dh = CheckBoundBackendDeviceHealth(this); !dh.ok()) {
         return fail(ErrorCode::kDecodeFailed, dh.FormatMessage());
     }
+
+#if defined(SONDER_WAVE15M)
+    struct ForegroundHintGuard {
+        Impl* impl = nullptr;
+        explicit ForegroundHintGuard(Impl* p) noexcept : impl(p) {
+            if (impl != nullptr) {
+                impl->kv_hint_receiver.OnForegroundRequestStart();
+                impl->DrainPendingL2HintRevokes();
+            }
+        }
+        ~ForegroundHintGuard() noexcept {
+            if (impl != nullptr) impl->kv_hint_receiver.OnForegroundRequestEndNoexcept();
+        }
+        ForegroundHintGuard(const ForegroundHintGuard&) = delete;
+        ForegroundHintGuard& operator=(const ForegroundHintGuard&) = delete;
+    } fg_hint_guard(impl_.get());
+#endif
 
     const std::size_t queued_bytes = EstimateQueuedPromptBytes(request);
     auto wait_for_queued_completion = [&](Impl::PendingRequest& task, bool allow_single_slot_grant,
@@ -10604,6 +11261,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
         if (victim == slots.size()) return false;
+#if defined(SONDER_WAVE15M)
+        kv_hint_receiver.OnMemoryPressure(true);
+        DrainPendingL2HintRevokes();
+#endif
         const auto sid = static_cast<llama_seq_id>(slots[victim].id);
         const bool victim_no_cache =
             (victim < slot_no_cache_retain.size() && slot_no_cache_retain[victim] != 0u);

@@ -828,10 +828,29 @@ class Engine(_Handle):
 
     _destroy_fn = "sonder_engine_destroy"
 
+    _LLAMACPP_OPTION_KEYS = frozenset({
+        "model_dirs", "context_length", "batch_size", "threads", "gpu_layers",
+        "main_gpu", "devices", "split_mode", "native_tools",
+        "chat_template_engine", "tool_call_format", "tool_grammar",
+    })
+
     def __init__(self, telemetry_level: Optional[Union[TelemetryLevel, int]] = None,
                  telemetry_jsonl_path: Optional[PathLike] = None, capture_text: bool = False,
                  library: Optional[Library] = None,
-                 telemetry_callback: Optional[TelemetryCallback] = None) -> None:
+                 telemetry_callback: Optional[TelemetryCallback] = None,
+                 register_llamacpp: bool = False,
+                 llamacpp_options: Optional[dict[str, Any]] = None) -> None:
+        if not isinstance(register_llamacpp, bool):
+            raise TypeError(f"register_llamacpp must be a bool, got {type(register_llamacpp).__name__}")
+        validated_llamacpp_opts: Optional[dict[str, Any]] = None
+        if llamacpp_options is not None:
+            if not isinstance(llamacpp_options, dict):
+                raise TypeError(
+                    f"llamacpp_options must be a dict or None, got {type(llamacpp_options).__name__}")
+            unknown = sorted(set(llamacpp_options.keys()) - self._LLAMACPP_OPTION_KEYS)
+            if unknown:
+                raise InvalidArgumentError(f"unknown llamacpp_options keys: {', '.join(unknown)}")
+            validated_llamacpp_opts = dict(llamacpp_options)
         lib = library or get_library()
         if telemetry_callback is not None:
             if not callable(telemetry_callback):
@@ -878,6 +897,12 @@ class Engine(_Handle):
         if telemetry_callback is not None:
             try:
                 self.set_telemetry_callback(telemetry_callback)
+            except BaseException:
+                self.close()
+                raise
+        if register_llamacpp or validated_llamacpp_opts is not None:
+            try:
+                self.register_llamacpp_backend(**(validated_llamacpp_opts or {}))
             except BaseException:
                 self.close()
                 raise

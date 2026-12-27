@@ -68,4 +68,19 @@ struct Pq2Layer {
                                      std::size_t nh,
                                      float* y,
                                      std::size_t ny) noexcept;
+
+#if defined(SONDER_WAVE15M)
+} // namespace sonder::backends::llamacpp::cpu_moe
+#include "sonder_hybrid_routed_group.h"
+namespace sonder::backends::llamacpp::cpu_moe {
+[[nodiscard]] bool EvaluateHybridRouted(const HybridRoutes& routes,
+                                        const HybridExpert* bank,
+                                        std::size_t nbank,
+                                        const RoutedMoeQ8* x,
+                                        std::size_t nx,
+                                        RoutedMoeQ8* hidden,
+                                        std::size_t nh,
+                                        float* y,
+                                        std::size_t ny) noexcept;
+#endif
 } // namespace sonder::backends::llamacpp::cpu_moe

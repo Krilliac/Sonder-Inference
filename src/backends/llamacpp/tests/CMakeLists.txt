@@ -79,6 +79,7 @@ sonder_add_module_tests(llamacpp
     test_wave15j_daybreak_moe_pair_tree2_and_orphans.cpp
     test_wave15k.cpp
     test_wave15l.cpp
+    test_wave15m.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -100,6 +101,9 @@ if(TARGET sonder_llamacpp_tests)
     endif()
     if(SONDER_WAVE15L)
         target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15L=1)
+    endif()
+    if(SONDER_WAVE15M)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15M=1)
     endif()
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"

@@ -142,6 +142,52 @@ struct PriorRow {
     return out_draft.a.len > 0;
 }
 
+// Wave-25 lane04 two-stage Lazy TREE2 pre-gate (`cplm_tree2_lazy_pregate_v1` 1,056 B 2x66x2).
+// Stage 1 uses the mode-specific (greedy vs T>0) 66x2 survival lookup table to return
+// ABSTAIN_B1 / ROOT_ONLY_B2 / FULL_PREVIEW_B4 without constructing child nodes unless triggered.
+[[nodiscard]] inline LazyTree2Action EvaluateLazyTree2PreGate(
+    const Tree2LazyPreGate& pregate,
+    std::size_t slot,
+    float temperature = 0.0F) noexcept {
+    return pregate.SelectAction(slot, temperature);
+}
+
+[[nodiscard]] inline bool ProposeTree2LazyRouted(
+    const Tree2LazyPreGate& pregate,
+    std::size_t slot,
+    const Tree2DraftProposal& prop,
+    Id pending,
+    Stops stop,
+    int depth,
+    int max_nodes,
+    float temperature,
+    Draft& out_draft,
+    LazyTree2Action* out_action = nullptr,
+    bool* out_deliberate_abstention = nullptr) noexcept {
+    const LazyTree2Action action = EvaluateLazyTree2PreGate(pregate, slot, temperature);
+    if (out_action != nullptr) {
+        *out_action = action;
+    }
+    int budget_b = 2;
+    switch (action) {
+        case LazyTree2Action::kAbstainB1:
+            budget_b = 1;
+            break;
+        case LazyTree2Action::kRootOnlyB2:
+            budget_b = 2;
+            break;
+        case LazyTree2Action::kThreeWayB3:
+            budget_b = 3;
+            break;
+        case LazyTree2Action::kFullPreviewB4:
+            budget_b = 4;
+            break;
+    }
+    return BuildTree2DraftFromProposal(
+        prop, pending, stop, depth, max_nodes, temperature,
+        /*budget_controller_active=*/true, budget_b, out_draft, out_deliberate_abstention);
+}
+
 [[nodiscard]] inline bool ProposeTree2Routed(const CplmHead& head,
                                              const CplmSession& session,
                                              Id pending,

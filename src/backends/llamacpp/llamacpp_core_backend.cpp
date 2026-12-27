@@ -655,6 +655,10 @@ struct RuntimeState {
         snap.kv_observe_dropped = runtime.GetKvObserveDropped();
         snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
         snap.pq2_routed_moe = runtime.GetPq2RoutedCpuMoeDiagnostics();
+        snap.fused_q8_lm_head = runtime.GetFusedQ8LmHeadDiagnostics();
+        snap.radix_soft_leases = runtime.GetRadixSoftLeaseDiagnostics();
+        snap.radix_cache_policy = runtime.GetRadixCachePolicySnapshot();
+        snap.hybrid_moe_vcache = runtime.GetHybridMoeVcacheDiagnostics();
         snap.spec_dist = runtime.GetSpeculativeDistributionDiagnostics();
         snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
         snap.cplm = runtime.GetCplmDiagnostics();
@@ -1231,6 +1235,29 @@ struct RuntimeState {
                         {"resident_bytes", pq2_moe.resident_bytes},
                         {"encoding", pq2_moe.encoding},
                         {"fallback_reason", pq2_moe.fallback_reason}});
+                }
+                diag.set("fused_q8_lm_head", json::Object{
+                    {"calls", agg.fused_q8_lm_head.calls},
+                    {"hits", agg.fused_q8_lm_head.hits},
+                    {"fallbacks", agg.fused_q8_lm_head.fallbacks}});
+                diag.set("radix_soft_leases", json::Object{
+                    {"soft_lease_renewals_ok", agg.radix_soft_leases.renewals_ok},
+                    {"soft_lease_renewals_missed", agg.radix_soft_leases.renewals_missed}});
+                diag.set("radix_cache_policy", json::Object{
+                    {"revision", agg.radix_cache_policy.revision},
+                    {"default_soft_lease_ttl_ms", agg.radix_cache_policy.default_soft_lease_ttl_ms},
+                    {"max_soft_lease_ttl_ms", agg.radix_cache_policy.max_soft_lease_ttl_ms},
+                    {"max_session_soft_lease_bytes", static_cast<std::uint64_t>(agg.radix_cache_policy.max_session_soft_lease_bytes)},
+                    {"max_session_soft_lease_fraction", agg.radix_cache_policy.max_session_soft_lease_fraction},
+                    {"max_session_cache_fraction", agg.radix_cache_policy.max_session_cache_fraction},
+                    {"soft_lease_boost", agg.radix_cache_policy.soft_lease_boost},
+                    {"recency_half_life_ms", agg.radix_cache_policy.recency_half_life_ms}});
+                if (agg.hybrid_moe_vcache.compiled || agg.hybrid_moe_vcache.executed > 0u) {
+                    diag.set("hybrid_moe_vcache", json::Object{
+                        {"compiled", agg.hybrid_moe_vcache.compiled},
+                        {"executed", agg.hybrid_moe_vcache.executed},
+                        {"hot_q4_experts", agg.hybrid_moe_vcache.hot_q4_experts},
+                        {"cold_pq2_experts", agg.hybrid_moe_vcache.cold_pq2_experts}});
                 }
                 if (agg.spec_dist.sample_count > 0u) {
                     diag.set("speculative_distribution", json::Object{
@@ -3453,6 +3480,53 @@ public:
         return runtime_state_->ExplainPrefixAcrossActiveJson(cache_scope, prefix);
     }
 
+    LlamaCppKvPrefixHintOutcome ApplyKvPrefixHintJson(
+        const LlamaCppKvPrefixHintIdentity& auth,
+        std::string_view json) {
+        if (!runtime_state_) return LlamaCppKvPrefixHintOutcome::kDenied;
+        lc::KvPrefixHintIdentity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            const auto r = rt->ApplyKvPrefixHintJson(id, json);
+            if (r != lc::KvPrefixHintOutcome::kDenied) {
+                return static_cast<LlamaCppKvPrefixHintOutcome>(r);
+            }
+        }
+        return LlamaCppKvPrefixHintOutcome::kDenied;
+    }
+
+    LlamaCppRadixPolicySnapshot UpdateRadixCachePolicy(const LlamaCppRadixPolicyUpdate& update) {
+        LlamaCppRadixPolicySnapshot out{};
+        if (!runtime_state_) return out;
+        lc::RadixCachePolicyUpdate u{};
+        u.default_soft_lease_ttl_ms = update.default_soft_lease_ttl_ms;
+        u.max_soft_lease_ttl_ms = update.max_soft_lease_ttl_ms;
+        u.max_session_soft_lease_fraction = update.max_session_soft_lease_fraction;
+        u.max_session_soft_lease_bytes = update.max_session_soft_lease_bytes;
+        u.max_session_cache_fraction = update.max_session_cache_fraction;
+        u.soft_lease_boost = update.soft_lease_boost;
+        u.recency_half_life_ms = update.recency_half_life_ms;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            const auto s = rt->UpdateRadixCachePolicy(u);
+            if (s.revision >= out.revision) {
+                out.revision = s.revision;
+                out.default_soft_lease_ttl_ms = s.default_soft_lease_ttl_ms;
+                out.max_soft_lease_ttl_ms = s.max_soft_lease_ttl_ms;
+                out.max_session_soft_lease_fraction = s.max_session_soft_lease_fraction;
+                out.max_session_soft_lease_bytes = s.max_session_soft_lease_bytes;
+                out.max_session_cache_fraction = s.max_session_cache_fraction;
+                out.soft_lease_boost = s.soft_lease_boost;
+                out.recency_half_life_ms = s.recency_half_life_ms;
+            }
+        }
+        return out;
+    }
+
 private:
     std::string Resolve(const std::string& model) const {
         std::error_code ec;
@@ -3518,6 +3592,24 @@ std::string explain_llamacpp_prefix_json(
                "\"pinned\":false,\"eviction_score\":0.000000}";
     }
     return core->ExplainModelPrefixJson(cache_scope, prefix);
+}
+
+LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return LlamaCppKvPrefixHintOutcome::kDenied;
+    }
+    return core->ApplyKvPrefixHintJson(auth, json);
+}
+
+LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(
+    Backend& backend, const LlamaCppRadixPolicyUpdate& update) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return {};
+    }
+    return core->UpdateRadixCachePolicy(update);
 }
 
 Status validate_llamacpp_options(const LlamaCppBackendOptions& options) {

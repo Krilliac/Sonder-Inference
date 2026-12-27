@@ -51,6 +51,15 @@ inline constexpr std::size_t kCplmContextualRichgate10FFeatures = 9u;
 inline constexpr std::size_t kCplmContextualRichgate10FWeights = 10u;
 inline constexpr std::size_t kCplmContextualRichgate10FBytes = 112u;
 inline constexpr std::string_view kCplmContextualRichgate10FSchema = "contextual_richgate_10f_noc3_v1";
+inline constexpr std::size_t kCplmContextualRichgate12FWeights = 12u;
+inline constexpr std::size_t kCplmContextualRichgate12FL6Weights = 10u;
+inline constexpr std::size_t kCplmContextualRichgate12FStats = 9u;
+inline constexpr std::size_t kCplmContextualRichgate12FBytes = 160u;
+inline constexpr std::string_view kCplmContextualRichgate12FSchema = "contextual_richgate_12f_decl_v1";
+inline constexpr std::string_view kCplmTree2LazyPreGateSchema = "cplm_tree2_lazy_pregate_v1";
+inline constexpr std::size_t kCplmTree2LazyPreGateModes = 2u;
+inline constexpr std::size_t kCplmTree2LazyPreGateSlots = 66u;
+inline constexpr std::size_t kCplmTree2LazyPreGateBytes = 1056u;  // 2 x 66 x 2 little-endian float32
 inline constexpr std::size_t kCplmTree2DraftGateHeads = 2u;
 inline constexpr std::size_t kCplmTree2DraftGateFeatures = 16u;
 inline constexpr std::size_t kCplmTree2DraftGateBytes = 128u;
@@ -130,12 +139,238 @@ struct ContextualRichgate10FNoc3 {
     ContextualRichgate10FNoc3& out_gate,
     std::string& err_out);
 
-// Wave-15K Seam 1: validates optional `contextual_richgate_12f_decl` and
-// `richgate_12f_decl_sha256` keys; rejects malformed/orphan digests and surfaces
-// an explicit unsupported verdict when 12f_decl is present without ring activation.
+// Wave-15M Seam 1: strict 5-key declaration-ring config & request-local symbol ring
+// matching Orrery `contextual_richgate_12f_decl_v1` (64-entry FIFO, up to 12 pieces/name,
+// `file_sep_id == 15` boundary carry, `clear_ids == [1, 2, 14]` reset).
+struct DeclarationRingConfig {
+    std::size_t max_entries = 64u;
+    std::size_t max_chain = 12u;
+    std::int32_t file_sep_id = 15;
+    std::vector<std::int32_t> clear_ids;
+    std::vector<std::string> keywords;
+
+    [[nodiscard]] bool operator==(const DeclarationRingConfig&) const = default;
+};
+
+// Fixed-size trivially copyable entry (zero heap allocations).
+struct DeclarationRingEntry {
+    std::uint32_t file_index = 0u;
+    std::uint8_t len = 0u;
+    std::array<std::int32_t, 12> pieces{};
+
+    [[nodiscard]] std::size_t size() const noexcept { return static_cast<std::size_t>(len); }
+};
+
+struct DeclarationRingQuery {
+    bool decl_cue_hit = false;
+    float decl_top_prob = 0.0F;
+    std::int32_t top_token_id = -1;
+};
+
+// Fixed-size zero-allocation declaration symbol ring (trivially copyable, noexcept Reset/Consume/Query).
+class DeclarationSymbolRing {
+public:
+    static constexpr std::size_t kMaxEntries = 64u;
+    static constexpr std::size_t kMaxChain = 12u;
+    static constexpr std::size_t kMaxClearIds = 8u;
+    static constexpr std::size_t kMaxKeywordIds = 256u;
+
+    void Configure(const DeclarationRingConfig& cfg) noexcept {
+        configured_ = true;
+        file_sep_id_ = cfg.file_sep_id;
+        clear_id_count_ = 0u;
+        for (const std::int32_t cid : cfg.clear_ids) {
+            if (clear_id_count_ < kMaxClearIds) {
+                clear_ids_[clear_id_count_++] = cid;
+            }
+        }
+        Reset();
+    }
+    void SetKeywordTokenIds(std::span<const std::int32_t> ids) noexcept {
+        keyword_id_count_ = 0u;
+        for (const std::int32_t tid : ids) {
+            if (keyword_id_count_ < kMaxKeywordIds) {
+                keyword_ids_[keyword_id_count_++] = tid;
+            }
+        }
+    }
+    [[nodiscard]] bool IsKeywordToken(std::int32_t token_id) const noexcept {
+        for (std::size_t i = 0u; i < keyword_id_count_; ++i) {
+            if (keyword_ids_[i] == token_id) return true;
+        }
+        return false;
+    }
+    [[nodiscard]] bool configured() const noexcept { return configured_; }
+    [[nodiscard]] std::int32_t file_sep_id() const noexcept { return file_sep_id_; }
+    [[nodiscard]] std::uint32_t file_index() const noexcept { return file_index_; }
+    [[nodiscard]] std::size_t entry_count() const noexcept { return entry_count_; }
+    [[nodiscard]] const DeclarationRingEntry& entry_at(std::size_t idx) const noexcept {
+        return entries_[(head_ + idx) % kMaxEntries];
+    }
+
+    void Reset() noexcept {
+        head_ = 0u;
+        entry_count_ = 0u;
+        pending_len_ = 0u;
+        file_index_ = 0u;
+        in_decl_ = false;
+    }
+
+    // Consumes one token ID (100% noexcept, zero heap allocations):
+    //  - `clear_ids`: full reset (clears entries, pending, file_index).
+    //  - `file_sep_id`: flushes pending declaration, increments file_index, carries entries!
+    //  - otherwise: updates pending declaration chain (up to 12 pieces, 64-entry FIFO).
+    void Consume(std::int32_t token_id, bool is_keyword_token = false) noexcept;
+
+    // Flushes any open declaration chain at a file boundary while preserving carried entries.
+    void Boundary() noexcept;
+
+    [[nodiscard]] DeclarationRingQuery Query(std::int32_t prev_token_id) const noexcept;
+
+private:
+    void PushPending() noexcept;
+
+    bool configured_ = false;
+    bool in_decl_ = false;
+    std::int32_t file_sep_id_ = 15;
+    std::uint32_t file_index_ = 0u;
+    std::size_t head_ = 0u;
+    std::size_t entry_count_ = 0u;
+    std::size_t pending_len_ = 0u;
+    std::size_t clear_id_count_ = 0u;
+    std::size_t keyword_id_count_ = 0u;
+    std::array<std::int32_t, kMaxClearIds> clear_ids_{};
+    std::array<std::int32_t, kMaxKeywordIds> keyword_ids_{};
+    std::array<std::int32_t, kMaxChain> pending_{};
+    std::array<DeclarationRingEntry, kMaxEntries> entries_{};
+};
+
+// Wave-15M Seam 1: `contextual_richgate_12f_decl_v1` (`160 B` = 10+9+9+12 little-endian float32).
+struct ContextualRichgate12FDecl {
+    bool enabled = false;
+    std::array<float, kCplmContextualRichgate12FL6Weights> l6_weights{};
+    std::array<float, kCplmContextualRichgate12FStats> feature_mean{};
+    std::array<float, kCplmContextualRichgate12FStats> feature_std{
+        1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+    std::array<float, kCplmContextualRichgate12FWeights> residual_weights{};
+    DeclarationRingConfig ring_config{};
+    std::string payload_sha256;   // lowercase 64-hex SHA-256 of 160-byte float32 payload
+    std::string richgate_sha256;  // optional lowercase 64-hex canonical outer digest
+};
+
+// Computes the L6 base score (`sigmoid(dot(z10, l6_weights))`) for features x[0..9].
+[[nodiscard]] float EvaluateContextualRichgate12FDeclBaseL6(
+    const ContextualRichgate12FDecl& gate,
+    const std::array<double, kCplmContextualRichgate12FWeights>& features_12f) noexcept;
+
+// Computes the exact Orrery 12f_decl residual alpha score:
+//   z10 = [1.0, (x[1..9] - feature_mean[0..8]) / feature_std[0..8]]
+//   z12 = [z10, x[10], x[11]]
+//   alpha = (x[11] > 0.0) ? sigmoid(clamp(dot(z12, residual_weights), -30, 30)) : 0.0
+[[nodiscard]] float EvaluateContextualRichgate12FDecl(
+    const ContextualRichgate12FDecl& gate,
+    const std::array<double, kCplmContextualRichgate12FWeights>& features_12f) noexcept;
+
+// Parses either a direct `contextual_richgate_12f_decl_v1` receipt object or an
+// `orrery_cplm_lex_activation_v1` outer activation envelope wrapping it.
+[[nodiscard]] bool ParseContextualRichgate12FDeclFromReceiptJson(
+    std::string_view json_text,
+    bool has_other_richgate,
+    ContextualRichgate12FDecl& out_gate,
+    std::string& err_out);
+
+// Wave-15M Seam 1: validates optional `contextual_richgate_12f_decl` and
+// `richgate_12f_decl_sha256` keys against the full 10+9+9+12 / 160 B / 5-key ring_config contract.
 [[nodiscard]] bool ValidateContextualRichgate12FDeclFromReceiptJson(
     std::string_view json_text,
     bool has_other_richgate,
+    std::string& err_out);
+
+// Wave-25 lane04 two-stage `Lazy TREE2` pre-gate (`cplm_tree2_lazy_pregate_v1`:
+// 1,056 B = 2 x 66 x 2 little-endian float32 for modes ["greedy", "T0.8"]).
+enum class LazyTree2Action : std::uint8_t {
+    kAbstainB1 = 0,
+    kRootOnlyB2 = 1,
+    kFullPreviewB4 = 2,
+    kThreeWayB3 = 3,
+};
+
+struct Tree2LazyPreGate {
+    bool enabled = false;
+    // Mode 0 = "greedy", mode 1 = "T0.8" (stochastic T > 0).
+    // Slot [0..65]: [primary_survival_p, joint_primary_child_survival_j].
+    std::array<std::array<std::array<float, 2>, kCplmTree2LazyPreGateSlots>, kCplmTree2LazyPreGateModes> survival{};
+    std::array<std::array<std::uint8_t, kCplmTree2LazyPreGateSlots>, kCplmTree2LazyPreGateModes> actions{};
+    std::array<double, 4> price_profile{2272.650, 2712.690, 3441.018, 4193.158};
+    double root_us = 0.0;
+    double preview_us = 0.0;
+    double pseudo_count = 4.0;
+    std::array<double, kCplmTree2LazyPreGateModes> gain_us{0.0, 0.0};
+    std::array<double, kCplmTree2LazyPreGateModes> root_cut{0.0, 0.0};
+    std::array<double, kCplmTree2LazyPreGateModes> child_cut{0.0, 0.0};
+    int greedy_fixed_budget = 2;
+    bool greedy_dynamic_opt_in = false;
+    std::string payload_sha256;
+    std::string sha256;  // optional lowercase 64-hex outer `tree2_lazy_pregate_sha256`
+
+    [[nodiscard]] LazyTree2Action SelectAction(std::size_t slot, float temperature = 0.0F) const noexcept {
+        if (!enabled || slot >= kCplmTree2LazyPreGateSlots) {
+            return LazyTree2Action::kRootOnlyB2;
+        }
+        const bool is_greedy = (temperature <= 0.0F);
+        if (is_greedy && !greedy_dynamic_opt_in) {
+            if (greedy_fixed_budget <= 1) return LazyTree2Action::kAbstainB1;
+            if (greedy_fixed_budget == 3) return LazyTree2Action::kThreeWayB3;
+            if (greedy_fixed_budget >= 4) return LazyTree2Action::kFullPreviewB4;
+            return LazyTree2Action::kRootOnlyB2;
+        }
+        const std::size_t mode_idx = is_greedy ? 0u : 1u;
+        const double p = static_cast<double>(survival[mode_idx][slot][0]);
+        const double j = static_cast<double>(survival[mode_idx][slot][1]);
+        if (!std::isfinite(p) || p <= root_cut[mode_idx]) {
+            return LazyTree2Action::kAbstainB1;
+        }
+        if (std::isfinite(j) && j > child_cut[mode_idx]) {
+            return LazyTree2Action::kFullPreviewB4;
+        }
+        return LazyTree2Action::kRootOnlyB2;
+    }
+};
+
+// Matches Orrery `tree2_lazy_pregate_bucket`: `(prev << 15) | last` for 0 <= prev,last < 32768.
+[[nodiscard]] inline std::size_t Tree2LazyPreGateBucket(
+    std::span<const std::int32_t> history,
+    std::span<const std::uint8_t> unigram_bins,
+    std::int32_t bigram_code = 0) noexcept {
+    if (history.empty()) return 0u;
+    const std::int32_t last = history.back();
+    const std::size_t uni_code =
+        (last >= 0 && static_cast<std::size_t>(last) < unigram_bins.size() &&
+         unigram_bins[static_cast<std::size_t>(last)] <= 10u)
+            ? static_cast<std::size_t>(unigram_bins[static_cast<std::size_t>(last)])
+            : 0u;
+    if (history.size() == 1u) return uni_code;
+    const std::int32_t prev = history[history.size() - 2u];
+    const bool in_range = (last >= 0 && last < 32768 && prev >= 0 && prev < 32768);
+    const std::size_t bi_code = (in_range && bigram_code >= 1 && bigram_code <= 10)
+                                    ? static_cast<std::size_t>(bigram_code)
+                                    : 0u;
+    const std::size_t base = (bi_code != 0u) ? (bi_code + 11u) : uni_code;
+    bool repeated = false;
+    for (std::size_t i = 0u; i + 1u < history.size(); ++i) {
+        if (history[i] == last) {
+            repeated = true;
+            break;
+        }
+    }
+    return base + (repeated ? 44u : 22u);
+}
+
+// Parses standalone `cplm_tree2_lazy_pregate_v1` (1,056 B, 2x66x2 <f4) or outer
+// `orrery_cplm_lex_activation_v1` wrapping `"tree2_lazy_pregate"` + `"tree2_lazy_pregate_sha256"`.
+[[nodiscard]] bool ParseTree2LazyPreGateFromReceiptJson(
+    std::string_view json_text,
+    Tree2LazyPreGate& out_gate,
     std::string& err_out);
 
 // Wave-22 lane04 D2_routed 128-byte 2-head match-gated TREE2 draft gate.
@@ -459,10 +694,16 @@ struct CplmWeights {
     ContextualRichgate6F contextual_richgate_6f{};
     // Optional Wave-21/22 L6a_noC3 10-feature contextual logistic lexical gate (mutually exclusive with 6f).
     ContextualRichgate10FNoc3 contextual_richgate_10f_noc3{};
+    // Optional Wave-15M L7 12-feature declaration-ring lexical gate (mutually exclusive with 6f/10f_noc3).
+    ContextualRichgate12FDecl contextual_richgate_12f_decl{};
+    // Precomputed keyword token IDs matching `contextual_richgate_12f_decl.ring_config.keywords`.
+    std::vector<std::int32_t> decl_keyword_token_ids;
     // Optional Wave-22 lane04 D2_routed 128-byte 2-head TREE2 draft gate (strictly separate from target gate).
     Tree2DraftGate tree2_draft_gate{};
     // Optional Wave-24 lane04 96-byte (<24f) dynamic TREE2 budget controller.
     Tree2BudgetController tree2_budget_controller{};
+    // Optional Wave-25 lane04 1,056-byte (2x66x2) two-stage Lazy TREE2 pre-gate.
+    Tree2LazyPreGate tree2_lazy_pregate{};
 };
 
 struct CplmScoreResult {
@@ -592,6 +833,13 @@ public:
     [[nodiscard]] std::span<const float> k_ind() const noexcept { return k_ind_; }
     [[nodiscard]] std::span<const CplmPointerBlockQ8_0> k_sym_q8() const noexcept { return k_sym_q8_; }
     [[nodiscard]] std::span<const CplmPointerBlockQ8_0> k_ind_q8() const noexcept { return k_ind_q8_; }
+    [[nodiscard]] const DeclarationSymbolRing& declaration_ring() const noexcept { return decl_ring_; }
+    [[nodiscard]] DeclarationSymbolRing& declaration_ring() noexcept { return decl_ring_; }
+    void ConfigureDeclarationRing(const DeclarationRingConfig& cfg) {
+        decl_ring_.Configure(cfg);
+        decl_snapshots_.clear();
+        decl_snapshots_.push_back(decl_ring_);
+    }
 
     // Appends one position using `head`. Optionally writes projected+RoPE'd `q_sym`/`q_ind`.
     // When `projection_ws` is provided, its preallocated Q8 projection scratch is reused.
@@ -617,6 +865,8 @@ private:
     std::vector<CplmPointerBlockQ8_0> k_ind_q8_;  // [L, d_c / 32] when `use_induction_ && use_q8_pointer_keys_`
     std::vector<CplmQ8ProjInputBlock> q8_proj_in_;
     std::vector<float> q8_proj_out_;
+    DeclarationSymbolRing decl_ring_;
+    std::vector<DeclarationSymbolRing> decl_snapshots_;
 };
 
 class CplmHead {
@@ -658,10 +908,17 @@ public:
     [[nodiscard]] const ContextualRichgate10FNoc3& contextual_richgate_10f_noc3() const noexcept {
         return w_.contextual_richgate_10f_noc3;
     }
+    [[nodiscard]] const ContextualRichgate12FDecl& contextual_richgate_12f_decl() const noexcept {
+        return w_.contextual_richgate_12f_decl;
+    }
     [[nodiscard]] bool richgate_active() const noexcept {
-        return w_.contextual_richgate_6f.enabled || w_.contextual_richgate_10f_noc3.enabled;
+        return w_.contextual_richgate_6f.enabled || w_.contextual_richgate_10f_noc3.enabled ||
+               w_.contextual_richgate_12f_decl.enabled;
     }
     [[nodiscard]] std::string_view richgate_schema() const noexcept {
+        if (w_.contextual_richgate_12f_decl.enabled) {
+            return kCplmContextualRichgate12FSchema;
+        }
         if (w_.contextual_richgate_10f_noc3.enabled) {
             return kCplmContextualRichgate10FSchema;
         }
@@ -669,6 +926,9 @@ public:
                                                  : std::string_view{};
     }
     [[nodiscard]] const std::string& richgate_sha256() const noexcept {
+        if (w_.contextual_richgate_12f_decl.enabled) {
+            return w_.contextual_richgate_12f_decl.richgate_sha256;
+        }
         return w_.contextual_richgate_10f_noc3.enabled ? w_.contextual_richgate_10f_noc3.richgate_sha256
                                                        : w_.contextual_richgate_6f.richgate_sha256;
     }
@@ -687,6 +947,18 @@ public:
     [[nodiscard]] const Tree2BudgetController& tree2_budget_controller() const noexcept {
         return w_.tree2_budget_controller;
     }
+    [[nodiscard]] const Tree2LazyPreGate& tree2_lazy_pregate() const noexcept {
+        return w_.tree2_lazy_pregate;
+    }
+    [[nodiscard]] bool tree2_lazy_pregate_active() const noexcept {
+        return w_.tree2_lazy_pregate.enabled;
+    }
+    // Binds vocabulary pieces to resolve `contextual_richgate_12f_decl.ring_config.keywords` token IDs.
+    void BindDeclarationKeywordVocab(std::span<const std::string_view> vocab_pieces);
+    // Computes real lexical-concentration bucket [0..65] from the loaded unigram/bigram CSR archive.
+    [[nodiscard]] std::size_t ComputeTree2LazyBucket(std::int32_t prev_tok,
+                                                     std::int32_t last_tok,
+                                                     bool repeated_in_tile) const noexcept;
     [[nodiscard]] bool tree2_budget_active() const noexcept {
         return w_.tree2_budget_controller.enabled;
     }
@@ -791,7 +1063,8 @@ private:
                        std::string* err_out,
                        CplmStatsWorker* helper = nullptr,
                        bool helper_already_started = false,
-                       const detail::CplmVocabStatsRaw* precomputed_stats = nullptr) const;
+                       const detail::CplmVocabStatsRaw* precomputed_stats = nullptr,
+                       const DeclarationSymbolRing* decl_ring = nullptr) const;
 
     struct HelperState;
 

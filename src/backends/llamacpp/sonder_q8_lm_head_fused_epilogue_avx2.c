@@ -77,7 +77,11 @@ int w15k_merge(const W15KPlan *p,const W15KPart *parts,int nt,W15KResult *out) {
             const int count=8*(part->end-part->begin);
             if(v->n!=(count<p->k?count:p->k) || (h->mask & v->mask)) return 0;
             if(!part->begin || better(v->greedy,h->greedy)) h->greedy=v->greedy;
-            if(!part->begin || better(v->sample,h->sample)) h->sample=v->sample;
+            if(!part->begin || sample_better(v->sample_logit,v->sample_log2,
+                                           v->sample.id,h,p->temperature)) {
+                h->sample=v->sample;
+                h->sample_logit=v->sample_logit; h->sample_log2=v->sample_log2;
+            }
             for(int i=0;i<v->n;++i) offer(h,v->top[i],p->k);
             for(int i=0;i<p->row[b].count;++i)
                 if(v->mask & (1<<i)) h->draft[i]=v->draft[i];

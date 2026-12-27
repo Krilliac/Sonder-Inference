@@ -12,7 +12,7 @@
 //   Pillar C:
 //     - SONDER_WAVE15K PQ2_0 x Q8_0 B=1..4 VPSHUFB-LUT AVX2 0-bit-diff parity vs scalar
 //       (including -128 Q8 codes, negative scales, subnormals, impulses, invalid inputs)
-//     - sonder.igpu.lease/1 C++17 HMAC-SHA256 verifier parity, clock skew, TTL,
+//     - sonder.igpu.lease/1 C++20 HMAC-SHA256 verifier parity, clock skew, TTL,
 //       VulkanIgpuPin + LUID singleton check, and fail-closed READY_DRY_RUN rejection
 //   Pillar D (4 Wave-7 SI Orphans):
 //     - Rank #2 ExecuteSingleSlotLoraOverride (fake LoraRuntimeOps: success, failed apply,
@@ -295,7 +295,7 @@ TEST_CASE("wave15k pillar A: SI-STATS-01 synchronized stats worker toggle & Seam
     CHECK_FALSE(ValidateContextualRichgate12FDeclFromReceiptJson(
         R"({"contextual_richgate_12f_decl":{"schema_version":"contextual_richgate_12f_decl_v1"}})",
         false, err));
-    CHECK(err.find("unsupported") != std::string::npos);
+    CHECK(err.find("param_bytes") != std::string::npos);
     CHECK_FALSE(ValidateContextualRichgate12FDeclFromReceiptJson(
         R"({"contextual_richgate_12f_decl":{"schema_version":"contextual_richgate_12f_decl_v1"}})",
         true, err));
@@ -530,6 +530,66 @@ TEST_CASE("wave15k pillar B: TryWave15kHead & TREE2 verify hook B=1..4 Q8_0 pari
 #endif
 }
 
+
+TEST_CASE("wave15m regression: positive-temperature Q8 sampling is translation invariant") {
+#if defined(SONDER_WAVE15K)
+    if (!HasRoutedMoeAvx2Support()) return;
+    W15KWeight weights[16]{};
+    W15KAct acts[4]{};
+    for (auto& weight : weights) weight.d = 0x3c00;
+    for (auto& act : acts) {
+        act.d = 1.0F;
+        std::fill_n(act.code, 32, std::int8_t{1});
+    }
+    for (int batch = 1; batch <= 4; ++batch) {
+        W15KPlan plan{};
+        plan.vocab = 16; plan.blocks = 1; plan.batch = batch; plan.k = 4; plan.lse = 1;
+        for (int b = 0; b < batch; ++b) {
+            plan.row[b].count = 4;
+            plan.row[b].id[0] = 0; plan.row[b].id[1] = 15;
+            plan.row[b].id[2] = 0; plan.row[b].id[3] = 8;
+        }
+        auto draw = [&](std::int8_t code, float temperature, bool split) {
+            for (auto& weight : weights) {
+                std::fill_n(weight.q, 32, code);
+            }
+            plan.temperature = temperature;
+            W15KPart parts[2]{};
+            std::array<W15KResult, 4> output{};
+            REQUIRE(w15k_validate(&plan, weights, 16, acts, static_cast<std::size_t>(batch)) == 1);
+            if (split) {
+                REQUIRE(w15k_run(&plan, weights, acts, 0, 1, &parts[0]) == 1);
+                REQUIRE(w15k_run(&plan, weights, acts, 1, 2, &parts[1]) == 1);
+            } else {
+                REQUIRE(w15k_run(&plan, weights, acts, 0, 2, &parts[0]) == 1);
+            }
+            REQUIRE(w15k_merge(&plan, parts, split ? 2 : 1, output.data()) == 1);
+            return output;
+        };
+        for (std::uint64_t seed = 0; seed < 256; ++seed) {
+            for (int b = 0; b < batch; ++b) {
+                plan.row[b].seed = seed + static_cast<std::uint64_t>(b) * 0x9e3779b97f4a7c15ULL;
+            }
+            const auto reference = draw(0, 1.0F, false);
+            const auto tiny = draw(1, 1e-8F, false);
+            const auto tiny_split = draw(1, 1e-8F, true);
+            const auto subnormal = draw(1, std::numeric_limits<float>::denorm_min(), true);
+            for (int b = 0; b < batch; ++b) {
+                CHECK(tiny[b].sample.id == reference[b].sample.id);
+                CHECK(tiny_split[b].sample.id == reference[b].sample.id);
+                CHECK(subnormal[b].sample.id == reference[b].sample.id);
+                CHECK(tiny_split[b].greedy.id == 0);
+                CHECK(tiny_split[b].greedy.z == 32.0F);
+                CHECK(tiny_split[b].mask == 15);
+                CHECK(tiny_split[b].greedy_slot == 0);
+                CHECK(tiny_split[b].top[0].id == 0);
+                CHECK(std::abs(tiny_split[b].draft_logprob[2] + std::log(16.0)) < 1e-12);
+            }
+        }
+    }
+#endif
+}
+
 TEST_CASE("wave15k pillar C: PQ2_0 x Q8_0 B=1..4 AVX2 0-bit-diff parity vs scalar") {
 #if defined(SONDER_WAVE15K)
     if (sonder_pq2_has_avx2_f16c() == 0) return;
@@ -724,25 +784,52 @@ TEST_CASE("wave15k pillar C: sonder.igpu.lease/1 HMAC-SHA256 & READY_DRY_RUN rej
         make_context(51000ULL, 2000ULL, 0ULL, true, dry_sha),
         key, dry_receipt).ok);
 
-    // verify_file() round-trip (valid 4-line bundle accepted; 5-line extra rejected).
+    // File admission needs an independent key/context and clocks read per call.
     {
         const auto tmp_dir = std::filesystem::temp_directory_path() / "sonder_wave15k_lease_test";
         std::filesystem::create_directories(tmp_dir);
         const auto good_file = tmp_dir / "good.lease";
+        const auto secure_file = tmp_dir / "secure.lease";
         const auto extra_file = tmp_dir / "extra.lease";
-        // Real hex for 0x42 * 32
-        std::string real_key_hex;
-        for (int i = 0; i < 32; ++i) real_key_hex += "42";
+        std::string synthetic_key_hex;
+        for (int i = 0; i < 32; ++i) synthetic_key_hex += "42";
         {
             std::ofstream out(good_file, std::ios::binary);
-            out << real_key_hex << "\n" << good_ctx << "\n" << live_tok << "\n" << live_receipt << "\n";
+            out << synthetic_key_hex << "\n" << good_ctx << "\n" << live_tok << "\n" << live_receipt << "\n";
+        }
+        {
+            std::ofstream out(secure_file, std::ios::binary);
+            out << live_tok << "\n" << live_receipt << "\n";
         }
         {
             std::ofstream out(extra_file, std::ios::binary);
-            out << real_key_hex << "\n" << good_ctx << "\n" << live_tok << "\n" << live_receipt << "\nextra\n";
+            out << live_tok << "\n" << live_receipt << "\nextra\n";
         }
-        CHECK(verifier.verify_file(good_file).ok);
-        CHECK_FALSE(verifier.verify_file(extra_file).ok);
+        std::uint64_t current_wall = 51000u;
+        std::uint64_t current_mono = 2000u;
+        unsigned clock_reads = 0u;
+        const si::IgpuLeaseClockReader read_clocks =
+            [&](std::uint64_t& wall, std::uint64_t& mono) {
+                ++clock_reads;
+                wall = current_wall;
+                mono = current_mono;
+                return true;
+            };
+        const auto legacy = verifier.verify_file(good_file);
+        CHECK_FALSE(legacy.ok);
+        CHECK(legacy.reason == "trusted_admission_provider_required");
+        CHECK_FALSE(verifier.verify_file(good_file, key, good_ctx, read_clocks).ok);
+        CHECK(clock_reads == 0u);
+        CHECK(verifier.verify_file(secure_file, key, good_ctx, read_clocks).ok);
+        CHECK(clock_reads == 1u);
+        current_wall = 60000u;
+        current_mono = 11000u;
+        const auto replay = verifier.verify_file(secure_file, key, good_ctx, read_clocks);
+        CHECK_FALSE(replay.ok);
+        CHECK(replay.reason == "expired_or_not_yet_valid");
+        CHECK(clock_reads == 2u);
+        CHECK_FALSE(verifier.verify_file(extra_file, key, good_ctx, read_clocks).ok);
+        CHECK_FALSE(verifier.verify_file(secure_file, key, good_ctx, {}).ok);
         std::error_code ec;
         std::filesystem::remove_all(tmp_dir, ec);
     }

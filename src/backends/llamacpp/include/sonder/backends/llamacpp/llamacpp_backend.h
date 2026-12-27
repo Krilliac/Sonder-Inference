@@ -1010,6 +1010,65 @@ struct CachedPrefixExplanation {
     double eviction_score = 0.0;
 };
 
+// Wave-15M Seam 3: bounded fused Q8_0 lm_head summary call/hit/fallback counters.
+struct FusedQ8LmHeadDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t fallbacks = 0;
+};
+
+// Wave-15M lane05: native `sonder.runtime.kv_prefix_hint/1` receiver outcome.
+enum class KvPrefixHintOutcome : std::uint8_t {
+    kAccepted = 0,
+    kDuplicate = 1,
+    kDenied = 2,
+    kMiss = 3,
+    kBusy = 4,
+};
+struct KvPrefixHintIdentity {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+};
+
+// Wave-15M Rank #2: bounded Radix soft-lease renewal counters (no session/prefix text).
+struct RadixSoftLeaseDiagnostics {
+    std::uint64_t renewals_ok = 0;
+    std::uint64_t renewals_missed = 0;
+};
+
+// Wave-15M Rank #6: validated live Radix cache-policy update & sanitized snapshot.
+struct RadixCachePolicyUpdate {
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+
+struct RadixCachePolicySnapshot {
+    std::uint64_t revision = 0;
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+
+// Wave-15M lane03: hybrid Q4_0+PQ2_0 MoE vcache tiering diagnostics.
+struct HybridMoeVcacheDiagnostics {
+    bool compiled = false;
+    std::uint64_t executed = 0;
+    std::uint64_t hot_q4_experts = 0;
+    std::uint64_t cold_pq2_experts = 0;
+};
+
 [[nodiscard]] std::string FormatCachedPrefixExplanationJson(const CachedPrefixExplanation& exp) noexcept;
 
 // Pure eligibility helper for Wave-15L PQ2_0 x Q8_0 routed CPU MoE capacity tier.
@@ -1166,6 +1225,10 @@ struct ModelBackendStatsSnapshot {
     std::uint64_t kv_observe_dropped = 0;
     FusedQ4CpuMoeDiagnostics fused_q4_moe{};
     Pq2RoutedCpuMoeDiagnostics pq2_routed_moe{};
+    FusedQ8LmHeadDiagnostics fused_q8_lm_head{};
+    RadixSoftLeaseDiagnostics radix_soft_leases{};
+    RadixCachePolicySnapshot radix_cache_policy{};
+    HybridMoeVcacheDiagnostics hybrid_moe_vcache{};
     sonder::inference::SpeculativeDistributionDiagnostics spec_dist{};
     BatchPlannerDiagnostics batch_planner{};
     CplmDiagnostics cplm{};
@@ -1247,6 +1310,20 @@ struct ModelBackendStatsSnapshot {
         if (!s.pq2_routed_moe.fallback_reason.empty()) {
             agg.pq2_routed_moe.fallback_reason = s.pq2_routed_moe.fallback_reason;
         }
+        agg.fused_q8_lm_head.calls += s.fused_q8_lm_head.calls;
+        agg.fused_q8_lm_head.hits += s.fused_q8_lm_head.hits;
+        agg.fused_q8_lm_head.fallbacks += s.fused_q8_lm_head.fallbacks;
+        agg.radix_soft_leases.renewals_ok += s.radix_soft_leases.renewals_ok;
+        agg.radix_soft_leases.renewals_missed += s.radix_soft_leases.renewals_missed;
+        if (s.radix_cache_policy.revision >= agg.radix_cache_policy.revision) {
+            agg.radix_cache_policy = s.radix_cache_policy;
+        }
+        agg.hybrid_moe_vcache.compiled = agg.hybrid_moe_vcache.compiled || s.hybrid_moe_vcache.compiled;
+        agg.hybrid_moe_vcache.executed += s.hybrid_moe_vcache.executed;
+        agg.hybrid_moe_vcache.hot_q4_experts =
+            std::max(agg.hybrid_moe_vcache.hot_q4_experts, s.hybrid_moe_vcache.hot_q4_experts);
+        agg.hybrid_moe_vcache.cold_pq2_experts =
+            std::max(agg.hybrid_moe_vcache.cold_pq2_experts, s.hybrid_moe_vcache.cold_pq2_experts);
         if (s.spec_dist.sample_count > 0u) {
             const double prev_n = static_cast<double>(agg.spec_dist.sample_count);
             const double cur_n = static_cast<double>(s.spec_dist.sample_count);
@@ -1645,6 +1722,94 @@ public:
         int threads,
         std::int32_t* out_greedy_ids,
         double* out_logsumexp = nullptr) const;
+    // Wave-15M Seam 3: bind validated owned Q8_0 lm_head summary descriptor (`n_embd % 32 == 0`).
+    bool BindOwnedQ8LmHead(const void* q8_weights,
+                           std::size_t weight_blocks,
+                           const void* hidden_acts,
+                           std::size_t act_blocks,
+                           int n_vocab,
+                           int n_embd,
+                           int threads = 2) noexcept;
+    void ClearOwnedQ8LmHead() noexcept;
+    // Wave-15M Seam 3: owned decode logits-summary path. Uses fused Q8_0 head only when
+    // quantization is Q8_0, batch in [1..4], and full logits/logprobs/unsupported filters
+    // are NOT requested; invokes `standard_fallback` otherwise.
+    [[nodiscard]] bool RunOwnedLogitsSummary(
+        bool is_q8_0_head,
+        bool wants_full_logits,
+        bool wants_logprobs,
+        bool has_unsupported_filter,
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int vocab,
+        int blocks,
+        int batch,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp,
+        const std::function<bool()>& standard_fallback,
+        bool* out_used_fused = nullptr) const;
+    [[nodiscard]] FusedQ8LmHeadDiagnostics GetFusedQ8LmHeadDiagnostics() const noexcept;
+    // Wave-15M Seam 3: opt-in CPU quantized placement hook invoking `DispatchPq2Q8GemvB1B4`.
+    [[nodiscard]] bool DispatchPq2PlacementRow(
+        const std::uint8_t* weights,
+        const std::uint8_t* activations,
+        float* output,
+        std::size_t rows,
+        std::size_t columns,
+        unsigned batch,
+        bool* out_used_avx2 = nullptr) const noexcept;
+    // Wave-15M Rank #2: owned session prefix-cache lease renewal (`RadixPrefixCache::RefreshSoftLease`).
+    bool RefreshCachedPrefixSoftLease(std::string_view cache_scope,
+                                      std::span<const Token> prefix,
+                                      std::string_view session_id,
+                                      std::uint64_t ttl_ms = 0);
+    [[nodiscard]] RadixSoftLeaseDiagnostics GetRadixSoftLeaseDiagnostics() const noexcept;
+    // Wave-15M lane05: native `sonder.runtime.kv_prefix_hint/1` receiver dispatch & scope auth.
+    bool AuthorizeKvPrefixHintScope(const KvPrefixHintIdentity& owner,
+                                    std::string_view calibration_sha256,
+                                    std::string_view prefix_sha256,
+                                    std::uint64_t shared_bytes,
+                                    std::uint64_t selection_epoch,
+                                    std::uint64_t policy_epoch,
+                                    std::uint64_t revision,
+                                    std::uint64_t generation,
+                                    std::span<const Token> tokens);
+    [[nodiscard]] KvPrefixHintOutcome ApplyKvPrefixHintJson(
+        const KvPrefixHintIdentity& auth,
+        std::string_view json);
+    void NotifyKvPrefixHintForegroundStart() noexcept;
+    void NotifyKvPrefixHintForegroundEnd();
+    // Wave-15M Rank #6: live cache-policy reconfiguration (`RadixPrefixCache::SetPolicy`).
+    RadixCachePolicySnapshot UpdateRadixCachePolicy(const RadixCachePolicyUpdate& update);
+    [[nodiscard]] RadixCachePolicySnapshot GetRadixCachePolicySnapshot() const noexcept;
+    // Wave-15M lane03: hybrid Q4_0+PQ2_0 MoE tier planner and execution wrappers.
+    bool BindHybridRoutedBank(const void* const* expert_ptrs,
+                              const std::size_t* expert_bytes,
+                              const std::uint64_t* expert_freq,
+                              int num_experts,
+                              int width,
+                              int ffn,
+                              std::size_t vcache_budget_bytes,
+                              bool had32 = false);
+    [[nodiscard]] bool ExecuteHybridRoutedMoe(int batch, int slots,
+                                              const int (&ids)[4][3],
+                                              const float (&weights)[4][3],
+                                              const void* x_jq8, std::size_t nx,
+                                              void* hidden_jq8, std::size_t nh,
+                                              float* y, std::size_t ny) noexcept;
+    [[nodiscard]] bool ComputeHybridMoeTierPlan(
+        const std::uint64_t* expert_freq,
+        int num_experts,
+        std::size_t q4_expert_bytes,
+        std::size_t pq2_expert_bytes,
+        std::size_t vcache_budget_bytes,
+        std::uint8_t* out_tier) const noexcept;
+    [[nodiscard]] HybridMoeVcacheDiagnostics GetHybridMoeVcacheDiagnostics() const noexcept;
 
     [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
     [[nodiscard]] SwaRollbackDiagnostics GetSwaRollbackDiagnostics() const noexcept;

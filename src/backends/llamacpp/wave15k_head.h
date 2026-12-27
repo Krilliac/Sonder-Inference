@@ -29,6 +29,9 @@ typedef struct {
     double mass, logsumexp;        // mass relative to greedy.z; valid when lse != 0
     double draft_logprob[4];       // stable conditional log p at the LSE temperature
     int greedy_slot;               // first matching draft slot, -1 on miss (after merge)
+    // Internal draw comparison terms, retained across tiles and partition merges.
+    // sample.z remains the FP32 shifted score; it must not decide the winner.
+    float sample_logit, sample_log2; // raw logit and log2(-log2(u))
 } W15KResult;
 typedef struct {
     W15KResult row[4];

@@ -1393,6 +1393,23 @@ Result<GenerateStats> run_sonder_sampling(
         chain.accept_prompt(stream.prompt_tokens());
     }
 
+    // Wave-15M Rank #10: normalize effective selector at the per-sequence sampler owner
+    // via `SamplerChain::set_selector` while preserving installed stages, penalties,
+    // constraints, and RNG state across mode transitions / ExactResume.
+    auto apply_selector_mode = [&](smp::Selector target) {
+        if (chain.selector() != target) {
+            const smp::Selector prev = chain.selector();
+            chain.set_selector(target);
+            bus.emit("sampling.selector_switched", ctx,
+                     json::Object{{"previous", prev == smp::Selector::Greedy ? "greedy" : "distribution"},
+                                  {"effective", target == smp::Selector::Greedy ? "greedy" : "distribution"}},
+                     TelemetryLevel::metrics);
+        }
+    };
+    const smp::Selector initial_selector =
+        (config.temperature == 0.0f) ? smp::Selector::Greedy : smp::Selector::Distribution;
+    apply_selector_mode(initial_selector);
+
     {
         json::Array stages;
         for (const auto name : chain.stage_names()) {
@@ -1400,7 +1417,7 @@ Result<GenerateStats> run_sonder_sampling(
         }
         bus.emit("sampling.configured", ctx,
                  json::Object{{"sampler", "sonder"},
-                              {"selector", config.temperature == 0.0f ? "greedy" : "distribution"},
+                              {"selector", chain.selector() == smp::Selector::Greedy ? "greedy" : "distribution"},
                               {"stages", std::move(stages)},
                               {"seed", config.seed},
                               {"vocab_size", stream.vocab_size()},
@@ -1490,6 +1507,8 @@ Result<GenerateStats> run_sonder_sampling(
         if (!logits.ok()) {
             return logits.status();
         }
+        // Token-boundary selector sync (preserves stages, penalties, constraints, and RNG state).
+        apply_selector_mode((config.temperature == 0.0f) ? smp::Selector::Greedy : smp::Selector::Distribution);
         ScopedStageTimer sample_timer(stage_timings != nullptr ? &stage_timings->sampling_ms : nullptr);
         const smp::SampleResult sampled = chain.sample(logits.value());
         sample_timer.stop();

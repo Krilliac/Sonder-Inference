@@ -1,4 +1,4 @@
-// Pure-CPU C++17 verifier for the `sonder.igpu.lease/1` HMAC-SHA256 startup lease.
+// Pure-CPU C++20 verifier for the `sonder.igpu.lease/1` HMAC-SHA256 startup lease.
 // Fails closed on missing keys, non-canonical JSON, clock skew > 1000 ms, TTL outside
 // [1, 30000] ms, non-singleton/mismatched VulkanIgpuPin + LUID, kfd_holders != 0,
 // training_lease_free != true, live_startup_authorized != true, and READY_DRY_RUN.
@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -17,6 +18,13 @@ struct IgpuLeaseVerifyResult {
     bool ok = false;
     std::string reason;  // bounded static category; never echoes key or raw token
 };
+
+// The caller owns this synchronous clock provider and all referenced state.
+// It runs once on the calling thread per file verification. Return false if
+// current clocks cannot be read. Monotonic milliseconds MUST use the issuer's
+// epoch; a different clock domain must fail closed instead of being guessed.
+using IgpuLeaseClockReader = std::function<bool(std::uint64_t& now_wall_ms,
+                                              std::uint64_t& now_mono_ms)>;
 
 class IgpuLeaseVerifier {
 public:
@@ -40,9 +48,20 @@ public:
         std::span<const std::uint8_t> key,
         std::string_view receipt_json) const;
 
-    // Reads a bounded bundle file (3-line or tab-delimited: key_hex \n context_json \n token_json [\n receipt_json])
-    // and fails closed on any missing/invalid/expired/READY_DRY_RUN input.
+    // Retained for ABI/source migration: a self-contained file cannot establish
+    // an independent trust root. Always rejects without reading the file.
     [[nodiscard]] IgpuLeaseVerifyResult verify_file(const std::filesystem::path& lease_file) const;
+
+    // Reads exactly two nonempty lines: token_json then receipt_json. The key
+    // and authoritative context must originate outside this untrusted file.
+    // Context now_* values are replaced by read_current_clocks on every call.
+    // Inputs are borrowed for the synchronous call; no key copy is retained.
+    // Allocations are bounded by the existing JSON/bundle caps; no GPU calls.
+    [[nodiscard]] IgpuLeaseVerifyResult verify_file(
+        const std::filesystem::path& lease_file,
+        std::span<const std::uint8_t> trusted_key,
+        std::string_view trusted_context_json,
+        const IgpuLeaseClockReader& read_current_clocks) const;
 
     // Exposes exact RFC-2104 / BCrypt HMAC-SHA256 hex digest for parity testing.
     [[nodiscard]] static bool compute_hmac_sha256_hex(

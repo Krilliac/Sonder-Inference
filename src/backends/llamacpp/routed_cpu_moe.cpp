@@ -9,6 +9,10 @@
 #if defined(SONDER_WAVE15L)
 #include "sonder_pq2_routed_group.h"
 #endif
+#if defined(SONDER_WAVE15M)
+#include "pq2_dispatch.hpp"
+#include "sonder_hybrid_routed_group.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -227,4 +231,22 @@ bool EvaluatePq2Routed(const Pq2Layer& layer,
     return false;
 #endif
 }
+
+#if defined(SONDER_WAVE15M)
+// Production hybrid Q4_0+PQ2_0 MoE placement & post-router execution hook (`SONDER_WAVE15M`).
+bool EvaluateHybridRouted(const HybridRoutes& routes,
+                          const HybridExpert* bank,
+                          std::size_t nbank,
+                          const RoutedMoeQ8* x,
+                          std::size_t nx,
+                          RoutedMoeQ8* hidden,
+                          std::size_t nh,
+                          float* y,
+                          std::size_t ny) noexcept {
+    if (!bank || !x || !hidden || !y || !HasRoutedMoeAvx2Support()) {
+        return false;
+    }
+    return sonder_hybrid_moe_vcache(&routes, bank, nbank, x, nx, hidden, nh, y, ny, nullptr, nullptr) == 1;
+}
+#endif
 } // namespace sonder::backends::llamacpp::cpu_moe

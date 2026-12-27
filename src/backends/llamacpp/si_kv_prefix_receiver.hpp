@@ -1,0 +1,363 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "../../common/sha256.hpp"
+#include "radix_cache.hpp"
+#include "si_hint_wire.hpp"
+
+namespace sonder::backends::llamacpp::kv_hint {
+
+inline bool Digest(std::string_view input, std::array<char, 64>& out) noexcept {
+    sonder::inference::detail::Sha256 sha;
+    sha.update(input);
+    std::size_t i = 0;
+    constexpr char kHex[] = "0123456789abcdef";
+    for (const auto b : sha.finish()) {
+        out[i++] = kHex[b >> 4];
+        out[i++] = kHex[b & 15];
+    }
+    return true;
+}
+
+// Supplied by the authenticated host, never constructed from a hint.
+struct Identity {
+    std::string principal, scope, model, tokenizer, chat_template;
+    bool operator==(const Identity&) const = default;
+};
+
+// Trusted current authorization plus the SI checkpoint index's exact sequence.
+struct Binding {
+    Identity owner;
+    std::string calibration, prefix;
+    std::uint64_t bytes{}, selection{}, policy{}, revision{}, generation{};
+    std::vector<Token> tokens;
+    bool operator==(const Binding&) const = default;
+};
+
+enum class Result { accepted, duplicate, denied, miss, busy };
+
+// Native `sonder.runtime.kv_prefix_hint/1` receiver owning a bounded RadixPrefixCache.
+// Uses lease-only `RevokeHintSoftLease` on preemption/generation bump so resident
+// checkpoints and unrelated foreground leases remain untouched, and transparent
+// scope lookup so cache misses perform zero C++ heap allocations.
+struct LinkedHintTarget {
+    std::vector<Token> tokens;
+    std::string session_key;
+    std::string cache_scope;
+    std::uint64_t ttl_ms = 0;
+};
+
+class KvPrefixHintReceiver {
+    struct Row {
+        Binding binding;
+        std::string key;
+        std::string l2_session_key;
+        std::string l2_cache_scope;
+        bool has_l2_link = false;
+        bool needs_l2_revoke = false;
+        bool consumed = false;
+        std::array<char, 64> last_id{};
+        std::uint64_t deadline = 0;
+        std::uint64_t floor = 0;
+    };
+
+    mutable std::mutex mu_;
+    RadixPrefixCache cache_;
+    std::array<Row, 64> rows_{};
+    std::size_t count_ = 0;
+    const std::uint64_t slots_;
+    std::uint64_t last_now_ = 0;
+    std::size_t streams_ = 0;
+    bool pressure_ = false;
+    bool clock_failed_ = false;
+
+    Row* Find(std::string_view scope) noexcept {
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (rows_[i].binding.owner.scope == scope) return &rows_[i];
+        }
+        return nullptr;
+    }
+
+    const Row* Find(std::string_view scope) const noexcept {
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (rows_[i].binding.owner.scope == scope) return &rows_[i];
+        }
+        return nullptr;
+    }
+
+    void RevokeLease(Row& r) noexcept {
+        if (r.deadline != 0) {
+            (void)cache_.RevokeHintSoftLease(r.binding.tokens, r.key, r.key);
+            r.deadline = 0;
+            if (r.has_l2_link) {
+                r.needs_l2_revoke = true;
+            }
+        }
+    }
+
+    void Preempt() noexcept {
+        for (std::size_t i = 0; i < count_; ++i) {
+            RevokeLease(rows_[i]);
+        }
+    }
+
+    bool TickLocked() noexcept {
+        if (clock_failed_) return false;
+        const auto now = cache_.NowMs();
+        if (now < last_now_) {
+            clock_failed_ = true;
+            Preempt();
+            return false;
+        }
+        last_now_ = now;
+        cache_.PurgeExpiredSoftLeases();
+        for (std::size_t i = 0; i < count_; ++i) {
+            auto& r = rows_[i];
+            if (r.deadline != 0 && now >= r.deadline) {
+                r.deadline = 0;
+            }
+        }
+        return true;
+    }
+
+public:
+    explicit KvPrefixHintReceiver(std::size_t bytes, RadixClockMsFn clock = {},
+                                  std::uint64_t slots = 8)
+        : cache_(bytes, {}, std::move(clock)), slots_(slots) {
+        if (!slots || slots > 64) {
+            throw std::invalid_argument("slot count");
+        }
+    }
+
+    // Control plane only. Untrusted JSON cannot advance authorization or floors.
+    bool Authorize(Binding b) {
+        using wire_detail::IsHex;
+        const auto& id = b.owner;
+        if (!IsHex(id.principal) || !IsHex(id.scope) || !IsHex(b.calibration) ||
+            !IsHex(b.prefix) || id.model.empty() || id.tokenizer.empty() ||
+            id.chat_template.empty() || !b.bytes || b.bytes > 1'000'000 ||
+            !b.revision || !b.generation || b.tokens.empty() || b.tokens.size() > 250'000) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        Row* r = Find(id.scope);
+        if (!r) {
+            if (count_ == rows_.size()) return false;
+            r = &rows_[count_];
+            r->key = "hint-" + std::to_string(count_++);
+            r->floor = b.generation;
+        } else {
+            const auto& old = r->binding;
+            if (id != old.owner || b.generation != r->floor ||
+                b.selection < old.selection || b.policy < old.policy ||
+                (b.generation == old.generation && b.revision <= old.revision)) {
+                return false;
+            }
+            (void)cache_.RevokeHintSoftLease(old.tokens, r->key, r->key);
+        }
+        r->binding = std::move(b);
+        r->l2_session_key.clear();
+        r->l2_cache_scope.clear();
+        r->has_l2_link = false;
+        r->needs_l2_revoke = false;
+        r->consumed = false;
+        r->deadline = 0;
+        return true;
+    }
+
+    // Registers an already-inserted L2 Radix checkpoint with any matching authorized row.
+    // Returns true if a matching authorized row was synced.
+    bool RegisterResidentFromL2(std::span<const Token> tokens, std::string_view session_key,
+                                std::string_view cache_scope, std::size_t bytes) noexcept {
+        if (tokens.empty() || bytes == 0u) return false;
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            bool synced = false;
+            for (std::size_t i = 0; i < count_; ++i) {
+                auto& r = rows_[i];
+                if (r.binding.tokens.size() != tokens.size() ||
+                    !std::equal(tokens.begin(), tokens.end(), r.binding.tokens.begin())) {
+                    continue;
+                }
+                r.l2_session_key.assign(session_key);
+                r.l2_cache_scope.assign(cache_scope);
+                r.has_l2_link = !r.l2_session_key.empty();
+                if (!r.consumed) {
+                    RadixCacheEntry marker;
+                    marker.state_blob.assign(std::min<std::size_t>(bytes, 16u), 1u);
+                    marker.session_key = r.key;
+                    marker.request_soft_lease = false;
+                    (void)cache_.Insert(r.binding.tokens, std::move(marker), r.key);
+                }
+                synced = true;
+            }
+            return synced;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // Foreground checkpoint publication boundary; opts out of automatic soft lease.
+    bool StoreResident(const Binding& verified, RadixCacheEntry entry) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto* r = Find(verified.owner.scope);
+        if (!r || r->binding != verified || r->floor != verified.generation || r->consumed) {
+            return false;
+        }
+        entry.session_key = r->key;
+        entry.request_soft_lease = false;
+        return cache_.Insert(verified.tokens, std::move(entry), r->key);
+    }
+
+    // Zero heap allocations on cache misses (transparent scope lookup + stack buffers).
+    Result ApplyKvPrefixHintJson(const Identity& auth, std::string_view json,
+                                 LinkedHintTarget* out_linked = nullptr) {
+        if (out_linked != nullptr) {
+            out_linked->tokens.clear();
+            out_linked->session_key.clear();
+            out_linked->cache_scope.clear();
+            out_linked->ttl_ms = 0;
+        }
+        Hint h;
+        if (!ParseCanonical(json, h) || h.principal_sha256 != auth.principal ||
+            h.scope_sha256 != auth.scope || !ValidIdentity(h, slots_, Digest)) {
+            return Result::denied;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        Row* r = Find(auth.scope);
+        if (!r || auth != r->binding.owner) {
+            return Result::denied;
+        }
+        const auto& b = r->binding;
+        if (h.generation != r->floor || h.generation != b.generation ||
+            h.revision != b.revision || h.selection_epoch != b.selection ||
+            h.policy_epoch != b.policy || h.calibration_sha256 != b.calibration ||
+            h.prefix_sha256 != b.prefix || h.shared_byte_len != b.bytes) {
+            return Result::denied;
+        }
+        if (!TickLocked() || pressure_ || streams_ != 0 ||
+            h.ttl_ms > std::numeric_limits<std::uint64_t>::max() - last_now_) {
+            return Result::busy;
+        }
+        // Revision dedup never extends TTL or rearms an expired/preempted revision.
+        if (r->consumed) {
+            return std::string_view(r->last_id.data(), r->last_id.size()) == h.hint_id
+                ? Result::duplicate
+                : Result::denied;
+        }
+        // Always pin-existing-only via RefreshSoftLease: 0 disk restores, 0 decode tokens.
+        if (!cache_.RefreshSoftLease(b.tokens, r->key, h.ttl_ms, r->key)) {
+            return Result::miss;
+        }
+        const auto metrics = cache_.InspectEntry(b.tokens, r->key);
+        if (!metrics || !metrics->soft_lease_active) {
+            cache_.PurgeExpiredSoftLeases();
+            return Result::busy;
+        }
+        // Commit revision dedup ONLY after the lease is verified active so `Result::busy` remains retryable.
+        r->consumed = true;
+        std::memcpy(r->last_id.data(), h.hint_id.data(), r->last_id.size());
+        r->deadline = metrics->soft_lease_expires_ms;
+        if (out_linked != nullptr && r->has_l2_link) {
+            out_linked->tokens = b.tokens;
+            out_linked->session_key = r->l2_session_key;
+            out_linked->cache_scope = r->l2_cache_scope;
+            out_linked->ttl_ms = h.ttl_ms;
+        }
+        return Result::accepted;
+    }
+
+    bool RevokeKvPrefixGeneration(const Identity& auth, std::uint64_t minimum) {
+        std::lock_guard<std::mutex> lock(mu_);
+        auto* r = Find(auth.scope);
+        if (!r || auth != r->binding.owner || minimum < r->floor ||
+            minimum > wire_detail::kMaxInteger) {
+            return false;
+        }
+        if (minimum > r->floor) {
+            r->floor = minimum;
+            RevokeLease(*r);
+        }
+        return true;
+    }
+
+    void OnForegroundRequestStart() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++streams_;
+        Preempt();
+    }
+
+    void OnForegroundRequestEnd() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!streams_) {
+            throw std::logic_error("unbalanced foreground admission");
+        }
+        --streams_;
+    }
+
+    void OnForegroundRequestEndNoexcept() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (streams_ > 0u) {
+            --streams_;
+        }
+    }
+
+    void OnMemoryPressure(bool active) noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        pressure_ = active;
+        if (active) {
+            Preempt();
+        }
+    }
+
+    // Drains one pending L2 soft-lease revocation produced by Preempt()/RevokeLease()
+    // so the backend can forward `RadixPrefixCache::RevokeHintSoftLease` outside `mu_`.
+    bool PopPendingL2Revoke(LinkedHintTarget& out) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (std::size_t i = 0; i < count_; ++i) {
+                auto& r = rows_[i];
+                if (r.needs_l2_revoke && r.has_l2_link) {
+                    out.tokens = r.binding.tokens;
+                    out.session_key = r.l2_session_key;
+                    out.cache_scope = r.l2_cache_scope;
+                    out.ttl_ms = 0;
+                    r.needs_l2_revoke = false;
+                    return true;
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool Tick() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return TickLocked();
+    }
+
+    [[nodiscard]] std::optional<RadixEntryMetrics> Inspect(const Identity& auth) const {
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto* r = Find(auth.scope);
+        if (!r || r->binding.owner != auth) return std::nullopt;
+        return cache_.InspectEntry(r->binding.tokens, r->key);
+    }
+
+    [[nodiscard]] const RadixPrefixCache& Cache() const noexcept { return cache_; }
+    [[nodiscard]] RadixPrefixCache& Cache() noexcept { return cache_; }
+};
+
+}  // namespace sonder::backends::llamacpp::kv_hint
