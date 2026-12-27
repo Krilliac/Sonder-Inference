@@ -215,9 +215,10 @@ public:
         }
 
         if (!prod.followers.empty()) {
+            const std::vector<std::size_t> followers = FollowersOf(producer_slot);
             std::vector<std::size_t> remaining;
-            remaining.reserve(prod.followers.size());
-            for (const std::size_t follower_idx : prod.followers) {
+            remaining.reserve(followers.size());
+            for (const std::size_t follower_idx : followers) {
                 auto fit = slots_.find(follower_idx);
                 if (fit == slots_.end()) continue;
                 SlotEntry& fol = fit->second;

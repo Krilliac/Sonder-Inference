@@ -1636,7 +1636,7 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
     const std::size_t idx = tokens_.size();
     const bool is_new_doc =
         (idx == 0u) || (bos_token_id_ >= 0 && token_id == bos_token_id_);
-    const std::int32_t doc_id = is_new_doc ? (doc_ids_.empty() ? 1 : doc_ids_.back() + 1) : doc_ids_.back();
+    const std::int32_t doc_id = is_new_doc ? (current_doc_id() + 1) : current_doc_id();
     const std::int32_t doc_pos = is_new_doc ? 0 : (doc_pos_.back() + 1);
     if (is_new_doc) {
         doc_starts_.push_back(idx);
@@ -6458,7 +6458,7 @@ DeclarationRingQuery DeclarationSymbolRing::Query(std::int32_t prev_token_id) co
     std::size_t cand_n = 0u;
     std::uint32_t total = 0u;
     for (std::size_t ei = 0u; ei < entry_count_; ++ei) {
-        const DeclarationRingEntry& e = entries_[(head_ + ei) % kMaxEntries];
+        const DeclarationRingEntry& e = entry_at(ei);
         const std::size_t len = e.size();
         for (std::size_t i = 0u; i + 1u < len; ++i) {
             if (e.pieces[i] != prev_token_id) continue;

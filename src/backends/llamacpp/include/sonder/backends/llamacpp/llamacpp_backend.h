@@ -1374,6 +1374,7 @@ struct CplmDiagnostics {
     std::uint64_t last_touched_vocab = 0;
     std::uint64_t q8_projection_bytes = 0;
     std::uint64_t max_pointer_key_bytes = 0;
+    std::uint64_t resident_payload_bytes = 0;
 };
 
 // Cumulative per-loaded-context compact sliding-window rollback diagnostics (W19-N04).
@@ -1655,6 +1656,11 @@ struct ModelBackendStatsSnapshot {
         if (s.cplm.max_pointer_key_bytes > agg.cplm.max_pointer_key_bytes) {
             agg.cplm.max_pointer_key_bytes = s.cplm.max_pointer_key_bytes;
         }
+        agg.cplm.resident_payload_bytes =
+            (agg.cplm.resident_payload_bytes >
+             std::numeric_limits<std::uint64_t>::max() - s.cplm.resident_payload_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (agg.cplm.resident_payload_bytes + s.cplm.resident_payload_bytes);
 
         if (s.w2_repack.calls > 0u) {
             agg.w2_repack.calls += s.w2_repack.calls;

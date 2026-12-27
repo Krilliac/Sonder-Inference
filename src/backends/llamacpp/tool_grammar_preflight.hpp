@@ -64,7 +64,7 @@ struct ToolGrammarPreflightResult {
     ToolGrammarPreflightError error;
 
     [[nodiscard]] Status to_status() const {
-        return ok ? Status::success() : error.to_status();
+        return (ok && !error.has_error()) ? Status::success() : error.to_status();
     }
 };
 

@@ -1725,6 +1725,7 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_last{0};
     std::atomic<std::uint64_t> stat_cplm_q8_projection_bytes{0};
     std::atomic<std::uint64_t> stat_cplm_pointer_key_bytes_max{0};
+    std::atomic<std::uint64_t> stat_cplm_resident_payload_bytes{0};
 
     // Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack counters.
     std::atomic<std::uint64_t> stat_w2_repack_calls{0};
@@ -2633,6 +2634,7 @@ struct LlamaCppBackend::Impl {
         stat_cplm_touched_vocab_last.store(0u, std::memory_order_relaxed);
         stat_cplm_q8_projection_bytes.store(0u, std::memory_order_relaxed);
         stat_cplm_pointer_key_bytes_max.store(0u, std::memory_order_relaxed);
+        stat_cplm_resident_payload_bytes.store(0u, std::memory_order_relaxed);
         stat_w2_repack_calls.store(0u, std::memory_order_relaxed);
         stat_w2_repack_pq2_groups.store(0u, std::memory_order_relaxed);
         stat_w2_repack_q4_groups.store(0u, std::memory_order_relaxed);
@@ -6052,6 +6054,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             impl_->stat_cplm_q8_projection_bytes.store(
                 static_cast<std::uint64_t>(impl_->cplm_head->q8_projection_bytes()),
                 std::memory_order_relaxed);
+            impl_->stat_cplm_resident_payload_bytes.store(
+                static_cast<std::uint64_t>(impl_->cplm_head->LexicalResidentBytes()),
+                std::memory_order_relaxed);
             if (options.enable_cplm_q8_pointer_keys &&
                 (impl_->cplm_head->config().dim == 0u || (impl_->cplm_head->config().dim % 32u) != 0u)) {
                 impl_->Release();
@@ -7911,6 +7916,7 @@ CplmDiagnostics LlamaCppBackend::GetCplmDiagnostics() const noexcept {
     out.last_touched_vocab = impl_->stat_cplm_touched_vocab_last.load(std::memory_order_relaxed);
     out.q8_projection_bytes = impl_->stat_cplm_q8_projection_bytes.load(std::memory_order_relaxed);
     out.max_pointer_key_bytes = impl_->stat_cplm_pointer_key_bytes_max.load(std::memory_order_relaxed);
+    out.resident_payload_bytes = impl_->stat_cplm_resident_payload_bytes.load(std::memory_order_relaxed);
     return out;
 }
 
