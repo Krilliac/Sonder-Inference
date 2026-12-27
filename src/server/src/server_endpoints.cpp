@@ -1105,6 +1105,24 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
                 ext.set("fitted_ctx", desc->context_length);
             }
         }
+        // Additive: tool-calling posture for non-mock served backends (matching
+        // health_features.cpp's non-mock native_tools gating and preserving the
+        // exact 5-key synthetic mock /v1/models fixture contract).
+        if (!synthetic && !m.backend.empty() && m.backend != "mock") {
+            const BackendCapabilities bc = (own_runtime && backend) ? backend->capabilities() : BackendCapabilities{};
+            const bool backend_native_tools = own_runtime && bc.has(Capability::tool_calling);
+            const bool structured_grammar = own_runtime && bc.has(Capability::structured_output);
+            const bool server_prompt_injected = !backend_native_tools;
+            ext.set("tool_calling", true);
+            ext.set("prompt_injected_tools_ready", true);
+            ext.set("server_prompt_injected_tools", server_prompt_injected);
+            ext.set("tool_calling_posture",
+                    json::Object{{"mode", backend_native_tools ? "backend_native" : "server_prompt_injected"},
+                                 {"native_tools", true},
+                                 {"backend_native_tools", backend_native_tools},
+                                 {"server_prompt_injected_tools", server_prompt_injected},
+                                 {"structured_grammar", structured_grammar}});
+        }
         // Additive: per-model capabilities ("fim" when the model's vocabulary has FIM tokens).
         if (auto caps = model_capabilities_json(desc); !caps.empty()) {
             ext.set("capabilities", std::move(caps));
