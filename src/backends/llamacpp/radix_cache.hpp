@@ -168,7 +168,8 @@ public:
 
     [[nodiscard]] double PredictRestoreMs(std::size_t payload_bytes) const noexcept {
         std::lock_guard<std::mutex> lock(mu_);
-        return ms_per_mib_restore_ * (static_cast<double>(payload_bytes) / kBytesPerMiB);
+        const double pred = ms_per_mib_restore_ * (static_cast<double>(payload_bytes) / kBytesPerMiB);
+        return (std::isfinite(pred) && pred > 0.0) ? pred : 0.0;
     }
 
     [[nodiscard]] double PredictRecomputeMs(std::size_t matched_tokens) const noexcept {
@@ -344,6 +345,7 @@ struct RadixEntryMetrics {
     bool soft_lease_active = false;
     std::uint64_t soft_lease_expires_ms = 0;
     double last_restore_ms = 0.0;
+    double predicted_restore_ms = 0.0;
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;
@@ -873,6 +875,16 @@ public:
 
     void SetClock(RadixClockMsFn clock_ms) {
         std::lock_guard<std::mutex> lock(state_->mu);
+        if (state_->active_soft_lease_count > 0) {
+            for (Node* n : state_->lru_list) {
+                if (n == nullptr || !n->has_entry()) continue;
+                EntryRecord& rec = *n->record;
+                if (rec.has_soft_lease) {
+                    RevokeSoftLeaseFromState(*state_, &rec);
+                    ++state_->soft_leases_expired;
+                }
+            }
+        }
         state_->clock_ms = std::move(clock_ms);
     }
 
@@ -1246,6 +1258,7 @@ public:
         m.soft_lease_active = rec.has_soft_lease && now_ms < rec.soft_lease_expires_ms;
         m.soft_lease_expires_ms = m.soft_lease_active ? rec.soft_lease_expires_ms : 0;
         m.last_restore_ms = rec.last_restore_ms;
+        m.predicted_restore_ms = state_->restore_gate.PredictRestoreMs(rec.payload.ByteSize());
         m.recompute_ms = rec.recompute_ms;
         m.value_score =
             ComputeEntryValueScoreFromState(*state_, node, now_ms, rates, lease_cap, {}, 0);

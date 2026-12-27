@@ -945,6 +945,7 @@ struct RuntimeState {
         snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
         snap.pq2_routed_moe = runtime.GetPq2RoutedCpuMoeDiagnostics();
         snap.fused_q8_lm_head = runtime.GetFusedQ8LmHeadDiagnostics();
+        snap.tree_draft_verify = runtime.GetTreeDraftVerifyDiagnostics();
         snap.radix_soft_leases = runtime.GetRadixSoftLeaseDiagnostics();
         snap.radix_cache_policy = runtime.GetRadixCachePolicySnapshot();
         snap.hybrid_moe_vcache = runtime.GetHybridMoeVcacheDiagnostics();
@@ -1489,7 +1490,8 @@ struct RuntimeState {
                     {"coalesce_fallbacks_timeout", prefix_coalescer_stats.coalesce_fallbacks_timeout},
                     {"coalesce_fallbacks_producer_failed",
                      prefix_coalescer_stats.coalesce_fallbacks_producer_failed},
-                    {"coalescer_active_groups", prefix_coalescer_stats.active_groups}});
+                    {"coalescer_active_groups", prefix_coalescer_stats.active_groups},
+                    {"active_slots", prefix_coalescer_stats.active_slots}});
                 diag.set("shared_prefix_decode", json::Object{
                     {"fused_decode_steps", shared_prefix_decode_stats.fused_decode_steps},
                     {"fused_decode_groups", shared_prefix_decode_stats.fused_decode_groups},
@@ -1541,12 +1543,27 @@ struct RuntimeState {
                 diag.set("fused_q8_lm_head", json::Object{
                     {"calls", agg.fused_q8_lm_head.calls},
                     {"hits", agg.fused_q8_lm_head.hits},
-                    {"fallbacks", agg.fused_q8_lm_head.fallbacks}});
+                    {"fallbacks", agg.fused_q8_lm_head.fallbacks},
+                    {"topk_gumbel_calls", agg.fused_q8_lm_head.topk_gumbel_calls},
+                    {"topk_gumbel_hits", agg.fused_q8_lm_head.topk_gumbel_hits},
+                    {"topk_gumbel_fallbacks", agg.fused_q8_lm_head.topk_gumbel_fallbacks},
+                    {"wave15i_calls", agg.fused_q8_lm_head.wave15i_calls},
+                    {"wave15i_hits", agg.fused_q8_lm_head.wave15i_hits},
+                    {"wave15i_fallbacks", agg.fused_q8_lm_head.wave15i_fallbacks}});
+                diag.set("tree_draft_verify", json::Object{
+                    {"calls", agg.tree_draft_verify.calls},
+                    {"invalid_fallbacks", agg.tree_draft_verify.invalid_fallbacks},
+                    {"accepted_draws", agg.tree_draft_verify.accepted_draws},
+                    {"resampled_draws", agg.tree_draft_verify.resampled_draws},
+                    {"total_attempts", agg.tree_draft_verify.total_attempts}});
                 diag.set("radix_soft_leases", json::Object{
                     {"soft_lease_renewals_ok", agg.radix_soft_leases.renewals_ok},
                     {"soft_lease_renewals_missed", agg.radix_soft_leases.renewals_missed},
                     {"pinned_entries", agg.radix_soft_leases.pinned_entries},
-                    {"hint_pinned_entries", agg.radix_soft_leases.hint_pinned_entries}});
+                    {"hint_pinned_entries", agg.radix_soft_leases.hint_pinned_entries},
+                    {"active_leases", static_cast<std::uint64_t>(agg.radix_soft_leases.active_leases)},
+                    {"session_soft_lease_cap_bytes",
+                     static_cast<std::uint64_t>(agg.radix_soft_leases.session_soft_lease_cap_bytes)}});
                 diag.set("radix_cache_policy", json::Object{
                     {"revision", agg.radix_cache_policy.revision},
                     {"default_soft_lease_ttl_ms", agg.radix_cache_policy.default_soft_lease_ttl_ms},
@@ -4048,6 +4065,7 @@ public:
                     out.soft_lease_active = m->soft_lease_active;
                     out.soft_lease_expires_ms = m->soft_lease_expires_ms;
                     out.last_restore_ms = m->last_restore_ms;
+                    out.predicted_restore_ms = m->predicted_restore_ms;
                     out.recompute_ms = m->recompute_ms;
                     out.value_score = m->value_score;
                     out.pin_count = m->pin_count;

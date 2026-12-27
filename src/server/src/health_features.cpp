@@ -226,6 +226,18 @@ json::Object effective_execution_diagnostics(const std::shared_ptr<Backend>& bac
         if (const auto* fused_moe = runtime->diagnostics->find("fused_q4_cpu_moe_swiglu")) {
             out.set("fused_q4_cpu_moe_swiglu", *fused_moe);
         }
+        if (const auto* pc = runtime->diagnostics->find("prefix_coalescer")) {
+            out.set("prefix_coalescer", *pc);
+        }
+        if (const auto* fq8 = runtime->diagnostics->find("fused_q8_lm_head")) {
+            out.set("fused_q8_lm_head", *fq8);
+        }
+        if (const auto* tdv = runtime->diagnostics->find("tree_draft_verify")) {
+            out.set("tree_draft_verify", *tdv);
+        }
+        if (const auto* rsl = runtime->diagnostics->find("radix_soft_leases")) {
+            out.set("radix_soft_leases", *rsl);
+        }
     }
     return out;
 }

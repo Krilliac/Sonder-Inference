@@ -57,6 +57,7 @@ struct LinkedHintTarget {
     std::string session_key;
     std::string cache_scope;
     std::uint64_t ttl_ms = 0;
+    std::uint64_t accept_seq = 0;
 };
 
 class KvPrefixHintReceiver {
@@ -71,6 +72,7 @@ class KvPrefixHintReceiver {
         std::array<char, 64> last_id{};
         std::uint64_t deadline = 0;
         std::uint64_t floor = 0;
+        std::uint64_t accept_seq = 0;
     };
 
     mutable std::mutex mu_;
@@ -98,6 +100,7 @@ class KvPrefixHintReceiver {
     }
 
     void RevokeLease(Row& r) noexcept {
+        ++r.accept_seq;
         if (r.deadline != 0) {
             (void)cache_.RevokeHintSoftLease(r.binding.tokens, r.key, r.key);
             r.deadline = 0;
@@ -127,6 +130,7 @@ class KvPrefixHintReceiver {
             auto& r = rows_[i];
             if (r.deadline != 0 && now >= r.deadline) {
                 r.deadline = 0;
+                ++r.accept_seq;
                 if (r.has_l2_link) {
                     r.needs_l2_revoke = true;
                 }
@@ -177,6 +181,7 @@ public:
         r->needs_l2_revoke = false;
         r->consumed = false;
         r->deadline = 0;
+        ++r->accept_seq;
         return true;
     }
 
@@ -258,6 +263,7 @@ public:
             out_linked->session_key.clear();
             out_linked->cache_scope.clear();
             out_linked->ttl_ms = 0;
+            out_linked->accept_seq = 0;
         }
         Hint h;
         if (!ParseCanonical(json, h) || h.principal_sha256 != auth.principal ||
@@ -299,13 +305,34 @@ public:
         r->consumed = true;
         std::memcpy(r->last_id.data(), h.hint_id.data(), r->last_id.size());
         r->deadline = metrics->soft_lease_expires_ms;
+        ++r->accept_seq;
         if (out_linked != nullptr && r->has_l2_link) {
             out_linked->tokens = b.tokens;
             out_linked->session_key = r->l2_session_key;
             out_linked->cache_scope = r->l2_cache_scope;
             out_linked->ttl_ms = h.ttl_ms;
+            out_linked->accept_seq = r->accept_seq;
         }
         return Result::accepted;
+    }
+
+    // Rolls back an L1 acceptance ONLY if no intervening Authorize/Preempt/Revoke/Expiration
+    // bumped `accept_seq`, so an epoch-mismatch `kBusy` remains cleanly retryable without
+    // ever clearing a genuinely preempted or revoked row.
+    void RollbackUnpreemptedAccept(const Identity& auth, std::uint64_t accept_seq) noexcept {
+        if (accept_seq == 0u) return;
+        std::lock_guard<std::mutex> lock(mu_);
+        Row* r = Find(auth.scope);
+        if (!r || r->binding.owner != auth || r->accept_seq != accept_seq || !r->consumed) {
+            return;
+        }
+        (void)cache_.RevokeHintSoftLease(r->binding.tokens, r->key, r->key);
+        r->deadline = 0;
+        r->has_l2_link = false;
+        r->needs_l2_revoke = false;
+        r->consumed = false;
+        r->last_id.fill('\0');
+        ++r->accept_seq;
     }
 
     bool RevokeKvPrefixGeneration(const Identity& auth, std::uint64_t minimum) {
@@ -445,6 +472,17 @@ public:
             return std::nullopt;
         }
         return cache_.InspectEntry(r->binding.tokens, r->key);
+    }
+
+    [[nodiscard]] std::size_t PendingL2RevokeCount() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        std::size_t pending = 0;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (rows_[i].needs_l2_revoke && rows_[i].has_l2_link) {
+                ++pending;
+            }
+        }
+        return pending;
     }
 
     [[nodiscard]] const RadixPrefixCache& Cache() const noexcept { return cache_; }

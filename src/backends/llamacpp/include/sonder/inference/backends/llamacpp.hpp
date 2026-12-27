@@ -318,6 +318,7 @@ struct LlamaCppKvPrefixHintMetrics {
     bool soft_lease_active = false;
     std::uint64_t soft_lease_expires_ms = 0;
     double last_restore_ms = 0.0;
+    double predicted_restore_ms = 0.0;
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;

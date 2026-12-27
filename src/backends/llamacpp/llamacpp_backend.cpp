@@ -1361,7 +1361,11 @@ struct LlamaCppBackend::Impl {
     void ClearHostPrefixCaches() {
         checkpoint_host_tier.Clear();
         SyncCheckpointStats();
-        radix_cache.Clear();
+        {
+            std::lock_guard<std::mutex> lk(radix_control_mu);
+            kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
+            radix_cache.Clear();
+        }
         const bool had_pending = suffix_reset_pending.exchange(false, std::memory_order_acq_rel);
         if (suffix_matcher != nullptr) {
             suffix_matcher->ResetAll();
@@ -1381,6 +1385,7 @@ struct LlamaCppBackend::Impl {
         kv_hint::LinkedHintTarget rev;
         while (kv_hint_receiver.PopPendingL2Revoke(rev)) {
             std::lock_guard<std::mutex> lk(radix_control_mu);
+            kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
             (void)radix_cache.RevokeHintSoftLease(rev.tokens, rev.session_key, rev.cache_scope);
         }
     }
@@ -1521,6 +1526,7 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_coalesce_fallbacks_timeout{0};
     std::atomic<std::uint64_t> stat_coalesce_fallbacks_producer_failed{0};
     std::atomic<std::size_t> stat_coalescer_active_groups{0};
+    std::atomic<std::size_t> stat_coalescer_active_slots{0};
 
     void SyncCoalescerStats() noexcept {
         const PrefixCoalescerStats st = prefix_coalescer.stats();
@@ -1531,6 +1537,7 @@ struct LlamaCppBackend::Impl {
         stat_coalesce_fallbacks_producer_failed.store(st.coalesce_fallbacks_producer_failed,
                                                       std::memory_order_relaxed);
         stat_coalescer_active_groups.store(prefix_coalescer.ActiveGroupCount(), std::memory_order_relaxed);
+        stat_coalescer_active_slots.store(prefix_coalescer.ActiveSlotCount(), std::memory_order_relaxed);
     }
 
     SharedPrefixDecodePlanner shared_prefix_decode_planner;
@@ -1617,10 +1624,22 @@ struct LlamaCppBackend::Impl {
     }
 
     mutable std::mutex radix_control_mu;
+    std::atomic<std::uint64_t> kv_hint_l2_epoch{0};
     std::uint64_t radix_policy_revision = 0;
     mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_calls{0};
     mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_hits{0};
     mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_fallbacks{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_topk_gumbel_calls{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_topk_gumbel_hits{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_topk_gumbel_fallbacks{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_wave15i_calls{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_wave15i_hits{0};
+    mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_wave15i_fallbacks{0};
+    mutable std::atomic<std::uint64_t> stat_tree_draft_verify_calls{0};
+    mutable std::atomic<std::uint64_t> stat_tree_draft_verify_invalid_fallbacks{0};
+    mutable std::atomic<std::uint64_t> stat_tree_draft_verify_accepted_draws{0};
+    mutable std::atomic<std::uint64_t> stat_tree_draft_verify_resampled_draws{0};
+    mutable std::atomic<std::uint64_t> stat_tree_draft_verify_total_attempts{0};
     mutable std::atomic<std::uint64_t> stat_hybrid_moe_executed{0};
     mutable std::atomic<std::uint64_t> stat_hybrid_moe_hot_experts{0};
     mutable std::atomic<std::uint64_t> stat_hybrid_moe_cold_experts{0};
@@ -6802,6 +6821,8 @@ PrefixCoalescerStats LlamaCppBackend::GetPrefixCoalescerStats() const noexcept {
         impl_->stat_coalesce_fallbacks_producer_failed.load(std::memory_order_relaxed);
     out.active_groups = static_cast<std::uint64_t>(
         impl_->stat_coalescer_active_groups.load(std::memory_order_relaxed));
+    out.active_slots = static_cast<std::uint64_t>(
+        impl_->stat_coalescer_active_slots.load(std::memory_order_relaxed));
     return out;
 }
 
@@ -7992,6 +8013,18 @@ FusedQ8LmHeadDiagnostics LlamaCppBackend::GetFusedQ8LmHeadDiagnostics() const no
     out.calls = impl_->stat_fused_q8_lm_head_calls.load(std::memory_order_relaxed);
     out.hits = impl_->stat_fused_q8_lm_head_hits.load(std::memory_order_relaxed);
     out.fallbacks = impl_->stat_fused_q8_lm_head_fallbacks.load(std::memory_order_relaxed);
+    out.topk_gumbel_calls =
+        impl_->stat_fused_q8_lm_head_topk_gumbel_calls.load(std::memory_order_relaxed);
+    out.topk_gumbel_hits =
+        impl_->stat_fused_q8_lm_head_topk_gumbel_hits.load(std::memory_order_relaxed);
+    out.topk_gumbel_fallbacks =
+        impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.load(std::memory_order_relaxed);
+    out.wave15i_calls =
+        impl_->stat_fused_q8_lm_head_wave15i_calls.load(std::memory_order_relaxed);
+    out.wave15i_hits =
+        impl_->stat_fused_q8_lm_head_wave15i_hits.load(std::memory_order_relaxed);
+    out.wave15i_fallbacks =
+        impl_->stat_fused_q8_lm_head_wave15i_fallbacks.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -8003,6 +8036,7 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
     std::span<Q8LmHeadTopKItem> out_sorted) const noexcept {
     if (!impl_) return -1;
     impl_->stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+    impl_->stat_fused_q8_lm_head_topk_gumbel_calls.fetch_add(1u, std::memory_order_relaxed);
 #if defined(SONDER_WAVE15I)
     static_assert(sizeof(Q8LmHeadActBlock) == sizeof(Act));
     static_assert(alignof(Q8LmHeadActBlock) == alignof(Act));
@@ -8023,6 +8057,7 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
         k < 1 || k > 8 || out_sorted.size() < static_cast<std::size_t>(k) ||
         !std::isfinite(temperature) || temperature < 0.0F) {
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return -1;
     }
     const std::size_t req_weight_blocks =
@@ -8030,6 +8065,7 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
     if (snap->weight_blocks < req_weight_blocks ||
         snap->q8_weights.size() < req_weight_blocks * sizeof(Q8)) {
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return -1;
     }
     try {
@@ -8055,6 +8091,7 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
         }
         if (n < 0) {
             impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.fetch_add(1u, std::memory_order_relaxed);
             return -1;
         }
         for (int i = 0; i < n; ++i) {
@@ -8062,14 +8099,17 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
             out_sorted[static_cast<std::size_t>(i)].id = items[i].id;
         }
         impl_->stat_fused_q8_lm_head_hits.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_topk_gumbel_hits.fetch_add(1u, std::memory_order_relaxed);
         return n;
     } catch (...) {
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return -1;
     }
 #else
     (void)x; (void)temperature; (void)k; (void)seed; (void)out_sorted;
     impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    impl_->stat_fused_q8_lm_head_topk_gumbel_fallbacks.fetch_add(1u, std::memory_order_relaxed);
     return -1;
 #endif
 }
@@ -8086,6 +8126,7 @@ bool LlamaCppBackend::TrySampleOwnedQ8LmHeadWave15i(
     out_chosen = -1;
     if (!impl_) return false;
     impl_->stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+    impl_->stat_fused_q8_lm_head_wave15i_calls.fetch_add(1u, std::memory_order_relaxed);
 #if defined(SONDER_WAVE15I)
     static_assert(sizeof(Q8LmHeadActBlock) == sizeof(Act));
     std::shared_ptr<const Impl::OwnedQ8LmHeadSnapshot> snap;
@@ -8098,12 +8139,14 @@ bool LlamaCppBackend::TrySampleOwnedQ8LmHeadWave15i(
         !std::isfinite(temperature) || !(temperature > 0.0F) ||
         !std::isfinite(min_p) || !(min_p >= 0.0F && min_p <= 1.0F)) {
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_wave15i_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
     const std::size_t req_weight_blocks = static_cast<std::size_t>(snap->vocab) * 64u;
     if (snap->weight_blocks < req_weight_blocks ||
         snap->q8_weights.size() < req_weight_blocks * sizeof(Q8)) {
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_wave15i_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
     try {
@@ -8142,20 +8185,24 @@ bool LlamaCppBackend::TrySampleOwnedQ8LmHeadWave15i(
         }
         if (!ok) {
             impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            impl_->stat_fused_q8_lm_head_wave15i_fallbacks.fetch_add(1u, std::memory_order_relaxed);
             return false;
         }
         out_chosen = chosen;
         impl_->stat_fused_q8_lm_head_hits.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_wave15i_hits.fetch_add(1u, std::memory_order_relaxed);
         return true;
     } catch (...) {
         out_chosen = -1;
         impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        impl_->stat_fused_q8_lm_head_wave15i_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return false;
     }
 #else
     (void)x; (void)top_k; (void)temperature; (void)min_p;
     (void)temperature_before_min_p; (void)seed; (void)token_only_unconstrained;
     impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    impl_->stat_fused_q8_lm_head_wave15i_fallbacks.fetch_add(1u, std::memory_order_relaxed);
     return false;
 #endif
 }
@@ -8167,8 +8214,14 @@ TreeDraftDraw LlamaCppBackend::VerifyTreeDraftRow(
     double top_p,
     std::span<const TreeDraftProposal> kids,
     const std::function<double()>& next_uniform) const noexcept {
+    if (!impl_) return {};
+    impl_->stat_tree_draft_verify_calls.fetch_add(1u, std::memory_order_relaxed);
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
-    if (!impl_ || kids.size() > 3u || (temperature > 0.0 && !next_uniform)) {
+    if (kids.size() > 3u || logits.empty() || order.size() != logits.size() ||
+        !std::isfinite(temperature) || temperature < 0.0 ||
+        !std::isfinite(top_p) || !(top_p > 0.0 && top_p <= 1.0) ||
+        (temperature > 0.0 && !next_uniform)) {
+        impl_->stat_tree_draft_verify_invalid_fallbacks.fetch_add(1u, std::memory_order_relaxed);
         return {};
     }
     tree_spec::Proposal props[3]{};
@@ -8179,11 +8232,42 @@ TreeDraftDraw LlamaCppBackend::VerifyTreeDraftRow(
         logits, order, temperature, top_p,
         std::span<const tree_spec::Proposal>(props, kids.size()),
         [&]() -> double { return next_uniform ? next_uniform() : 0.0; });
+    if (draw.token < 0) {
+        impl_->stat_tree_draft_verify_invalid_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    } else if (draw.accepted) {
+        impl_->stat_tree_draft_verify_accepted_draws.fetch_add(1u, std::memory_order_relaxed);
+        if (draw.attempts > 0) {
+            impl_->stat_tree_draft_verify_total_attempts.fetch_add(
+                static_cast<std::uint64_t>(draw.attempts), std::memory_order_relaxed);
+        }
+    } else {
+        impl_->stat_tree_draft_verify_resampled_draws.fetch_add(1u, std::memory_order_relaxed);
+        if (draw.attempts > 0) {
+            impl_->stat_tree_draft_verify_total_attempts.fetch_add(
+                static_cast<std::uint64_t>(draw.attempts), std::memory_order_relaxed);
+        }
+    }
     return {draw.token, draw.accepted, draw.attempts};
 #else
     (void)logits; (void)order; (void)temperature; (void)top_p; (void)kids; (void)next_uniform;
+    impl_->stat_tree_draft_verify_invalid_fallbacks.fetch_add(1u, std::memory_order_relaxed);
     return {};
 #endif
+}
+
+TreeDraftVerifyDiagnostics LlamaCppBackend::GetTreeDraftVerifyDiagnostics() const noexcept {
+    TreeDraftVerifyDiagnostics out{};
+    if (!impl_) return out;
+    out.calls = impl_->stat_tree_draft_verify_calls.load(std::memory_order_relaxed);
+    out.invalid_fallbacks =
+        impl_->stat_tree_draft_verify_invalid_fallbacks.load(std::memory_order_relaxed);
+    out.accepted_draws =
+        impl_->stat_tree_draft_verify_accepted_draws.load(std::memory_order_relaxed);
+    out.resampled_draws =
+        impl_->stat_tree_draft_verify_resampled_draws.load(std::memory_order_relaxed);
+    out.total_attempts =
+        impl_->stat_tree_draft_verify_total_attempts.load(std::memory_order_relaxed);
+    return out;
 }
 
 bool LlamaCppBackend::DispatchPq2PlacementRow(
@@ -8218,6 +8302,8 @@ RadixSoftLeaseDiagnostics LlamaCppBackend::GetRadixSoftLeaseDiagnostics() const 
     out.renewals_ok = impl_->radix_cache.soft_lease_renewals_ok();
     out.renewals_missed = impl_->radix_cache.soft_lease_renewals_missed();
     out.pinned_entries = static_cast<std::uint64_t>(impl_->radix_cache.pinned_entries());
+    out.active_leases = impl_->radix_cache.active_soft_leases();
+    out.session_soft_lease_cap_bytes = impl_->radix_cache.session_soft_lease_cap_bytes();
 #if defined(SONDER_WAVE15M)
     out.hint_pinned_entries = static_cast<std::uint64_t>(impl_->kv_hint_receiver.Cache().pinned_entries());
 #endif
@@ -8261,14 +8347,24 @@ KvPrefixHintOutcome LlamaCppBackend::ApplyKvPrefixHintJson(
     if (!impl_) return KvPrefixHintOutcome::kDenied;
     kv_hint::Identity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
     kv_hint::LinkedHintTarget linked;
+    const std::uint64_t epoch_before = impl_->kv_hint_l2_epoch.load(std::memory_order_acquire);
     const kv_hint::Result res = impl_->kv_hint_receiver.ApplyKvPrefixHintJson(id, json, &linked);
+    bool epoch_mismatch = false;
     if (res == kv_hint::Result::accepted && !linked.tokens.empty() && !linked.session_key.empty()) {
         // Release kv_hint_receiver.mu_ before acquiring radix_control_mu (strict lock ordering).
+        // Fail closed if a concurrent clock swap, L2 revoke drain, or whole-cache clear
+        // advanced kv_hint_l2_epoch between L1 acceptance and L2 refresh.
         std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
-        if (!impl_->radix_cache.RefreshSoftLease(
+        if (impl_->kv_hint_l2_epoch.load(std::memory_order_acquire) != epoch_before) {
+            epoch_mismatch = true;
+        } else if (!impl_->radix_cache.RefreshSoftLease(
                 linked.tokens, linked.session_key, linked.ttl_ms, linked.cache_scope)) {
             return KvPrefixHintOutcome::kMiss;
         }
+    }
+    if (epoch_mismatch) {
+        impl_->kv_hint_receiver.RollbackUnpreemptedAccept(id, linked.accept_seq);
+        return KvPrefixHintOutcome::kBusy;
     }
     switch (res) {
         case kv_hint::Result::accepted: return KvPrefixHintOutcome::kAccepted;
@@ -8425,6 +8521,7 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
     out.soft_lease_active = m->soft_lease_active;
     out.soft_lease_expires_ms = m->soft_lease_expires_ms;
     out.last_restore_ms = m->last_restore_ms;
+    out.predicted_restore_ms = m->predicted_restore_ms;
     out.recompute_ms = m->recompute_ms;
     out.value_score = m->value_score;
     out.pin_count = m->pin_count;
@@ -8463,6 +8560,7 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHintBy
     out.soft_lease_active = m->soft_lease_active;
     out.soft_lease_expires_ms = m->soft_lease_expires_ms;
     out.last_restore_ms = m->last_restore_ms;
+    out.predicted_restore_ms = m->predicted_restore_ms;
     out.recompute_ms = m->recompute_ms;
     out.value_score = m->value_score;
     out.pin_count = m->pin_count;
@@ -8481,10 +8579,21 @@ void LlamaCppBackend::SetRadixCacheClock(std::function<std::uint64_t()> clock_ms
     if (!impl_) return;
     {
         std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        impl_->kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
         impl_->radix_cache.SetClock(clock_ms);
     }
 #if defined(SONDER_WAVE15M)
     impl_->kv_hint_receiver.SetClock(std::move(clock_ms));
+    impl_->DrainPendingL2HintRevokes();
+#endif
+}
+
+std::size_t LlamaCppBackend::GetPendingL2HintRevokeCount() const noexcept {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return 0u;
+    return impl_->kv_hint_receiver.PendingL2RevokeCount();
+#else
+    return 0u;
 #endif
 }
 

@@ -85,6 +85,7 @@ sonder_add_module_tests(llamacpp
     test_wave15p_si.cpp
     test_wave15q_si.cpp
     test_wave15r_si.cpp
+    test_wave15s_si.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -109,6 +110,9 @@ if(TARGET sonder_llamacpp_tests)
     endif()
     if(SONDER_WAVE15M)
         target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15M=1)
+    endif()
+    if("SONDER_LLAMACPP_HAS_KV_UNIFIED=1" IN_LIST SONDER_LLAMACPP_FEATURE_DEFS)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_CPLM_TREE2_PROTOTYPE=1)
     endif()
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"

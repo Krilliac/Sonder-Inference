@@ -7,6 +7,7 @@
 // No llama.cpp header is included here; all llama.cpp types stay in the .cpp.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -946,6 +947,7 @@ struct PrefixCoalescerStats {
     std::uint64_t coalesce_fallbacks_timeout = 0;
     std::uint64_t coalesce_fallbacks_producer_failed = 0;
     std::uint64_t active_groups = 0;
+    std::uint64_t active_slots = 0;
 };
 
 // Telemetry counters for shared-prefix multi-agent GQA decode group scheduling.
@@ -1028,6 +1030,21 @@ struct FusedQ8LmHeadDiagnostics {
     std::uint64_t calls = 0;
     std::uint64_t hits = 0;
     std::uint64_t fallbacks = 0;
+    std::uint64_t topk_gumbel_calls = 0;
+    std::uint64_t topk_gumbel_hits = 0;
+    std::uint64_t topk_gumbel_fallbacks = 0;
+    std::uint64_t wave15i_calls = 0;
+    std::uint64_t wave15i_hits = 0;
+    std::uint64_t wave15i_fallbacks = 0;
+};
+
+// Wave-15S: lock-free per-call speculative row verification diagnostics for VerifyTreeDraftRow.
+struct TreeDraftVerifyDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t invalid_fallbacks = 0;
+    std::uint64_t accepted_draws = 0;
+    std::uint64_t resampled_draws = 0;
+    std::uint64_t total_attempts = 0;
 };
 
 // Wave-15M lane05: native `sonder.runtime.kv_prefix_hint/1` receiver outcome.
@@ -1070,6 +1087,7 @@ struct KvPrefixHintInspectMetrics {
     bool soft_lease_active = false;
     std::uint64_t soft_lease_expires_ms = 0;
     double last_restore_ms = 0.0;
+    double predicted_restore_ms = 0.0;
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;
@@ -1212,6 +1230,8 @@ struct RadixSoftLeaseDiagnostics {
     std::uint64_t renewals_missed = 0;
     std::uint64_t pinned_entries = 0;
     std::uint64_t hint_pinned_entries = 0;
+    std::size_t active_leases = 0;
+    std::size_t session_soft_lease_cap_bytes = 0;
 };
 
 // Wave-15M Rank #6: validated live Radix cache-policy update & sanitized snapshot.
@@ -1407,6 +1427,7 @@ struct ModelBackendStatsSnapshot {
     FusedQ4CpuMoeDiagnostics fused_q4_moe{};
     Pq2RoutedCpuMoeDiagnostics pq2_routed_moe{};
     FusedQ8LmHeadDiagnostics fused_q8_lm_head{};
+    TreeDraftVerifyDiagnostics tree_draft_verify{};
     RadixSoftLeaseDiagnostics radix_soft_leases{};
     RadixCachePolicySnapshot radix_cache_policy{};
     HybridMoeVcacheDiagnostics hybrid_moe_vcache{};
@@ -1443,6 +1464,7 @@ struct ModelBackendStatsSnapshot {
         agg.prefix_coalescer_stats.coalesce_fallbacks_producer_failed +=
             s.prefix_coalescer_stats.coalesce_fallbacks_producer_failed;
         agg.prefix_coalescer_stats.active_groups += s.prefix_coalescer_stats.active_groups;
+        agg.prefix_coalescer_stats.active_slots += s.prefix_coalescer_stats.active_slots;
 
         agg.shared_prefix_decode_stats.fused_decode_steps += s.shared_prefix_decode_stats.fused_decode_steps;
         agg.shared_prefix_decode_stats.fused_decode_groups += s.shared_prefix_decode_stats.fused_decode_groups;
@@ -1502,10 +1524,25 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q8_lm_head.calls += s.fused_q8_lm_head.calls;
         agg.fused_q8_lm_head.hits += s.fused_q8_lm_head.hits;
         agg.fused_q8_lm_head.fallbacks += s.fused_q8_lm_head.fallbacks;
+        agg.fused_q8_lm_head.topk_gumbel_calls += s.fused_q8_lm_head.topk_gumbel_calls;
+        agg.fused_q8_lm_head.topk_gumbel_hits += s.fused_q8_lm_head.topk_gumbel_hits;
+        agg.fused_q8_lm_head.topk_gumbel_fallbacks += s.fused_q8_lm_head.topk_gumbel_fallbacks;
+        agg.fused_q8_lm_head.wave15i_calls += s.fused_q8_lm_head.wave15i_calls;
+        agg.fused_q8_lm_head.wave15i_hits += s.fused_q8_lm_head.wave15i_hits;
+        agg.fused_q8_lm_head.wave15i_fallbacks += s.fused_q8_lm_head.wave15i_fallbacks;
+        agg.tree_draft_verify.calls += s.tree_draft_verify.calls;
+        agg.tree_draft_verify.invalid_fallbacks += s.tree_draft_verify.invalid_fallbacks;
+        agg.tree_draft_verify.accepted_draws += s.tree_draft_verify.accepted_draws;
+        agg.tree_draft_verify.resampled_draws += s.tree_draft_verify.resampled_draws;
+        agg.tree_draft_verify.total_attempts += s.tree_draft_verify.total_attempts;
         agg.radix_soft_leases.renewals_ok += s.radix_soft_leases.renewals_ok;
         agg.radix_soft_leases.renewals_missed += s.radix_soft_leases.renewals_missed;
         agg.radix_soft_leases.pinned_entries += s.radix_soft_leases.pinned_entries;
         agg.radix_soft_leases.hint_pinned_entries += s.radix_soft_leases.hint_pinned_entries;
+        agg.radix_soft_leases.active_leases += s.radix_soft_leases.active_leases;
+        agg.radix_soft_leases.session_soft_lease_cap_bytes =
+            std::max(agg.radix_soft_leases.session_soft_lease_cap_bytes,
+                     s.radix_soft_leases.session_soft_lease_cap_bytes);
         if (s.radix_cache_policy.revision >= agg.radix_cache_policy.revision) {
             agg.radix_cache_policy = s.radix_cache_policy;
         }
@@ -2056,6 +2093,7 @@ public:
         double top_p,
         std::span<const TreeDraftProposal> kids,
         const std::function<double()>& next_uniform) const noexcept;
+    [[nodiscard]] TreeDraftVerifyDiagnostics GetTreeDraftVerifyDiagnostics() const noexcept;
     // Wave-15M Seam 3: opt-in CPU quantized placement hook invoking `DispatchPq2Q8GemvB1B4`.
     [[nodiscard]] bool DispatchPq2PlacementRow(
         const std::uint8_t* weights,
@@ -2115,6 +2153,7 @@ public:
         std::string_view chat_template_filter = {}) const;
     // Wave-15R: wires RadixPrefixCache::SetClock across both L2 radix_cache and L1 kv_hint_receiver.
     void SetRadixCacheClock(std::function<std::uint64_t()> clock_ms);
+    [[nodiscard]] std::size_t GetPendingL2HintRevokeCount() const noexcept;
     // Wave-15Q Group B / C #2: pin-verified W2 repack execution tier selection (zero VRAM probes).
     [[nodiscard]] W2RepackTierDecision PlanW2RepackTier(
         std::size_t group_count,
