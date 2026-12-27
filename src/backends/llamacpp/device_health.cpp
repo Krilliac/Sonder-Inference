@@ -173,21 +173,21 @@ std::string DeviceHealthError::FormatMessage() const {
     if (kind == DeviceHealthErrorKind::kOk) {
         return {};
     }
-    if (kind == DeviceHealthErrorKind::kInvalidDevice) {
-        return "invalid device identifier";
+    if (is_device_unhealthy()) {
+        return std::string(kDeviceUnhealthyErrorCode) + ": device '" + device + "' is unhealthy (reason=" +
+               std::string(ToString(reason)) + ", status=" + std::to_string(raw_status) + ")";
     }
-    return std::string(kDeviceUnhealthyErrorCode) + ": device '" + device + "' is unhealthy (reason=" +
-           std::string(ToString(reason)) + ", status=" + std::to_string(raw_status) + ")";
+    return "invalid device identifier";
 }
 
 sonder::inference::Status DeviceHealthError::ToInferenceStatus() const {
     if (kind == DeviceHealthErrorKind::kOk) {
         return sonder::inference::Status::success();
     }
-    if (kind == DeviceHealthErrorKind::kInvalidDevice) {
-        return sonder::inference::Status(sonder::inference::ErrorCode::invalid_argument, FormatMessage());
+    if (is_device_unhealthy()) {
+        return sonder::inference::Status(sonder::inference::ErrorCode::unavailable, FormatMessage());
     }
-    return sonder::inference::Status(sonder::inference::ErrorCode::unavailable, FormatMessage());
+    return sonder::inference::Status(sonder::inference::ErrorCode::invalid_argument, FormatMessage());
 }
 
 bool IsDeviceUnhealthyInferenceStatus(const sonder::inference::Status& status) noexcept {

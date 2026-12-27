@@ -790,11 +790,7 @@ public:
         SpeculativeSequenceResult res;
         const std::size_t k = draft_tokens.size();
         res.draft_tokens = k;
-        SpeculativeVerificationMode req_mode = SpeculativeVerificationMode::TargetMatch;
-        {
-            std::lock_guard<std::mutex> lk(obs_mu_);
-            req_mode = config_.mode;
-        }
+        const SpeculativeVerificationMode req_mode = requested_mode();
         res.effective_mode =
             resolve_speculative_verification_mode(req_mode, has_proposal_dists && k > 0u);
         res.emitted_tokens.reserve(k + 1u);
@@ -892,11 +888,7 @@ private:
         if (draft_token < 0 || static_cast<std::size_t>(draft_token) >= p_norm_.size()) {
             return {};
         }
-        SpeculativeVerificationMode req_mode = SpeculativeVerificationMode::TargetMatch;
-        {
-            std::lock_guard<std::mutex> lk(obs_mu_);
-            req_mode = config_.mode;
-        }
+        const SpeculativeVerificationMode req_mode = requested_mode();
         const SpeculativeVerificationMode effective =
             resolve_speculative_verification_mode(req_mode, !proposal_probs.empty());
         if (effective == SpeculativeVerificationMode::StochasticRejection) {

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -709,7 +710,11 @@ struct Server::Impl {
         std::string wanted = "default";
         if (!head.query.empty()) {
             if (const auto m = query_param(head.query, "model")) {
-                wanted = *m;
+                const bool has_non_space =
+                    std::any_of(m->begin(), m->end(), [](unsigned char ch) { return !std::isspace(ch); });
+                if (has_non_space) {
+                    wanted = *m;
+                }
             }
         }
         const auto served_id = residency->resolve(wanted);

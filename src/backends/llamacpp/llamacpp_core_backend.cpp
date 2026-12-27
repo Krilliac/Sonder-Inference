@@ -1376,6 +1376,9 @@ struct RuntimeState {
         if (configured_ctx > 0) {
             status.context.configured_ctx = configured_ctx;
         }
+        if (!fitted_ctx.has_value() && !active_models.empty() && configured_ctx > 0) {
+            fitted_ctx = configured_ctx;
+        }
         status.context.fitted_ctx = fitted_ctx;
         status.context.fit_attempts = 0;
         status.context.outcome = "not_needed";

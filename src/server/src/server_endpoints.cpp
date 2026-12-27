@@ -586,6 +586,9 @@ json::Object scheduler_counters_json(const SchedulerCounters& c) {
     if (c.mean_batch_sequences.has_value() && std::isfinite(*c.mean_batch_sequences)) {
         obj.set("mean_batch_sequences", *c.mean_batch_sequences);
     }
+    if (c.prefill_share.has_value() && std::isfinite(*c.prefill_share)) {
+        obj.set("prefill_share", *c.prefill_share);
+    }
     return obj;
 }
 
@@ -1075,6 +1078,10 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
             *runtime->context.fitted_ctx > 0u) {
             ctx_len = *runtime->context.fitted_ctx;
         }
+        if (ctx_len == 0u && own_runtime && runtime && runtime->context.configured_ctx &&
+            *runtime->context.configured_ctx > 0u) {
+            ctx_len = *runtime->context.configured_ctx;
+        }
         if (ctx_len == 0u && binding != nullptr) {
             if (const json::Value* pctx = binding->metadata.find("context_length");
                 pctx != nullptr && pctx->is_integer() && pctx->as_int(0) > 0) {
@@ -1087,6 +1094,16 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
                          {"resident", is_resident}};
         if (ctx_len > 0u) {
             ext.set("context_length", ctx_len);
+        }
+        if (own_runtime && runtime) {
+            if (runtime->context.configured_ctx && *runtime->context.configured_ctx > 0u) {
+                ext.set("configured_ctx", *runtime->context.configured_ctx);
+            }
+            if (runtime->context.fitted_ctx && *runtime->context.fitted_ctx > 0u) {
+                ext.set("fitted_ctx", *runtime->context.fitted_ctx);
+            } else if (is_resident && desc && desc->context_length > 0u) {
+                ext.set("fitted_ctx", desc->context_length);
+            }
         }
         // Additive: per-model capabilities ("fim" when the model's vocabulary has FIM tokens).
         if (auto caps = model_capabilities_json(desc); !caps.empty()) {
@@ -1149,11 +1166,21 @@ json::Object build_identity_body(const ModelResidency& residency, const std::str
     const std::optional<ModelDescriptor> identity_desc =
         resident ? std::optional<ModelDescriptor>(resident->descriptor()) : residency.last_descriptor(served_id);
     identity_caps.set("fim", identity_desc && identity_desc->fim);
+    const std::optional<std::uint64_t> identity_ctx_len =
+        (identity_desc && identity_desc->context_length > 0u)
+            ? std::optional<std::uint64_t>(identity_desc->context_length)
+            : std::nullopt;
+    const std::optional<std::uint64_t> identity_fitted_ctx = resident ? identity_ctx_len : std::nullopt;
+    json::Object context_obj{{"context_length", json::Value(identity_ctx_len)},
+                             {"configured_ctx", json::Value(nullptr)},
+                             {"fitted_ctx", json::Value(identity_fitted_ctx)},
+                             {"resident", resident != nullptr}};
     return json::Object{{"schema", "sonder.inference.identity/1"},
                         {"model", served_id},
                         {"synthetic", synthetic},
                         {"backend_identity", id.backend_identity},
                         {"reason", id.reason},
+                        {"context", std::move(context_obj)},
                         {"capabilities", std::move(identity_caps)},
                         {"sonder", sonder_meta()}};
 }
@@ -1490,11 +1517,45 @@ json::Object build_identity_body(const ServerOptions& opts, const ModelResidency
     } else {
         id = backend_identity(backend_name, served_id, descriptor, probed);
     }
+    const bool is_resident = (resident != nullptr);
+    const std::optional<BackendRuntimeStatus> runtime =
+        (backend && backend->name() == backend_name) ? backend->runtime_status() : std::nullopt;
+    std::optional<std::uint64_t> configured_ctx;
+    std::optional<std::uint64_t> fitted_ctx;
+    if (runtime) {
+        if (runtime->context.configured_ctx && *runtime->context.configured_ctx > 0u) {
+            configured_ctx = *runtime->context.configured_ctx;
+        }
+        if (runtime->context.fitted_ctx && *runtime->context.fitted_ctx > 0u) {
+            fitted_ctx = *runtime->context.fitted_ctx;
+        }
+    }
+    if (!fitted_ctx.has_value() && is_resident && descriptor != nullptr && descriptor->context_length > 0u) {
+        fitted_ctx = descriptor->context_length;
+    }
+    std::optional<std::uint64_t> ctx_len;
+    if (descriptor != nullptr && descriptor->context_length > 0u) {
+        ctx_len = descriptor->context_length;
+    } else if (fitted_ctx.has_value()) {
+        ctx_len = *fitted_ctx;
+    } else if (configured_ctx.has_value()) {
+        ctx_len = *configured_ctx;
+    } else if (const ModelProfileBinding* binding = find_profile_binding(opts, served_id); binding != nullptr) {
+        if (const json::Value* pctx = binding->metadata.find("context_length");
+            pctx != nullptr && pctx->is_integer() && pctx->as_int(0) > 0) {
+            ctx_len = pctx->as_uint();
+        }
+    }
+    json::Object context_obj{{"context_length", json::Value(ctx_len)},
+                             {"configured_ctx", json::Value(configured_ctx)},
+                             {"fitted_ctx", json::Value(fitted_ctx)},
+                             {"resident", is_resident}};
     return json::Object{{"schema", "sonder.inference.identity/1"},
                         {"model", served_id},
                         {"synthetic", synthetic},
                         {"backend_identity", id.backend_identity},
                         {"reason", id.reason},
+                        {"context", std::move(context_obj)},
                         {"capabilities", server_capabilities(backend, opts)},
                         {"sonder", sonder_meta()}};
 }

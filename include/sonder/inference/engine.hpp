@@ -126,6 +126,7 @@ struct SchedulerCounters {
     double batch_token_occupancy = 0.0;
     std::optional<bool> plan_in_flight = std::nullopt;
     std::optional<double> mean_batch_sequences = std::nullopt;
+    std::optional<double> prefill_share = std::nullopt;
 };
 
 namespace detail {

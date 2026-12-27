@@ -1048,6 +1048,7 @@ public:
         c.batch_token_occupancy = s.batch_token_occupancy();
         c.plan_in_flight = scheduler_.plan_in_flight();
         c.mean_batch_sequences = s.mean_batch_sequences();
+        c.prefill_share = s.prefill_share();
         return c;
     }
 
