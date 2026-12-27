@@ -444,7 +444,7 @@ TEST_CASE("wave15s: clock-epoch swap expires prior soft leases and drains pendin
         LlamaCppBackend be;
         be.SetRadixCacheClock([&]() { return be_now.load(); });
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         const std::string p_hex(64u, '1');
         const std::string s_hex(64u, '2');
         const std::string cal_hex(64u, '3');
@@ -473,7 +473,7 @@ TEST_CASE("wave15s: clock-epoch swap expires prior soft leases and drains pendin
             be.SetRadixCacheClock([&]() { return lower_now.load(); });
 
             CHECK(be.GetPendingL2HintRevokeCount() == 0u);
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
             auto after = be.InspectKvPrefixHint(auth);
             REQUIRE(after.has_value());
             CHECK_FALSE(after->soft_lease_active);
@@ -730,7 +730,7 @@ TEST_CASE("wave15s: /healthz exposes Wave-15S telemetry and kv-prefix inspect st
     CHECK(rsl.find("active_leases") != nullptr);
     CHECK(rsl.find("session_soft_lease_cap_bytes") != nullptr);
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     // Regression: POST /v1/sonder/kv-prefix/inspect MUST remain strictly 11 keys.
     const std::string p_hex(64u, 'a');
     const std::string s_hex(64u, 'b');

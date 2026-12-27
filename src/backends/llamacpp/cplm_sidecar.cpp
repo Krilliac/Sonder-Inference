@@ -3938,9 +3938,9 @@ bool CplmHead::SetUseQ8Projections(bool enabled, bool* scale_rejected) noexcept 
 }
 
 std::size_t CplmHead::LexicalResidentBytes() const noexcept {
-    return w_.lex_uni_csr.resident_bytes() +
-           w_.lex_bi_csr.resident_bytes() +
-           w_.lex_skip_csr.resident_bytes() +
+    return w_.lex_uni_csr.resident_payload_bytes() +
+           w_.lex_bi_csr.resident_payload_bytes() +
+           w_.lex_skip_csr.resident_payload_bytes() +
            w_.morph_stem_of_tok.size() * sizeof(std::int16_t) +
            w_.morph_indptr.size() * sizeof(std::uint16_t) +
            w_.morph_members.size() * sizeof(std::uint16_t) +

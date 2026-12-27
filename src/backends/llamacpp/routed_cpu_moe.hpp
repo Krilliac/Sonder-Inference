@@ -78,7 +78,7 @@ struct Pq2Layer {
                                      float* y,
                                      std::size_t ny) noexcept;
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 } // namespace sonder::backends::llamacpp::cpu_moe
 #include "sonder_hybrid_routed_group.h"
 namespace sonder::backends::llamacpp::cpu_moe {

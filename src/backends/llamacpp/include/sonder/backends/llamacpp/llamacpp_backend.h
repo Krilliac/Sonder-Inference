@@ -1373,6 +1373,7 @@ struct CplmDiagnostics {
     std::uint64_t max_touched_vocab = 0;
     std::uint64_t last_touched_vocab = 0;
     std::uint64_t q8_projection_bytes = 0;
+    std::uint64_t max_pointer_key_bytes = 0;
 };
 
 // Cumulative per-loaded-context compact sliding-window rollback diagnostics (W19-N04).
@@ -1651,6 +1652,9 @@ struct ModelBackendStatsSnapshot {
             (agg.cplm.q8_projection_bytes > std::numeric_limits<std::uint64_t>::max() - s.cplm.q8_projection_bytes)
                 ? std::numeric_limits<std::uint64_t>::max()
                 : (agg.cplm.q8_projection_bytes + s.cplm.q8_projection_bytes);
+        if (s.cplm.max_pointer_key_bytes > agg.cplm.max_pointer_key_bytes) {
+            agg.cplm.max_pointer_key_bytes = s.cplm.max_pointer_key_bytes;
+        }
 
         if (s.w2_repack.calls > 0u) {
             agg.w2_repack.calls += s.w2_repack.calls;
@@ -2004,6 +2008,14 @@ public:
                                      std::span<const Token> prefix,
                                      std::size_t blob_bytes,
                                      const std::function<void()>& fn);
+    // Wave-15V: opt-in deterministic mid-drain test hook invoked inside
+    // DrainPendingL2HintRevokesLocked right after PopPendingL2Revoke returns true
+    // and before radix_control_mu is acquired. Acquires kv_hint_l2_drain_mu so no
+    // in-flight callback runs after SetMidDrainL2RevokeHookForTest(nullptr, nullptr)
+    // returns (callers blocking inside a callback latch must release the latch
+    // before clearing/replacing the hook). Zero-overhead no-op when unset or when
+    // SONDER_WAVE15M is disabled.
+    void SetMidDrainL2RevokeHookForTest(void (*fn)(void*) noexcept, void* ctx) noexcept;
     // Wave-15T: exercises prefix_coalescer admission + SyncCoalescerStats() -> teardown
     // so tests verify non-zero backend active_slots, active_groups, and RoleOf counts.
     void WithCoalescerGroupForTest(std::string_view cache_scope,

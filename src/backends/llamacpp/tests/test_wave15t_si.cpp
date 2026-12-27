@@ -488,7 +488,7 @@ TEST_CASE("wave15t: backend L2 link refreshes soft lease and exposes Radix sessi
 
     CHECK(be.GetRadixSessionBytes("nonexistent") == 0u);
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     const std::string p_hex(64u, '1');
     const std::string s_hex(64u, '2');
     const std::string cal_hex(64u, '3');
@@ -684,7 +684,7 @@ TEST_CASE("wave15t: /v1/sonder/health exposes Wave-15T diagnostics and inspect s
     REQUIRE(q8_bytes_v != nullptr);
     CHECK(q8_bytes_v->as_int() == 0);
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     const std::string p_hex(64u, 'a');
     const std::string s_hex(64u, 'b');
     const std::string cal_hex(64u, 'c');

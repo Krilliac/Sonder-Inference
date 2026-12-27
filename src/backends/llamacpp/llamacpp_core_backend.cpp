@@ -1604,6 +1604,7 @@ struct RuntimeState {
                     {"max_touched_vocab", cplm.max_touched_vocab},
                     {"last_touched_vocab", cplm.last_touched_vocab},
                     {"q8_projection_bytes", cplm.q8_projection_bytes},
+                    {"max_pointer_key_bytes", cplm.max_pointer_key_bytes},
                     {"richgate_active", false},
                     {"tree2_draft_active", false},
                     {"tree2_budget_active", false},

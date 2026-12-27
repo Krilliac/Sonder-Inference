@@ -177,7 +177,7 @@ std::string WriteTinyLlamaGguf(const std::string& suffix) {
     return path;
 }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 std::string Sha256Hex(std::string_view s) {
     const auto d = Ocsr14Sha256(reinterpret_cast<const std::uint8_t*>(s.data()), s.size());
     return Ocsr14BytesToHex(d.data(), d.size());
@@ -239,6 +239,7 @@ HttpReply SendRawHttp(std::uint16_t port, const std::string& raw_request) {
     };
     WSADATA wsa{};
     const ScopedWsa wsa_guard{WSAStartup(MAKEWORD(2, 2), &wsa) == 0};
+    REQUIRE(wsa_guard.active);
     const ScopedSocket sock{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
     REQUIRE(sock.fd != INVALID_SOCKET);
     sockaddr_in addr{};
@@ -309,7 +310,7 @@ HttpReply HttpGet(std::uint16_t port, std::string_view path, const std::string& 
     return SendRawHttp(port, req);
 }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 HttpReply HttpPost(std::uint16_t port,
                    std::string_view path,
                    const std::string& body,
@@ -353,7 +354,7 @@ TEST_CASE("wave15u: PrefixCoalescer::Configure is noexcept and resets active sta
 }
 
 TEST_CASE("wave15u: end-to-end revoke/expire -> drain -> re-link -> ApplyKvPrefixHintJson refreshes L2 soft lease") {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     std::atomic<std::uint64_t> now{10'000u};
     LlamaCppBackend be;
     be.SetRadixCacheClock([&]() { return now.load(std::memory_order_acquire); });
@@ -429,7 +430,7 @@ TEST_CASE("wave15u: end-to-end revoke/expire -> drain -> re-link -> ApplyKvPrefi
 }
 
 TEST_CASE("wave15u: concurrent drain, RegisterKvPrefixResidentFromL2, and ApplyKvPrefixHintJson barrier") {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     std::atomic<std::uint64_t> now{50'000u};
     LlamaCppBackend be;
     be.SetRadixCacheClock([&]() { return now.load(std::memory_order_acquire); });
@@ -723,7 +724,7 @@ TEST_CASE("wave15u: /v1/sonder/health exposes estimator fields and inspect remai
     CHECK(rt_bp->find("estimator_mixed_samples")->as_int() == 0);
     CHECK(rt_bp->find("estimator_last_observed_ms")->as_double() == doctest::Approx(0.0));
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     const std::string p_hex(64u, 'a');
     const std::string s_hex(64u, 'b');
     const std::string cal_hex(64u, 'c');

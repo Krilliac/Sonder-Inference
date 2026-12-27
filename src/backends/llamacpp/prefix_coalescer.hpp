@@ -518,9 +518,9 @@ public:
         }
         std::optional<std::size_t> earliest;
         for (const std::size_t f_idx : it->second.followers) {
-            const auto fit = slots_.find(f_idx);
-            if (fit == slots_.end()) continue;
-            const std::size_t t = fit->second.target_shared_len;
+            if (ProducerOf(f_idx) != producer_slot) continue;
+            const std::size_t t = TargetSharedLen(f_idx);
+            if (t == 0u) continue;
             if (!earliest.has_value() || t < *earliest) {
                 earliest = t;
             }

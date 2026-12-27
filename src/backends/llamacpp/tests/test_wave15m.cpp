@@ -34,7 +34,7 @@
 #include "sonder/sampling/chain.hpp"
 #include "sonder/sampling/config.hpp"
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 #include "sonder_hybrid_routed_group.h"
 #include "sonder_pq2_routed_moe.h"
 #endif
@@ -168,7 +168,7 @@ std::string MakeHintJson(
            ",\"ttl_ms\":" + std::to_string(ttl_ms) + "}";
 }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 void PackQ4ExpertFromPq2(const std::uint8_t* pq2_data, int width, int ffn,
                          std::vector<std::uint8_t>& out_q4) {
     // Losslessly repack type-142 PQ2_0 {-1,0,1,2} into JPair (gate/up) and JPanel (down) Q4_0.
@@ -389,7 +389,7 @@ TEST_CASE("wave15m Seam 3: RunOwnedLogitsSummary diagnostics & DispatchPq2Placem
 #endif
 }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 TEST_CASE("wave15m lane03: 87.08 MiB hybrid Q4_0+PQ2_0 MoE tier plan & 0-bit-diff parity") {
     // Exact lane03 16-expert (2 layers x 8) 88 MiB budget -> 6 Q4 + 10 PQ2 = 87.0762 MiB.
     constexpr std::size_t kQ4Bytes = 8515584u;   // 8.1211 MiB
@@ -1014,7 +1014,7 @@ TEST_CASE("wave15m R3 end-to-end: LoadFromMemory 12f_decl/lazy_pregate, Truncate
     CHECK(be.ApplyKvPrefixHintJson(hid, hjson) == KvPrefixHintOutcome::kBusy);
     be.NotifyKvPrefixHintForegroundEnd();
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (HasRoutedMoeAvx2Support()) {
         constexpr int kW = 128, kF = 128;
         const std::size_t pm = static_cast<std::size_t>(kF) * (kW / 128) * 34u;

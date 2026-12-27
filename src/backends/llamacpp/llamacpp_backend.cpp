@@ -78,7 +78,7 @@
 #elif defined(__x86_64__) || defined(__i386__)
 #include <xmmintrin.h>
 #endif
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 #include "si_kv_prefix_receiver.hpp"
 #include "sonder_hybrid_routed_group.h"
 #endif
@@ -1381,13 +1381,20 @@ struct LlamaCppBackend::Impl {
 
     // Strict lock hierarchy (never nest kv_hint_receiver.mu_ and radix_control_mu in either direction):
     //   kv_hint_l2_drain_mu -> (kv_hint_receiver.mu_ OR radix_control_mu).
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     std::mutex kv_hint_l2_drain_mu;
+    std::atomic<bool> has_mid_drain_l2_revoke_hook_for_test{false};
+    void (*mid_drain_l2_revoke_hook_fn_for_test)(void*) noexcept = nullptr;
+    void* mid_drain_l2_revoke_hook_ctx_for_test = nullptr;
 
     // Caller must hold kv_hint_l2_drain_mu (and neither kv_hint_receiver.mu_ nor radix_control_mu).
     void DrainPendingL2HintRevokesLocked() noexcept {
         kv_hint::LinkedHintTarget rev;
         while (kv_hint_receiver.PopPendingL2Revoke(rev)) {
+            if (has_mid_drain_l2_revoke_hook_for_test.load(std::memory_order_relaxed) &&
+                mid_drain_l2_revoke_hook_fn_for_test != nullptr) {
+                mid_drain_l2_revoke_hook_fn_for_test(mid_drain_l2_revoke_hook_ctx_for_test);
+            }
             std::lock_guard<std::mutex> lk(radix_control_mu);
             kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
             (void)radix_cache.RevokeHintSoftLease(rev.tokens, rev.session_key, rev.cache_scope);
@@ -1414,7 +1421,7 @@ struct LlamaCppBackend::Impl {
 
     // Bounded L2 host-RAM Radix prefix cache (`cache_ram_mib`).
     RadixPrefixCache radix_cache;
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     kv_hint::KvPrefixHintReceiver kv_hint_receiver{16u * 1024u * 1024u};
     mutable std::mutex hybrid_moe_mu;
     std::vector<HybridExpert> hybrid_bank;
@@ -1717,6 +1724,7 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_max{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_last{0};
     std::atomic<std::uint64_t> stat_cplm_q8_projection_bytes{0};
+    std::atomic<std::uint64_t> stat_cplm_pointer_key_bytes_max{0};
 
     // Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack counters.
     std::atomic<std::uint64_t> stat_w2_repack_calls{0};
@@ -1746,6 +1754,14 @@ struct LlamaCppBackend::Impl {
         while (touched > prev &&
                !stat_cplm_touched_vocab_max.compare_exchange_weak(
                    prev, touched, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
+    }
+
+    void RecordCplmPointerKeyBytes(std::uint64_t bytes) noexcept {
+        std::uint64_t prev = stat_cplm_pointer_key_bytes_max.load(std::memory_order_relaxed);
+        while (bytes > prev &&
+               !stat_cplm_pointer_key_bytes_max.compare_exchange_weak(
+                   prev, bytes, std::memory_order_relaxed, std::memory_order_relaxed)) {
         }
     }
 
@@ -2616,6 +2632,7 @@ struct LlamaCppBackend::Impl {
         stat_cplm_touched_vocab_max.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_last.store(0u, std::memory_order_relaxed);
         stat_cplm_q8_projection_bytes.store(0u, std::memory_order_relaxed);
+        stat_cplm_pointer_key_bytes_max.store(0u, std::memory_order_relaxed);
         stat_w2_repack_calls.store(0u, std::memory_order_relaxed);
         stat_w2_repack_pq2_groups.store(0u, std::memory_order_relaxed);
         stat_w2_repack_q4_groups.store(0u, std::memory_order_relaxed);
@@ -3030,7 +3047,7 @@ struct LlamaCppBackend::Impl {
     // host-RAM Radix prefix cache (strictly enforcing LRU eviction BEFORE
     // allocating the state buffer).
     void SnapshotSlotToL2(std::size_t slot_idx, llama_seq_id slot_id) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         (void)kv_hint_receiver.Tick();
         DrainPendingL2HintRevokes();
 #endif
@@ -3082,13 +3099,13 @@ struct LlamaCppBackend::Impl {
         const std::size_t total_need = sz + dft_sz + pending_bytes;
         const std::size_t used_before = radix_cache.used_bytes();
         if (!radix_cache.ReserveBeforeAlloc(total_need, stoks, session_key, !session_key.empty(), cache_scope)) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
             kv_hint_receiver.OnMemoryPressure(true);
             DrainPendingL2HintRevokes();
 #endif
             return;
         }
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         const bool evicted_for_space = radix_cache.used_bytes() < used_before;
         if (evicted_for_space) {
             kv_hint_receiver.OnMemoryPressure(true);
@@ -3131,7 +3148,7 @@ struct LlamaCppBackend::Impl {
             entry.state_blob.size() + entry.dft_state_blob.size() +
             entry.mtp_pending_h.size() * sizeof(float);
         bool published_verified_fg = false;
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         if (session_key.empty()) {
             kv_hint::Binding matched_binding{};
             if (kv_hint_receiver.TryFindUnconsumedForegroundBinding(cache_scope, stoks, matched_binding)) {
@@ -3169,7 +3186,7 @@ struct LlamaCppBackend::Impl {
         }
 #endif
         const bool inserted = radix_cache.Insert(stoks, std::move(entry), cache_scope);
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         if (inserted) {
             if (!published_verified_fg && !session_key.empty() && !cache_scope.empty()) {
                 (void)DrainAndRegisterResidentFromL2(
@@ -3484,6 +3501,7 @@ struct LlamaCppBackend::Impl {
                     return false;
                 }
             }
+            RecordCplmPointerKeyBytes(static_cast<std::uint64_t>(cplm_sessions[slot_idx].pointer_key_bytes()));
             return true;
         } catch (const std::exception& ex) {
             if (err_out != nullptr) *err_out = ex.what();
@@ -3536,6 +3554,7 @@ struct LlamaCppBackend::Impl {
             if (!ok) {
                 return nullptr;
             }
+            RecordCplmPointerKeyBytes(static_cast<std::uint64_t>(cplm_sessions[cplm_slot_idx].pointer_key_bytes()));
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
             cplm_last_score = cplm_res;
             if (cplm_slot_idx < tree_prior.size() && tree_prior[cplm_slot_idx].enabled) {
@@ -7325,6 +7344,19 @@ void LlamaCppBackend::WithPinnedRadixEntryForTest(std::string_view cache_scope,
     }
 }
 
+void LlamaCppBackend::SetMidDrainL2RevokeHookForTest(void (*fn)(void*) noexcept, void* ctx) noexcept {
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    if (!impl_) return;
+    std::lock_guard<std::mutex> drain_lk(impl_->kv_hint_l2_drain_mu);
+    impl_->mid_drain_l2_revoke_hook_fn_for_test = fn;
+    impl_->mid_drain_l2_revoke_hook_ctx_for_test = (fn != nullptr) ? ctx : nullptr;
+    impl_->has_mid_drain_l2_revoke_hook_for_test.store(fn != nullptr, std::memory_order_relaxed);
+#else
+    (void)fn;
+    (void)ctx;
+#endif
+}
+
 void LlamaCppBackend::WithCoalescerGroupForTest(std::string_view cache_scope,
                                                 std::span<const Token> prefix,
                                                 std::size_t follower_count,
@@ -7372,7 +7404,7 @@ bool LlamaCppBackend::RegisterKvPrefixResidentFromL2(
     std::string_view cache_scope,
     std::size_t bytes,
     bool require_scope_match) noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     return impl_->DrainAndRegisterResidentFromL2(
         tokens, session_key, cache_scope, bytes, require_scope_match);
@@ -7878,6 +7910,7 @@ CplmDiagnostics LlamaCppBackend::GetCplmDiagnostics() const noexcept {
     out.max_touched_vocab = impl_->stat_cplm_touched_vocab_max.load(std::memory_order_relaxed);
     out.last_touched_vocab = impl_->stat_cplm_touched_vocab_last.load(std::memory_order_relaxed);
     out.q8_projection_bytes = impl_->stat_cplm_q8_projection_bytes.load(std::memory_order_relaxed);
+    out.max_pointer_key_bytes = impl_->stat_cplm_pointer_key_bytes_max.load(std::memory_order_relaxed);
     return out;
 }
 
@@ -8409,7 +8442,7 @@ RadixSoftLeaseDiagnostics LlamaCppBackend::GetRadixSoftLeaseDiagnostics() const 
     out.pinned_entries = static_cast<std::uint64_t>(impl_->radix_cache.pinned_entries());
     out.active_leases = impl_->radix_cache.active_soft_leases();
     out.session_soft_lease_cap_bytes = impl_->radix_cache.session_soft_lease_cap_bytes();
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     out.hint_pinned_entries = static_cast<std::uint64_t>(impl_->kv_hint_receiver.Cache().pinned_entries());
 #endif
     return out;
@@ -8425,7 +8458,7 @@ bool LlamaCppBackend::AuthorizeKvPrefixHintScope(
     std::uint64_t revision,
     std::uint64_t generation,
     std::span<const Token> tokens) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     kv_hint::Binding b;
     b.owner = {owner.principal, owner.scope, owner.model, owner.tokenizer, owner.chat_template};
@@ -8448,7 +8481,7 @@ bool LlamaCppBackend::AuthorizeKvPrefixHintScope(
 KvPrefixHintOutcome LlamaCppBackend::ApplyKvPrefixHintJson(
     const KvPrefixHintIdentity& auth,
     std::string_view json) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return KvPrefixHintOutcome::kDenied;
     kv_hint::Identity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
     kv_hint::LinkedHintTarget linked;
@@ -8486,19 +8519,19 @@ KvPrefixHintOutcome LlamaCppBackend::ApplyKvPrefixHintJson(
 }
 
 void LlamaCppBackend::NotifyKvPrefixHintForegroundStart() noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (impl_) impl_->kv_hint_receiver.OnForegroundRequestStart();
 #endif
 }
 
 void LlamaCppBackend::NotifyKvPrefixHintForegroundEnd() {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (impl_) impl_->kv_hint_receiver.OnForegroundRequestEnd();
 #endif
 }
 
 bool LlamaCppBackend::TickKvPrefixHints() noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     const bool ok = impl_->kv_hint_receiver.Tick();
     impl_->DrainPendingL2HintRevokes();
@@ -8511,7 +8544,7 @@ bool LlamaCppBackend::TickKvPrefixHints() noexcept {
 bool LlamaCppBackend::RevokeKvPrefixHintGeneration(
     const KvPrefixHintIdentity& auth,
     std::uint64_t minimum_generation) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     kv_hint::Identity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
     const bool ok = impl_->kv_hint_receiver.RevokeKvPrefixGeneration(id, minimum_generation);
@@ -8528,7 +8561,7 @@ bool LlamaCppBackend::RevokeKvPrefixHintGeneration(
 bool LlamaCppBackend::RevokeKvPrefixHintJson(
     const KvPrefixHintIdentity& auth,
     std::string_view json) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     kv_hint::RevokeHint rh;
     if (!kv_hint::ParseCanonicalRevoke(json, rh)) {
@@ -8548,7 +8581,7 @@ bool LlamaCppBackend::RevokeKvPrefixHintByPrincipalScope(
     std::string_view principal,
     std::string_view scope,
     std::uint64_t minimum_generation) noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return false;
     const bool ok = impl_->kv_hint_receiver.RevokeKvPrefixByPrincipalScope(
         principal, scope, minimum_generation);
@@ -8568,7 +8601,7 @@ bool LlamaCppBackend::PublishVerifiedForegroundPrefix(
     double estimated_recompute_ms,
     std::span<const std::uint8_t> dft_state_blob,
     std::span<const float> mtp_pending_h) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_ || state_blob.empty() || !std::isfinite(estimated_recompute_ms) ||
         estimated_recompute_ms < 0.0) {
         return false;
@@ -8606,7 +8639,7 @@ bool LlamaCppBackend::PublishVerifiedForegroundPrefix(
 
 std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
     const KvPrefixHintIdentity& owner_identity) const {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return std::nullopt;
     const kv_hint::Identity auth{
         owner_identity.principal, owner_identity.scope, owner_identity.model,
@@ -8652,7 +8685,7 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHintBy
     std::string_view model_filter,
     std::string_view tokenizer_filter,
     std::string_view chat_template_filter) const {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return std::nullopt;
     std::size_t l1_session_bytes = 0u;
     std::string l2_session_key;
@@ -8698,14 +8731,14 @@ void LlamaCppBackend::SetRadixCacheClock(std::function<std::uint64_t()> clock_ms
         impl_->kv_hint_l2_epoch.fetch_add(1u, std::memory_order_acq_rel);
         impl_->radix_cache.SetClock(clock_ms);
     }
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     impl_->kv_hint_receiver.SetClock(std::move(clock_ms));
     impl_->DrainPendingL2HintRevokes();
 #endif
 }
 
 std::size_t LlamaCppBackend::GetPendingL2HintRevokeCount() const noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_) return 0u;
     return impl_->kv_hint_receiver.PendingL2RevokeCount();
 #else
@@ -8764,7 +8797,7 @@ bool LlamaCppBackend::BindHybridRoutedBank(
     int ffn,
     std::size_t vcache_budget_bytes,
     bool had32) {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_ || !expert_ptrs || !expert_bytes || !expert_freq || num_experts <= 0 ||
         width <= 0 || width > 2048 || (width % 128) != 0 ||
         ffn <= 0 || ffn > 65536 || (ffn % 32) != 0 || (ffn % 128) != 0) {
@@ -8820,7 +8853,7 @@ bool LlamaCppBackend::ExecuteHybridRoutedMoe(
     const void* x_jq8, std::size_t nx,
     void* hidden_jq8, std::size_t nh,
     float* y, std::size_t ny) noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!impl_ || batch < 1 || batch > 4 || slots < 1 || slots > 3) return false;
     std::lock_guard<std::mutex> lk(impl_->hybrid_moe_mu);
     if (!impl_->hybrid_bound || impl_->hybrid_bank.empty()) return false;
@@ -8859,7 +8892,7 @@ bool LlamaCppBackend::ComputeHybridMoeTierPlan(
     std::size_t pq2_expert_bytes,
     std::size_t vcache_budget_bytes,
     std::uint8_t* out_tier) const noexcept {
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (!::ComputeOptimalHybridTierPlan(expert_freq, num_experts, q4_expert_bytes,
                                         pq2_expert_bytes, vcache_budget_bytes, out_tier)) {
         return false;
@@ -8883,7 +8916,7 @@ bool LlamaCppBackend::ComputeHybridMoeTierPlan(
 
 HybridMoeVcacheDiagnostics LlamaCppBackend::GetHybridMoeVcacheDiagnostics() const noexcept {
     HybridMoeVcacheDiagnostics out{};
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     out.compiled = true;
 #else
     out.compiled = false;
@@ -10220,7 +10253,7 @@ GenerateResult LlamaCppBackend::Generate(const GenerateRequest& request, const T
         return fail(ErrorCode::kDecodeFailed, dh.FormatMessage());
     }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     struct ForegroundHintGuard {
         Impl* impl = nullptr;
         explicit ForegroundHintGuard(Impl* p) noexcept : impl(p) {
@@ -13056,7 +13089,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             }
         }
         if (victim == slots.size()) return false;
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         kv_hint_receiver.OnMemoryPressure(true);
         DrainPendingL2HintRevokes();
 #endif

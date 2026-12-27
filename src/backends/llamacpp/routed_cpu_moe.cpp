@@ -9,7 +9,7 @@
 #if defined(SONDER_WAVE15L)
 #include "sonder_pq2_routed_group.h"
 #endif
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 #include "pq2_dispatch.hpp"
 #include "sonder_hybrid_routed_group.h"
 #endif
@@ -256,7 +256,7 @@ bool EvaluatePq2Routed(const Pq2Layer& layer,
 #endif
 }
 
-#if defined(SONDER_WAVE15M)
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 // Production hybrid Q4_0+PQ2_0 MoE placement & post-router execution hook (`SONDER_WAVE15M`).
 bool EvaluateHybridRouted(const HybridRoutes& routes,
                           const HybridExpert* bank,
