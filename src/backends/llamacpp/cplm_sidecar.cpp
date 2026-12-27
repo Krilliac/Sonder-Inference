@@ -502,7 +502,7 @@ void ScalarPointerDotsCplmQ8_0(const CplmPointerBlockQ8_0* q_blocks, const CplmP
     return std::bit_cast<float>(u);
 }
 
-[[nodiscard]] inline void RmsNormInPlace(float* x, const float* weight_opt, std::size_t dim, float eps) noexcept {
+inline void RmsNormInPlace(float* x, const float* weight_opt, std::size_t dim, float eps) noexcept {
     double sum_sq = 0.0;
     for (std::size_t i = 0; i < dim; ++i) {
         const double v = static_cast<double>(x[i]);

@@ -2020,11 +2020,12 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
     {
         det::ServeCliConfig c;
         std::string e;
-        REQUIRE(build_cli({"--backend", "llamacpp", "--model", "m.gguf",
-                           "--enable-fused-q4-cpu-moe-swiglu",
-                           "--max-pending-requests", "32",
-                           "--max-pending-prompt-bytes", "2097152"},
-                          c, e) == 0);
+        REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "m.gguf",
+                                                 "--enable-fused-q4-cpu-moe-swiglu",
+                                                 "--max-pending-requests", "32",
+                                                 "--max-pending-prompt-bytes", "2097152"},
+                                                c, e),
+                        e);
         CHECK(c.options.backend.llamacpp_enable_fused_q4_cpu_moe_swiglu == std::optional<bool>(true));
         CHECK(c.options.backend.llamacpp_max_pending_requests == std::optional<std::size_t>(32u));
         CHECK(c.options.backend.llamacpp_max_pending_prompt_bytes == std::optional<std::size_t>(2097152u));

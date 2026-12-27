@@ -7483,6 +7483,7 @@ void LlamaCppBackend::ResetSpeculativeDistributionWindow() noexcept {
     impl_->spec_verifier.reset_distribution_observations();
 }
 
+#if defined(SONDER_WAVE15K)
 namespace {
 
 [[nodiscard]] bool HasW2RepackRuntimeSupport() noexcept {
@@ -7544,6 +7545,7 @@ namespace {
 }
 
 }  // namespace
+#endif
 
 Status LlamaCppBackend::CalibrateW2RepackPq2(std::span<const float> input,
                                             std::span<std::uint8_t> output,
@@ -7656,6 +7658,7 @@ bool LlamaCppBackend::IsWave15nLazyTree2Enabled() const noexcept {
     return impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire);
 }
 
+#if defined(SONDER_WAVE15K)
 namespace {
 
 [[nodiscard]] bool IsLowerHex64(std::string_view s) noexcept {
@@ -7668,6 +7671,7 @@ namespace {
 }
 
 }  // namespace
+#endif
 
 W2RepackTierDecision SelectW2RepackExecutionTier(
     std::size_t group_count,

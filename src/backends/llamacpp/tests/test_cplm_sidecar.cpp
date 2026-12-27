@@ -1452,13 +1452,13 @@ TEST_CASE("cplm sidecar: Wave-10 CSR v1 inline self-contained parity and fail-cl
         if (opts.dense) {
             add_t("cplm_head.lex_uni_keys", "I64", "[2]", [&](auto& b) { append_i64(b, 5); append_i64(b, 9); });
             add_t("cplm_head.lex_uni_ids", "I32", "[2,3]", [&](auto& b) {
-                append_u32(b, 20); append_u32(b, 21); append_u32(b, kV);
-                append_u32(b, 22); append_u32(b, kV); append_u32(b, kV);
+                append_u32(b, 20); append_u32(b, 21); append_u32(b, static_cast<std::uint32_t>(kV));
+                append_u32(b, 22); append_u32(b, static_cast<std::uint32_t>(kV)); append_u32(b, static_cast<std::uint32_t>(kV));
             });
             add_f("cplm_head.lex_uni_cnts", "[2,3]", {12.0F, 5.0F, 0.0F, 7.0F, 0.0F, 0.0F});
             add_t("cplm_head.lex_bi_keys", "I64", "[1]", [&](auto& b) { append_i64(b, (5LL << 32) | 9LL); });
             add_t("cplm_head.lex_bi_ids", "I32", "[1,3]", [&](auto& b) {
-                append_u32(b, 30); append_u32(b, 31); append_u32(b, kV);
+                append_u32(b, 30); append_u32(b, 31); append_u32(b, static_cast<std::uint32_t>(kV));
             });
             add_f("cplm_head.lex_bi_cnts", "[1,3]", {9.0F, 4.0F, 0.0F});
         } else {

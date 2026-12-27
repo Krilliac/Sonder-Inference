@@ -3,6 +3,7 @@
 #pragma once
 #include "wave15i_head.hpp"
 #include "wave15k_head.h"
+#include <cmath>
 #include <cstddef>
 
 namespace sonder::backends::llamacpp {

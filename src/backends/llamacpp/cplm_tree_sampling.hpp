@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include "cplm_tree_spec_engine.hpp"
 
 namespace sonder::backends::llamacpp::tree_spec {
