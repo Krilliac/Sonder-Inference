@@ -321,6 +321,9 @@ struct LlamaCppKvPrefixHintMetrics {
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;
+    std::size_t dft_state_blob_bytes = 0;
+    std::size_t mtp_pending_h_len = 0;
+    std::uint64_t pinned_entries = 0;
 };
 [[nodiscard]] std::optional<LlamaCppKvPrefixHintMetrics> inspect_llamacpp_kv_prefix_hint(
     const Backend& backend,

@@ -404,10 +404,46 @@ public:
         return TickLocked();
     }
 
+    void SetClock(RadixClockMsFn clock) {
+        std::lock_guard<std::mutex> lock(mu_);
+        // Preempt active leases from the prior clock epoch before swapping clocks
+        // so higher-epoch deadlines cannot outlive a lower-epoch replacement clock.
+        Preempt();
+        cache_.SetClock(std::move(clock));
+        last_now_ = 0;
+        clock_failed_ = false;
+    }
+
     [[nodiscard]] std::optional<RadixEntryMetrics> Inspect(const Identity& auth) const {
         std::lock_guard<std::mutex> lock(mu_);
         const auto* r = Find(auth.scope);
         if (!r || r->binding.owner != auth) return std::nullopt;
+        return cache_.InspectEntry(r->binding.tokens, r->key);
+    }
+
+    [[nodiscard]] std::optional<RadixEntryMetrics> InspectByPrincipalScope(
+        std::string_view principal,
+        std::string_view scope,
+        std::string_view model_filter = {},
+        std::string_view tokenizer_filter = {},
+        std::string_view chat_template_filter = {}) const {
+        if (!wire_detail::IsHex(principal) || !wire_detail::IsHex(scope)) {
+            return std::nullopt;
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        const auto* r = Find(scope);
+        if (!r || r->binding.owner.principal != principal) {
+            return std::nullopt;
+        }
+        if (!model_filter.empty() && r->binding.owner.model != model_filter) {
+            return std::nullopt;
+        }
+        if (!tokenizer_filter.empty() && r->binding.owner.tokenizer != tokenizer_filter) {
+            return std::nullopt;
+        }
+        if (!chat_template_filter.empty() && r->binding.owner.chat_template != chat_template_filter) {
+            return std::nullopt;
+        }
         return cache_.InspectEntry(r->binding.tokens, r->key);
     }
 

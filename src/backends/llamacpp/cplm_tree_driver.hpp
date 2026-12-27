@@ -7,6 +7,7 @@
 #endif
 #include "cplm_tree_spec_engine.hpp"
 #include "cplm_tree_sampling.hpp"
+#include <cmath>
 #include <vector>
 
 namespace sonder::backends::llamacpp::tree_spec {
@@ -318,6 +319,38 @@ struct TreeDriver {
             return CompactWinner(ctx, plan, result);
         } catch (...) {
             return false;
+        }
+    }
+
+    // Production single-row speculative verification wrapper around VerifyRow()
+    // with finite-input validation on logits, temperature, top_p, and proposals.
+    template <class UniformSource>
+    [[nodiscard]] Draw VerifySpeculativeRow(std::span<double> logits,
+                                            std::span<Id> order,
+                                            double temperature,
+                                            double top_p,
+                                            std::span<const Proposal> kids,
+                                            UniformSource&& next) const noexcept {
+        if (logits.empty() || order.size() < logits.size() || kids.size() > 3u ||
+            !std::isfinite(temperature) || temperature < 0.0 ||
+            !std::isfinite(top_p) || top_p <= 0.0 || top_p > 1.0) {
+            return {};
+        }
+        for (const double v : logits) {
+            if (!std::isfinite(v)) {
+                return {};
+            }
+        }
+        for (const auto& kid : kids) {
+            if (kid.token < 0 || static_cast<std::size_t>(kid.token) >= logits.size() ||
+                !std::isfinite(kid.weight) || kid.weight < 0.0) {
+                return {};
+            }
+        }
+        try {
+            return VerifyRow(logits, order, temperature, top_p, kids, std::forward<UniformSource>(next));
+        } catch (...) {
+            return {};
         }
     }
 

@@ -948,6 +948,18 @@ public:
         (void)canonical_revoke_json;
         return Status(ErrorCode::unsupported, "kv_prefix_revoke unsupported");
     }
+    // Optional `sonder.runtime.kv_prefix_inspect/1` wire handler used by
+    // POST /v1/sonder/kv-prefix/inspect without coupling the HTTP server to a backend.
+    virtual Result<std::string> inspect_kv_prefix_hint_json(std::string_view request_json) const {
+        (void)request_json;
+        return Status(ErrorCode::unsupported, "kv_prefix_inspect unsupported");
+    }
+    // Optional `sonder.runtime.w2_repack_plan_request/1` wire handler used by
+    // POST /v1/sonder/w2-repack/plan without coupling the HTTP server to a backend.
+    virtual Result<std::string> plan_w2_repack_tier_json(std::string_view request_json) const {
+        (void)request_json;
+        return Status(ErrorCode::unsupported, "w2_repack_plan unsupported");
+    }
 };
 
 }  // namespace sonder::inference

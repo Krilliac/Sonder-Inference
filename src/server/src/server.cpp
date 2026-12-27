@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -927,6 +928,255 @@ struct Server::Impl {
             }
         }
         write_json(ex, 200, json::Object{{"ok", true}, {"revoked", any_revoked}});
+    }
+
+    static bool is_lower_hex64(std::string_view s) noexcept {
+        if (s.size() != 64u) return false;
+        for (const char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    static bool is_printable_ascii_bounded(std::string_view s, std::size_t max_len) noexcept {
+        if (s.size() > max_len) return false;
+        for (const char ch : s) {
+            const auto c = static_cast<unsigned char>(ch);
+            if (c < 0x20u || c > 0x7Eu) return false;
+        }
+        return true;
+    }
+
+    static std::optional<std::string> validate_kv_prefix_inspect_json(std::string_view body) {
+        if (body.empty() || body.size() > kKvPrefixInspectMaxBodyBytes) {
+            return std::string("invalid kv_prefix_inspect request size");
+        }
+        const auto parsed = json::parse(body, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                                /*reject_duplicate_keys=*/true});
+        if (!parsed.ok() || !parsed.value().is_object()) {
+            return std::string("invalid sonder.runtime.kv_prefix_inspect/1 JSON payload");
+        }
+        bool has_schema = false;
+        bool has_principal = false;
+        bool has_scope = false;
+        for (const auto& [k, v] : parsed.value().as_object()) {
+            if (k == "schema") {
+                if (!v.is_string() || v.as_string() != "sonder.runtime.kv_prefix_inspect/1") {
+                    return std::string("invalid schema for kv_prefix_inspect");
+                }
+                has_schema = true;
+            } else if (k == "principal_sha256") {
+                if (!v.is_string() || !is_lower_hex64(v.as_string())) {
+                    return std::string("principal_sha256 must be 64 lowercase hex");
+                }
+                has_principal = true;
+            } else if (k == "scope_sha256") {
+                if (!v.is_string() || !is_lower_hex64(v.as_string())) {
+                    return std::string("scope_sha256 must be 64 lowercase hex");
+                }
+                has_scope = true;
+            } else if (k == "model_id" || k == "tokenizer" || k == "chat_template") {
+                if (!v.is_string() || !is_printable_ascii_bounded(v.as_string(), 128u)) {
+                    return k + " must be printable ASCII <= 128 chars";
+                }
+            } else {
+                return "unknown key in kv_prefix_inspect payload: " + k;
+            }
+        }
+        if (!has_schema || !has_principal || !has_scope) {
+            return std::string("kv_prefix_inspect requires schema, principal_sha256, and scope_sha256");
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<std::string> validate_w2_repack_plan_json(std::string_view body) {
+        if (body.empty() || body.size() > kW2RepackPlanMaxBodyBytes) {
+            return std::string("invalid w2_repack_plan request size");
+        }
+        const auto parsed = json::parse(body, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                                /*reject_duplicate_keys=*/true});
+        if (!parsed.ok() || !parsed.value().is_object()) {
+            return std::string("invalid sonder.runtime.w2_repack_plan_request/1 JSON payload");
+        }
+        bool has_schema = false;
+        bool has_format = false;
+        bool has_blocks = false;
+        bool has_training = false;
+        for (const auto& [k, v] : parsed.value().as_object()) {
+            if (k == "schema") {
+                if (!v.is_string() || v.as_string() != "sonder.runtime.w2_repack_plan_request/1") {
+                    return std::string("invalid schema for w2_repack_plan");
+                }
+                has_schema = true;
+            } else if (k == "format") {
+                if (!v.is_string() || (v.as_string() != "pq2_0" && v.as_string() != "q4_0")) {
+                    return std::string("format must be pq2_0 or q4_0");
+                }
+                has_format = true;
+            } else if (k == "blocks") {
+                if (!v.is_integer()) {
+                    return std::string("blocks must be an integer");
+                }
+                const auto opt = v.try_as_int();
+                if (!opt.has_value() || *opt < 0 || *opt > 16777216) {
+                    return std::string("blocks must be in [0, 16777216]");
+                }
+                has_blocks = true;
+            } else if (k == "training_active") {
+                if (!v.is_bool()) {
+                    return std::string("training_active must be a boolean");
+                }
+                has_training = true;
+            } else if (k == "igpu_available") {
+                if (!v.is_bool()) {
+                    return std::string("igpu_available must be a boolean");
+                }
+            } else if (k == "ccd1_us_per_group") {
+                if (!v.is_number()) {
+                    return std::string("ccd1_us_per_group must be a number");
+                }
+                double d = 0.0;
+                if (v.is_integer()) {
+                    const auto opt = v.try_as_int();
+                    if (!opt.has_value()) {
+                        return std::string("ccd1_us_per_group out of range");
+                    }
+                    d = static_cast<double>(*opt);
+                } else {
+                    d = v.as_double();
+                }
+                if (!std::isfinite(d) || !(d > 0.0) || d > 1000.0) {
+                    return std::string("ccd1_us_per_group must be finite in (0.0, 1000.0]");
+                }
+            } else {
+                return "unknown key in w2_repack_plan payload: " + k;
+            }
+        }
+        if (!has_schema || !has_format || !has_blocks || !has_training) {
+            return std::string("w2_repack_plan requires schema, format, blocks, and training_active");
+        }
+        return std::nullopt;
+    }
+
+    void handle_kv_prefix_inspect(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (auto err = validate_kv_prefix_inspect_json(body); err.has_value()) {
+                write_error(ex, make_error(400, "invalid_request", *err));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        std::string fallback_json;
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->inspect_kv_prefix_hint_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            const auto parsed_receipt = json::parse(res.value());
+            if (parsed_receipt.ok() && parsed_receipt.value().is_object()) {
+                const json::Value* found_val = parsed_receipt.value().find("found");
+                if (found_val != nullptr && found_val->is_bool() && found_val->as_bool()) {
+                    write_text(ex, 200, "application/json", res.value());
+                    return;
+                }
+            }
+            if (fallback_json.empty()) {
+                fallback_json = res.value();
+            }
+        }
+        if (!fallback_json.empty()) {
+            write_text(ex, 200, "application/json", fallback_json);
+            return;
+        }
+        write_json(ex, 200,
+                   json::Object{
+                       {"ok", true},
+                       {"schema", "sonder.inference.kv_prefix_inspect_receipt/1"},
+                       {"found", false},
+                       {"payload_bytes", std::uint64_t{0}},
+                       {"dft_state_blob_bytes", std::uint64_t{0}},
+                       {"mtp_pending_h_len", std::uint64_t{0}},
+                       {"token_count", std::uint64_t{0}},
+                       {"reuse_count", std::uint64_t{0}},
+                       {"soft_lease_active", false},
+                       {"pin_count", std::uint64_t{0}},
+                       {"pinned_entries", std::uint64_t{0}},
+                   });
+    }
+
+    void handle_w2_repack_plan(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (auto err = validate_w2_repack_plan_json(body); err.has_value()) {
+                write_error(ex, make_error(400, "invalid_request", *err));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->plan_w2_repack_tier_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            write_text(ex, 200, "application/json", res.value());
+            return;
+        }
+        write_error(ex, make_error(501, "not_implemented", "w2_repack_plan unsupported by active backends"));
     }
 
     void handle_chat(Exchange& ex, const RequestHead& head, const std::string& body,
@@ -2252,6 +2502,8 @@ struct Server::Impl {
             case Route::sonder_node: handle_node(ex); break;
             case Route::sonder_plan: handle_plan(ex, checked.body); break;
             case Route::sonder_kv_prefix_revoke: handle_kv_prefix_revoke(ex, checked.body); break;
+            case Route::sonder_kv_prefix_inspect: handle_kv_prefix_inspect(ex, checked.body); break;
+            case Route::sonder_w2_repack_plan: handle_w2_repack_plan(ex, checked.body); break;
             case Route::chat: handle_chat(ex, head, checked.body); break;
             case Route::completions: handle_completions(ex, head, checked.body); break;
             case Route::infill: handle_completions(ex, head, checked.body, /*infill=*/true); break;

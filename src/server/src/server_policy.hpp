@@ -54,6 +54,8 @@ enum class Route {
     sonder_node,
     sonder_plan,
     sonder_kv_prefix_revoke,
+    sonder_kv_prefix_inspect,
+    sonder_w2_repack_plan,
     chat,
     completions,
     infill,
@@ -75,6 +77,10 @@ enum class Route {
 inline constexpr std::size_t kPlanMaxBodyBytes = 64u * 1024u;
 // Maximum JSON request body size accepted by POST /v1/sonder/kv-prefix/revoke.
 inline constexpr std::size_t kKvPrefixRevokeMaxBodyBytes = 4096u;
+// Maximum JSON request body size accepted by POST /v1/sonder/kv-prefix/inspect.
+inline constexpr std::size_t kKvPrefixInspectMaxBodyBytes = 4096u;
+// Maximum JSON request body size accepted by POST /v1/sonder/w2-repack/plan.
+inline constexpr std::size_t kW2RepackPlanMaxBodyBytes = 4096u;
 // Maximum JSON request body size accepted by POST /slots/{id}?action=save|restore.
 inline constexpr std::size_t kSlotActionMaxBodyBytes = 4096u;
 

@@ -59,6 +59,8 @@ RouteInfo lookup_route(std::string_view path) {
     if (path == "/v1/sonder/node") return {Route::sonder_node, "GET"};
     if (path == "/v1/sonder/plan") return {Route::sonder_plan, "POST"};
     if (path == "/v1/sonder/kv-prefix/revoke") return {Route::sonder_kv_prefix_revoke, "POST"};
+    if (path == "/v1/sonder/kv-prefix/inspect") return {Route::sonder_kv_prefix_inspect, "POST"};
+    if (path == "/v1/sonder/w2-repack/plan") return {Route::sonder_w2_repack_plan, "POST"};
     if (path == "/v1/chat/completions") return {Route::chat, "POST"};
     if (path == "/v1/completions") return {Route::completions, "POST"};
     // llama.cpp-compatible fill-in-the-middle (editor plugins such as llama.vscode call /infill).
@@ -577,8 +579,13 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
                 ? std::min(opts.max_body_bytes, kPlanMaxBodyBytes)
                 : (route.route == Route::sonder_kv_prefix_revoke
                        ? std::min(opts.max_body_bytes, kKvPrefixRevokeMaxBodyBytes)
-                       : (route.route == Route::slot_action ? std::min(opts.max_body_bytes, kSlotActionMaxBodyBytes)
-                                                            : opts.max_body_bytes));
+                       : (route.route == Route::sonder_kv_prefix_inspect
+                              ? std::min(opts.max_body_bytes, kKvPrefixInspectMaxBodyBytes)
+                              : (route.route == Route::sonder_w2_repack_plan
+                                     ? std::min(opts.max_body_bytes, kW2RepackPlanMaxBodyBytes)
+                                     : (route.route == Route::slot_action
+                                            ? std::min(opts.max_body_bytes, kSlotActionMaxBodyBytes)
+                                            : opts.max_body_bytes))));
         if (*head.content_length > max_body) {
             return fail(make_error(413, "payload_too_large",
                                    "request body exceeds " + std::to_string(max_body) + " bytes"));

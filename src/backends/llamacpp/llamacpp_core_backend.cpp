@@ -68,6 +68,179 @@ namespace llamacpp_detail {
 
 namespace {
 
+constexpr std::size_t kWave15rWireMaxBytes = 4096u;
+
+bool IsPrintableAsciiBounded(std::string_view s, std::size_t max_len) noexcept {
+    if (s.size() > max_len) return false;
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20u || c > 0x7Eu) return false;
+    }
+    return true;
+}
+
+struct KvPrefixInspectWireRequest {
+    std::string principal_sha256;
+    std::string scope_sha256;
+    std::string model_id;
+    std::string tokenizer;
+    std::string chat_template;
+};
+
+Result<KvPrefixInspectWireRequest> ParseKvPrefixInspectRequestJson(std::string_view raw) {
+    if (raw.empty() || raw.size() > kWave15rWireMaxBytes) {
+        return Status(ErrorCode::invalid_argument, "invalid kv_prefix_inspect request size");
+    }
+    const auto parsed = json::parse(raw, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                           /*reject_duplicate_keys=*/true});
+    if (!parsed.ok()) {
+        return Status(ErrorCode::invalid_argument, "malformed kv_prefix_inspect JSON: " + parsed.status().message());
+    }
+    if (!parsed.value().is_object()) {
+        return Status(ErrorCode::invalid_argument, "kv_prefix_inspect payload must be a JSON object");
+    }
+    const json::Object& obj = parsed.value().as_object();
+    bool has_schema = false;
+    bool has_principal = false;
+    bool has_scope = false;
+    KvPrefixInspectWireRequest req{};
+    for (const auto& [k, v] : obj) {
+        if (k == "schema") {
+            if (!v.is_string() || v.as_string() != "sonder.runtime.kv_prefix_inspect/1") {
+                return Status(ErrorCode::invalid_argument, "invalid schema for kv_prefix_inspect");
+            }
+            has_schema = true;
+        } else if (k == "principal_sha256") {
+            if (!v.is_string() || !sonder::backends::llamacpp::kv_hint::wire_detail::IsHex(v.as_string())) {
+                return Status(ErrorCode::invalid_argument, "principal_sha256 must be 64 lowercase hex");
+            }
+            req.principal_sha256 = v.as_string();
+            has_principal = true;
+        } else if (k == "scope_sha256") {
+            if (!v.is_string() || !sonder::backends::llamacpp::kv_hint::wire_detail::IsHex(v.as_string())) {
+                return Status(ErrorCode::invalid_argument, "scope_sha256 must be 64 lowercase hex");
+            }
+            req.scope_sha256 = v.as_string();
+            has_scope = true;
+        } else if (k == "model_id") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "model_id must be printable ASCII <= 128 chars");
+            }
+            req.model_id = v.as_string();
+        } else if (k == "tokenizer") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "tokenizer must be printable ASCII <= 128 chars");
+            }
+            req.tokenizer = v.as_string();
+        } else if (k == "chat_template") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "chat_template must be printable ASCII <= 128 chars");
+            }
+            req.chat_template = v.as_string();
+        } else {
+            return Status(ErrorCode::invalid_argument, "unknown key in kv_prefix_inspect payload: " + k);
+        }
+    }
+    if (!has_schema || !has_principal || !has_scope) {
+        return Status(ErrorCode::invalid_argument,
+                      "kv_prefix_inspect requires schema, principal_sha256, and scope_sha256");
+    }
+    return req;
+}
+
+struct W2RepackPlanWireRequest {
+    std::string format;
+    std::uint64_t blocks = 0;
+    bool training_active = false;
+    bool igpu_available = false;
+    bool has_ccd1_us_per_group = false;
+    double ccd1_us_per_group = 0.0;
+};
+
+Result<W2RepackPlanWireRequest> ParseW2RepackPlanRequestJson(std::string_view raw) {
+    if (raw.empty() || raw.size() > kWave15rWireMaxBytes) {
+        return Status(ErrorCode::invalid_argument, "invalid w2_repack_plan request size");
+    }
+    const auto parsed = json::parse(raw, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                           /*reject_duplicate_keys=*/true});
+    if (!parsed.ok()) {
+        return Status(ErrorCode::invalid_argument, "malformed w2_repack_plan JSON: " + parsed.status().message());
+    }
+    if (!parsed.value().is_object()) {
+        return Status(ErrorCode::invalid_argument, "w2_repack_plan payload must be a JSON object");
+    }
+    const json::Object& obj = parsed.value().as_object();
+    bool has_schema = false;
+    bool has_format = false;
+    bool has_blocks = false;
+    bool has_training = false;
+    W2RepackPlanWireRequest req{};
+    for (const auto& [k, v] : obj) {
+        if (k == "schema") {
+            if (!v.is_string() || v.as_string() != "sonder.runtime.w2_repack_plan_request/1") {
+                return Status(ErrorCode::invalid_argument, "invalid schema for w2_repack_plan");
+            }
+            has_schema = true;
+        } else if (k == "format") {
+            if (!v.is_string() || (v.as_string() != "pq2_0" && v.as_string() != "q4_0")) {
+                return Status(ErrorCode::invalid_argument, "format must be pq2_0 or q4_0");
+            }
+            req.format = v.as_string();
+            has_format = true;
+        } else if (k == "blocks") {
+            if (!v.is_integer()) {
+                return Status(ErrorCode::invalid_argument, "blocks must be an integer");
+            }
+            const auto opt = v.try_as_int();
+            if (!opt.has_value() || *opt < 0 || *opt > 16777216) {
+                return Status(ErrorCode::invalid_argument, "blocks must be in [0, 16777216]");
+            }
+            req.blocks = static_cast<std::uint64_t>(*opt);
+            has_blocks = true;
+        } else if (k == "training_active") {
+            if (!v.is_bool()) {
+                return Status(ErrorCode::invalid_argument, "training_active must be a boolean");
+            }
+            req.training_active = v.as_bool();
+            has_training = true;
+        } else if (k == "igpu_available") {
+            if (!v.is_bool()) {
+                return Status(ErrorCode::invalid_argument, "igpu_available must be a boolean");
+            }
+            req.igpu_available = v.as_bool();
+        } else if (k == "ccd1_us_per_group") {
+            if (!v.is_number()) {
+                return Status(ErrorCode::invalid_argument, "ccd1_us_per_group must be a number");
+            }
+            double d = 0.0;
+            if (v.is_integer()) {
+                const auto opt = v.try_as_int();
+                if (!opt.has_value()) {
+                    return Status(ErrorCode::invalid_argument, "ccd1_us_per_group out of range");
+                }
+                d = static_cast<double>(*opt);
+            } else {
+                d = v.as_double();
+            }
+            if (!std::isfinite(d) || !(d > 0.0) || d > 1000.0) {
+                return Status(ErrorCode::invalid_argument, "ccd1_us_per_group must be finite in (0.0, 1000.0]");
+            }
+            req.ccd1_us_per_group = d;
+            req.has_ccd1_us_per_group = true;
+        } else {
+            return Status(ErrorCode::invalid_argument, "unknown key in w2_repack_plan payload: " + k);
+        }
+    }
+    if (!has_schema || !has_format || !has_blocks || !has_training) {
+        return Status(ErrorCode::invalid_argument,
+                      "w2_repack_plan requires schema, format, blocks, and training_active");
+    }
+    if (!req.has_ccd1_us_per_group) {
+        req.ccd1_us_per_group = (req.format == "pq2_0") ? 0.15071 : 0.40463;
+    }
+    return req;
+}
+
 std::uint64_t SaturatingAddU64(std::uint64_t a, std::uint64_t b) noexcept {
     return a > std::numeric_limits<std::uint64_t>::max() - b
                ? std::numeric_limits<std::uint64_t>::max()
@@ -3697,6 +3870,74 @@ public:
         return any_ok;
     }
 
+    Result<std::string> inspect_kv_prefix_hint_json(std::string_view request_json) const override {
+        auto parsed = llamacpp_detail::ParseKvPrefixInspectRequestJson(request_json);
+        if (!parsed.ok()) {
+            return parsed.status();
+        }
+        const auto& req = parsed.value();
+        std::optional<lc::KvPrefixHintInspectMetrics> found;
+        if (runtime_state_) {
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                (void)mid;
+                if (rt == nullptr) continue;
+                auto m = rt->InspectKvPrefixHintByPrincipalScope(
+                    req.principal_sha256, req.scope_sha256,
+                    req.model_id, req.tokenizer, req.chat_template);
+                if (m.has_value()) {
+                    found = std::move(m);
+                    break;
+                }
+            }
+        }
+        json::Object out{
+            {"ok", true},
+            {"schema", "sonder.inference.kv_prefix_inspect_receipt/1"},
+            {"found", found.has_value()},
+            {"payload_bytes", static_cast<std::uint64_t>(found ? found->payload_bytes : 0u)},
+            {"dft_state_blob_bytes", static_cast<std::uint64_t>(found ? found->dft_state_blob_bytes : 0u)},
+            {"mtp_pending_h_len", static_cast<std::uint64_t>(found ? found->mtp_pending_h_len : 0u)},
+            {"token_count", static_cast<std::uint64_t>(found ? found->token_count : 0u)},
+            {"reuse_count", found ? found->reuse_count : std::uint64_t{0}},
+            {"soft_lease_active", found ? found->soft_lease_active : false},
+            {"pin_count", static_cast<std::uint64_t>(found ? found->pin_count : 0u)},
+            {"pinned_entries", found ? found->pinned_entries : std::uint64_t{0}},
+        };
+        return json::Value(std::move(out)).dump();
+    }
+
+    Result<std::string> plan_w2_repack_tier_json(std::string_view request_json) const override {
+        auto parsed = llamacpp_detail::ParseW2RepackPlanRequestJson(request_json);
+        if (!parsed.ok()) {
+            return parsed.status();
+        }
+        const auto& req = parsed.value();
+        const std::size_t had32_groups =
+            static_cast<std::size_t>((req.format == "pq2_0") ? (req.blocks * 4u) : req.blocks);
+        const lc::W2RepackTierDecision decision = lc::SelectW2RepackExecutionTier(
+            had32_groups, req.igpu_available, req.ccd1_us_per_group, req.training_active);
+        const std::string_view tier_name =
+            (decision.tier == lc::W2RepackExecutionTier::kIgpuRdna2Background)
+                ? "IGPU_RDNA2_AUX"
+                : "CPU_CCD1_AVX2";
+        json::Object out{
+            {"ok", true},
+            {"schema", "sonder.inference.w2_repack_plan_receipt/1"},
+            {"format", req.format},
+            {"blocks", req.blocks},
+            {"had32_groups", static_cast<std::uint64_t>(decision.group_count)},
+            {"execution_tier", tier_name},
+            {"meets_2048_floor", decision.meets_2048_floor},
+            {"igpu_isolated_verified", decision.igpu_isolated_verified},
+            {"training_active", req.training_active},
+            {"estimated_ccd1_us", decision.estimated_ccd1_us},
+            {"estimated_igpu_us", decision.estimated_igpu_us},
+            {"reason", decision.reason ? decision.reason : "unknown"},
+        };
+        return json::Value(std::move(out)).dump();
+    }
+
     bool AuthorizeKvPrefixHintScope(
         std::string_view model_id,
         const LlamaCppVerifiedPrefixBinding& binding) {
@@ -3810,6 +4051,9 @@ public:
                     out.recompute_ms = m->recompute_ms;
                     out.value_score = m->value_score;
                     out.pin_count = m->pin_count;
+                    out.dft_state_blob_bytes = m->dft_state_blob_bytes;
+                    out.mtp_pending_h_len = m->mtp_pending_h_len;
+                    out.pinned_entries = m->pinned_entries;
                     return out;
                 }
             }

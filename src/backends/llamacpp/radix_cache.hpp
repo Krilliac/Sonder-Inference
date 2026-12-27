@@ -347,6 +347,8 @@ struct RadixEntryMetrics {
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;
+    std::size_t dft_state_blob_bytes = 0;
+    std::size_t mtp_pending_h_len = 0;
 };
 
 class RadixPrefixCache {
@@ -1248,6 +1250,8 @@ public:
         m.value_score =
             ComputeEntryValueScoreFromState(*state_, node, now_ms, rates, lease_cap, {}, 0);
         m.pin_count = rec.pin_count;
+        m.dft_state_blob_bytes = rec.payload.dft_state_blob.size();
+        m.mtp_pending_h_len = rec.payload.mtp_pending_h.size();
         return m;
     }
 

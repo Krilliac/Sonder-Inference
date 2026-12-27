@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -69,6 +70,8 @@
 #include "vcache_topology.hpp"
 #include "wave15k_head.hpp"
 #include "wave15n_lazy_tree2.hpp"
+#elif defined(SONDER_WAVE15I)
+#include "wave15i_head.hpp"
 #endif
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
@@ -1359,10 +1362,13 @@ struct LlamaCppBackend::Impl {
         checkpoint_host_tier.Clear();
         SyncCheckpointStats();
         radix_cache.Clear();
-        suffix_reset_pending.store(false, std::memory_order_release);
+        const bool had_pending = suffix_reset_pending.exchange(false, std::memory_order_acq_rel);
         if (suffix_matcher != nullptr) {
             suffix_matcher->ResetAll();
             RecordSuffixCostSnapshot(suffix_matcher.get());
+            suffix_reset_completed_epochs.fetch_add(1u, std::memory_order_acq_rel);
+        } else if (had_pending) {
+            suffix_reset_completed_epochs.fetch_add(1u, std::memory_order_acq_rel);
         }
     }
     std::vector<std::uint8_t> spec_ckpt_buf;
@@ -1403,6 +1409,8 @@ struct LlamaCppBackend::Impl {
         int vocab = 0;
         int blocks = 0;
         int threads = 2;
+        mutable std::mutex team_mu;
+        mutable std::unique_ptr<RoutedMoeTeam> team;
     };
     mutable std::mutex owned_q8_lm_head_mu;
     std::shared_ptr<const OwnedQ8LmHeadSnapshot> owned_q8_lm_head;
@@ -1786,6 +1794,101 @@ struct LlamaCppBackend::Impl {
             return true;
         }
         return false;
+    }
+
+    template <typename Fn>
+    bool RunExclusiveSuffixReadForTest(Fn&& fn, bool drain_pending = true) noexcept {
+        try {
+            std::shared_lock<std::shared_mutex> life(model_life_mu);
+            if (model == nullptr || ctx == nullptr) {
+                return false;
+            }
+            bool executed = false;
+            auto do_read = [&]() -> Status {
+                if (drain_pending) {
+                    (void)DrainPendingSuffixReset();
+                }
+                fn();
+                executed = true;
+                return Status::Ok();
+            };
+            GenerateRequest dummy_req{};
+            PendingRequest task;
+            task.req = &dummy_req;
+            task.exclusive = false;
+            task.admin_fn = do_read;
+            task.queued_bytes = 0;
+            task.enqueue_time_us = NowUs();
+            if (batch_worker_running.load(std::memory_order_acquire)) {
+                task.exclusive = true;
+                for (;;) {
+                    bool queued = false;
+                    {
+                        std::lock_guard<std::mutex> qlock(queue_mu);
+                        if (worker_stop.load(std::memory_order_acquire)) {
+                            return false;
+                        }
+                        const std::size_t max_reqs =
+                            effective_max_pending_requests.load(std::memory_order_relaxed);
+                        const std::size_t queue_cap = std::max<std::size_t>(1u, max_reqs);
+                        if (pending_queue.size() < queue_cap) {
+                            pending_queue.push_back(&task);
+                            pending_count.fetch_add(1, std::memory_order_release);
+                            pending_exclusive_count.fetch_add(1, std::memory_order_release);
+                            queued = true;
+                        }
+                    }
+                    if (queued) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                worker_cv.notify_one();
+                std::unique_lock<std::mutex> dlock(task.done_mu);
+                task.done_cv.wait(dlock, [&] { return task.done; });
+                return executed;
+            }
+            bool run_immediately = false;
+            for (;;) {
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> lock(queue_mu);
+                    if (worker_stop.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    if (!single_slot_active && pending_queue.empty()) {
+                        single_slot_active = true;
+                        run_immediately = true;
+                        break;
+                    }
+                    const std::size_t max_reqs =
+                        effective_max_pending_requests.load(std::memory_order_relaxed);
+                    const std::size_t queue_cap = std::max<std::size_t>(1u, max_reqs);
+                    if (pending_queue.size() < queue_cap) {
+                        pending_queue.push_back(&task);
+                        pending_count.fetch_add(1, std::memory_order_release);
+                        queued = true;
+                    }
+                }
+                if (queued) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            if (!run_immediately) {
+                std::unique_lock<std::mutex> dlock(task.done_mu);
+                task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+                if (task.done) return executed;
+            }
+            struct SingleSlotReleaseGuard {
+                Impl* impl;
+                ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+            } slot_guard{this};
+            (void)do_read();
+            return executed;
+        } catch (...) {
+            return false;
+        }
     }
     std::vector<Token> draft_scratch;
     std::vector<Token> accepted_scratch;
@@ -6959,10 +7062,13 @@ void LlamaCppBackend::ResetSuffixMatcher() noexcept {
             return;
         }
         auto do_reset = [&]() -> Status {
-            impl_->suffix_reset_pending.store(false, std::memory_order_release);
+            const bool had_pending = impl_->suffix_reset_pending.exchange(false, std::memory_order_acq_rel);
             if (impl_->suffix_matcher != nullptr) {
                 impl_->suffix_matcher->ResetAll();
                 impl_->RecordSuffixCostSnapshot(impl_->suffix_matcher.get());
+                impl_->suffix_reset_completed_epochs.fetch_add(1u, std::memory_order_acq_rel);
+            } else if (had_pending) {
+                impl_->suffix_reset_completed_epochs.fetch_add(1u, std::memory_order_acq_rel);
             }
             return Status::Ok();
         };
@@ -7089,91 +7195,10 @@ std::uint64_t LlamaCppBackend::SuffixResetCompletedEpochsForTest() const noexcep
 std::size_t LlamaCppBackend::SuffixSessionRingSizeForTest() const noexcept {
     if (!impl_) return 0u;
     std::size_t out = 0u;
-    try {
-        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
-        if (impl_->model == nullptr || impl_->ctx == nullptr) {
-            return 0u;
-        }
-        auto do_read = [&]() -> Status {
-            (void)impl_->DrainPendingSuffixReset();
-            out = (impl_->suffix_matcher != nullptr) ? impl_->suffix_matcher->session_ring_size() : 0u;
-            return Status::Ok();
-        };
-        GenerateRequest dummy_req{};
-        Impl::PendingRequest task;
-        task.req = &dummy_req;
-        task.exclusive = false;
-        task.admin_fn = do_read;
-        task.queued_bytes = 0;
-        task.enqueue_time_us = impl_->NowUs();
-        if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
-            task.exclusive = true;
-            for (;;) {
-                bool queued = false;
-                {
-                    std::lock_guard<std::mutex> qlock(impl_->queue_mu);
-                    if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                        return 0u;
-                    }
-                    const std::size_t max_reqs =
-                        impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
-                    if (impl_->pending_queue.size() < max_reqs) {
-                        impl_->pending_queue.push_back(&task);
-                        impl_->pending_count.fetch_add(1, std::memory_order_release);
-                        impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
-                        queued = true;
-                    }
-                }
-                if (queued) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            impl_->worker_cv.notify_one();
-            std::unique_lock<std::mutex> dlock(task.done_mu);
-            task.done_cv.wait(dlock, [&] { return task.done; });
-            return out;
-        }
-        bool run_immediately = false;
-        for (;;) {
-            bool queued = false;
-            {
-                std::lock_guard<std::mutex> lock(impl_->queue_mu);
-                if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                    return 0u;
-                }
-                if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
-                    impl_->single_slot_active = true;
-                    run_immediately = true;
-                    break;
-                }
-                const std::size_t max_reqs =
-                    impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
-                if (impl_->pending_queue.size() < max_reqs) {
-                    impl_->pending_queue.push_back(&task);
-                    impl_->pending_count.fetch_add(1, std::memory_order_release);
-                    queued = true;
-                }
-            }
-            if (queued) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (!run_immediately) {
-            std::unique_lock<std::mutex> dlock(task.done_mu);
-            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
-            if (task.done) return out;
-        }
-        struct SingleSlotReleaseGuard {
-            Impl* impl;
-            ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
-        } slot_guard{impl_.get()};
-        (void)do_read();
-        return out;
-    } catch (...) {
-        return 0u;
-    }
+    (void)impl_->RunExclusiveSuffixReadForTest([&]() {
+        out = (impl_->suffix_matcher != nullptr) ? impl_->suffix_matcher->session_ring_size() : 0u;
+    });
+    return out;
 }
 
 bool LlamaCppBackend::HasSuffixDraftForTest(std::span<const Token> query) const noexcept {
@@ -7181,91 +7206,28 @@ bool LlamaCppBackend::HasSuffixDraftForTest(std::span<const Token> query) const 
     bool found = false;
     try {
         std::vector<Token> query_copy(query.begin(), query.end());
-        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
-        if (impl_->model == nullptr || impl_->ctx == nullptr) {
-            return false;
-        }
-        auto do_read = [&]() -> Status {
-            (void)impl_->DrainPendingSuffixReset();
+        (void)impl_->RunExclusiveSuffixReadForTest([&]() {
             found = (impl_->suffix_matcher != nullptr) &&
                     !impl_->suffix_matcher->Draft(query_copy, 4u).draft.empty();
-            return Status::Ok();
-        };
-        GenerateRequest dummy_req{};
-        Impl::PendingRequest task;
-        task.req = &dummy_req;
-        task.exclusive = false;
-        task.admin_fn = do_read;
-        task.queued_bytes = 0;
-        task.enqueue_time_us = impl_->NowUs();
-        if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
-            task.exclusive = true;
-            for (;;) {
-                bool queued = false;
-                {
-                    std::lock_guard<std::mutex> qlock(impl_->queue_mu);
-                    if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                        return false;
-                    }
-                    const std::size_t max_reqs =
-                        impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
-                    if (impl_->pending_queue.size() < max_reqs) {
-                        impl_->pending_queue.push_back(&task);
-                        impl_->pending_count.fetch_add(1, std::memory_order_release);
-                        impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
-                        queued = true;
-                    }
-                }
-                if (queued) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            impl_->worker_cv.notify_one();
-            std::unique_lock<std::mutex> dlock(task.done_mu);
-            task.done_cv.wait(dlock, [&] { return task.done; });
-            return found;
-        }
-        bool run_immediately = false;
-        for (;;) {
-            bool queued = false;
-            {
-                std::lock_guard<std::mutex> lock(impl_->queue_mu);
-                if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
-                    impl_->single_slot_active = true;
-                    run_immediately = true;
-                    break;
-                }
-                const std::size_t max_reqs =
-                    impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
-                if (impl_->pending_queue.size() < max_reqs) {
-                    impl_->pending_queue.push_back(&task);
-                    impl_->pending_count.fetch_add(1, std::memory_order_release);
-                    queued = true;
-                }
-            }
-            if (queued) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (!run_immediately) {
-            std::unique_lock<std::mutex> dlock(task.done_mu);
-            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
-            if (task.done) return found;
-        }
-        struct SingleSlotReleaseGuard {
-            Impl* impl;
-            ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
-        } slot_guard{impl_.get()};
-        (void)do_read();
+        });
         return found;
     } catch (...) {
         return false;
     }
+}
+
+void LlamaCppBackend::ClearHostPrefixCachesForTest() noexcept {
+    if (!impl_) return;
+    // Route through RunExclusiveSuffixReadForTest(drain_pending=false) so queue_mu
+    // is never held across radix_control_mu and epoch accounting runs exactly once.
+    (void)impl_->RunExclusiveSuffixReadForTest([&]() {
+        impl_->ClearHostPrefixCaches();
+    }, /*drain_pending=*/false);
+}
+
+void LlamaCppBackend::SetMaxPendingRequestsForTest(std::size_t max_pending) noexcept {
+    if (!impl_) return;
+    impl_->effective_max_pending_requests.store(max_pending, std::memory_order_release);
 }
 
 void LlamaCppBackend::WithPinnedRadixEntryForTest(std::string_view cache_scope,
@@ -8033,6 +7995,197 @@ FusedQ8LmHeadDiagnostics LlamaCppBackend::GetFusedQ8LmHeadDiagnostics() const no
     return out;
 }
 
+int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
+    std::span<const Q8LmHeadActBlock> x,
+    float temperature,
+    int k,
+    std::uint64_t seed,
+    std::span<Q8LmHeadTopKItem> out_sorted) const noexcept {
+    if (!impl_) return -1;
+    impl_->stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+#if defined(SONDER_WAVE15I)
+    static_assert(sizeof(Q8LmHeadActBlock) == sizeof(Act));
+    static_assert(alignof(Q8LmHeadActBlock) == alignof(Act));
+    static_assert(offsetof(Q8LmHeadActBlock, d) == offsetof(Act, d));
+    static_assert(offsetof(Q8LmHeadActBlock, code) == offsetof(Act, code));
+    static_assert(sizeof(Q8LmHeadTopKItem) == sizeof(Item21));
+    static_assert(alignof(Q8LmHeadTopKItem) == alignof(Item21));
+    static_assert(offsetof(Q8LmHeadTopKItem, z) == offsetof(Item21, z));
+    static_assert(offsetof(Q8LmHeadTopKItem, id) == offsetof(Item21, id));
+
+    std::shared_ptr<const Impl::OwnedQ8LmHeadSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lk(impl_->owned_q8_lm_head_mu);
+        snap = impl_->owned_q8_lm_head;
+    }
+    if (!snap || snap->vocab < 8 || (snap->vocab % 8) != 0 || snap->blocks <= 0 ||
+        x.size() != static_cast<std::size_t>(snap->blocks) ||
+        k < 1 || k > 8 || out_sorted.size() < static_cast<std::size_t>(k) ||
+        !std::isfinite(temperature) || temperature < 0.0F) {
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+    const std::size_t req_weight_blocks =
+        static_cast<std::size_t>(snap->vocab) * static_cast<std::size_t>(snap->blocks);
+    if (snap->weight_blocks < req_weight_blocks ||
+        snap->q8_weights.size() < req_weight_blocks * sizeof(Q8)) {
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+    try {
+        Act stack_acts[256]{};
+        std::vector<Act> heap_acts;
+        Act* acts_ptr = stack_acts;
+        if (x.size() > 256u) {
+            heap_acts.resize(x.size());
+            acts_ptr = heap_acts.data();
+        }
+        std::memcpy(acts_ptr, x.data(), x.size() * sizeof(Act));
+        Item21 items[8]{};
+        int n = -1;
+        {
+            std::lock_guard<std::mutex> team_lock(snap->team_mu);
+            if (!snap->team) {
+                snap->team = std::make_unique<RoutedMoeTeam>(snap->threads);
+            }
+            n = SampleFusedQ8HeadGumbel(
+                std::span<const Q8>(reinterpret_cast<const Q8*>(snap->q8_weights.data()), req_weight_blocks),
+                std::span<const Act>(acts_ptr, x.size()),
+                snap->vocab, snap->blocks, temperature, k, seed, *snap->team, items, k);
+        }
+        if (n < 0) {
+            impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            return -1;
+        }
+        for (int i = 0; i < n; ++i) {
+            out_sorted[static_cast<std::size_t>(i)].z = items[i].z;
+            out_sorted[static_cast<std::size_t>(i)].id = items[i].id;
+        }
+        impl_->stat_fused_q8_lm_head_hits.fetch_add(1u, std::memory_order_relaxed);
+        return n;
+    } catch (...) {
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return -1;
+    }
+#else
+    (void)x; (void)temperature; (void)k; (void)seed; (void)out_sorted;
+    impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    return -1;
+#endif
+}
+
+bool LlamaCppBackend::TrySampleOwnedQ8LmHeadWave15i(
+    std::span<const Q8LmHeadActBlock> x,
+    int top_k,
+    float temperature,
+    float min_p,
+    bool temperature_before_min_p,
+    std::uint64_t seed,
+    bool token_only_unconstrained,
+    int& out_chosen) const noexcept {
+    out_chosen = -1;
+    if (!impl_) return false;
+    impl_->stat_fused_q8_lm_head_calls.fetch_add(1u, std::memory_order_relaxed);
+#if defined(SONDER_WAVE15I)
+    static_assert(sizeof(Q8LmHeadActBlock) == sizeof(Act));
+    std::shared_ptr<const Impl::OwnedQ8LmHeadSnapshot> snap;
+    {
+        std::lock_guard<std::mutex> lk(impl_->owned_q8_lm_head_mu);
+        snap = impl_->owned_q8_lm_head;
+    }
+    if (!snap || !token_only_unconstrained || snap->vocab < 8 || (snap->vocab % 8) != 0 ||
+        snap->blocks != 64 || x.size() != 64u || top_k < 1 || top_k > 64 ||
+        !std::isfinite(temperature) || !(temperature > 0.0F) ||
+        !std::isfinite(min_p) || !(min_p >= 0.0F && min_p <= 1.0F)) {
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    const std::size_t req_weight_blocks = static_cast<std::size_t>(snap->vocab) * 64u;
+    if (snap->weight_blocks < req_weight_blocks ||
+        snap->q8_weights.size() < req_weight_blocks * sizeof(Q8)) {
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    try {
+        Act acts[64]{};
+        std::memcpy(acts, x.data(), 64u * sizeof(Act));
+        using S = sonder::inference::sampling::StageKind;
+        static const std::vector<S> kOrderTempThenMinP{
+            S::Penalties, S::TopK, S::TypicalP, S::TopP, S::Temperature, S::MinP};
+        static const std::vector<S> kOrderMinPThenTemp{
+            S::Penalties, S::TopK, S::TypicalP, S::TopP, S::MinP, S::Temperature};
+        sonder::inference::sampling::SamplerConfig cfg{};
+        cfg.greedy = false;
+        cfg.top_k = top_k;
+        cfg.temperature = temperature;
+        cfg.min_p = min_p;
+        cfg.min_keep = 0;
+        cfg.typical_p = 1.0F;
+        cfg.top_p = 1.0F;
+        cfg.repeat_penalty = 1.0F;
+        cfg.frequency_penalty = 0.0F;
+        cfg.presence_penalty = 0.0F;
+        cfg.stage_order = temperature_before_min_p ? kOrderTempThenMinP : kOrderMinPThenTemp;
+        State21 rng{};
+        w21_seed(&rng, static_cast<U64>(seed));
+        int chosen = -1;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> team_lock(snap->team_mu);
+            if (!snap->team) {
+                snap->team = std::make_unique<RoutedMoeTeam>(snap->threads);
+            }
+            ok = TryWave15iHead(
+                std::span<const Q8>(reinterpret_cast<const Q8*>(snap->q8_weights.data()), req_weight_blocks),
+                std::span<const Act>(acts, 64u),
+                snap->vocab, cfg, token_only_unconstrained, *snap->team, rng, chosen);
+        }
+        if (!ok) {
+            impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+            return false;
+        }
+        out_chosen = chosen;
+        impl_->stat_fused_q8_lm_head_hits.fetch_add(1u, std::memory_order_relaxed);
+        return true;
+    } catch (...) {
+        out_chosen = -1;
+        impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+#else
+    (void)x; (void)top_k; (void)temperature; (void)min_p;
+    (void)temperature_before_min_p; (void)seed; (void)token_only_unconstrained;
+    impl_->stat_fused_q8_lm_head_fallbacks.fetch_add(1u, std::memory_order_relaxed);
+    return false;
+#endif
+}
+
+TreeDraftDraw LlamaCppBackend::VerifyTreeDraftRow(
+    std::span<double> logits,
+    std::span<Token> order,
+    double temperature,
+    double top_p,
+    std::span<const TreeDraftProposal> kids,
+    const std::function<double()>& next_uniform) const noexcept {
+#if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
+    if (!impl_ || kids.size() > 3u || (temperature > 0.0 && !next_uniform)) {
+        return {};
+    }
+    tree_spec::Proposal props[3]{};
+    for (std::size_t i = 0u; i < kids.size(); ++i) {
+        props[i] = {kids[i].token, kids[i].weight};
+    }
+    auto draw = impl_->tree_driver.VerifySpeculativeRow(
+        logits, order, temperature, top_p,
+        std::span<const tree_spec::Proposal>(props, kids.size()),
+        [&]() -> double { return next_uniform ? next_uniform() : 0.0; });
+    return {draw.token, draw.accepted, draw.attempts};
+#else
+    (void)logits; (void)order; (void)temperature; (void)top_p; (void)kids; (void)next_uniform;
+    return {};
+#endif
+}
+
 bool LlamaCppBackend::DispatchPq2PlacementRow(
     const std::uint8_t* weights,
     const std::uint8_t* activations,
@@ -8275,10 +8428,63 @@ std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
     out.recompute_ms = m->recompute_ms;
     out.value_score = m->value_score;
     out.pin_count = m->pin_count;
+    out.dft_state_blob_bytes = m->dft_state_blob_bytes;
+    out.mtp_pending_h_len = m->mtp_pending_h_len;
+    const auto sl = GetRadixSoftLeaseDiagnostics();
+    out.pinned_entries = sl.hint_pinned_entries + sl.pinned_entries;
     return out;
 #else
     (void)owner_identity;
     return std::nullopt;
+#endif
+}
+
+std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHintByPrincipalScope(
+    std::string_view principal,
+    std::string_view scope,
+    std::string_view model_filter,
+    std::string_view tokenizer_filter,
+    std::string_view chat_template_filter) const {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return std::nullopt;
+    const auto m = impl_->kv_hint_receiver.InspectByPrincipalScope(
+        principal, scope, model_filter, tokenizer_filter, chat_template_filter);
+    if (!m.has_value()) {
+        return std::nullopt;
+    }
+    KvPrefixHintInspectMetrics out{};
+    out.payload_bytes = m->payload_bytes;
+    out.metadata_overhead_bytes = m->metadata_overhead_bytes;
+    out.retained_bytes = m->retained_bytes;
+    out.token_count = m->token_count;
+    out.reuse_count = m->reuse_count;
+    out.shared_prefix_children = m->shared_prefix_children;
+    out.last_access_ms = m->last_access_ms;
+    out.soft_lease_active = m->soft_lease_active;
+    out.soft_lease_expires_ms = m->soft_lease_expires_ms;
+    out.last_restore_ms = m->last_restore_ms;
+    out.recompute_ms = m->recompute_ms;
+    out.value_score = m->value_score;
+    out.pin_count = m->pin_count;
+    out.dft_state_blob_bytes = m->dft_state_blob_bytes;
+    out.mtp_pending_h_len = m->mtp_pending_h_len;
+    const auto sl = GetRadixSoftLeaseDiagnostics();
+    out.pinned_entries = sl.hint_pinned_entries + sl.pinned_entries;
+    return out;
+#else
+    (void)principal; (void)scope; (void)model_filter; (void)tokenizer_filter; (void)chat_template_filter;
+    return std::nullopt;
+#endif
+}
+
+void LlamaCppBackend::SetRadixCacheClock(std::function<std::uint64_t()> clock_ms) {
+    if (!impl_) return;
+    {
+        std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        impl_->radix_cache.SetClock(clock_ms);
+    }
+#if defined(SONDER_WAVE15M)
+    impl_->kv_hint_receiver.SetClock(std::move(clock_ms));
 #endif
 }
 

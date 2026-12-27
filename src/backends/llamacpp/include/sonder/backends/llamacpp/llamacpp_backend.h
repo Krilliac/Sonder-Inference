@@ -1073,6 +1073,29 @@ struct KvPrefixHintInspectMetrics {
     double recompute_ms = 0.0;
     double value_score = 0.0;
     std::size_t pin_count = 0;
+    std::size_t dft_state_blob_bytes = 0;
+    std::size_t mtp_pending_h_len = 0;
+    std::uint64_t pinned_entries = 0;
+};
+
+// Layout-verified public POD mirrors for Wave-15I Q8_0 lm_head and CPLM tree row verification.
+// Kept independent of internal AVX2 / llama.cpp headers so llamacpp_backend.h stays portable.
+struct alignas(4) Q8LmHeadActBlock {
+    float d = 0.0F;
+    std::int8_t code[32]{};
+};
+struct Q8LmHeadTopKItem {
+    float z = 0.0F;
+    std::int32_t id = -1;
+};
+struct TreeDraftProposal {
+    Token token = -1;
+    double weight = 0.0;
+};
+struct TreeDraftDraw {
+    Token token = -1;
+    bool accepted = false;
+    int attempts = 0;
 };
 
 // Wave-15Q Group B: deterministic RDNA2 iGPU vs CCD1 AVX2 W2 repack tier selection.
@@ -1916,6 +1939,8 @@ public:
     [[nodiscard]] std::uint64_t SuffixResetCompletedEpochsForTest() const noexcept;
     [[nodiscard]] std::size_t SuffixSessionRingSizeForTest() const noexcept;
     [[nodiscard]] bool HasSuffixDraftForTest(std::span<const Token> query) const noexcept;
+    void ClearHostPrefixCachesForTest() noexcept;
+    void SetMaxPendingRequestsForTest(std::size_t max_pending) noexcept;
     void WithPinnedRadixEntryForTest(std::string_view cache_scope,
                                      std::span<const Token> prefix,
                                      std::size_t blob_bytes,
@@ -2006,6 +2031,31 @@ public:
         const std::function<bool()>& standard_fallback,
         bool* out_used_fused = nullptr) const;
     [[nodiscard]] FusedQ8LmHeadDiagnostics GetFusedQ8LmHeadDiagnostics() const noexcept;
+    // Wave-15R: production callers for SampleFusedQ8HeadGumbel and TryWave15iHead on the
+    // thread-safe owned Q8_0 lm_head snapshot (zero logit-buffer allocation).
+    [[nodiscard]] int SampleOwnedQ8LmHeadTopK(
+        std::span<const Q8LmHeadActBlock> x,
+        float temperature,
+        int k,
+        std::uint64_t seed,
+        std::span<Q8LmHeadTopKItem> out_sorted) const noexcept;
+    [[nodiscard]] bool TrySampleOwnedQ8LmHeadWave15i(
+        std::span<const Q8LmHeadActBlock> x,
+        int top_k,
+        float temperature,
+        float min_p,
+        bool temperature_before_min_p,
+        std::uint64_t seed,
+        bool token_only_unconstrained,
+        int& out_chosen) const noexcept;
+    // Wave-15R: production bridge calling TreeDriver::VerifySpeculativeRow -> VerifyRow.
+    [[nodiscard]] TreeDraftDraw VerifyTreeDraftRow(
+        std::span<double> logits,
+        std::span<Token> order,
+        double temperature,
+        double top_p,
+        std::span<const TreeDraftProposal> kids,
+        const std::function<double()>& next_uniform) const noexcept;
     // Wave-15M Seam 3: opt-in CPU quantized placement hook invoking `DispatchPq2Q8GemvB1B4`.
     [[nodiscard]] bool DispatchPq2PlacementRow(
         const std::uint8_t* weights,
@@ -2056,6 +2106,15 @@ public:
     // Wave-15Q Group C #1: owner-authenticated read-only inspection of resident KV prefix hints.
     [[nodiscard]] std::optional<KvPrefixHintInspectMetrics> InspectKvPrefixHint(
         const KvPrefixHintIdentity& owner_identity) const;
+    // Wave-15R: principal+scope inspection with optional exact model/tokenizer/chat_template filters.
+    [[nodiscard]] std::optional<KvPrefixHintInspectMetrics> InspectKvPrefixHintByPrincipalScope(
+        std::string_view principal,
+        std::string_view scope,
+        std::string_view model_filter = {},
+        std::string_view tokenizer_filter = {},
+        std::string_view chat_template_filter = {}) const;
+    // Wave-15R: wires RadixPrefixCache::SetClock across both L2 radix_cache and L1 kv_hint_receiver.
+    void SetRadixCacheClock(std::function<std::uint64_t()> clock_ms);
     // Wave-15Q Group B / C #2: pin-verified W2 repack execution tier selection (zero VRAM probes).
     [[nodiscard]] W2RepackTierDecision PlanW2RepackTier(
         std::size_t group_count,
