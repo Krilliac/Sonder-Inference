@@ -93,6 +93,7 @@ sonder_add_module_tests(llamacpp
     test_wave15x_si.cpp
     test_wave15y_si.cpp
     test_wave15z_si.cpp
+    test_wave16a_si.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)

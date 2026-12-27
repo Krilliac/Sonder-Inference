@@ -280,6 +280,13 @@ Status validate_backend_options(const LlamaServerBackendOptions &options) {
     if (!net::is_loopback_host(url->host) && (!options.allow_remote || url->scheme != "https")) {
         return {ErrorCode::invalid_argument, "llamaserver: remote upstream requires allow_remote and HTTPS"};
     }
+    net::TlsOptions tls_opts;
+    tls_opts.pinned_sha256 = options.tls.pinned_sha256;
+    tls_opts.pinned_cert_path = options.tls.pinned_cert_path;
+    if (tls_opts.has_pin() && url->scheme != "https") {
+        return {ErrorCode::invalid_argument,
+                "llamaserver: TLS certificate/SHA-256 pinning requires an https:// base_url"};
+    }
     return {};
 }
 

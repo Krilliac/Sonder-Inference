@@ -1365,6 +1365,10 @@ struct BatchPlannerDiagnostics {
     std::uint64_t estimator_total_samples = 0;
     std::uint64_t estimator_decode_samples = 0;
     std::uint64_t estimator_mixed_samples = 0;
+    double estimator_base_ms = 0.0;
+    double estimator_ms_per_decode_token = 0.0;
+    double estimator_ms_per_kv_ktoken = 0.0;
+    std::uint64_t spec_batch_suspends = 0;
 };
 
 // Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
@@ -1657,8 +1661,24 @@ struct ModelBackendStatsSnapshot {
         agg.batch_planner.estimator_total_samples += s.batch_planner.estimator_total_samples;
         agg.batch_planner.estimator_decode_samples += s.batch_planner.estimator_decode_samples;
         agg.batch_planner.estimator_mixed_samples += s.batch_planner.estimator_mixed_samples;
+        agg.batch_planner.spec_batch_suspends =
+            (agg.batch_planner.spec_batch_suspends >
+             std::numeric_limits<std::uint64_t>::max() - s.batch_planner.spec_batch_suspends)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (agg.batch_planner.spec_batch_suspends + s.batch_planner.spec_batch_suspends);
         if (s.batch_planner.estimator_total_samples > 0u) {
             agg.batch_planner.estimator_last_observed_ms = s.batch_planner.estimator_last_observed_ms;
+            if (std::isfinite(s.batch_planner.estimator_base_ms) && s.batch_planner.estimator_base_ms >= 0.0) {
+                agg.batch_planner.estimator_base_ms = s.batch_planner.estimator_base_ms;
+            }
+            if (std::isfinite(s.batch_planner.estimator_ms_per_decode_token) &&
+                s.batch_planner.estimator_ms_per_decode_token >= 0.0) {
+                agg.batch_planner.estimator_ms_per_decode_token = s.batch_planner.estimator_ms_per_decode_token;
+            }
+            if (std::isfinite(s.batch_planner.estimator_ms_per_kv_ktoken) &&
+                s.batch_planner.estimator_ms_per_kv_ktoken >= 0.0) {
+                agg.batch_planner.estimator_ms_per_kv_ktoken = s.batch_planner.estimator_ms_per_kv_ktoken;
+            }
         }
 
         agg.cplm.scored_tokens += s.cplm.scored_tokens;

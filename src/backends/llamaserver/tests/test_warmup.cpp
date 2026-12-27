@@ -440,6 +440,28 @@ TEST_CASE("shutdown cancels an in-flight warm-up promptly") {
     CHECK(warmup.status()->status == "cancelled");
 }
 
+TEST_CASE("strips TLS pins when replaying over plaintext HTTP loopback") {
+    PrefixFile prefix(R"([{"role":"system","content":"stable system"}])");
+    sonder_test::FakeLlamaServer server;
+    server.set_props(R"({"default_generation_settings":{"n_ctx":8192},"total_slots":1})");
+
+    auto o = options(prefix.path.string());
+    o.tls.pinned_sha256 = "00:11:22:33:44:55";
+    o.tls.pinned_cert_path = "nonexistent-leaf.pem";
+    o.tls.ca_bundle_path = "nonexistent-ca.pem";
+    o.tls.insecure_skip_verify = true;
+    o.tls.server_name = "unused.invalid";
+
+    PrefixWarmup warmup(o);
+    warmup.start(server.url());
+    REQUIRE(eventually([&] {
+        const auto status = warmup.status();
+        return status && status->status == "complete";
+    }));
+    CHECK(warmup.warmed_slots() == std::vector<std::uint32_t>{0});
+    CHECK(warmup.warnings().empty());
+}
+
 TEST_CASE("disabled by default leaves the upstream untouched") {
     sonder_test::FakeLlamaServer server;
     LlamaServerBackendOptions o;

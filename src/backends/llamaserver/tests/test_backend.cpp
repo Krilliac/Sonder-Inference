@@ -1849,4 +1849,89 @@ TEST_SUITE("llamaserver_backend") {
         srv.wait();
     }
 #endif
+
+TEST_CASE("validate_backend_options rejects TLS pins on non-HTTPS attach URLs") {
+    // Loopback HTTP attach with pinned_sha256 must fail closed.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "http://127.0.0.1:8080";
+        opts.tls.pinned_sha256 = "00:11:22:33";
+        const auto st = llamaserver::validate_backend_options(opts);
+        CHECK(st.code() == ErrorCode::invalid_argument);
+        CHECK(st.message().find("https://") != std::string::npos);
+    }
+
+    // Uppercase HTTP scheme with pinned_sha256 must also fail closed.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "HTTP://127.0.0.1:8080";
+        opts.tls.pinned_sha256 = "00:11:22:33";
+        const auto st = llamaserver::validate_backend_options(opts);
+        CHECK(st.code() == ErrorCode::invalid_argument);
+        CHECK(st.message().find("https://") != std::string::npos);
+    }
+
+    // Loopback HTTP attach with pinned_cert_path must fail closed.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "http://127.0.0.1:8080";
+        opts.tls.pinned_cert_path = "leaf.pem";
+        const auto st = llamaserver::validate_backend_options(opts);
+        CHECK(st.code() == ErrorCode::invalid_argument);
+        CHECK(st.message().find("https://") != std::string::npos);
+    }
+
+    // Remote HTTP attach with pinned_sha256 must fail closed.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "http://10.0.0.2:8080";
+        opts.allow_remote = true;
+        opts.tls.pinned_sha256 = "deadbeef";
+        const auto st = llamaserver::validate_backend_options(opts);
+        CHECK(st.code() == ErrorCode::invalid_argument);
+    }
+
+    // HTTPS attach with pins passes option validation when TLS is compiled in;
+    // without SONDER_HAS_TLS, net::parse_url rejects https:// with unsupported.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "https://127.0.0.1:8443";
+        opts.tls.pinned_sha256 = "00:11:22:33";
+#if defined(SONDER_HAS_TLS)
+        CHECK(llamaserver::validate_backend_options(opts).ok());
+#else
+        CHECK(llamaserver::validate_backend_options(opts).code() == ErrorCode::unsupported);
+#endif
+    }
+
+    // Remote HTTPS attach with allow_remote and pins passes option validation when TLS is compiled in.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::attach;
+        opts.base_url = "https://10.0.0.2:8443";
+        opts.allow_remote = true;
+        opts.tls.pinned_cert_path = "leaf.pem";
+#if defined(SONDER_HAS_TLS)
+        CHECK(llamaserver::validate_backend_options(opts).ok());
+#else
+        CHECK(llamaserver::validate_backend_options(opts).code() == ErrorCode::unsupported);
+#endif
+    }
+
+    // Spawn mode always talks to a local HTTP child; prepare() guards request.tls
+    // behind if (request.use_tls), so validate_backend_options stays clean.
+    {
+        LlamaServerBackendOptions opts;
+        opts.mode = LlamaServerMode::spawn;
+        opts.executable = "llama-server";
+        opts.tls.pinned_sha256 = "00:11:22:33";
+        CHECK(llamaserver::validate_backend_options(opts).ok());
+    }
 }
+
+}  // TEST_SUITE("llamaserver_backend")

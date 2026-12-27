@@ -1688,6 +1688,15 @@ struct LlamaCppBackend::Impl {
         batch_planner_diag.estimator_decode_samples = step_cost_estimator.decode_samples();
         batch_planner_diag.estimator_mixed_samples = step_cost_estimator.mixed_samples();
         batch_planner_diag.estimator_last_observed_ms = step_cost_estimator.last_observed_ms();
+        const double base_ms = step_cost_estimator.base_ms();
+        const double ms_per_decode = step_cost_estimator.ms_per_decode_token();
+        const double ms_per_kv_k = step_cost_estimator.ms_per_kv_ktoken();
+        batch_planner_diag.estimator_base_ms =
+            (std::isfinite(base_ms) && base_ms >= 0.0) ? base_ms : 0.0;
+        batch_planner_diag.estimator_ms_per_decode_token =
+            (std::isfinite(ms_per_decode) && ms_per_decode >= 0.0) ? ms_per_decode : 0.0;
+        batch_planner_diag.estimator_ms_per_kv_ktoken =
+            (std::isfinite(ms_per_kv_k) && ms_per_kv_k >= 0.0) ? ms_per_kv_k : 0.0;
     }
 
     // Wave-15K Rank #10: single-flight permit for opt-in CPU-only offline STT jobs.
@@ -12388,11 +12397,22 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         return true;
     };
 
+    auto record_spec_suspend_delta = [&](const ActiveBatchSlot& s, std::uint32_t prev_suspends) {
+        const std::uint32_t next_suspends = s.spec_transition.suspend_count();
+        if (next_suspends > prev_suspends) {
+            std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+            batch_planner_diag.spec_batch_suspends +=
+                static_cast<std::uint64_t>(next_suspends - prev_suspends);
+        }
+    };
+
     auto suspend_slot_for_batch = [&](ActiveBatchSlot& s, SpecSuspendReason reason) {
         if (s.local_suffix_matcher != nullptr) {
             s.local_suffix_matcher->ClearActive();
         }
+        const std::uint32_t prev_suspends = s.spec_transition.suspend_count();
         s.spec_transition.SuspendForBatch(reason);
+        record_spec_suspend_delta(s, prev_suspends);
         sync_slot_flags_from_transition(s);
         s.spec_initialized = false;
         s.local_matcher_synced = false;
@@ -14640,7 +14660,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
                         mark_slot_mtp_drifted(*s);
                         if (s->spec_transition.configured_mode() == SlotSpecMode::kDraftMtp) {
+                            const std::uint32_t prev_suspends = s->spec_transition.suspend_count();
                             s->spec_transition.SuspendForBatch(SpecSuspendReason::kMultiRequestBatch);
+                            record_spec_suspend_delta(*s, prev_suspends);
                             sync_slot_flags_from_transition(*s);
                         } else if (s->spec_transition.suspended_for_batch()) {
                             s->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);

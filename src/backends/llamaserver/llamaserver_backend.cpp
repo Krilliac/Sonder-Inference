@@ -654,12 +654,14 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         request.connect_timeout = options_.connect_timeout;
         request.total_timeout = options_.request_timeout;
         request.use_tls = url->scheme == "https";
-        request.tls.ca_bundle_path = options_.tls.ca_bundle_path;
-        request.tls.pinned_sha256 = options_.tls.pinned_sha256;
-        request.tls.pinned_cert_path = options_.tls.pinned_cert_path;
-        request.tls.insecure_skip_verify = options_.tls.insecure_skip_verify;
-        request.tls.server_name = options_.tls.server_name;
-        request.tls.handshake_timeout = options_.tls.handshake_timeout;
+        if (request.use_tls) {
+            request.tls.ca_bundle_path = options_.tls.ca_bundle_path;
+            request.tls.pinned_sha256 = options_.tls.pinned_sha256;
+            request.tls.pinned_cert_path = options_.tls.pinned_cert_path;
+            request.tls.insecure_skip_verify = options_.tls.insecure_skip_verify;
+            request.tls.server_name = options_.tls.server_name;
+            request.tls.handshake_timeout = options_.tls.handshake_timeout;
+        }
         if (!options_.api_key_env.empty() && !supervisor_) {
             // Read per request so a rotated token is picked up; never cached
             // in options_, never logged.
