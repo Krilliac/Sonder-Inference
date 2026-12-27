@@ -25,6 +25,7 @@
 #include "sonder/inference/request_priority.hpp"
 #include "sonder/inference/speculative_verifier.hpp"
 #include "sonder/inference/swa_policy.hpp"
+#include "sonder/inference/vulkan_igpu_pin.hpp"
 
 namespace sonder::backends::llamacpp {
 
@@ -944,6 +945,7 @@ struct PrefixCoalescerStats {
     std::uint64_t coalesced_tokens_saved = 0;
     std::uint64_t coalesce_fallbacks_timeout = 0;
     std::uint64_t coalesce_fallbacks_producer_failed = 0;
+    std::uint64_t active_groups = 0;
 };
 
 // Telemetry counters for shared-prefix multi-agent GQA decode group scheduling.
@@ -1018,6 +1020,7 @@ struct CachedPrefixExplanation {
     bool lease_active = false;
     bool pinned = false;
     double eviction_score = 0.0;
+    std::size_t pinned_entries = 0;
 };
 
 // Wave-15M Seam 3: bounded fused Q8_0 lm_head summary call/hit/fallback counters.
@@ -1053,6 +1056,57 @@ struct KvPrefixHintBinding {
     std::uint64_t generation = 0;
     std::vector<Token> tokens;
 };
+
+// Wave-15Q Group C #1: redacted read-only snapshot from KvPrefixHintReceiver::Inspect.
+// Omits raw session IDs and token contents.
+struct KvPrefixHintInspectMetrics {
+    std::size_t payload_bytes = 0;
+    std::size_t metadata_overhead_bytes = 0;
+    std::size_t retained_bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t reuse_count = 0;
+    std::size_t shared_prefix_children = 0;
+    std::uint64_t last_access_ms = 0;
+    bool soft_lease_active = false;
+    std::uint64_t soft_lease_expires_ms = 0;
+    double last_restore_ms = 0.0;
+    double recompute_ms = 0.0;
+    double value_score = 0.0;
+    std::size_t pin_count = 0;
+};
+
+// Wave-15Q Group B: deterministic RDNA2 iGPU vs CCD1 AVX2 W2 repack tier selection.
+enum class W2RepackExecutionTier : std::uint8_t {
+    kCpuCcd1Avx2 = 0,
+    kIgpuRdna2Background = 1,
+};
+
+struct W2RepackTierDecision {
+    W2RepackExecutionTier tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+    std::size_t group_count = 0;
+    bool meets_2048_floor = false;
+    bool igpu_isolated_verified = false;
+    double estimated_ccd1_us = 0.0;
+    double estimated_igpu_us = 0.0;
+    const char* reason = "below_2048_group_floor";
+};
+
+[[nodiscard]] W2RepackTierDecision SelectW2RepackExecutionTier(
+    std::size_t group_count,
+    bool igpu_available,
+    double ccd1_us_per_group = 0.15071,
+    bool training_active_zero_vram = false,
+    double igpu_us_per_group = 0.02533,
+    double igpu_dispatch_overhead_us = 40.0) noexcept;
+
+[[nodiscard]] W2RepackTierDecision SelectW2RepackExecutionTierWithPin(
+    std::size_t group_count,
+    const sonder::inference::VulkanIgpuPin& pin,
+    std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+    double ccd1_us_per_group = 0.15071,
+    bool training_active_zero_vram = false,
+    double igpu_us_per_group = 0.02533,
+    double igpu_dispatch_overhead_us = 40.0) noexcept;
 
 // Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack diagnostics.
 struct W2RepackDiagnostics {
@@ -1133,6 +1187,8 @@ struct Wave15nLazyEvalResult {
 struct RadixSoftLeaseDiagnostics {
     std::uint64_t renewals_ok = 0;
     std::uint64_t renewals_missed = 0;
+    std::uint64_t pinned_entries = 0;
+    std::uint64_t hint_pinned_entries = 0;
 };
 
 // Wave-15M Rank #6: validated live Radix cache-policy update & sanitized snapshot.
@@ -1363,6 +1419,7 @@ struct ModelBackendStatsSnapshot {
         agg.prefix_coalescer_stats.coalesce_fallbacks_timeout += s.prefix_coalescer_stats.coalesce_fallbacks_timeout;
         agg.prefix_coalescer_stats.coalesce_fallbacks_producer_failed +=
             s.prefix_coalescer_stats.coalesce_fallbacks_producer_failed;
+        agg.prefix_coalescer_stats.active_groups += s.prefix_coalescer_stats.active_groups;
 
         agg.shared_prefix_decode_stats.fused_decode_steps += s.shared_prefix_decode_stats.fused_decode_steps;
         agg.shared_prefix_decode_stats.fused_decode_groups += s.shared_prefix_decode_stats.fused_decode_groups;
@@ -1424,6 +1481,8 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q8_lm_head.fallbacks += s.fused_q8_lm_head.fallbacks;
         agg.radix_soft_leases.renewals_ok += s.radix_soft_leases.renewals_ok;
         agg.radix_soft_leases.renewals_missed += s.radix_soft_leases.renewals_missed;
+        agg.radix_soft_leases.pinned_entries += s.radix_soft_leases.pinned_entries;
+        agg.radix_soft_leases.hint_pinned_entries += s.radix_soft_leases.hint_pinned_entries;
         if (s.radix_cache_policy.revision >= agg.radix_cache_policy.revision) {
             agg.radix_cache_policy = s.radix_cache_policy;
         }
@@ -1850,6 +1909,17 @@ public:
                                             int accepted_outcome = -1) noexcept;
     // Wave-15P: purges cross-request SuffixMatcher history and active state safely.
     void ResetSuffixMatcher() noexcept;
+    // Wave-15Q: non-blocking sticky privacy reset (purges immediately if idle; arms worker drain if busy).
+    void RequestSuffixResetAsync() noexcept;
+    [[nodiscard]] bool IsSuffixResetPending() const noexcept;
+    // Test-only inspection helpers for verifying suffix-ring purge and radix hard-pin projection.
+    [[nodiscard]] std::uint64_t SuffixResetCompletedEpochsForTest() const noexcept;
+    [[nodiscard]] std::size_t SuffixSessionRingSizeForTest() const noexcept;
+    [[nodiscard]] bool HasSuffixDraftForTest(std::span<const Token> query) const noexcept;
+    void WithPinnedRadixEntryForTest(std::string_view cache_scope,
+                                     std::span<const Token> prefix,
+                                     std::size_t blob_bytes,
+                                     const std::function<void()>& fn);
     [[nodiscard]] bool ValidateProposalDistributionPair(std::span<const double> target_probs,
                                                         std::span<const double> proposal_probs,
                                                         double& out_expected_accept,
@@ -1976,10 +2046,25 @@ public:
         std::string_view scope,
         std::uint64_t minimum_generation) noexcept;
     // Wave-15O Orphan #2: authenticated foreground prefix-checkpoint publication (request_soft_lease=false).
+    // Wave-15Q: preserves optional dft_state_blob & mtp_pending_h (rejecting non-finite floats).
     [[nodiscard]] bool PublishVerifiedForegroundPrefix(
         const KvPrefixHintBinding& verified_binding,
         std::span<const std::uint8_t> state_blob,
-        double estimated_recompute_ms = 0.0);
+        double estimated_recompute_ms = 0.0,
+        std::span<const std::uint8_t> dft_state_blob = {},
+        std::span<const float> mtp_pending_h = {});
+    // Wave-15Q Group C #1: owner-authenticated read-only inspection of resident KV prefix hints.
+    [[nodiscard]] std::optional<KvPrefixHintInspectMetrics> InspectKvPrefixHint(
+        const KvPrefixHintIdentity& owner_identity) const;
+    // Wave-15Q Group B / C #2: pin-verified W2 repack execution tier selection (zero VRAM probes).
+    [[nodiscard]] W2RepackTierDecision PlanW2RepackTier(
+        std::size_t group_count,
+        const sonder::inference::VulkanIgpuPin& pin,
+        std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+        double ccd1_us_per_group = 0.15071,
+        bool training_active_zero_vram = false,
+        double igpu_us_per_group = 0.02533,
+        double igpu_dispatch_overhead_us = 40.0) const noexcept;
     void NotifyKvPrefixHintForegroundStart() noexcept;
     void NotifyKvPrefixHintForegroundEnd();
     // Wave-15P: reaps expired soft-leased prefix hints in L1 and drains pending L2 revocations.

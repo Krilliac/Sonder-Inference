@@ -290,13 +290,15 @@ struct TreeDriver {
     // Call only after successful Collapse. Invalidate the slot on failure.
     bool CompactWinner(llama_context* ctx, const Plan& plan, const Result& result) {
         if (!ctx || !result.ok || plan.phase != Phase::committed) return false;
+        const llama_memory_t mem = llama_get_memory(ctx);
+        if (!mem) return false;
         if (!result.switched) return true;
         if (plan.base < 0 || result.consumed < 0 || plan.base > INT_MAX - result.consumed) return false;
         const auto n = llama_state_seq_get_size(ctx, plan.main_id);
         if (!n || n > promotion.size()) return false;
         return llama_state_seq_get_data(ctx, promotion.data(), n, plan.main_id) == n &&
                llama_state_seq_set_data(ctx, promotion.data(), n, plan.main_id) == n &&
-               LlamaMemory{llama_get_memory(ctx)}.prefix(plan.main_id, plan.base + result.consumed);
+               LlamaMemory{mem}.prefix(plan.main_id, plan.base + result.consumed);
     }
 
     // Production promotion-guarded pre-stage reserve helper (delegates overflow-safe

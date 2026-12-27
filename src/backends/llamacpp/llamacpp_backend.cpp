@@ -1359,6 +1359,7 @@ struct LlamaCppBackend::Impl {
         checkpoint_host_tier.Clear();
         SyncCheckpointStats();
         radix_cache.Clear();
+        suffix_reset_pending.store(false, std::memory_order_release);
         if (suffix_matcher != nullptr) {
             suffix_matcher->ResetAll();
             RecordSuffixCostSnapshot(suffix_matcher.get());
@@ -1511,6 +1512,7 @@ struct LlamaCppBackend::Impl {
     std::atomic<std::uint64_t> stat_coalesced_tokens_saved{0};
     std::atomic<std::uint64_t> stat_coalesce_fallbacks_timeout{0};
     std::atomic<std::uint64_t> stat_coalesce_fallbacks_producer_failed{0};
+    std::atomic<std::size_t> stat_coalescer_active_groups{0};
 
     void SyncCoalescerStats() noexcept {
         const PrefixCoalescerStats st = prefix_coalescer.stats();
@@ -1520,6 +1522,7 @@ struct LlamaCppBackend::Impl {
         stat_coalesce_fallbacks_timeout.store(st.coalesce_fallbacks_timeout, std::memory_order_relaxed);
         stat_coalesce_fallbacks_producer_failed.store(st.coalesce_fallbacks_producer_failed,
                                                       std::memory_order_relaxed);
+        stat_coalescer_active_groups.store(prefix_coalescer.ActiveGroupCount(), std::memory_order_relaxed);
     }
 
     SharedPrefixDecodePlanner shared_prefix_decode_planner;
@@ -1770,6 +1773,20 @@ struct LlamaCppBackend::Impl {
     std::atomic<bool> ngram_mod_cap_present{false};
     std::atomic<std::size_t> ngram_mod_last_draft_cap{0};
     std::unique_ptr<SuffixMatcher> suffix_matcher;
+    std::atomic<bool> suffix_reset_pending{false};
+    std::atomic<std::uint64_t> suffix_reset_completed_epochs{0};
+
+    bool DrainPendingSuffixReset() noexcept {
+        if (suffix_reset_pending.exchange(false, std::memory_order_acq_rel)) {
+            if (suffix_matcher != nullptr) {
+                suffix_matcher->ResetAll();
+                RecordSuffixCostSnapshot(suffix_matcher.get());
+            }
+            suffix_reset_completed_epochs.fetch_add(1u, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
     std::vector<Token> draft_scratch;
     std::vector<Token> accepted_scratch;
     std::vector<TokenLogprobInfo> accepted_logprobs_scratch;
@@ -2449,15 +2466,15 @@ struct LlamaCppBackend::Impl {
         stat_w2_repack_ccd1_pinned.store(false, std::memory_order_relaxed);
         stat_w2_repack_last_elapsed_us.store(0u, std::memory_order_relaxed);
         enable_wave15n_lazy_tree2.store(false, std::memory_order_relaxed);
-        has_tree2_lazy_pregate.store(false, std::memory_order_relaxed);
-        stat_tree2_lazy_calls.store(0u, std::memory_order_relaxed);
-        stat_tree2_lazy_ordinary_b1.store(0u, std::memory_order_relaxed);
-        stat_tree2_lazy_root_b2.store(0u, std::memory_order_relaxed);
-        stat_tree2_lazy_preview_evals.store(0u, std::memory_order_relaxed);
-        stat_tree2_lazy_greedy_fixed_b3_plus.store(0u, std::memory_order_relaxed);
-        stat_tree2_lazy_fallback_uncalibrated.store(0u, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lk(tree2_lazy_meta_mu);
+            has_tree2_lazy_pregate.store(false, std::memory_order_relaxed);
+            stat_tree2_lazy_calls.store(0u, std::memory_order_relaxed);
+            stat_tree2_lazy_ordinary_b1.store(0u, std::memory_order_relaxed);
+            stat_tree2_lazy_root_b2.store(0u, std::memory_order_relaxed);
+            stat_tree2_lazy_preview_evals.store(0u, std::memory_order_relaxed);
+            stat_tree2_lazy_greedy_fixed_b3_plus.store(0u, std::memory_order_relaxed);
+            stat_tree2_lazy_fallback_uncalibrated.store(0u, std::memory_order_relaxed);
             tree2_lazy_schema.clear();
             tree2_lazy_sha256.clear();
         }
@@ -2479,6 +2496,8 @@ struct LlamaCppBackend::Impl {
         ngram_mod.reset();
         ngram_mod_cap_present.store(false, std::memory_order_release);
         ngram_mod_last_draft_cap.store(0u, std::memory_order_relaxed);
+        suffix_reset_pending.store(false, std::memory_order_release);
+        suffix_reset_completed_epochs.store(0u, std::memory_order_release);
         suffix_matcher.reset();
         step_cost_estimator.Reset();
         batch_planner_config = BatchPlannerConfig{};
@@ -2974,11 +2993,21 @@ struct LlamaCppBackend::Impl {
                     pub.generation = matched_binding.generation;
                     pub.tokens = matched_binding.tokens;
                     published_verified_fg = ow->PublishVerifiedForegroundPrefix(
-                        pub, entry.state_blob, entry.estimated_recompute_ms);
+                        pub, entry.state_blob, entry.estimated_recompute_ms,
+                        entry.dft_state_blob, entry.mtp_pending_h);
                 } else {
-                    RadixCacheEntry fg_entry = entry;
-                    fg_entry.request_soft_lease = false;
-                    published_verified_fg = kv_hint_receiver.StoreResident(matched_binding, std::move(fg_entry));
+                    bool mtp_finite = true;
+                    for (const float v : entry.mtp_pending_h) {
+                        if (!std::isfinite(v)) {
+                            mtp_finite = false;
+                            break;
+                        }
+                    }
+                    if (mtp_finite) {
+                        RadixCacheEntry fg_entry = entry;
+                        fg_entry.request_soft_lease = false;
+                        published_verified_fg = kv_hint_receiver.StoreResident(matched_binding, std::move(fg_entry));
+                    }
                 }
             }
         }
@@ -3975,13 +4004,16 @@ struct LlamaCppBackend::Impl {
                             const auto& pg = cplm_head->tree2_lazy_pregate();
                             if (sp.temperature == 0.0F && !pg.greedy_dynamic_opt_in) {
                                 const int fixed_b = std::clamp(pg.greedy_fixed_budget, 1, 4);
-                                stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
-                                if (fixed_b == 1) {
-                                    stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
-                                } else if (fixed_b == 2) {
-                                    stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
-                                } else {
-                                    stat_tree2_lazy_greedy_fixed_b3_plus.fetch_add(1u, std::memory_order_relaxed);
+                                {
+                                    std::lock_guard<std::mutex> lk(tree2_lazy_meta_mu);
+                                    stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+                                    if (fixed_b == 1) {
+                                        stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+                                    } else if (fixed_b == 2) {
+                                        stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+                                    } else {
+                                        stat_tree2_lazy_greedy_fixed_b3_plus.fetch_add(1u, std::memory_order_relaxed);
+                                    }
                                 }
                                 used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
                                     preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
@@ -4001,9 +4033,12 @@ struct LlamaCppBackend::Impl {
                                 pol.gate.child_cut = pg.child_cut[mode_idx];
                                 pol.cost = pg.price_profile;
                                 pol.preview_cost = pg.preview_us;
-                                stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
                                 if (slot_w15n < 0 || !pol.calibrated_stable()) {
-                                    stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+                                    {
+                                        std::lock_guard<std::mutex> lk(tree2_lazy_meta_mu);
+                                        stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+                                        stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+                                    }
                                     deliberate_b1 = true;
                                 } else {
                                     const wave15n::Action act = pol.gate.choose(slot_w15n);
@@ -4021,12 +4056,16 @@ struct LlamaCppBackend::Impl {
                                             const Tree2LazyPreviewProbs probs = ExtractWave15nPreviewProbs(preview);
                                             return pol.preview(probs.primary, probs.sibling, probs.child_given_primary);
                                         });
-                                    if (act == wave15n::Action::ordinary) {
-                                        stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
-                                    } else if (act == wave15n::Action::root) {
-                                        stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
-                                    } else {
-                                        stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+                                    {
+                                        std::lock_guard<std::mutex> lk(tree2_lazy_meta_mu);
+                                        if (act == wave15n::Action::ordinary) {
+                                            stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+                                        } else if (act == wave15n::Action::root) {
+                                            stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+                                        } else {
+                                            stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+                                        }
+                                        stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
                                     }
                                     used_tree2_routed = tree_spec::BuildTree2DraftFromProposal(
                                         preview, job.pending, stop, depth, std::min(room, depth + 1), sp.temperature,
@@ -6200,24 +6239,27 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     impl_->spec_verifier.set_mode(impl_->requested_spec_verification_mode);
     impl_->spec_verifier.set_observe_distributions(options.spec_observe_distributions);
     impl_->spec_verifier.reset_metrics();
-    impl_->stat_tree2_lazy_calls.store(0u, std::memory_order_relaxed);
-    impl_->stat_tree2_lazy_ordinary_b1.store(0u, std::memory_order_relaxed);
-    impl_->stat_tree2_lazy_root_b2.store(0u, std::memory_order_relaxed);
-    impl_->stat_tree2_lazy_preview_evals.store(0u, std::memory_order_relaxed);
-    impl_->stat_tree2_lazy_greedy_fixed_b3_plus.store(0u, std::memory_order_relaxed);
-    impl_->stat_tree2_lazy_fallback_uncalibrated.store(0u, std::memory_order_relaxed);
+    impl_->suffix_reset_pending.store(false, std::memory_order_release);
+    impl_->suffix_reset_completed_epochs.store(0u, std::memory_order_release);
     impl_->enable_wave15n_lazy_tree2.store(options.enable_wave15n_lazy_tree2, std::memory_order_release);
     const bool loaded_lazy_pregate =
         (impl_->cplm_head != nullptr && impl_->cplm_head->tree2_lazy_pregate_active());
-    impl_->has_tree2_lazy_pregate.store(loaded_lazy_pregate, std::memory_order_release);
-    if (loaded_lazy_pregate) {
+    {
         std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
-        impl_->tree2_lazy_schema = std::string(impl_->cplm_head->tree2_lazy_pregate_schema());
-        impl_->tree2_lazy_sha256 = impl_->cplm_head->tree2_lazy_pregate_sha256();
-    } else {
-        std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
-        impl_->tree2_lazy_schema.clear();
-        impl_->tree2_lazy_sha256.clear();
+        impl_->stat_tree2_lazy_calls.store(0u, std::memory_order_relaxed);
+        impl_->stat_tree2_lazy_ordinary_b1.store(0u, std::memory_order_relaxed);
+        impl_->stat_tree2_lazy_root_b2.store(0u, std::memory_order_relaxed);
+        impl_->stat_tree2_lazy_preview_evals.store(0u, std::memory_order_relaxed);
+        impl_->stat_tree2_lazy_greedy_fixed_b3_plus.store(0u, std::memory_order_relaxed);
+        impl_->stat_tree2_lazy_fallback_uncalibrated.store(0u, std::memory_order_relaxed);
+        impl_->has_tree2_lazy_pregate.store(loaded_lazy_pregate, std::memory_order_release);
+        if (loaded_lazy_pregate) {
+            impl_->tree2_lazy_schema = std::string(impl_->cplm_head->tree2_lazy_pregate_schema());
+            impl_->tree2_lazy_sha256 = impl_->cplm_head->tree2_lazy_pregate_sha256();
+        } else {
+            impl_->tree2_lazy_schema.clear();
+            impl_->tree2_lazy_sha256.clear();
+        }
     }
     {
         std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
@@ -6655,6 +6697,8 @@ PrefixCoalescerStats LlamaCppBackend::GetPrefixCoalescerStats() const noexcept {
     out.coalesce_fallbacks_timeout = impl_->stat_coalesce_fallbacks_timeout.load(std::memory_order_relaxed);
     out.coalesce_fallbacks_producer_failed =
         impl_->stat_coalesce_fallbacks_producer_failed.load(std::memory_order_relaxed);
+    out.active_groups = static_cast<std::uint64_t>(
+        impl_->stat_coalescer_active_groups.load(std::memory_order_relaxed));
     return out;
 }
 
@@ -6821,15 +6865,22 @@ PrefixEraseResult LlamaCppBackend::EraseCachedPrefix(std::string_view cache_scop
     PrefixEraseResult out{};
     constexpr std::size_t kMaxControlPrefixTokens = 65536u;
     if (!impl_) return out;
-    std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
-    if (prefix.empty() || prefix.size() > kMaxControlPrefixTokens) {
+    bool valid_prefix = false;
+    {
+        std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        if (prefix.empty() || prefix.size() > kMaxControlPrefixTokens) {
+            out.cache_revision = impl_->radix_cache.revision();
+            out.retained_bytes = impl_->radix_cache.retained_bytes();
+            return out;
+        }
+        valid_prefix = true;
+        out.invalidated_entries = impl_->radix_cache.ErasePrefix(prefix, cache_scope);
         out.cache_revision = impl_->radix_cache.revision();
         out.retained_bytes = impl_->radix_cache.retained_bytes();
-        return out;
     }
-    out.invalidated_entries = impl_->radix_cache.ErasePrefix(prefix, cache_scope);
-    out.cache_revision = impl_->radix_cache.revision();
-    out.retained_bytes = impl_->radix_cache.retained_bytes();
+    if (valid_prefix) {
+        RequestSuffixResetAsync();
+    }
     return out;
 }
 
@@ -6845,6 +6896,7 @@ CachedPrefixExplanation LlamaCppBackend::InspectCachedPrefix(std::string_view ca
     }
     const auto snap = impl_->radix_cache.InspectEntry(prefix, cache_scope);
     out.cache_revision = impl_->radix_cache.revision();
+    out.pinned_entries = impl_->radix_cache.pinned_entries();
     if (!snap.has_value()) {
         return out;
     }
@@ -6862,7 +6914,7 @@ CachedPrefixExplanation LlamaCppBackend::InspectCachedPrefix(std::string_view ca
 }
 
 std::string FormatCachedPrefixExplanationJson(const CachedPrefixExplanation& exp) noexcept {
-    char buf[384]{};
+    char buf[448]{};
     const double cost = (std::isfinite(exp.cost_estimate) && exp.cost_estimate >= 0.0)
                             ? exp.cost_estimate
                             : 0.0;
@@ -6871,13 +6923,14 @@ std::string FormatCachedPrefixExplanationJson(const CachedPrefixExplanation& exp
         buf, sizeof(buf),
         "{\"present\":%s,\"cache_revision\":%llu,\"bytes\":%zu,\"token_count\":%zu,"
         "\"hit_count\":%llu,\"cost_estimate\":%.6f,\"lease_active\":%s,"
-        "\"pinned\":%s,\"eviction_score\":%.6f}",
+        "\"pinned\":%s,\"eviction_score\":%.6f,\"pinned_entries\":%zu}",
         exp.present ? "true" : "false",
         static_cast<unsigned long long>(exp.cache_revision),
         exp.bytes, exp.token_count,
         static_cast<unsigned long long>(exp.hit_count),
         cost, exp.lease_active ? "true" : "false",
-        exp.pinned ? "true" : "false", score);
+        exp.pinned ? "true" : "false", score,
+        exp.pinned_entries);
     return (n > 0) ? std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1u))))
                    : std::string("{}");
 }
@@ -6906,6 +6959,7 @@ void LlamaCppBackend::ResetSuffixMatcher() noexcept {
             return;
         }
         auto do_reset = [&]() -> Status {
+            impl_->suffix_reset_pending.store(false, std::memory_order_release);
             if (impl_->suffix_matcher != nullptr) {
                 impl_->suffix_matcher->ResetAll();
                 impl_->RecordSuffixCostSnapshot(impl_->suffix_matcher.get());
@@ -6921,43 +6975,58 @@ void LlamaCppBackend::ResetSuffixMatcher() noexcept {
         task.enqueue_time_us = impl_->NowUs();
         if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
             task.exclusive = true;
+            bool should_arm_notify = false;
             {
                 std::lock_guard<std::mutex> qlock(impl_->queue_mu);
                 if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                    return;
+                    impl_->suffix_reset_pending.store(true, std::memory_order_release);
+                    should_arm_notify = true;
+                } else {
+                    const std::size_t max_reqs =
+                        impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                    if (impl_->pending_queue.size() >= max_reqs) {
+                        impl_->suffix_reset_pending.store(true, std::memory_order_release);
+                        should_arm_notify = true;
+                    } else {
+                        impl_->pending_queue.push_back(&task);
+                        impl_->pending_count.fetch_add(1, std::memory_order_release);
+                        impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+                    }
                 }
-                const std::size_t max_reqs =
-                    impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
-                if (impl_->pending_queue.size() >= max_reqs) {
-                    return;
-                }
-                impl_->pending_queue.push_back(&task);
-                impl_->pending_count.fetch_add(1, std::memory_order_release);
-                impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
             }
             impl_->worker_cv.notify_one();
+            if (should_arm_notify) {
+                return;
+            }
             std::unique_lock<std::mutex> dlock(task.done_mu);
             task.done_cv.wait(dlock, [&] { return task.done; });
             return;
         }
         bool run_immediately = false;
+        bool should_arm_notify = false;
         {
             std::lock_guard<std::mutex> lock(impl_->queue_mu);
             if (impl_->worker_stop.load(std::memory_order_acquire)) {
-                return;
-            }
-            if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+                impl_->suffix_reset_pending.store(true, std::memory_order_release);
+                should_arm_notify = true;
+            } else if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
                 impl_->single_slot_active = true;
                 run_immediately = true;
             } else {
                 const std::size_t max_reqs =
                     impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
                 if (impl_->pending_queue.size() >= max_reqs) {
-                    return;
+                    impl_->suffix_reset_pending.store(true, std::memory_order_release);
+                    should_arm_notify = true;
+                } else {
+                    impl_->pending_queue.push_back(&task);
+                    impl_->pending_count.fetch_add(1, std::memory_order_release);
                 }
-                impl_->pending_queue.push_back(&task);
-                impl_->pending_count.fetch_add(1, std::memory_order_release);
             }
+        }
+        if (should_arm_notify) {
+            impl_->worker_cv.notify_one();
+            return;
         }
         if (!run_immediately) {
             std::unique_lock<std::mutex> dlock(task.done_mu);
@@ -6970,6 +7039,259 @@ void LlamaCppBackend::ResetSuffixMatcher() noexcept {
         } slot_guard{impl_.get()};
         (void)do_reset();
     } catch (...) {
+    }
+}
+
+void LlamaCppBackend::RequestSuffixResetAsync() noexcept {
+    if (!impl_) return;
+    try {
+        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+        bool drain_now = false;
+        bool should_notify = false;
+        {
+            std::lock_guard<std::mutex> lock(impl_->queue_mu);
+            impl_->suffix_reset_pending.store(true, std::memory_order_release);
+            should_notify = true;
+            if (impl_->model != nullptr && impl_->ctx != nullptr &&
+                !impl_->batch_worker_running.load(std::memory_order_acquire) &&
+                !impl_->worker_stop.load(std::memory_order_acquire) &&
+                !impl_->single_slot_active && impl_->pending_queue.empty()) {
+                impl_->single_slot_active = true;
+                drain_now = true;
+                should_notify = false;
+            }
+        }
+        if (should_notify) {
+            impl_->worker_cv.notify_one();
+        }
+        if (!drain_now) {
+            return;
+        }
+        struct SingleSlotReleaseGuard {
+            Impl* impl;
+            ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+        } slot_guard{impl_.get()};
+        (void)impl_->DrainPendingSuffixReset();
+    } catch (...) {
+    }
+}
+
+bool LlamaCppBackend::IsSuffixResetPending() const noexcept {
+    if (!impl_) return false;
+    return impl_->suffix_reset_pending.load(std::memory_order_acquire);
+}
+
+std::uint64_t LlamaCppBackend::SuffixResetCompletedEpochsForTest() const noexcept {
+    if (!impl_) return 0u;
+    return impl_->suffix_reset_completed_epochs.load(std::memory_order_acquire);
+}
+
+std::size_t LlamaCppBackend::SuffixSessionRingSizeForTest() const noexcept {
+    if (!impl_) return 0u;
+    std::size_t out = 0u;
+    try {
+        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+        if (impl_->model == nullptr || impl_->ctx == nullptr) {
+            return 0u;
+        }
+        auto do_read = [&]() -> Status {
+            (void)impl_->DrainPendingSuffixReset();
+            out = (impl_->suffix_matcher != nullptr) ? impl_->suffix_matcher->session_ring_size() : 0u;
+            return Status::Ok();
+        };
+        GenerateRequest dummy_req{};
+        Impl::PendingRequest task;
+        task.req = &dummy_req;
+        task.exclusive = false;
+        task.admin_fn = do_read;
+        task.queued_bytes = 0;
+        task.enqueue_time_us = impl_->NowUs();
+        if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+            task.exclusive = true;
+            for (;;) {
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> qlock(impl_->queue_mu);
+                    if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                        return 0u;
+                    }
+                    const std::size_t max_reqs =
+                        impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                    if (impl_->pending_queue.size() < max_reqs) {
+                        impl_->pending_queue.push_back(&task);
+                        impl_->pending_count.fetch_add(1, std::memory_order_release);
+                        impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+                        queued = true;
+                    }
+                }
+                if (queued) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            impl_->worker_cv.notify_one();
+            std::unique_lock<std::mutex> dlock(task.done_mu);
+            task.done_cv.wait(dlock, [&] { return task.done; });
+            return out;
+        }
+        bool run_immediately = false;
+        for (;;) {
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lock(impl_->queue_mu);
+                if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                    return 0u;
+                }
+                if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+                    impl_->single_slot_active = true;
+                    run_immediately = true;
+                    break;
+                }
+                const std::size_t max_reqs =
+                    impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                if (impl_->pending_queue.size() < max_reqs) {
+                    impl_->pending_queue.push_back(&task);
+                    impl_->pending_count.fetch_add(1, std::memory_order_release);
+                    queued = true;
+                }
+            }
+            if (queued) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!run_immediately) {
+            std::unique_lock<std::mutex> dlock(task.done_mu);
+            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+            if (task.done) return out;
+        }
+        struct SingleSlotReleaseGuard {
+            Impl* impl;
+            ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+        } slot_guard{impl_.get()};
+        (void)do_read();
+        return out;
+    } catch (...) {
+        return 0u;
+    }
+}
+
+bool LlamaCppBackend::HasSuffixDraftForTest(std::span<const Token> query) const noexcept {
+    if (!impl_ || query.empty()) return false;
+    bool found = false;
+    try {
+        std::vector<Token> query_copy(query.begin(), query.end());
+        std::shared_lock<std::shared_mutex> life(impl_->model_life_mu);
+        if (impl_->model == nullptr || impl_->ctx == nullptr) {
+            return false;
+        }
+        auto do_read = [&]() -> Status {
+            (void)impl_->DrainPendingSuffixReset();
+            found = (impl_->suffix_matcher != nullptr) &&
+                    !impl_->suffix_matcher->Draft(query_copy, 4u).draft.empty();
+            return Status::Ok();
+        };
+        GenerateRequest dummy_req{};
+        Impl::PendingRequest task;
+        task.req = &dummy_req;
+        task.exclusive = false;
+        task.admin_fn = do_read;
+        task.queued_bytes = 0;
+        task.enqueue_time_us = impl_->NowUs();
+        if (impl_->batch_worker_running.load(std::memory_order_acquire)) {
+            task.exclusive = true;
+            for (;;) {
+                bool queued = false;
+                {
+                    std::lock_guard<std::mutex> qlock(impl_->queue_mu);
+                    if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                        return false;
+                    }
+                    const std::size_t max_reqs =
+                        impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                    if (impl_->pending_queue.size() < max_reqs) {
+                        impl_->pending_queue.push_back(&task);
+                        impl_->pending_count.fetch_add(1, std::memory_order_release);
+                        impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
+                        queued = true;
+                    }
+                }
+                if (queued) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            impl_->worker_cv.notify_one();
+            std::unique_lock<std::mutex> dlock(task.done_mu);
+            task.done_cv.wait(dlock, [&] { return task.done; });
+            return found;
+        }
+        bool run_immediately = false;
+        for (;;) {
+            bool queued = false;
+            {
+                std::lock_guard<std::mutex> lock(impl_->queue_mu);
+                if (impl_->worker_stop.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                if (!impl_->single_slot_active && impl_->pending_queue.empty()) {
+                    impl_->single_slot_active = true;
+                    run_immediately = true;
+                    break;
+                }
+                const std::size_t max_reqs =
+                    impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+                if (impl_->pending_queue.size() < max_reqs) {
+                    impl_->pending_queue.push_back(&task);
+                    impl_->pending_count.fetch_add(1, std::memory_order_release);
+                    queued = true;
+                }
+            }
+            if (queued) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        if (!run_immediately) {
+            std::unique_lock<std::mutex> dlock(task.done_mu);
+            task.done_cv.wait(dlock, [&] { return task.done || task.granted_single_slot; });
+            if (task.done) return found;
+        }
+        struct SingleSlotReleaseGuard {
+            Impl* impl;
+            ~SingleSlotReleaseGuard() noexcept { impl->HandOffOrReleaseSingleSlot(); }
+        } slot_guard{impl_.get()};
+        (void)do_read();
+        return found;
+    } catch (...) {
+        return false;
+    }
+}
+
+void LlamaCppBackend::WithPinnedRadixEntryForTest(std::string_view cache_scope,
+                                                  std::span<const Token> prefix,
+                                                  std::size_t blob_bytes,
+                                                  const std::function<void()>& fn) {
+    if (!impl_ || prefix.empty() || blob_bytes == 0u || !fn) return;
+    RadixPrefixCache::PinnedLookup pin;
+    {
+        std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        if (!impl_->radix_cache.enabled()) {
+            impl_->radix_cache.SetMaxBytes(std::max<std::size_t>(blob_bytes * 4u, 65536u));
+        }
+        RadixCacheEntry e;
+        e.state_blob.assign(blob_bytes, std::uint8_t{0x5Au});
+        e.session_key = "test-pin-sess";
+        e.request_soft_lease = false;
+        e.estimated_recompute_ms = 1.25;
+        (void)impl_->radix_cache.Insert(prefix, std::move(e), cache_scope);
+        pin = impl_->radix_cache.LookupAndPin(
+            prefix, prefix.size(), /*allow_prefix_trim=*/false, "test-pin-sess", cache_scope);
+    }
+    fn();
+    {
+        std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
+        pin = RadixPrefixCache::PinnedLookup{};
     }
 }
 
@@ -7173,9 +7495,105 @@ bool LlamaCppBackend::IsWave15nLazyTree2Enabled() const noexcept {
     return impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire);
 }
 
+namespace {
+
+[[nodiscard]] bool IsLowerHex64(std::string_view s) noexcept {
+    if (s.size() != 64u) return false;
+    for (const char c : s) {
+        const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+        if (!ok) return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+W2RepackTierDecision SelectW2RepackExecutionTier(
+    std::size_t group_count,
+    bool igpu_available,
+    double ccd1_us_per_group,
+    bool training_active_zero_vram,
+    double igpu_us_per_group,
+    double igpu_dispatch_overhead_us) noexcept {
+    W2RepackTierDecision out{};
+    out.group_count = group_count;
+    out.meets_2048_floor = (group_count >= 2048u);
+    out.igpu_isolated_verified = igpu_available;
+    if (!std::isfinite(ccd1_us_per_group) || ccd1_us_per_group <= 0.0 ||
+        !std::isfinite(igpu_us_per_group) || igpu_us_per_group <= 0.0 ||
+        !std::isfinite(igpu_dispatch_overhead_us) || igpu_dispatch_overhead_us < 0.0) {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.reason = "invalid_cost_model";
+        return out;
+    }
+    out.estimated_ccd1_us = static_cast<double>(group_count) * ccd1_us_per_group;
+    out.estimated_igpu_us =
+        igpu_dispatch_overhead_us + static_cast<double>(group_count) * igpu_us_per_group;
+    if (!std::isfinite(out.estimated_ccd1_us) || !std::isfinite(out.estimated_igpu_us)) {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.estimated_ccd1_us = 0.0;
+        out.estimated_igpu_us = 0.0;
+        out.reason = "invalid_cost_model";
+        return out;
+    }
+    if (training_active_zero_vram) {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.reason = "training_active_zero_vram";
+        return out;
+    }
+    if (!out.meets_2048_floor) {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.reason = "below_2048_group_floor";
+        return out;
+    }
+    if (!igpu_available) {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.reason = "igpu_unavailable_or_unisolated";
+        return out;
+    }
+    if (out.estimated_igpu_us < out.estimated_ccd1_us) {
+        out.tier = W2RepackExecutionTier::kIgpuRdna2Background;
+        out.reason = "igpu_crossover_win";
+    } else {
+        out.tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+        out.reason = "ccd1_faster_than_igpu";
+    }
+    return out;
+}
+
+W2RepackTierDecision SelectW2RepackExecutionTierWithPin(
+    std::size_t group_count,
+    const sonder::inference::VulkanIgpuPin& pin,
+    std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+    double ccd1_us_per_group,
+    bool training_active_zero_vram,
+    double igpu_us_per_group,
+    double igpu_dispatch_overhead_us) noexcept {
+    const bool isolated = pin.matches_isolated_set(observed_devices);
+    W2RepackTierDecision decision = SelectW2RepackExecutionTier(
+        group_count, isolated, ccd1_us_per_group, training_active_zero_vram,
+        igpu_us_per_group, igpu_dispatch_overhead_us);
+    decision.igpu_isolated_verified = isolated;
+    return decision;
+}
+
+W2RepackTierDecision LlamaCppBackend::PlanW2RepackTier(
+    std::size_t group_count,
+    const sonder::inference::VulkanIgpuPin& pin,
+    std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+    double ccd1_us_per_group,
+    bool training_active_zero_vram,
+    double igpu_us_per_group,
+    double igpu_dispatch_overhead_us) const noexcept {
+    return SelectW2RepackExecutionTierWithPin(
+        group_count, pin, observed_devices, ccd1_us_per_group,
+        training_active_zero_vram, igpu_us_per_group, igpu_dispatch_overhead_us);
+}
+
 Tree2LazyDiagnostics LlamaCppBackend::GetTree2LazyDiagnostics() const {
     Tree2LazyDiagnostics out{};
     if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
     out.calls = impl_->stat_tree2_lazy_calls.load(std::memory_order_relaxed);
     out.ordinary_b1 = impl_->stat_tree2_lazy_ordinary_b1.load(std::memory_order_relaxed);
     out.root_b2 = impl_->stat_tree2_lazy_root_b2.load(std::memory_order_relaxed);
@@ -7186,7 +7604,6 @@ Tree2LazyDiagnostics LlamaCppBackend::GetTree2LazyDiagnostics() const {
         out.ordinary_b1 + out.root_b2 + out.preview_evals + out.greedy_fixed_b3_plus;
     out.active = impl_->enable_wave15n_lazy_tree2.load(std::memory_order_acquire) &&
                  (impl_->has_tree2_lazy_pregate.load(std::memory_order_acquire) || valid_evals > 0u);
-    std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
     out.schema = impl_->tree2_lazy_schema;
     out.sha256 = impl_->tree2_lazy_sha256;
     return out;
@@ -7206,13 +7623,21 @@ Wave15nLazyEvalResult LlamaCppBackend::EvaluateWave15nLazyTree2(
     }
     out.used_lazy_policy = true;
 
+    if ((!req.schema.empty() && req.schema != "cplm_tree2_lazy_pregate_v1") ||
+        (!req.sha256.empty() && !IsLowerHex64(req.sha256))) {
+        {
+            std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+            impl_->stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+            impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
+        out.fallback_uncalibrated = true;
+        out.action = static_cast<std::uint8_t>(wave15n::Action::ordinary);
+        out.selected_budget = 1;
+        return out;
+    }
+
     if (req.has_greedy_fixed_budget && req.temperature == 0.0F && !req.greedy_dynamic_opt_in) {
         const int fixed_b = std::clamp(req.greedy_fixed_budget, 1, 4);
-        if (!req.schema.empty() || !req.sha256.empty()) {
-            std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
-            if (!req.schema.empty()) impl_->tree2_lazy_schema = std::string(req.schema);
-            if (!req.sha256.empty()) impl_->tree2_lazy_sha256 = std::string(req.sha256);
-        }
         out.action = (fixed_b == 1) ? static_cast<std::uint8_t>(wave15n::Action::ordinary)
                                     : static_cast<std::uint8_t>(wave15n::Action::root);
         out.selected_budget = fixed_b;
@@ -7220,14 +7645,23 @@ Wave15nLazyEvalResult LlamaCppBackend::EvaluateWave15nLazyTree2(
         if (fixed_b >= 2 && fill_root) {
             fill_root(ext_draft);
         }
-        if (fixed_b == 1) {
-            impl_->stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
-        } else if (fixed_b == 2) {
-            impl_->stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-            impl_->stat_tree2_lazy_greedy_fixed_b3_plus.fetch_add(1u, std::memory_order_relaxed);
+        std::string new_schema;
+        std::string new_sha;
+        if (!req.schema.empty()) new_schema.assign(req.schema);
+        if (!req.sha256.empty()) new_sha.assign(req.sha256);
+        {
+            std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+            if (!new_schema.empty()) impl_->tree2_lazy_schema = std::move(new_schema);
+            if (!new_sha.empty()) impl_->tree2_lazy_sha256 = std::move(new_sha);
+            if (fixed_b == 1) {
+                impl_->stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+            } else if (fixed_b == 2) {
+                impl_->stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                impl_->stat_tree2_lazy_greedy_fixed_b3_plus.fetch_add(1u, std::memory_order_relaxed);
+            }
+            impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
         }
-        impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
         return out;
     }
 
@@ -7242,18 +7676,15 @@ Wave15nLazyEvalResult LlamaCppBackend::EvaluateWave15nLazyTree2(
 
     const int slot = wave15n::bucket(req.history, req.uni_decile, req.bi_decile);
     if (slot < 0 || !pol.calibrated_stable()) {
-        impl_->stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
-        impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+            impl_->stat_tree2_lazy_fallback_uncalibrated.fetch_add(1u, std::memory_order_relaxed);
+            impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
         out.fallback_uncalibrated = true;
         out.action = static_cast<std::uint8_t>(wave15n::Action::ordinary);
         out.selected_budget = 1;
         return out;
-    }
-
-    if (!req.schema.empty() || !req.sha256.empty()) {
-        std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
-        if (!req.schema.empty()) impl_->tree2_lazy_schema = std::string(req.schema);
-        if (!req.sha256.empty()) impl_->tree2_lazy_sha256 = std::string(req.sha256);
     }
 
     const wave15n::Action action = pol.gate.choose(slot);
@@ -7275,14 +7706,23 @@ Wave15nLazyEvalResult LlamaCppBackend::EvaluateWave15nLazyTree2(
             return pol.preview(ext_draft.prob_primary, ext_draft.prob_sibling,
                                ext_draft.prob_child_given_primary);
         });
-    if (action == wave15n::Action::ordinary) {
-        impl_->stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
-    } else if (action == wave15n::Action::root) {
-        impl_->stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
-    } else {
-        impl_->stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+    std::string new_schema;
+    std::string new_sha;
+    if (!req.schema.empty()) new_schema.assign(req.schema);
+    if (!req.sha256.empty()) new_sha.assign(req.sha256);
+    {
+        std::lock_guard<std::mutex> lk(impl_->tree2_lazy_meta_mu);
+        if (!new_schema.empty()) impl_->tree2_lazy_schema = std::move(new_schema);
+        if (!new_sha.empty()) impl_->tree2_lazy_sha256 = std::move(new_sha);
+        if (action == wave15n::Action::ordinary) {
+            impl_->stat_tree2_lazy_ordinary_b1.fetch_add(1u, std::memory_order_relaxed);
+        } else if (action == wave15n::Action::root) {
+            impl_->stat_tree2_lazy_root_b2.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            impl_->stat_tree2_lazy_preview_evals.fetch_add(1u, std::memory_order_relaxed);
+        }
+        impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
     }
-    impl_->stat_tree2_lazy_calls.fetch_add(1u, std::memory_order_relaxed);
 
     if (req.w15k_weights != nullptr && req.w15k_acts != nullptr &&
         req.vocab >= 8 && (req.vocab % 8) == 0 && req.blocks >= 1 &&
@@ -7624,6 +8064,10 @@ RadixSoftLeaseDiagnostics LlamaCppBackend::GetRadixSoftLeaseDiagnostics() const 
     if (!impl_) return out;
     out.renewals_ok = impl_->radix_cache.soft_lease_renewals_ok();
     out.renewals_missed = impl_->radix_cache.soft_lease_renewals_missed();
+    out.pinned_entries = static_cast<std::uint64_t>(impl_->radix_cache.pinned_entries());
+#if defined(SONDER_WAVE15M)
+    out.hint_pinned_entries = static_cast<std::uint64_t>(impl_->kv_hint_receiver.Cache().pinned_entries());
+#endif
     return out;
 }
 
@@ -7767,11 +8211,18 @@ bool LlamaCppBackend::RevokeKvPrefixHintByPrincipalScope(
 bool LlamaCppBackend::PublishVerifiedForegroundPrefix(
     const KvPrefixHintBinding& verified_binding,
     std::span<const std::uint8_t> state_blob,
-    double estimated_recompute_ms) {
+    double estimated_recompute_ms,
+    std::span<const std::uint8_t> dft_state_blob,
+    std::span<const float> mtp_pending_h) {
 #if defined(SONDER_WAVE15M)
     if (!impl_ || state_blob.empty() || !std::isfinite(estimated_recompute_ms) ||
         estimated_recompute_ms < 0.0) {
         return false;
+    }
+    for (const float v : mtp_pending_h) {
+        if (!std::isfinite(v)) {
+            return false;
+        }
     }
     kv_hint::Binding b;
     b.owner = {verified_binding.owner.principal, verified_binding.owner.scope,
@@ -7787,12 +8238,47 @@ bool LlamaCppBackend::PublishVerifiedForegroundPrefix(
     b.tokens = verified_binding.tokens;
     RadixCacheEntry entry;
     entry.state_blob.assign(state_blob.begin(), state_blob.end());
+    entry.dft_state_blob.assign(dft_state_blob.begin(), dft_state_blob.end());
+    entry.mtp_pending_h.assign(mtp_pending_h.begin(), mtp_pending_h.end());
     entry.request_soft_lease = false;
     entry.estimated_recompute_ms = estimated_recompute_ms;
     return impl_->kv_hint_receiver.StoreResident(b, std::move(entry));
 #else
     (void)verified_binding; (void)state_blob; (void)estimated_recompute_ms;
+    (void)dft_state_blob; (void)mtp_pending_h;
     return false;
+#endif
+}
+
+std::optional<KvPrefixHintInspectMetrics> LlamaCppBackend::InspectKvPrefixHint(
+    const KvPrefixHintIdentity& owner_identity) const {
+#if defined(SONDER_WAVE15M)
+    if (!impl_) return std::nullopt;
+    const kv_hint::Identity auth{
+        owner_identity.principal, owner_identity.scope, owner_identity.model,
+        owner_identity.tokenizer, owner_identity.chat_template};
+    const auto m = impl_->kv_hint_receiver.Inspect(auth);
+    if (!m.has_value()) {
+        return std::nullopt;
+    }
+    KvPrefixHintInspectMetrics out{};
+    out.payload_bytes = m->payload_bytes;
+    out.metadata_overhead_bytes = m->metadata_overhead_bytes;
+    out.retained_bytes = m->retained_bytes;
+    out.token_count = m->token_count;
+    out.reuse_count = m->reuse_count;
+    out.shared_prefix_children = m->shared_prefix_children;
+    out.last_access_ms = m->last_access_ms;
+    out.soft_lease_active = m->soft_lease_active;
+    out.soft_lease_expires_ms = m->soft_lease_expires_ms;
+    out.last_restore_ms = m->last_restore_ms;
+    out.recompute_ms = m->recompute_ms;
+    out.value_score = m->value_score;
+    out.pin_count = m->pin_count;
+    return out;
+#else
+    (void)owner_identity;
+    return std::nullopt;
 #endif
 }
 
@@ -9845,6 +10331,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         }
     }
 
+    (void)DrainPendingSuffixReset();
     const SpeculativeType req_spec = request.spec_override.value_or(active_spec);
     const int32_t req_draft_max = request.spec_draft_max_override.has_value()
                                       ? std::max<int32_t>(0, *request.spec_draft_max_override)
@@ -10371,9 +10858,11 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         if (!request.no_cache_retain && use_ngram_mod && ngram_mod != nullptr && reason != StopReason::kError) {
             ngram_indexed = ngram_mod->IndexRange(ngram_history, ngram_indexed, ngram_history.size());
         }
-        if (!request.no_cache_retain && (use_suffix || use_hybrid_suffix) && suffix_matcher != nullptr &&
+        if (!request.no_cache_retain && (use_suffix || use_hybrid_suffix) &&
             reason != StopReason::kError) {
-            suffix_matcher->EndRequest();
+            if (!DrainPendingSuffixReset() && suffix_matcher != nullptr) {
+                suffix_matcher->EndRequest();
+            }
         }
 #if defined(SONDER_LLAMACPP_HAS_STATE_SEQ_EXT)
         if (!request.no_cache_retain && slot_valid && want_hybrid_prefix_ckpt && reason != StopReason::kError &&
@@ -10509,6 +10998,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
 
     // Initialize suffix / n-gram index over prompt tokens.
     AdaptiveDraftController adaptive_ctrl(effective_draft_max);
+    (void)DrainPendingSuffixReset();
     if ((use_suffix || use_hybrid_suffix) && suffix_matcher != nullptr) {
         suffix_matcher->BeginRequest(request.prompt);
     }
@@ -11366,6 +11856,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             return false;
         }
         if (mode == SlotSpecMode::kSuffix || enable_hybrid_suffix) {
+            (void)DrainPendingSuffixReset();
             if (!s.local_suffix_matcher) {
                 s.local_suffix_matcher = std::make_unique<SuffixMatcher>(
                     BoundedSuffixAutomaton::kMinCapacity, BoundedSuffixAutomaton::kDefaultCapacity);
@@ -11541,7 +12032,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 s.ngram_indexed =
                     ngram_mod->IndexRange(s.committed_tokens, s.ngram_indexed, s.committed_tokens.size());
             }
-            if (suffix_matcher != nullptr) {
+            const bool suffix_was_reset = DrainPendingSuffixReset();
+            if (!suffix_was_reset && suffix_matcher != nullptr) {
                 if (s.slot_valid && s.slot_idx < slots.size() && !slots[s.slot_idx].tokens.empty()) {
                     suffix_matcher->IngestSessionSequence(slots[s.slot_idx].tokens);
                 } else if (!s.committed_tokens.empty()) {
@@ -12237,6 +12729,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             break;
         }
 
+        // 0a. Drain any sticky privacy suffix-matcher reset before admitting or decoding.
+        (void)DrainPendingSuffixReset();
+
         // 0b. Prune cancelled pending requests independently of slot availability.
         note_pending_disruption(/*before_prune=*/true);
         if (pending_count.load(std::memory_order_acquire) > 0) {
@@ -12250,9 +12745,18 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             shared_prefix_decode_planner.ClearActiveStep();
             SyncSharedPrefixDecodeStats();
             std::unique_lock<std::mutex> qlock(queue_mu);
-            worker_cv.wait(qlock, [&] { return worker_stop.load(std::memory_order_acquire) || !pending_queue.empty(); });
+            worker_cv.wait(qlock, [&] {
+                return worker_stop.load(std::memory_order_acquire) ||
+                       suffix_reset_pending.load(std::memory_order_acquire) ||
+                       !pending_queue.empty();
+            });
             if (worker_stop.load(std::memory_order_acquire)) {
                 break;
+            }
+            if (pending_queue.empty()) {
+                qlock.unlock();
+                (void)DrainPendingSuffixReset();
+                continue;
             }
             const std::size_t wait_min =
                 (detail::g_test_min_pending_before_admit.load(std::memory_order_acquire) > 0u)
@@ -12740,6 +13244,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             auto& accepted_lps = s.accepted_lps;
             draft_tokens.clear();
             bool step_used_suffix = false;
+            (void)DrainPendingSuffixReset();
             const BoundedSuffixAutomaton* shared_ring =
                 (suffix_matcher != nullptr) ? &suffix_matcher->session_ring() : nullptr;
             const bool slot_stage_prof = s.result.stage_timings.enabled;
@@ -13329,6 +13834,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             decoding_count >= 2u && decoding_count <= static_cast<std::size_t>(concurrent_spec_policy.max_concurrent_slots) &&
             architecture != sonder::inference::ModelArchitecture::recurrent &&
             !(architecture == sonder::inference::ModelArchitecture::hybrid && rs_cap == 0u) && any_decode_spec) {
+            (void)DrainPendingSuffixReset();
             const BoundedSuffixAutomaton* shared_ring =
                 (suffix_matcher != nullptr) ? &suffix_matcher->session_ring() : nullptr;
 

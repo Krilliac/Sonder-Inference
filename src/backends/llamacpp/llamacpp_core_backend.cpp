@@ -1315,7 +1315,8 @@ struct RuntimeState {
                     {"coalesced_tokens_saved", prefix_coalescer_stats.coalesced_tokens_saved},
                     {"coalesce_fallbacks_timeout", prefix_coalescer_stats.coalesce_fallbacks_timeout},
                     {"coalesce_fallbacks_producer_failed",
-                     prefix_coalescer_stats.coalesce_fallbacks_producer_failed}});
+                     prefix_coalescer_stats.coalesce_fallbacks_producer_failed},
+                    {"coalescer_active_groups", prefix_coalescer_stats.active_groups}});
                 diag.set("shared_prefix_decode", json::Object{
                     {"fused_decode_steps", shared_prefix_decode_stats.fused_decode_steps},
                     {"fused_decode_groups", shared_prefix_decode_stats.fused_decode_groups},
@@ -1370,7 +1371,9 @@ struct RuntimeState {
                     {"fallbacks", agg.fused_q8_lm_head.fallbacks}});
                 diag.set("radix_soft_leases", json::Object{
                     {"soft_lease_renewals_ok", agg.radix_soft_leases.renewals_ok},
-                    {"soft_lease_renewals_missed", agg.radix_soft_leases.renewals_missed}});
+                    {"soft_lease_renewals_missed", agg.radix_soft_leases.renewals_missed},
+                    {"pinned_entries", agg.radix_soft_leases.pinned_entries},
+                    {"hint_pinned_entries", agg.radix_soft_leases.hint_pinned_entries}});
                 diag.set("radix_cache_policy", json::Object{
                     {"revision", agg.radix_cache_policy.revision},
                     {"default_soft_lease_ttl_ms", agg.radix_cache_policy.default_soft_lease_ttl_ms},
@@ -3758,12 +3761,61 @@ public:
             if (target_id == 0) return false;
             for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
                 if (mid == target_id && rt != nullptr) {
-                    return rt->PublishVerifiedForegroundPrefix(b, state_blob, estimated_recompute_ms);
+                    return rt->PublishVerifiedForegroundPrefix(
+                        b, state_blob, estimated_recompute_ms,
+                        binding.dft_state_blob, binding.mtp_pending_h);
                 }
             }
             return false;
         } catch (...) {
             return false;
+        }
+    }
+
+    std::optional<LlamaCppKvPrefixHintMetrics> InspectKvPrefixHint(
+        std::string_view model_id,
+        const LlamaCppKvPrefixHintIdentity& owner) const {
+        if (!runtime_state_ || model_id.empty() || owner.model != model_id) {
+            return std::nullopt;
+        }
+        try {
+            const lc::KvPrefixHintIdentity id{
+                owner.principal, owner.scope, owner.model, owner.tokenizer, owner.chat_template};
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return std::nullopt;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    const auto m = rt->InspectKvPrefixHint(id);
+                    if (!m.has_value()) {
+                        return std::nullopt;
+                    }
+                    LlamaCppKvPrefixHintMetrics out{};
+                    out.payload_bytes = m->payload_bytes;
+                    out.metadata_overhead_bytes = m->metadata_overhead_bytes;
+                    out.retained_bytes = m->retained_bytes;
+                    out.token_count = m->token_count;
+                    out.reuse_count = m->reuse_count;
+                    out.shared_prefix_children = m->shared_prefix_children;
+                    out.last_access_ms = m->last_access_ms;
+                    out.soft_lease_active = m->soft_lease_active;
+                    out.soft_lease_expires_ms = m->soft_lease_expires_ms;
+                    out.last_restore_ms = m->last_restore_ms;
+                    out.recompute_ms = m->recompute_ms;
+                    out.value_score = m->value_score;
+                    out.pin_count = m->pin_count;
+                    return out;
+                }
+            }
+            return std::nullopt;
+        } catch (...) {
+            return std::nullopt;
         }
     }
 
@@ -3957,7 +4009,7 @@ std::string explain_llamacpp_prefix_json(
     if (core == nullptr) {
         return "{\"present\":false,\"cache_revision\":0,\"bytes\":0,\"token_count\":0,"
                "\"hit_count\":0,\"cost_estimate\":0.000000,\"lease_active\":false,"
-               "\"pinned\":false,\"eviction_score\":0.000000}";
+               "\"pinned\":false,\"eviction_score\":0.000000,\"pinned_entries\":0}";
     }
     return core->ExplainModelPrefixJson(cache_scope, prefix);
 }
@@ -4002,6 +4054,17 @@ bool publish_llamacpp_verified_foreground_prefix(
         return false;
     }
     return core->PublishVerifiedForegroundPrefix(model_id, binding, state_blob, estimated_recompute_ms);
+}
+
+std::optional<LlamaCppKvPrefixHintMetrics> inspect_llamacpp_kv_prefix_hint(
+    const Backend& backend,
+    std::string_view model_id,
+    const LlamaCppKvPrefixHintIdentity& owner) {
+    const auto* core = dynamic_cast<const LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return std::nullopt;
+    }
+    return core->InspectKvPrefixHint(model_id, owner);
 }
 
 LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(

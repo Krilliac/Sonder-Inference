@@ -304,7 +304,28 @@ struct LlamaCppVerifiedPrefixBinding {
     std::uint64_t revision = 0;
     std::uint64_t generation = 0;
     std::vector<TokenId> tokens;
+    std::vector<std::uint8_t> dft_state_blob;
+    std::vector<float> mtp_pending_h;
 };
+struct LlamaCppKvPrefixHintMetrics {
+    std::size_t payload_bytes = 0;
+    std::size_t metadata_overhead_bytes = 0;
+    std::size_t retained_bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t reuse_count = 0;
+    std::size_t shared_prefix_children = 0;
+    std::uint64_t last_access_ms = 0;
+    bool soft_lease_active = false;
+    std::uint64_t soft_lease_expires_ms = 0;
+    double last_restore_ms = 0.0;
+    double recompute_ms = 0.0;
+    double value_score = 0.0;
+    std::size_t pin_count = 0;
+};
+[[nodiscard]] std::optional<LlamaCppKvPrefixHintMetrics> inspect_llamacpp_kv_prefix_hint(
+    const Backend& backend,
+    std::string_view model_id,
+    const LlamaCppKvPrefixHintIdentity& owner);
 [[nodiscard]] bool authorize_llamacpp_kv_prefix_hint(
     Backend& backend,
     std::string_view model_id,
