@@ -38,6 +38,7 @@
 #include "wave15k_diag_helpers.hpp"
 #include "fim_prompt.hpp"
 #include "graph_telemetry.hpp"
+#include "si_hint_wire.hpp"
 #include "kv_sequence_events.hpp"
 #include "kv_telemetry.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
@@ -480,6 +481,7 @@ json::Object BuildLazyTree2CountersObject(const lc::Tree2LazyDiagnostics& tl) {
         {"ordinary_b1", tl.ordinary_b1},
         {"root_b2", tl.root_b2},
         {"preview_evals", tl.preview_evals},
+        {"greedy_fixed_b3_plus", tl.greedy_fixed_b3_plus},
         {"fallback_uncalibrated", tl.fallback_uncalibrated}};
 }
 
@@ -3670,6 +3672,101 @@ public:
         return any_ok;
     }
 
+    Result<bool> revoke_kv_prefix_hint_json(std::string_view canonical_revoke_json) override {
+        sonder::backends::llamacpp::kv_hint::RevokeHint rh{};
+        if (!sonder::backends::llamacpp::kv_hint::ParseCanonicalRevoke(canonical_revoke_json, rh)) {
+            return Status(ErrorCode::invalid_argument,
+                          "invalid canonical sonder.runtime.kv_prefix_revoke/1 payload");
+        }
+        if (!runtime_state_) {
+            return false;
+        }
+        bool any_ok = false;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            if (rt->RevokeKvPrefixHintByPrincipalScope(
+                    rh.principal_sha256, rh.scope_sha256, rh.minimum_generation)) {
+                any_ok = true;
+            }
+        }
+        return any_ok;
+    }
+
+    bool AuthorizeKvPrefixHintScope(
+        std::string_view model_id,
+        const LlamaCppVerifiedPrefixBinding& binding) {
+        if (!runtime_state_ || model_id.empty() || binding.model != model_id) {
+            return false;
+        }
+        try {
+            lc::KvPrefixHintIdentity owner{
+                binding.principal, binding.scope, binding.model, binding.tokenizer, binding.chat_template};
+            std::vector<lc::Token> tokens(binding.tokens.begin(), binding.tokens.end());
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return false;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    return rt->AuthorizeKvPrefixHintScope(
+                        owner, binding.calibration_sha256, binding.prefix_sha256,
+                        binding.shared_bytes, binding.selection_epoch, binding.policy_epoch,
+                        binding.revision, binding.generation, tokens);
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool PublishVerifiedForegroundPrefix(
+        std::string_view model_id,
+        const LlamaCppVerifiedPrefixBinding& binding,
+        std::span<const std::uint8_t> state_blob,
+        double estimated_recompute_ms) {
+        if (!runtime_state_ || model_id.empty() || state_blob.empty() || binding.model != model_id) {
+            return false;
+        }
+        try {
+            lc::KvPrefixHintBinding b{};
+            b.owner = {binding.principal, binding.scope, binding.model, binding.tokenizer, binding.chat_template};
+            b.calibration_sha256 = binding.calibration_sha256;
+            b.prefix_sha256 = binding.prefix_sha256;
+            b.shared_bytes = binding.shared_bytes;
+            b.selection_epoch = binding.selection_epoch;
+            b.policy_epoch = binding.policy_epoch;
+            b.revision = binding.revision;
+            b.generation = binding.generation;
+            b.tokens.assign(binding.tokens.begin(), binding.tokens.end());
+
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return false;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    return rt->PublishVerifiedForegroundPrefix(b, state_blob, estimated_recompute_ms);
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
     LlamaCppRadixPolicySnapshot UpdateRadixCachePolicy(const LlamaCppRadixPolicyUpdate& update) {
         LlamaCppRadixPolicySnapshot out{};
         if (!runtime_state_) return out;
@@ -3776,7 +3873,8 @@ std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
     std::uint64_t ordinary_b1,
     std::uint64_t root_b2,
     std::uint64_t preview_evals,
-    std::uint64_t fallback_uncalibrated) {
+    std::uint64_t fallback_uncalibrated,
+    std::uint64_t greedy_fixed_b3_plus) {
     json::Object cplm_obj{
         {"richgate_active", false},
         {"tree2_draft_active", false},
@@ -3793,6 +3891,7 @@ std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
         tl.ordinary_b1 = ordinary_b1;
         tl.root_b2 = root_b2;
         tl.preview_evals = preview_evals;
+        tl.greedy_fixed_b3_plus = greedy_fixed_b3_plus;
         tl.fallback_uncalibrated = fallback_uncalibrated;
         cplm_obj.set("lazy_tree2", BuildLazyTree2CountersObject(tl));
     }
@@ -3879,6 +3978,30 @@ bool revoke_llamacpp_kv_prefix_hint_json(
         return false;
     }
     return core->RevokeKvPrefixHintJson(auth, json);
+}
+
+bool authorize_llamacpp_kv_prefix_hint(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->AuthorizeKvPrefixHintScope(model_id, binding);
+}
+
+bool publish_llamacpp_verified_foreground_prefix(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding,
+    std::span<const std::uint8_t> state_blob,
+    double estimated_recompute_ms) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->PublishVerifiedForegroundPrefix(model_id, binding, state_blob, estimated_recompute_ms);
 }
 
 LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(

@@ -127,6 +127,9 @@ class KvPrefixHintReceiver {
             auto& r = rows_[i];
             if (r.deadline != 0 && now >= r.deadline) {
                 r.deadline = 0;
+                if (r.has_l2_link) {
+                    r.needs_l2_revoke = true;
+                }
             }
         }
         return true;
@@ -204,6 +207,32 @@ public:
                 synced = true;
             }
             return synced;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    // Finds an authorized, unconsumed foreground binding matching `(cache_scope, tokens)`
+    // and copies it out so callers release `mu_` before touching L2 caches or calling
+    // `PublishVerifiedForegroundPrefix` / `StoreResident`.
+    [[nodiscard]] bool TryFindUnconsumedForegroundBinding(std::string_view cache_scope,
+                                                          std::span<const Token> tokens,
+                                                          Binding& out_binding) const noexcept {
+        if (tokens.empty()) return false;
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            for (std::size_t i = 0; i < count_; ++i) {
+                const auto& r = rows_[i];
+                if (r.consumed || r.floor != r.binding.generation) continue;
+                if (r.binding.owner.scope != cache_scope) continue;
+                if (r.binding.tokens.size() != tokens.size() ||
+                    !std::equal(tokens.begin(), tokens.end(), r.binding.tokens.begin())) {
+                    continue;
+                }
+                out_binding = r.binding;
+                return true;
+            }
+            return false;
         } catch (...) {
             return false;
         }
@@ -291,6 +320,32 @@ public:
             RevokeLease(*r);
         }
         return true;
+    }
+
+    // Revocation-only entrypoint for `sonder.runtime.kv_prefix_revoke/1`, which carries
+    // `(principal_sha256, scope_sha256, minimum_generation)` without model/tokenizer fields.
+    // Strictly disarms active soft leases and advances `floor`; never grants access.
+    bool RevokeKvPrefixByPrincipalScope(std::string_view principal,
+                                        std::string_view scope,
+                                        std::uint64_t minimum) noexcept {
+        if (minimum < 1u || minimum > wire_detail::kMaxInteger ||
+            !wire_detail::IsHex(principal) || !wire_detail::IsHex(scope)) {
+            return false;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(mu_);
+            auto* r = Find(scope);
+            if (!r || r->binding.owner.principal != principal || minimum < r->floor) {
+                return false;
+            }
+            if (minimum > r->floor) {
+                r->floor = minimum;
+                RevokeLease(*r);
+            }
+            return true;
+        } catch (...) {
+            return false;
+        }
     }
 
     void OnForegroundRequestStart() noexcept {

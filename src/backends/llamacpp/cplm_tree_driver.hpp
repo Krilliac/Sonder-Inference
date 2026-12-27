@@ -291,11 +291,32 @@ struct TreeDriver {
     bool CompactWinner(llama_context* ctx, const Plan& plan, const Result& result) {
         if (!ctx || !result.ok || plan.phase != Phase::committed) return false;
         if (!result.switched) return true;
+        if (plan.base < 0 || result.consumed < 0 || plan.base > INT_MAX - result.consumed) return false;
         const auto n = llama_state_seq_get_size(ctx, plan.main_id);
         if (!n || n > promotion.size()) return false;
         return llama_state_seq_get_data(ctx, promotion.data(), n, plan.main_id) == n &&
                llama_state_seq_set_data(ctx, promotion.data(), n, plan.main_id) == n &&
                LlamaMemory{llama_get_memory(ctx)}.prefix(plan.main_id, plan.base + result.consumed);
+    }
+
+    // Production promotion-guarded pre-stage reserve helper (delegates overflow-safe
+    // sizing to ReservePromotion before any KV mutation).
+    [[nodiscard]] bool PrepareWithPromotionReserve(std::size_t current,
+                                                   std::size_t base,
+                                                   std::size_t limit) noexcept {
+        return ReservePromotion(current, base, limit);
+    }
+
+    // Production post-collapse compaction helper wrapping CompactWinner with noexcept
+    // fail-closed semantics on backend state-transfer exceptions.
+    [[nodiscard]] bool FinalizeCollapsedWinner(llama_context* ctx,
+                                               const Plan& plan,
+                                               const Result& result) noexcept {
+        try {
+            return CompactWinner(ctx, plan, result);
+        } catch (...) {
+            return false;
+        }
     }
 
     // Consume the LAST committed target's pointer scores, before ws is recycled.

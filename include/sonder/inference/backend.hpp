@@ -942,6 +942,12 @@ public:
     // Cheap, thread-safe snapshot of simultaneous generation slots. Zero means
     // unknown; HTTP hosts use this to keep waiting work out of upstream queues.
     [[nodiscard]] virtual std::size_t max_concurrent_requests() const { return 0; }
+    // Optional canonical `sonder.runtime.kv_prefix_revoke/1` wire handler used by
+    // POST /v1/sonder/kv-prefix/revoke without coupling the HTTP server to a backend.
+    virtual Result<bool> revoke_kv_prefix_hint_json(std::string_view canonical_revoke_json) {
+        (void)canonical_revoke_json;
+        return Status(ErrorCode::unsupported, "kv_prefix_revoke unsupported");
+    }
 };
 
 }  // namespace sonder::inference

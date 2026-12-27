@@ -998,7 +998,7 @@ TEST_CASE("wave15o Group B: opt-in live wave15n_lazy_tree2 dispatch, W15K resolv
     CHECK(lz_json.find("\"tree2_lazy_active\":true") != std::string::npos);
     CHECK(lz_json.find("\"tree2_lazy_schema\":\"cplm_tree2_lazy_pregate_v1\"") != std::string::npos);
     CHECK(lz_json.find("\"tree2_lazy_sha256\":\"" + std::string(64u, 'e') + "\"") != std::string::npos);
-    CHECK(lz_json.find("\"lazy_tree2\":{\"calls\":4,\"ordinary_b1\":1,\"root_b2\":1,\"preview_evals\":1,\"fallback_uncalibrated\":1}") !=
+    CHECK(lz_json.find("\"lazy_tree2\":{\"calls\":4,\"ordinary_b1\":1,\"root_b2\":1,\"preview_evals\":1,\"greedy_fixed_b3_plus\":0,\"fallback_uncalibrated\":1}") !=
           std::string::npos);
 #endif
 }

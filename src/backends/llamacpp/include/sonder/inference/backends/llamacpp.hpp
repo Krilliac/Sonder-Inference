@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -289,6 +290,32 @@ struct LlamaCppKvPrefixHintIdentity {
 [[nodiscard]] bool revoke_llamacpp_kv_prefix_hint_json(
     Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
 
+struct LlamaCppVerifiedPrefixBinding {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+    std::string calibration_sha256;
+    std::string prefix_sha256;
+    std::uint64_t shared_bytes = 0;
+    std::uint64_t selection_epoch = 0;
+    std::uint64_t policy_epoch = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t generation = 0;
+    std::vector<TokenId> tokens;
+};
+[[nodiscard]] bool authorize_llamacpp_kv_prefix_hint(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding);
+[[nodiscard]] bool publish_llamacpp_verified_foreground_prefix(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding,
+    std::span<const std::uint8_t> state_blob,
+    double estimated_recompute_ms = 0.0);
+
 struct LlamaCppRadixPolicyUpdate {
     std::uint64_t default_soft_lease_ttl_ms = 30'000;
     std::uint64_t max_soft_lease_ttl_ms = 120'000;
@@ -339,7 +366,8 @@ namespace llamacpp_detail {
     std::uint64_t ordinary_b1,
     std::uint64_t root_b2,
     std::uint64_t preview_evals,
-    std::uint64_t fallback_uncalibrated);
+    std::uint64_t fallback_uncalibrated,
+    std::uint64_t greedy_fixed_b3_plus = 0u);
 [[nodiscard]] std::string BuildSpeculativeDistributionJsonForTest(
     SpeculativeVerificationMode mode,
     std::uint64_t sample_count,

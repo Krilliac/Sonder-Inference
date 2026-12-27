@@ -1070,6 +1070,7 @@ struct Tree2LazyDiagnostics {
     std::uint64_t ordinary_b1 = 0;
     std::uint64_t root_b2 = 0;
     std::uint64_t preview_evals = 0;
+    std::uint64_t greedy_fixed_b3_plus = 0;
     std::uint64_t fallback_uncalibrated = 0;
     std::string schema{};
     std::string sha256{};
@@ -1109,6 +1110,9 @@ struct Wave15nLazyEvalRequest {
     std::size_t w15k_act_count = 0;
     std::uint64_t rng_seed = 0x12345678ULL;
     std::array<double, 20> accept_uniforms{};
+    bool has_greedy_fixed_budget = false;
+    bool greedy_dynamic_opt_in = true;
+    int greedy_fixed_budget = 2;
 };
 
 struct Wave15nLazyEvalResult {
@@ -1523,6 +1527,7 @@ struct ModelBackendStatsSnapshot {
             agg.tree2_lazy.ordinary_b1 += s.tree2_lazy.ordinary_b1;
             agg.tree2_lazy.root_b2 += s.tree2_lazy.root_b2;
             agg.tree2_lazy.preview_evals += s.tree2_lazy.preview_evals;
+            agg.tree2_lazy.greedy_fixed_b3_plus += s.tree2_lazy.greedy_fixed_b3_plus;
             agg.tree2_lazy.fallback_uncalibrated += s.tree2_lazy.fallback_uncalibrated;
             if (!s.tree2_lazy.schema.empty()) {
                 agg.tree2_lazy.schema = s.tree2_lazy.schema;
@@ -1839,6 +1844,12 @@ public:
     bool ObserveProposalDistribution(std::span<const double> target_probs,
                                      std::span<const double> proposal_probs,
                                      int accepted_outcome = -1) noexcept;
+    bool ObserveSlotSpeculativeDistribution(std::int32_t slot_id,
+                                            std::span<const double> target_probs,
+                                            std::span<const double> proposal_probs,
+                                            int accepted_outcome = -1) noexcept;
+    // Wave-15P: purges cross-request SuffixMatcher history and active state safely.
+    void ResetSuffixMatcher() noexcept;
     [[nodiscard]] bool ValidateProposalDistributionPair(std::span<const double> target_probs,
                                                         std::span<const double> proposal_probs,
                                                         double& out_expected_accept,
@@ -1960,6 +1971,10 @@ public:
     [[nodiscard]] bool RevokeKvPrefixHintJson(
         const KvPrefixHintIdentity& auth,
         std::string_view json);
+    [[nodiscard]] bool RevokeKvPrefixHintByPrincipalScope(
+        std::string_view principal,
+        std::string_view scope,
+        std::uint64_t minimum_generation) noexcept;
     // Wave-15O Orphan #2: authenticated foreground prefix-checkpoint publication (request_soft_lease=false).
     [[nodiscard]] bool PublishVerifiedForegroundPrefix(
         const KvPrefixHintBinding& verified_binding,
@@ -1967,6 +1982,8 @@ public:
         double estimated_recompute_ms = 0.0);
     void NotifyKvPrefixHintForegroundStart() noexcept;
     void NotifyKvPrefixHintForegroundEnd();
+    // Wave-15P: reaps expired soft-leased prefix hints in L1 and drains pending L2 revocations.
+    bool TickKvPrefixHints() noexcept;
     // Wave-15M Rank #6: live cache-policy reconfiguration (`RadixPrefixCache::SetPolicy`).
     RadixCachePolicySnapshot UpdateRadixCachePolicy(const RadixCachePolicyUpdate& update);
     [[nodiscard]] RadixCachePolicySnapshot GetRadixCachePolicySnapshot() const noexcept;

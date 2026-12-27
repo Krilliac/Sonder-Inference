@@ -58,6 +58,7 @@ RouteInfo lookup_route(std::string_view path) {
     if (path == "/v1/sonder/identity") return {Route::identity, "GET"};
     if (path == "/v1/sonder/node") return {Route::sonder_node, "GET"};
     if (path == "/v1/sonder/plan") return {Route::sonder_plan, "POST"};
+    if (path == "/v1/sonder/kv-prefix/revoke") return {Route::sonder_kv_prefix_revoke, "POST"};
     if (path == "/v1/chat/completions") return {Route::chat, "POST"};
     if (path == "/v1/completions") return {Route::completions, "POST"};
     // llama.cpp-compatible fill-in-the-middle (editor plugins such as llama.vscode call /infill).
@@ -574,8 +575,10 @@ PreDispatchResult run_request_guards(Exchange& ex, const RequestHead& head, std:
         const std::size_t max_body =
             route.route == Route::sonder_plan
                 ? std::min(opts.max_body_bytes, kPlanMaxBodyBytes)
-                : (route.route == Route::slot_action ? std::min(opts.max_body_bytes, kSlotActionMaxBodyBytes)
-                                                     : opts.max_body_bytes);
+                : (route.route == Route::sonder_kv_prefix_revoke
+                       ? std::min(opts.max_body_bytes, kKvPrefixRevokeMaxBodyBytes)
+                       : (route.route == Route::slot_action ? std::min(opts.max_body_bytes, kSlotActionMaxBodyBytes)
+                                                            : opts.max_body_bytes));
         if (*head.content_length > max_body) {
             return fail(make_error(413, "payload_too_large",
                                    "request body exceeds " + std::to_string(max_body) + " bytes"));

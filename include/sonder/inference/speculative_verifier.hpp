@@ -537,22 +537,33 @@ public:
     void reset_metrics() noexcept {
         std::lock_guard<std::mutex> lk(obs_mu_);
         metrics_.reset(config_.mode);
-        obs_count_ = 0u;
-        obs_accept_count_ = 0u;
-        obs_accept_sum_ = 0.0;
-        obs_expected_accept_sum_ = 0.0;
-        obs_tv_distance_sum_ = 0.0;
-        obs_finite_ = true;
+        reset_all_windows_locked();
     }
 
     void reset_distribution_observations() noexcept {
         std::lock_guard<std::mutex> lk(obs_mu_);
-        obs_count_ = 0u;
-        obs_accept_count_ = 0u;
-        obs_accept_sum_ = 0.0;
-        obs_expected_accept_sum_ = 0.0;
-        obs_tv_distance_sum_ = 0.0;
-        obs_finite_ = true;
+        reset_all_windows_locked();
+    }
+
+    // Configures per-slot bounded observation windows (`0 .. n_slots - 1`) and clears
+    // prior observations so multi-slot ShiftSlot(slot_id, ...) isolates resets per slot.
+    void configure_slot_windows(std::size_t n_slots) {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        default_window_.reset();
+        slot_windows_.assign(n_slots, ObservationWindow{});
+    }
+
+    // Resets only `slot_idx`'s observation window (plus `default_window_` only in
+    // single-slot mode so multi-slot ShiftSlot(0, ...) does not wipe default observations)
+    // while preserving all other active slots.
+    void reset_slot_distribution_observations(std::size_t slot_idx) noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        if (slot_idx == 0u && slot_windows_.size() <= 1u) {
+            default_window_.reset();
+        }
+        if (slot_idx < slot_windows_.size()) {
+            slot_windows_[slot_idx].reset();
+        }
     }
 
     // Zero-allocation, thread-safe opt-in observation of post-filtered target and proposal
@@ -564,57 +575,32 @@ public:
     bool observe_proposal_distribution(std::span<const double> target_probs,
                                        std::span<const double> proposal_probs,
                                        int accepted_outcome = -1) noexcept {
-        if (target_probs.empty() || target_probs.size() != proposal_probs.size() ||
-            target_probs.size() > config_.max_observation_support) {
-            return false;
-        }
         double exp_acc = 0.0;
         double tv_dist = 0.0;
-        if (!compute_distribution_stats_noalloc(target_probs, proposal_probs, exp_acc, tv_dist)) {
+        if (!prepare_distribution_observation(target_probs, proposal_probs, exp_acc, tv_dist)) {
             return false;
         }
-        // On the cold first observation (after init/reset), cross-check via the exact
-        // public Wave-8 helpers without adding extra passes to subsequent hot steps.
         std::lock_guard<std::mutex> lk(obs_mu_);
-        if (obs_count_ == 0u) {
-            const double pub_acc = expected_stochastic_rejection_acceptance<double>(target_probs, proposal_probs);
-            const double pub_tv = total_variation_distance<double>(target_probs, proposal_probs);
-            if (!std::isfinite(pub_acc) || !std::isfinite(pub_tv)) {
-                obs_finite_ = false;
-                return false;
-            }
-            exp_acc = pub_acc;
-            tv_dist = pub_tv;
-        }
-        if (!std::isfinite(exp_acc) || !std::isfinite(tv_dist)) {
-            obs_finite_ = false;
+        return accumulate_observation_locked(default_window_, target_probs, proposal_probs,
+                                             exp_acc, tv_dist, accepted_outcome);
+    }
+
+    // Slot-targeted zero-allocation observation writing strictly into `slot_windows_[slot_idx]`.
+    bool observe_slot_proposal_distribution(std::size_t slot_idx,
+                                            std::span<const double> target_probs,
+                                            std::span<const double> proposal_probs,
+                                            int accepted_outcome = -1) noexcept {
+        double exp_acc = 0.0;
+        double tv_dist = 0.0;
+        if (!prepare_distribution_observation(target_probs, proposal_probs, exp_acc, tv_dist)) {
             return false;
         }
-        const std::uint64_t cap =
-            config_.observation_window_size > 0u ? static_cast<std::uint64_t>(config_.observation_window_size)
-                                                 : 1024u;
-        if (obs_count_ >= cap) {
-            const double w = static_cast<double>(cap);
-            obs_expected_accept_sum_ = (obs_expected_accept_sum_ / w) * (w - 1.0) + exp_acc;
-            obs_tv_distance_sum_ = (obs_tv_distance_sum_ / w) * (w - 1.0) + tv_dist;
-            obs_count_ = cap;
-        } else {
-            obs_expected_accept_sum_ += exp_acc;
-            obs_tv_distance_sum_ += tv_dist;
-            ++obs_count_;
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        if (slot_idx >= slot_windows_.size()) {
+            return false;
         }
-        if (accepted_outcome == 0 || accepted_outcome == 1) {
-            const double hit = accepted_outcome ? 1.0 : 0.0;
-            if (obs_accept_count_ >= cap) {
-                const double w = static_cast<double>(cap);
-                obs_accept_sum_ = (obs_accept_sum_ / w) * (w - 1.0) + hit;
-                obs_accept_count_ = cap;
-            } else {
-                obs_accept_sum_ += hit;
-                ++obs_accept_count_;
-            }
-        }
-        return true;
+        return accumulate_observation_locked(slot_windows_[slot_idx], target_probs, proposal_probs,
+                                             exp_acc, tv_dist, accepted_outcome);
     }
 
     // On-demand single-pair diagnostic validation: calls `compute_distribution_stats_noalloc`
@@ -647,21 +633,36 @@ public:
 
     [[nodiscard]] SpeculativeDistributionDiagnostics distribution_diagnostics() const noexcept {
         std::lock_guard<std::mutex> lk(obs_mu_);
+        std::uint64_t total_count = default_window_.count;
+        std::uint64_t total_accept_count = default_window_.accept_count;
+        double total_accept_sum = default_window_.accept_sum;
+        double total_expected_accept_sum = default_window_.expected_accept_sum;
+        double total_tv_distance_sum = default_window_.tv_distance_sum;
+        bool all_finite = default_window_.finite;
+        for (const ObservationWindow& win : slot_windows_) {
+            total_count += win.count;
+            total_accept_count += win.accept_count;
+            total_accept_sum += win.accept_sum;
+            total_expected_accept_sum += win.expected_accept_sum;
+            total_tv_distance_sum += win.tv_distance_sum;
+            all_finite = all_finite && win.finite;
+        }
+
         SpeculativeDistributionDiagnostics out{};
         out.verifier_mode = metrics_.verifier_mode;
-        out.sample_count = obs_count_;
+        out.sample_count = total_count;
         out.window_capacity =
             config_.observation_window_size > 0u ? static_cast<std::uint64_t>(config_.observation_window_size)
                                                  : 1024u;
-        out.finite = obs_finite_ && std::isfinite(obs_expected_accept_sum_) &&
-                     std::isfinite(obs_tv_distance_sum_) && std::isfinite(metrics_.accept_rate);
-        if (obs_count_ > 0u && out.finite) {
-            const double denom = static_cast<double>(obs_count_);
-            out.mean_expected_acceptance = std::clamp(obs_expected_accept_sum_ / denom, 0.0, 1.0);
-            out.mean_tv_distance = std::clamp(obs_tv_distance_sum_ / denom, 0.0, 1.0);
+        out.finite = all_finite && std::isfinite(total_expected_accept_sum) &&
+                     std::isfinite(total_tv_distance_sum) && std::isfinite(metrics_.accept_rate);
+        if (total_count > 0u && out.finite) {
+            const double denom = static_cast<double>(total_count);
+            out.mean_expected_acceptance = std::clamp(total_expected_accept_sum / denom, 0.0, 1.0);
+            out.mean_tv_distance = std::clamp(total_tv_distance_sum / denom, 0.0, 1.0);
         }
-        if (obs_accept_count_ > 0u && std::isfinite(obs_accept_sum_)) {
-            out.observed_accept_rate = std::clamp(obs_accept_sum_ / static_cast<double>(obs_accept_count_), 0.0, 1.0);
+        if (total_accept_count > 0u && std::isfinite(total_accept_sum)) {
+            out.observed_accept_rate = std::clamp(total_accept_sum / static_cast<double>(total_accept_count), 0.0, 1.0);
         } else {
             out.observed_accept_rate = std::isfinite(metrics_.accept_rate)
                                            ? std::clamp(metrics_.accept_rate, 0.0, 1.0)
@@ -972,15 +973,96 @@ private:
         return d;
     }
 
+    struct ObservationWindow {
+        std::uint64_t count = 0u;
+        std::uint64_t accept_count = 0u;
+        double accept_sum = 0.0;
+        double expected_accept_sum = 0.0;
+        double tv_distance_sum = 0.0;
+        bool finite = true;
+
+        void reset() noexcept {
+            count = 0u;
+            accept_count = 0u;
+            accept_sum = 0.0;
+            expected_accept_sum = 0.0;
+            tv_distance_sum = 0.0;
+            finite = true;
+        }
+    };
+
+    void reset_all_windows_locked() noexcept {
+        default_window_.reset();
+        for (ObservationWindow& win : slot_windows_) {
+            win.reset();
+        }
+    }
+
+    bool prepare_distribution_observation(std::span<const double> target_probs,
+                                          std::span<const double> proposal_probs,
+                                          double& out_exp_acc,
+                                          double& out_tv_dist) const noexcept {
+        if (target_probs.empty() || target_probs.size() != proposal_probs.size() ||
+            target_probs.size() > config_.max_observation_support) {
+            return false;
+        }
+        return compute_distribution_stats_noalloc(target_probs, proposal_probs, out_exp_acc, out_tv_dist);
+    }
+
+    bool accumulate_observation_locked(ObservationWindow& win,
+                                       std::span<const double> target_probs,
+                                       std::span<const double> proposal_probs,
+                                       double exp_acc,
+                                       double tv_dist,
+                                       int accepted_outcome) noexcept {
+        // On the cold first observation (after init/reset), cross-check via the exact
+        // public Wave-8 helpers without adding extra passes to subsequent hot steps.
+        if (win.count == 0u) {
+            const double pub_acc = expected_stochastic_rejection_acceptance<double>(target_probs, proposal_probs);
+            const double pub_tv = total_variation_distance<double>(target_probs, proposal_probs);
+            if (!std::isfinite(pub_acc) || !std::isfinite(pub_tv)) {
+                win.finite = false;
+                return false;
+            }
+            exp_acc = pub_acc;
+            tv_dist = pub_tv;
+        }
+        if (!std::isfinite(exp_acc) || !std::isfinite(tv_dist)) {
+            win.finite = false;
+            return false;
+        }
+        const std::uint64_t cap =
+            config_.observation_window_size > 0u ? static_cast<std::uint64_t>(config_.observation_window_size)
+                                                 : 1024u;
+        if (win.count >= cap) {
+            const double w = static_cast<double>(cap);
+            win.expected_accept_sum = (win.expected_accept_sum / w) * (w - 1.0) + exp_acc;
+            win.tv_distance_sum = (win.tv_distance_sum / w) * (w - 1.0) + tv_dist;
+            win.count = cap;
+        } else {
+            win.expected_accept_sum += exp_acc;
+            win.tv_distance_sum += tv_dist;
+            ++win.count;
+        }
+        if (accepted_outcome == 0 || accepted_outcome == 1) {
+            const double hit = accepted_outcome ? 1.0 : 0.0;
+            if (win.accept_count >= cap) {
+                const double w = static_cast<double>(cap);
+                win.accept_sum = (win.accept_sum / w) * (w - 1.0) + hit;
+                win.accept_count = cap;
+            } else {
+                win.accept_sum += hit;
+                ++win.accept_count;
+            }
+        }
+        return true;
+    }
+
     SpeculativeVerifierConfig config_{};
     mutable std::mutex obs_mu_;
     SpeculativeVerifierMetrics metrics_{};
-    std::uint64_t obs_count_ = 0u;
-    std::uint64_t obs_accept_count_ = 0u;
-    double obs_accept_sum_ = 0.0;
-    double obs_expected_accept_sum_ = 0.0;
-    double obs_tv_distance_sum_ = 0.0;
-    bool obs_finite_ = true;
+    ObservationWindow default_window_{};
+    std::vector<ObservationWindow> slot_windows_;
     std::vector<double> p_scratch_;
     std::vector<double> q_scratch_;
     std::vector<double> p_norm_;

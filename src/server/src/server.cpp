@@ -844,6 +844,91 @@ struct Server::Impl {
         write_json(ex, 200, std::get<json::Object>(planned));
     }
 
+    static bool is_canonical_kv_prefix_revoke_json(std::string_view raw) noexcept {
+        constexpr std::size_t kMaxBytes = 512u;
+        constexpr std::string_view kPrefix = "{\"minimum_generation\":";
+        constexpr std::string_view kMid1 = ",\"principal_sha256\":\"";
+        constexpr std::string_view kMid2 = "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"";
+        constexpr std::string_view kSuffix = "\"}";
+        if (raw.empty() || raw.size() > kMaxBytes) return false;
+        auto take = [&](std::string_view lit) noexcept -> bool {
+            if (raw.size() < lit.size() || raw.substr(0, lit.size()) != lit) return false;
+            raw.remove_prefix(lit.size());
+            return true;
+        };
+        auto take_hex64 = [&]() noexcept -> bool {
+            if (raw.size() < 64u) return false;
+            for (std::size_t i = 0; i < 64u; ++i) {
+                const char c = raw[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            raw.remove_prefix(64u);
+            return true;
+        };
+        if (!take(kPrefix)) return false;
+        if (raw.empty() || raw[0] < '1' || raw[0] > '9') return false;
+        std::uint64_t gen = 0;
+        constexpr std::uint64_t kMaxInt = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        while (!raw.empty() && raw[0] >= '0' && raw[0] <= '9') {
+            const auto d = static_cast<std::uint64_t>(raw[0] - '0');
+            if (gen > (kMaxInt - d) / 10u) return false;
+            gen = gen * 10u + d;
+            raw.remove_prefix(1);
+        }
+        return gen >= 1u && take(kMid1) && take_hex64() && take(kMid2) && take_hex64() &&
+               take(kSuffix) && raw.empty();
+    }
+
+    void handle_kv_prefix_revoke(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (!is_canonical_kv_prefix_revoke_json(body)) {
+                write_error(ex, make_error(400, "invalid_request",
+                                           "invalid canonical sonder.runtime.kv_prefix_revoke/1 payload"));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        bool any_revoked = false;
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->revoke_kv_prefix_hint_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            if (res.value()) {
+                any_revoked = true;
+            }
+        }
+        write_json(ex, 200, json::Object{{"ok", true}, {"revoked", any_revoked}});
+    }
+
     void handle_chat(Exchange& ex, const RequestHead& head, const std::string& body,
                      ChatProtocol protocol = ChatProtocol::openai) {
         ex.request_id = make_id("req");
@@ -2166,6 +2251,7 @@ struct Server::Impl {
             case Route::identity: handle_identity(ex, head); break;
             case Route::sonder_node: handle_node(ex); break;
             case Route::sonder_plan: handle_plan(ex, checked.body); break;
+            case Route::sonder_kv_prefix_revoke: handle_kv_prefix_revoke(ex, checked.body); break;
             case Route::chat: handle_chat(ex, head, checked.body); break;
             case Route::completions: handle_completions(ex, head, checked.body); break;
             case Route::infill: handle_completions(ex, head, checked.body, /*infill=*/true); break;
