@@ -426,7 +426,7 @@ IgpuLeaseVerifyResult IgpuLeaseVerifier::verify(
     if (!constant_time_equal_hex64(tag, expected_mac)) return fail("invalid_mac");
 
     if (get_str(token, "protocol") != "sonder.igpu.lease/1") return fail("invalid_protocol");
-    const std::string& state = get_str(token, "state");
+    const std::string state = get_str(token, "state");
     if (state == "READY_DRY_RUN") return fail("dry_run_state_rejected");
     if (state != "READY_LIVE") return fail("state_not_ready_live");
     if (get_str(token, "device_policy") != "igpu-only") return fail("policy_not_igpu_only");

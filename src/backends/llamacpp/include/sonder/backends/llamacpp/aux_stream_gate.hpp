@@ -7,6 +7,7 @@
 // build cleanly across CPU-only, Vulkan, ROCm, and CUDA presets.
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
