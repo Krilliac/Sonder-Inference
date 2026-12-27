@@ -410,6 +410,7 @@ private:
         std::size_t retired_pinned_bytes = 0;
         std::size_t active_soft_lease_count = 0;
         std::uint64_t lru_clock = 0;
+        std::uint64_t revision = 0;
         std::uint64_t evictions = 0;
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
@@ -964,6 +965,10 @@ public:
         std::lock_guard<std::mutex> lock(state_->mu);
         return state_->active_pinned_bytes + state_->retired_pinned_bytes;
     }
+    [[nodiscard]] std::uint64_t revision() const noexcept {
+        std::lock_guard<std::mutex> lock(state_->mu);
+        return state_->revision;
+    }
     [[nodiscard]] std::size_t retired_pinned_bytes() const noexcept {
         std::lock_guard<std::mutex> lock(state_->mu);
         return state_->retired_pinned_bytes;
@@ -1087,6 +1092,7 @@ public:
             state_->used_bytes += new_bytes;
             state_->active_metadata_bytes += node->record->metadata_overhead_bytes;
             ++state_->entry_count;
+            ++state_->revision;
             for (Node* p = node->parent; p != nullptr; p = p->parent) {
                 ++p->cached_descendants;
             }
@@ -1170,8 +1176,19 @@ public:
     // Inspects retention metadata and live value score for an exact cached prefix.
     [[nodiscard]] std::optional<RadixEntryMetrics> InspectEntry(std::span<const Token> prefix,
                                                                 std::string_view cache_scope = {}) const {
-        if (prefix.empty()) return std::nullopt;
+        std::uint64_t unused_rev = 0;
+        return InspectEntryWithRevision(prefix, cache_scope, unused_rev);
+    }
+
+    // Atomic snapshot returning both the entry metrics (if present) and the cache revision
+    // under a single lock acquisition.
+    [[nodiscard]] std::optional<RadixEntryMetrics> InspectEntryWithRevision(
+        std::span<const Token> prefix,
+        std::string_view cache_scope,
+        std::uint64_t& out_revision) const {
         std::lock_guard<std::mutex> lock(state_->mu);
+        out_revision = state_->revision;
+        if (prefix.empty()) return std::nullopt;
         const Node* node = FindExactNodeLocked(prefix, cache_scope);
         if (node == nullptr || !node->has_entry()) return std::nullopt;
         const EntryRecord& rec = *node->record;
@@ -1222,22 +1239,41 @@ public:
 
     // Multi-branch shared prefix invalidation: removes every cached entry whose
     // token sequence begins with `prefix` (including when `prefix` falls inside
-    // a compressed radix edge). Returns the number of cached entries invalidated.
-    // Empty `prefix` is a safe no-op returning 0 (use `Clear()` to wipe all).
-    std::size_t ErasePrefix(std::span<const Token> prefix, std::string_view cache_scope = {}) {
-        if (prefix.empty()) return 0;
+    // a compressed radix edge). Atomic snapshot returning invalidated count,
+    // cache revision, and retained bytes under a single lock acquisition.
+    struct ErasePrefixResult {
+        std::size_t erased_count = 0;
+        std::uint64_t revision = 0;
+        std::size_t retained_bytes = 0;
+    };
+
+    ErasePrefixResult ErasePrefixWithRevision(std::span<const Token> prefix, std::string_view cache_scope = {}) {
+        ErasePrefixResult out{};
         std::vector<std::shared_ptr<EntryRecord>> to_free;
-        std::size_t removed = 0;
         {
             std::lock_guard<std::mutex> lock(state_->mu);
+            auto fill_tail = [&]() noexcept {
+                out.revision = state_->revision;
+                out.retained_bytes = SaturatingAdd(
+                    state_->used_bytes,
+                    SaturatingAdd(state_->active_metadata_bytes, state_->retired_metadata_bytes));
+            };
+            if (prefix.empty()) {
+                fill_tail();
+                return out;
+            }
             Node* cur = FindRootLocked(cache_scope);
-            if (cur == nullptr) return 0;
+            if (cur == nullptr) {
+                fill_tail();
+                return out;
+            }
             std::size_t pos = 0;
             Node* target = nullptr;
             while (pos < prefix.size()) {
                 const auto it = cur->children.find(prefix[pos]);
                 if (it == cur->children.end()) {
-                    return 0;
+                    fill_tail();
+                    return out;
                 }
                 Node* child = it->second.get();
                 const std::size_t edge_len = child->edge.size();
@@ -1245,7 +1281,8 @@ public:
                 const std::size_t cmp_len = std::min(edge_len, rem);
                 for (std::size_t k = 0; k < cmp_len; ++k) {
                     if (child->edge[k] != prefix[pos + k]) {
-                        return 0;
+                        fill_tail();
+                        return out;
                     }
                 }
                 if (rem <= edge_len) {
@@ -1256,7 +1293,8 @@ public:
                 cur = child;
             }
             if (target == nullptr) {
-                return 0;
+                fill_tail();
+                return out;
             }
 
             // Iteratively detach/retire every cached entry in `target`'s subtree.
@@ -1272,7 +1310,7 @@ public:
                     } else {
                         RetireEntryLocked(n);
                     }
-                    ++removed;
+                    ++out.erased_count;
                 }
                 for (const auto& [tok, ch] : n->children) {
                     (void)tok;
@@ -1287,8 +1325,13 @@ public:
                 parent->children.erase(key);
                 PruneIfEmptyLocked(parent);
             }
+            fill_tail();
         }
-        return removed;
+        return out;
+    }
+
+    std::size_t ErasePrefix(std::span<const Token> prefix, std::string_view cache_scope = {}) {
+        return ErasePrefixWithRevision(prefix, cache_scope).erased_count;
     }
 
     // Verifies all structural, compression, depth, descendant-branching,
@@ -1433,6 +1476,7 @@ private:
         state_->session_total_bytes.clear();
         state_->session_soft_leased_bytes.clear();
         state_->used_bytes = state_->retired_pinned_bytes;
+        ++state_->revision;
     }
 
     void TouchLocked(Node* node, std::uint64_t now_ms, std::string_view session_id) {
@@ -1466,6 +1510,7 @@ private:
         st.lru_list.erase(node->lru_it);
         to_free.push_back(std::move(node->record));
         if (st.entry_count > 0) --st.entry_count;
+        ++st.revision;
     }
 
     static void PruneIfEmptyFromState(CacheState& st, Node* node) {
@@ -1579,6 +1624,7 @@ private:
         if (state_->active_pinned_count > 0) --state_->active_pinned_count;
         state_->retired_pinned_bytes += bytes;
         ++state_->retired_pinned_count;
+        ++state_->revision;
         node->record.reset();
     }
 

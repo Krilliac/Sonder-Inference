@@ -55,6 +55,11 @@ inline constexpr std::size_t kCplmTree2DraftGateHeads = 2u;
 inline constexpr std::size_t kCplmTree2DraftGateFeatures = 16u;
 inline constexpr std::size_t kCplmTree2DraftGateBytes = 128u;
 inline constexpr std::string_view kCplmTree2DraftGateSchema = "cplm_tree2_draft_gate_2x16_v1";
+inline constexpr std::size_t kCplmTree2BudgetControllerWeights = 24u;
+inline constexpr std::size_t kCplmTree2BudgetControllerBytes = 96u;
+inline constexpr std::size_t kCplmTree2BudgetPrimaryFeatures = 9u;
+inline constexpr std::size_t kCplmTree2BudgetSiblingFeatures = 3u;
+inline constexpr std::string_view kCplmTree2BudgetControllerSchema = "cplm_tree2_budget_controller_v1";
 inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
 inline constexpr float kCplmMorphPriorShift = -3.5F;
 inline constexpr float kCplmLegacyRichgateCap = 0.70F;
@@ -148,14 +153,89 @@ struct Tree2DraftProposal {
     std::array<double, 2> root_weight{0.0, 0.0};
     std::array<std::int32_t, 2> child_id{-1, -1};
     std::array<double, 2> confidence{0.0, 0.0};
+    double lex_top2_mass = 0.0;
+    double entropy_top1_top2_rem = 0.0;
+    double suffix_len_over_sqrt_lag = 0.0;
+    double decl_cue = 0.0;
     bool routed_lexical_primary = false;
 };
+
+// Wave-24 lane04 positive B1..B4 verification price profile for the 96 B TREE2 budget controller.
+struct Tree2BudgetPrices {
+    double b1 = 1.0;
+    double b2 = 1.310;
+    double b3 = 1.627;
+    double b4 = 1.962;
+
+    [[nodiscard]] bool valid() const noexcept {
+        return std::isfinite(b1) && b1 > 0.0 &&
+               std::isfinite(b2) && b2 > 0.0 &&
+               std::isfinite(b3) && b3 > 0.0 &&
+               std::isfinite(b4) && b4 > 0.0;
+    }
+};
+
+// Wave-24 lane04 96-byte (<24f) dynamic TREE2 budget controller.
+// Weights [0..11]: greedy (T == 0) — 9 primary/child + 3 sibling logistic coefficients.
+// Weights [12..23]: stochastic (T > 0) — 9 primary/child + 3 sibling logistic coefficients.
+struct Tree2BudgetController {
+    bool enabled = false;
+    bool dynamic_greedy = false;
+    std::array<float, kCplmTree2BudgetControllerWeights> weights{};
+    Tree2BudgetPrices prices{};
+    std::string payload_sha256;  // lowercase 64-hex SHA-256 of decoded 96-byte payload
+    std::string sha256;          // optional lowercase 64-hex outer `tree2_budget_sha256`
+};
+
+// Per-prefix feature snapshot supplied to `SelectTree2SpeculativeBudget`.
+struct Tree2BudgetFeatures {
+    double pointer_match_prob = 0.0;
+    double lexical_match_prob = 0.0;
+    double primary_top_score = 0.0;
+    double lex_top2_mass = 0.0;
+    double entropy_top1_top2_rem = 0.0;
+    double suffix_len_over_sqrt_lag = 0.0;
+    double decl_cue = 0.0;
+    double secondary_conf = 0.0;
+    double other_raw_score = 0.0;
+    bool has_primary = false;
+    bool has_sibling = false;
+    bool has_child = false;
+};
+
+// Parses optional `"cplm_tree2_budget_controller"` (`schema_version == "cplm_tree2_budget_controller_v1"`,
+// `param_bytes == 96`, canonical 96-byte `payload_b64`, required lowercase 64-hex `payload_sha256`,
+// 24 finite float32 weights, positive B1..B4 price profile, and outer `tree2_budget_sha256` verification
+// when present). Fails closed on tampering, mismatch, or invalid schema/weights/prices.
+[[nodiscard]] bool ParseTree2BudgetControllerFromReceiptJson(
+    std::string_view json_text,
+    Tree2BudgetController& out_ctrl,
+    std::string& err_out);
+
+// Selects speculative verification budget B in {1, 2, 3, 4}:
+//   - Greedy (`temperature <= 0.0F`) defaults to `B = 2` when controller is active unless
+//     `ctrl.dynamic_greedy` is explicitly enabled.
+//   - Stochastic (`temperature > 0.0F`) scores B=1..4 using expected accepted token count
+//     divided by normalized verification price (+ optional preview overhead ratio).
+//   - Clamps safely against `remaining_max_tokens`, `context_room`, `kv_room`, and `scratch_seqs`
+//     (B=3,4 require `scratch_seqs > 0`).
+[[nodiscard]] int SelectTree2SpeculativeBudget(
+    const Tree2BudgetController& ctrl,
+    const Tree2BudgetFeatures& feats,
+    float temperature,
+    int remaining_max_tokens,
+    int context_room,
+    int kv_room,
+    int scratch_seqs,
+    double preview_overhead_ratio = 0.0) noexcept;
 
 // Parses optional `"tree2_draft_gate"` object (`schema_version == "cplm_tree2_draft_gate_2x16_v1"`)
 // and optional paired `"tree2_draft_sha256"` (64-hex) from a lexical sidecar receipt JSON string.
 //   - Missing key (with no `"tree2_draft_sha256"`): sets `out_gate = {}` (`enabled = false`), returns true.
-//   - Orphan `"tree2_draft_sha256"` without `"tree2_draft_gate"`, malformed hex, wrong param_bytes,
-//     mismatched heads / canonical 16 feature_names, wrong shape, or non-finite weights fail closed.
+//   - Orphan `"tree2_draft_sha256"` without `"tree2_draft_gate"`, malformed hex, stale/forged outer
+//     digest, missing outer digest inside `orrery_cplm_lex_activation_v1`, unknown `target_schema`,
+//     wrong param_bytes, mismatched heads / canonical 16 feature_names, wrong shape, or non-finite
+//     weights fail closed.
 [[nodiscard]] bool ParseTree2DraftGateFromReceiptJson(
     std::string_view json_text,
     Tree2DraftGate& out_gate,
@@ -381,6 +461,8 @@ struct CplmWeights {
     ContextualRichgate10FNoc3 contextual_richgate_10f_noc3{};
     // Optional Wave-22 lane04 D2_routed 128-byte 2-head TREE2 draft gate (strictly separate from target gate).
     Tree2DraftGate tree2_draft_gate{};
+    // Optional Wave-24 lane04 96-byte (<24f) dynamic TREE2 budget controller.
+    Tree2BudgetController tree2_budget_controller{};
 };
 
 struct CplmScoreResult {
@@ -601,6 +683,18 @@ public:
     }
     [[nodiscard]] const std::string& tree2_draft_sha256() const noexcept {
         return w_.tree2_draft_gate.sha256;
+    }
+    [[nodiscard]] const Tree2BudgetController& tree2_budget_controller() const noexcept {
+        return w_.tree2_budget_controller;
+    }
+    [[nodiscard]] bool tree2_budget_active() const noexcept {
+        return w_.tree2_budget_controller.enabled;
+    }
+    [[nodiscard]] std::string_view tree2_budget_schema() const noexcept {
+        return w_.tree2_budget_controller.enabled ? kCplmTree2BudgetControllerSchema : std::string_view{};
+    }
+    [[nodiscard]] const std::string& tree2_budget_sha256() const noexcept {
+        return w_.tree2_budget_controller.sha256;
     }
     // Allocation-free, immutable-snapshot D2_routed TREE2 draft proposer matching wave22/lane04 sidecar04.cpp.
     // Never mutates live pointer or KV state. Returns false when disabled or when prefix is empty.

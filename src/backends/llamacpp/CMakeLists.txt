@@ -719,6 +719,21 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
             pq2_avx2.c
             PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
     endif()
+    option(SONDER_WAVE15L "Build opt-in post-routing PQ2_0 x Q8_0 expert API for 1-4 tokens" ON)
+    if(SONDER_WAVE15L)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_pq2_routed_moe_avx2.c
+            sonder_pq2_routed_moe.h
+            sonder_pq2_routed_group.c
+            sonder_pq2_routed_group.h
+            sonder_pq2_fp32.h
+            routed_moe_epilogue.h)
+        set_source_files_properties(
+            sonder_pq2_routed_moe_avx2.c
+            sonder_pq2_routed_group.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15L=1)
+    endif()
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
         shared_prefix_gqa_q4_avx2.cpp

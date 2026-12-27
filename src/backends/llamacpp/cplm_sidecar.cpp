@@ -5,6 +5,7 @@
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <clocale>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -1733,6 +1734,14 @@ struct CplmHead::HelperState {
     std::atomic<std::uint64_t> ocsr14_decoder_calls{0u};
 };
 
+namespace detail {
+bool ParseTree2DraftGateWithCanonicalSha(
+    std::string_view json_text,
+    Tree2DraftGate& out_gate,
+    std::string& out_canonical_sha,
+    std::string& err_out);
+}  // namespace detail
+
 bool CplmHead::LoadFromSafetensors(const std::filesystem::path& path,
                                    std::size_t expected_hidden_size,
                                    std::size_t expected_vocab_size,
@@ -2183,6 +2192,110 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             }
             if (!ParseTree2DraftGateFromReceiptJson(rj_it->second, w.tree2_draft_gate, err_out)) {
                 err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
+            if (!ParseTree2BudgetControllerFromReceiptJson(
+                    rj_it->second, w.tree2_budget_controller, err_out)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
+        }
+        // Wave-24 lane08 companion parity: allow standalone `orrery_cplm_tree2_draft_receipt_json`
+        // (and unconditionally compute & verify canonical JSON SHA-256 against embedded/meta digests).
+        auto compute_t2_obj_sha = [&](std::string_view json_text, std::string& out_sha, std::string& err) -> bool {
+            // Re-parse using ParseTree2DraftGateFromReceiptJson's canonicalizer via wrapped helper declared below.
+            std::string canonical_sha;
+            Tree2DraftGate tmp{};
+            // Call internal forward-declared helper.
+            return detail::ParseTree2DraftGateWithCanonicalSha(json_text, tmp, canonical_sha, err) &&
+                   ((out_sha = std::move(canonical_sha)), true);
+        };
+        std::string meta_t2_sha_norm;
+        if (const auto t2s_it = meta.find("orrery_cplm_tree2_draft_sha256"); t2s_it != meta.end()) {
+            std::array<std::uint8_t, 32> digest{};
+            if (!Ocsr14ParseHexSha256(t2s_it->second, digest)) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_sha256' must be 64 hex chars";
+                return false;
+            }
+            meta_t2_sha_norm = Ocsr14BytesToHex(digest.data(), digest.size());
+        }
+        if (const auto t2_it = meta.find("orrery_cplm_tree2_draft_receipt_json"); t2_it != meta.end()) {
+            Tree2DraftGate standalone_t2{};
+            std::string standalone_canon_sha;
+            const std::string_view t2_json = t2_it->second;
+            std::string parse_err;
+            const bool direct_ok = detail::ParseTree2DraftGateWithCanonicalSha(
+                t2_json, standalone_t2, standalone_canon_sha, parse_err);
+            if (!direct_ok) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_receipt_json' invalid: " + parse_err;
+                return false;
+            }
+            if (!standalone_t2.enabled) {
+                // Bare gate object: inject expected outer digest (when provided) so canonical SHA-256 is verified!
+                std::string wrapped_t2;
+                wrapped_t2.reserve(t2_json.size() + 128u);
+                wrapped_t2.assign("{");
+                if (!meta_t2_sha_norm.empty()) {
+                    wrapped_t2 += "\"tree2_draft_sha256\":\"" + meta_t2_sha_norm + "\",";
+                }
+                wrapped_t2 += "\"tree2_draft_gate\":";
+                wrapped_t2.append(t2_json);
+                wrapped_t2.push_back('}');
+                std::string wrap_err;
+                if (!detail::ParseTree2DraftGateWithCanonicalSha(
+                        wrapped_t2, standalone_t2, standalone_canon_sha, wrap_err)) {
+                    err_out = "CPLM metadata 'orrery_cplm_tree2_draft_receipt_json' invalid: " + wrap_err;
+                    return false;
+                }
+            } else if (!meta_t2_sha_norm.empty() && standalone_canon_sha != meta_t2_sha_norm) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_sha256' disagrees with standalone receipt digest";
+                return false;
+            }
+            if (standalone_t2.enabled) {
+                if (w.tree2_draft_gate.enabled) {
+                    std::string embedded_canon_sha = w.tree2_draft_gate.sha256;
+                    if (embedded_canon_sha.empty()) {
+                        std::string emb_err;
+                        const auto rj2 = meta.find("orrery_cplm_lex_receipt_json");
+                        if (rj2 == meta.end() ||
+                            !compute_t2_obj_sha(rj2->second, embedded_canon_sha, emb_err) ||
+                            embedded_canon_sha.empty()) {
+                            err_out = "CPLM embedded tree2_draft_gate failed canonical SHA-256 computation";
+                            return false;
+                        }
+                    }
+                    if (standalone_canon_sha.empty() || standalone_canon_sha != embedded_canon_sha) {
+                        err_out = "CPLM metadata 'orrery_cplm_tree2_draft_receipt_json' canonical SHA-256 disagrees with embedded tree2_draft_gate";
+                        return false;
+                    }
+                    for (std::size_t h = 0u; h < kCplmTree2DraftGateHeads; ++h) {
+                        for (std::size_t j = 0u; j < kCplmTree2DraftGateFeatures; ++j) {
+                            if (std::bit_cast<std::uint32_t>(w.tree2_draft_gate.weights[h][j]) !=
+                                std::bit_cast<std::uint32_t>(standalone_t2.weights[h][j])) {
+                                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_receipt_json' disagrees with embedded tree2_draft_gate";
+                                return false;
+                            }
+                        }
+                    }
+                } else {
+                    if (standalone_t2.sha256.empty() && !meta_t2_sha_norm.empty()) {
+                        standalone_t2.sha256 = meta_t2_sha_norm;
+                    }
+                    w.tree2_draft_gate = std::move(standalone_t2);
+                }
+            }
+        }
+        if (!meta_t2_sha_norm.empty()) {
+            if (!w.tree2_draft_gate.enabled) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_sha256' requires an active TREE2 draft gate";
+                return false;
+            }
+            if (!w.tree2_draft_gate.sha256.empty() && w.tree2_draft_gate.sha256 != meta_t2_sha_norm) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_sha256' disagrees with activation envelope";
+                return false;
+            }
+            if (w.tree2_draft_gate.sha256.empty()) {
+                err_out = "CPLM metadata 'orrery_cplm_tree2_draft_sha256' cannot be trusted without matching canonical receipt digest";
                 return false;
             }
         }
@@ -5344,6 +5457,7 @@ struct ReceiptJsonValue {
     bool bool_val = false;
     bool is_int_token = false;
     double num_val = 0.0;
+    std::string raw_num;
     std::string str_val;
     std::vector<ReceiptJsonValue> arr_val;
     std::map<std::string, ReceiptJsonValue> obj_val;
@@ -5483,7 +5597,8 @@ private:
         return false;
     }
 
-    bool ParseNumber(double& out, bool& out_is_int_token, std::string& err) {
+    bool ParseNumber(double& out, bool& out_is_int_token, std::string& out_raw, std::string& err) {
+        out_raw.clear();
         const std::size_t start = pos_;
         bool has_frac_or_exp = false;
         bool exp_is_negative = false;
@@ -5525,24 +5640,41 @@ private:
         double val = 0.0;
         const char* const beg = data_ + start;
         const char* const end = data_ + pos_;
+        const std::size_t tok_len = static_cast<std::size_t>(end - beg);
+        const bool is_neg = (tok_len > 0u && beg[0] == '-');
         const auto res = std::from_chars(beg, end, val);
         if (res.ptr != end) {
             err = "invalid number in receipt JSON";
             return false;
         }
         if (res.ec == std::errc::result_out_of_range) {
-            // Distinguish clean subnormal underflow (e.g. 1e-500 -> 0.0) from overflow (1e500 or huge mantissa -> reject).
-            const std::string_view tok(beg, static_cast<std::size_t>(end - beg));
-            const std::size_t epos = tok.find_first_of("eE");
-            if (exp_is_negative && epos != std::string_view::npos && epos <= 32u) {
-                const std::string_view exp_str = tok.substr(epos + 2u);
-                int exp_mag = 0;
-                const auto eres = std::from_chars(exp_str.data(), exp_str.data() + exp_str.size(), exp_mag);
-                if (eres.ec == std::errc{} && exp_mag > 308) {
-                    out = 0.0;
-                    out_is_int_token = false;
-                    return true;
-                }
+            // Use C locale strtod to preserve exact IEEE-754 subnormals (e.g. 1e-320)
+            // and sign bit (-0.0) on true negative underflow while still rejecting overflow.
+            char stack_buf[128];
+            std::string heap_buf;
+            const char* cstr = nullptr;
+            if (tok_len < sizeof(stack_buf)) {
+                std::memcpy(stack_buf, beg, tok_len);
+                stack_buf[tok_len] = '\0';
+                cstr = stack_buf;
+            } else {
+                heap_buf.assign(beg, tok_len);
+                cstr = heap_buf.c_str();
+            }
+            errno = 0;
+            char* endp = nullptr;
+#if defined(_WIN32)
+            static const _locale_t kCLocale = _create_locale(LC_NUMERIC, "C");
+            const double sval = kCLocale ? _strtod_l(cstr, &endp, kCLocale) : std::strtod(cstr, &endp);
+#else
+            const double sval = std::strtod(cstr, &endp);
+#endif
+            if (endp == cstr + tok_len && std::isfinite(sval) &&
+                (sval != 0.0 || exp_is_negative)) {
+                out = (sval == 0.0 && is_neg) ? -0.0 : sval;
+                out_is_int_token = false;
+                out_raw = (out == 0.0 && is_neg) ? "-0.0" : std::string(beg, tok_len);
+                return true;
             }
             err = "non-finite or out-of-range number in receipt JSON";
             return false;
@@ -5553,6 +5685,7 @@ private:
         }
         out = val;
         out_is_int_token = !has_frac_or_exp;
+        out_raw.assign(beg, tok_len);
         return true;
     }
 
@@ -5642,7 +5775,7 @@ private:
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
             out.kind = ReceiptJsonValue::Kind::Number;
-            return ParseNumber(out.num_val, out.is_int_token, err);
+            return ParseNumber(out.num_val, out.is_int_token, out.raw_num, err);
         }
         if (size_ - pos_ >= 4u && std::memcmp(data_ + pos_, "true", 4u) == 0) {
             pos_ += 4u;
@@ -5669,6 +5802,174 @@ private:
     std::size_t size_ = 0u;
     std::size_t pos_ = 0u;
 };
+
+// Canonical JSON serializer matching Python `json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False)`.
+// Uses `std::map` key order (UTF-8 byte order == Unicode code point order) and default `ensure_ascii=True`.
+void AppendCanonicalJsonString(std::string_view s, std::string& out) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    out.push_back('"');
+    for (std::size_t i = 0; i < s.size();) {
+        const unsigned char b = static_cast<unsigned char>(s[i]);
+        if (b == '"') { out += "\\\""; ++i; }
+        else if (b == '\\') { out += "\\\\"; ++i; }
+        else if (b == '\b') { out += "\\b"; ++i; }
+        else if (b == '\f') { out += "\\f"; ++i; }
+        else if (b == '\n') { out += "\\n"; ++i; }
+        else if (b == '\r') { out += "\\r"; ++i; }
+        else if (b == '\t') { out += "\\t"; ++i; }
+        else if (b < 0x20u) {
+            out += "\\u00";
+            out.push_back(kHex[(b >> 4u) & 0xFu]);
+            out.push_back(kHex[b & 0xFu]);
+            ++i;
+        } else if (b < 0x80u) {
+            out.push_back(static_cast<char>(b));
+            ++i;
+        } else {
+            // Valid RFC 3629 UTF-8 already enforced by StrictReceiptJsonParser.
+            std::uint32_t cp = 0;
+            std::size_t len = 1;
+            if ((b & 0xE0u) == 0xC0u && i + 1 < s.size()) {
+                cp = ((b & 0x1Fu) << 6u) | (static_cast<unsigned char>(s[i + 1]) & 0x3Fu);
+                len = 2;
+            } else if ((b & 0xF0u) == 0xE0u && i + 2 < s.size()) {
+                cp = ((b & 0x0Fu) << 12u) |
+                     ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 6u) |
+                     (static_cast<unsigned char>(s[i + 2]) & 0x3Fu);
+                len = 3;
+            } else if ((b & 0xF8u) == 0xF0u && i + 3 < s.size()) {
+                cp = ((b & 0x07u) << 18u) |
+                     ((static_cast<unsigned char>(s[i + 1]) & 0x3Fu) << 12u) |
+                     ((static_cast<unsigned char>(s[i + 2]) & 0x3Fu) << 6u) |
+                     (static_cast<unsigned char>(s[i + 3]) & 0x3Fu);
+                len = 4;
+            }
+            auto emit_u16 = [&](std::uint16_t u) {
+                out += "\\u";
+                out.push_back(kHex[(u >> 12u) & 0xFu]);
+                out.push_back(kHex[(u >> 8u) & 0xFu]);
+                out.push_back(kHex[(u >> 4u) & 0xFu]);
+                out.push_back(kHex[u & 0xFu]);
+            };
+            if (cp <= 0xFFFFu) {
+                emit_u16(static_cast<std::uint16_t>(cp));
+            } else {
+                const std::uint32_t adj = cp - 0x10000u;
+                emit_u16(static_cast<std::uint16_t>(0xD800u | (adj >> 10u)));
+                emit_u16(static_cast<std::uint16_t>(0xDC00u | (adj & 0x3FFu)));
+            }
+            i += len;
+        }
+    }
+    out.push_back('"');
+}
+
+void FormatCanonicalPythonFloat(double v, std::string& out) {
+    if (v == 0.0) {
+        out += std::signbit(v) ? "-0.0" : "0.0";
+        return;
+    }
+    const double mag = std::fabs(v);
+    if (std::signbit(v)) out.push_back('-');
+    char buf[64]{};
+    // Python json.dumps / repr(float) uses fixed form for 1e-4 <= |x| < 1e16 and
+    // scientific form (lowercase 'e' with >= 2 exponent digits) otherwise.
+    if (mag >= 1.0e-4 && mag < 1.0e16) {
+        const auto r = std::to_chars(buf, buf + sizeof(buf), mag, std::chars_format::fixed);
+        if (r.ec == std::errc{}) {
+            std::string_view s(buf, static_cast<std::size_t>(r.ptr - buf));
+            out.append(s);
+            if (s.find('.') == std::string_view::npos) {
+                out += ".0";
+            }
+            return;
+        }
+    } else {
+        const auto r = std::to_chars(buf, buf + sizeof(buf), mag, std::chars_format::scientific);
+        if (r.ec == std::errc{}) {
+            std::string_view s(buf, static_cast<std::size_t>(r.ptr - buf));
+            // Strip redundant trailing zeros in mantissa & normalize exponent to >=2 digits.
+            const std::size_t epos = s.find('e');
+            if (epos != std::string_view::npos) {
+                std::string_view mant = s.substr(0u, epos);
+                std::string_view exp = s.substr(epos + 1u);
+                if (mant.find('.') != std::string_view::npos) {
+                    while (mant.size() > 1u && mant.back() == '0') mant.remove_suffix(1u);
+                    if (!mant.empty() && mant.back() == '.') mant.remove_suffix(1u);
+                }
+                out.append(mant);
+                out.push_back('e');
+                if (!exp.empty() && (exp[0] == '+' || exp[0] == '-')) {
+                    out.push_back(exp[0]);
+                    exp.remove_prefix(1u);
+                }
+                if (exp.size() == 1u) out.push_back('0');
+                out.append(exp);
+                return;
+            }
+            out.append(s);
+            return;
+        }
+    }
+    const auto r = std::to_chars(buf, buf + sizeof(buf), mag);
+    if (r.ec == std::errc{}) out.append(buf, static_cast<std::size_t>(r.ptr - buf));
+    else out += "0.0";
+}
+
+void SerializeCanonicalReceiptJson(const ReceiptJsonValue& v, std::string& out) {
+    switch (v.kind) {
+        case ReceiptJsonValue::Kind::Null:
+            out += "null";
+            return;
+        case ReceiptJsonValue::Kind::Bool:
+            out += (v.bool_val ? "true" : "false");
+            return;
+        case ReceiptJsonValue::Kind::Number:
+            if (v.is_int_token && !v.raw_num.empty()) {
+                out += v.raw_num;
+            } else {
+                FormatCanonicalPythonFloat(v.num_val, out);
+            }
+            return;
+        case ReceiptJsonValue::Kind::String:
+            AppendCanonicalJsonString(v.str_val, out);
+            return;
+        case ReceiptJsonValue::Kind::Array:
+            out.push_back('[');
+            for (std::size_t i = 0; i < v.arr_val.size(); ++i) {
+                if (i) out.push_back(',');
+                SerializeCanonicalReceiptJson(v.arr_val[i], out);
+            }
+            out.push_back(']');
+            return;
+        case ReceiptJsonValue::Kind::Object: {
+            out.push_back('{');
+            bool first = true;
+            for (const auto& [k, child] : v.obj_val) {
+                if (!first) out.push_back(',');
+                first = false;
+                AppendCanonicalJsonString(k, out);
+                out.push_back(':');
+                SerializeCanonicalReceiptJson(child, out);
+            }
+            out.push_back('}');
+            return;
+        }
+    }
+}
+
+bool IsKnownTree2TargetSchema(std::string_view schema) noexcept {
+    return schema == "contextual_richgate_6f_v1" ||
+           schema == "contextual_richgate_10f_noc3_v1" ||
+           schema == "contextual_richgate_12f_decl_v1" ||
+           schema == "legacy_cplm_richgate_v1";
+}
+
+bool IsProducerActivationEnvelope(const std::map<std::string, ReceiptJsonValue>& root) noexcept {
+    const auto it = root.find("schema_version");
+    return it != root.end() && it->second.kind == ReceiptJsonValue::Kind::String &&
+           it->second.str_val == "orrery_cplm_lex_activation_v1";
+}
 
 template <std::size_t N>
 bool ExtractFiniteFloatArray(const std::map<std::string, ReceiptJsonValue>& obj,
@@ -6014,6 +6315,46 @@ bool ValidateContextualRichgate12FDeclFromReceiptJson(
     return false;
 }
 
+namespace detail {
+bool ParseTree2DraftGateWithCanonicalSha(
+    std::string_view json_text,
+    Tree2DraftGate& out_gate,
+    std::string& out_canonical_sha,
+    std::string& err_out) {
+    out_gate = Tree2DraftGate{};
+    out_canonical_sha.clear();
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    if (!ParseTree2DraftGateFromReceiptJson(json_text, out_gate, err_out)) {
+        return false;
+    }
+    if (out_gate.enabled) {
+        const auto it = root.obj_val.find("tree2_draft_gate");
+        if (it != root.obj_val.end() && it->second.kind == ReceiptJsonValue::Kind::Object) {
+            std::string canonical_t2;
+            canonical_t2.reserve(1024u);
+            SerializeCanonicalReceiptJson(it->second, canonical_t2);
+            const auto digest = Ocsr14Sha256(
+                reinterpret_cast<const std::uint8_t*>(canonical_t2.data()), canonical_t2.size());
+            out_canonical_sha = Ocsr14BytesToHex(digest.data(), digest.size());
+        }
+    }
+    return true;
+}
+}  // namespace detail
+
 bool ParseTree2DraftGateFromReceiptJson(
     std::string_view json_text,
     Tree2DraftGate& out_gate,
@@ -6070,6 +6411,19 @@ bool ParseTree2DraftGateFromReceiptJson(
         !pb_it->second.is_int_token ||
         pb_it->second.num_val != static_cast<double>(kCplmTree2DraftGateBytes)) {
         err_out = "tree2_draft_gate requires integer 'param_bytes' == 128";
+        return false;
+    }
+    // Seam 1: reject unknown `target_schema` values (must belong to the closed CPLM schema set).
+    if (const auto ts_it = obj.find("target_schema"); ts_it != obj.end()) {
+        if (ts_it->second.kind != ReceiptJsonValue::Kind::String ||
+            !IsKnownTree2TargetSchema(ts_it->second.str_val)) {
+            err_out = "tree2_draft_gate has unknown or invalid 'target_schema'";
+            return false;
+        }
+    }
+    // Seam 1: producer activation envelopes MUST carry outer `tree2_draft_sha256`.
+    if (IsProducerActivationEnvelope(root.obj_val) && validated_sha256.empty()) {
+        err_out = "orrery_cplm_lex_activation_v1 with active 'tree2_draft_gate' requires outer 'tree2_draft_sha256'";
         return false;
     }
     auto check_pair_str = [](const ReceiptJsonValue& v) noexcept -> bool {
@@ -6222,10 +6576,332 @@ bool ParseTree2DraftGateFromReceiptJson(
         }
     }
 
+    if (!validated_sha256.empty()) {
+        std::string canonical_t2;
+        canonical_t2.reserve(1024u);
+        SerializeCanonicalReceiptJson(it->second, canonical_t2);
+        const auto actual_env_sha = Ocsr14Sha256(
+            reinterpret_cast<const std::uint8_t*>(canonical_t2.data()), canonical_t2.size());
+        if (Ocsr14BytesToHex(actual_env_sha.data(), actual_env_sha.size()) != validated_sha256) {
+            err_out = "receipt JSON 'tree2_draft_sha256' does not match canonical SHA-256 of 'tree2_draft_gate'";
+            return false;
+        }
+    }
+
     parsed.enabled = true;
     parsed.sha256 = std::move(validated_sha256);
     out_gate = std::move(parsed);
     return true;
+}
+
+bool ParseTree2BudgetControllerFromReceiptJson(
+    std::string_view json_text,
+    Tree2BudgetController& out_ctrl,
+    std::string& err_out) {
+    out_ctrl = Tree2BudgetController{};
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    std::string validated_sha256;
+    if (const auto sha_it = root.obj_val.find("tree2_budget_sha256"); sha_it != root.obj_val.end()) {
+        if (sha_it->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "receipt JSON 'tree2_budget_sha256' must be a 64-hex string";
+            return false;
+        }
+        std::array<std::uint8_t, 32> digest{};
+        if (!Ocsr14ParseHexSha256(sha_it->second.str_val, digest)) {
+            err_out = "receipt JSON 'tree2_budget_sha256' must be 64 hex chars";
+            return false;
+        }
+        validated_sha256 = Ocsr14BytesToHex(digest.data(), digest.size());
+    }
+    const auto it_pref = root.obj_val.find("cplm_tree2_budget_controller");
+    const auto it_alias = root.obj_val.find("tree2_budget_controller");
+    const bool has_pref = (it_pref != root.obj_val.end() && it_pref->second.kind != ReceiptJsonValue::Kind::Null);
+    const bool has_alias = (it_alias != root.obj_val.end() && it_alias->second.kind != ReceiptJsonValue::Kind::Null);
+    if (it_pref != root.obj_val.end() && it_alias != root.obj_val.end()) {
+        err_out = "receipt JSON must not specify both 'cplm_tree2_budget_controller' and 'tree2_budget_controller'";
+        return false;
+    }
+    const auto it = has_pref ? it_pref : (has_alias ? it_alias : root.obj_val.end());
+    if (it == root.obj_val.end()) {
+        if (!validated_sha256.empty()) {
+            err_out = "receipt JSON 'tree2_budget_sha256' requires an active budget controller object";
+            return false;
+        }
+        return true;  // Absent or null => disabled.
+    }
+    if (it->second.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "budget controller entry must be a JSON object";
+        return false;
+    }
+    // Inside a producer activation envelope, outer `tree2_budget_sha256` is mandatory.
+    if (IsProducerActivationEnvelope(root.obj_val) && validated_sha256.empty()) {
+        err_out = "orrery_cplm_lex_activation_v1 with active budget controller requires outer 'tree2_budget_sha256'";
+        return false;
+    }
+    const auto& obj = it->second.obj_val;
+    const auto sv_it = obj.find("schema_version");
+    const auto sc_it = obj.find("schema");
+    const ReceiptJsonValue* schema_val = (sv_it != obj.end()) ? &sv_it->second
+                                       : (sc_it != obj.end()) ? &sc_it->second
+                                                              : nullptr;
+    if (sv_it != obj.end() && sc_it != obj.end()) {
+        if (sv_it->second.kind != ReceiptJsonValue::Kind::String ||
+            sc_it->second.kind != ReceiptJsonValue::Kind::String ||
+            sv_it->second.str_val != sc_it->second.str_val) {
+            err_out = "cplm_tree2_budget_controller 'schema_version' and 'schema' disagree";
+            return false;
+        }
+    }
+    if (schema_val == nullptr || schema_val->kind != ReceiptJsonValue::Kind::String ||
+        schema_val->str_val != kCplmTree2BudgetControllerSchema) {
+        err_out = "cplm_tree2_budget_controller requires schema=='cplm_tree2_budget_controller_v1'";
+        return false;
+    }
+    const auto pb_it = obj.find("param_bytes");
+    if (pb_it == obj.end() || pb_it->second.kind != ReceiptJsonValue::Kind::Number ||
+        !pb_it->second.is_int_token ||
+        pb_it->second.num_val != static_cast<double>(kCplmTree2BudgetControllerBytes)) {
+        err_out = "cplm_tree2_budget_controller requires integer 'param_bytes' == 96";
+        return false;
+    }
+    const auto b64_it = obj.find("payload_b64");
+    const auto psha_it = obj.find("payload_sha256");
+    if (b64_it == obj.end() || psha_it == obj.end() ||
+        b64_it->second.kind != ReceiptJsonValue::Kind::String ||
+        psha_it->second.kind != ReceiptJsonValue::Kind::String) {
+        err_out = "cplm_tree2_budget_controller requires string 'payload_b64' and 'payload_sha256'";
+        return false;
+    }
+    std::array<std::uint8_t, 32> expected_psha{};
+    if (!Ocsr14ParseHexSha256(psha_it->second.str_val, expected_psha) ||
+        psha_it->second.str_val != Ocsr14BytesToHex(expected_psha.data(), expected_psha.size())) {
+        err_out = "cplm_tree2_budget_controller 'payload_sha256' must be lowercase 64-hex";
+        return false;
+    }
+    std::vector<std::uint8_t> raw_payload;
+    if (!DecodeCanonicalBase64(b64_it->second.str_val, raw_payload) ||
+        raw_payload.size() != kCplmTree2BudgetControllerBytes) {
+        err_out = "cplm_tree2_budget_controller 'payload_b64' must decode canonically to 96 bytes";
+        return false;
+    }
+    const auto actual_psha = Ocsr14Sha256(raw_payload.data(), raw_payload.size());
+    if (actual_psha != expected_psha) {
+        err_out = "cplm_tree2_budget_controller 'payload_sha256' digest mismatch";
+        return false;
+    }
+    Tree2BudgetController parsed;
+    for (std::size_t i = 0u; i < kCplmTree2BudgetControllerWeights; ++i) {
+        const std::size_t off = i * sizeof(float);
+        const std::uint32_t bits =
+            static_cast<std::uint32_t>(raw_payload[off]) |
+            (static_cast<std::uint32_t>(raw_payload[off + 1u]) << 8u) |
+            (static_cast<std::uint32_t>(raw_payload[off + 2u]) << 16u) |
+            (static_cast<std::uint32_t>(raw_payload[off + 3u]) << 24u);
+        const float v = std::bit_cast<float>(bits);
+        if (!std::isfinite(v)) {
+            err_out = "cplm_tree2_budget_controller payload contains non-finite float32 weight";
+            return false;
+        }
+        parsed.weights[i] = v;
+    }
+    // Optional `weights_f32` mirror must match decoded 96 B payload bitwise.
+    if (const auto wf_it = obj.find("weights_f32"); wf_it != obj.end()) {
+        std::array<float, kCplmTree2BudgetControllerWeights> listed{};
+        if (!ExtractFiniteFloatArray(obj, "weights_f32", /*require_positive=*/false, listed, err_out)) {
+            return false;
+        }
+        for (std::size_t i = 0u; i < kCplmTree2BudgetControllerWeights; ++i) {
+            if (std::bit_cast<std::uint32_t>(listed[i]) !=
+                std::bit_cast<std::uint32_t>(parsed.weights[i])) {
+                err_out = "cplm_tree2_budget_controller 'weights_f32' disagrees with 'payload_b64'";
+                return false;
+            }
+        }
+    }
+    // Require strictly positive finite B1..B4 price profile.
+    const auto pp_it = obj.find("price_profile");
+    const auto pr_it = obj.find("prices");
+    const ReceiptJsonValue* price_val = (pp_it != obj.end()) ? &pp_it->second
+                                      : (pr_it != obj.end()) ? &pr_it->second
+                                                             : nullptr;
+    if (price_val == nullptr) {
+        err_out = "cplm_tree2_budget_controller requires positive B1..B4 'price_profile' or 'prices'";
+        return false;
+    }
+    if (price_val->kind == ReceiptJsonValue::Kind::Array) {
+        if (price_val->arr_val.size() != 4u) {
+            err_out = "cplm_tree2_budget_controller price profile array must have length 4";
+            return false;
+        }
+        double p4[4]{};
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            const auto& e = price_val->arr_val[i];
+            if (e.kind != ReceiptJsonValue::Kind::Number || !std::isfinite(e.num_val) || !(e.num_val > 0.0)) {
+                err_out = "cplm_tree2_budget_controller price profile values must be strictly positive finite numbers";
+                return false;
+            }
+            p4[i] = e.num_val;
+        }
+        parsed.prices = {p4[0], p4[1], p4[2], p4[3]};
+    } else if (price_val->kind == ReceiptJsonValue::Kind::Object) {
+        const char* lkeys[4] = {"b1", "b2", "b3", "b4"};
+        const char* ukeys[4] = {"B1", "B2", "B3", "B4"};
+        const bool has_lower = price_val->obj_val.find("b1") != price_val->obj_val.end();
+        const bool has_upper = price_val->obj_val.find("B1") != price_val->obj_val.end();
+        if (price_val->obj_val.size() != 4u || (has_lower == has_upper)) {
+            err_out = "cplm_tree2_budget_controller price profile object must contain exactly {b1,b2,b3,b4} or {B1,B2,B3,B4}";
+            return false;
+        }
+        const char* const* keys = has_lower ? lkeys : ukeys;
+        double p4[4]{};
+        for (std::size_t i = 0u; i < 4u; ++i) {
+            const auto kit = price_val->obj_val.find(keys[i]);
+            if (kit == price_val->obj_val.end() ||
+                kit->second.kind != ReceiptJsonValue::Kind::Number ||
+                !std::isfinite(kit->second.num_val) || !(kit->second.num_val > 0.0)) {
+                err_out = std::string("cplm_tree2_budget_controller price profile missing positive '") + keys[i] + "'";
+                return false;
+            }
+            p4[i] = kit->second.num_val;
+        }
+        parsed.prices = {p4[0], p4[1], p4[2], p4[3]};
+    } else {
+        err_out = "cplm_tree2_budget_controller 'price_profile' must be an object or 4-element array";
+        return false;
+    }
+    if (const auto dg_it = obj.find("dynamic_greedy"); dg_it != obj.end()) {
+        if (dg_it->second.kind != ReceiptJsonValue::Kind::Bool) {
+            err_out = "cplm_tree2_budget_controller 'dynamic_greedy' must be boolean";
+            return false;
+        }
+        parsed.dynamic_greedy = dg_it->second.bool_val;
+    }
+    if (!validated_sha256.empty()) {
+        std::string canonical_bc;
+        canonical_bc.reserve(1024u);
+        SerializeCanonicalReceiptJson(it->second, canonical_bc);
+        const auto actual_env_sha = Ocsr14Sha256(
+            reinterpret_cast<const std::uint8_t*>(canonical_bc.data()), canonical_bc.size());
+        if (Ocsr14BytesToHex(actual_env_sha.data(), actual_env_sha.size()) != validated_sha256) {
+            err_out = "receipt JSON 'tree2_budget_sha256' does not match canonical SHA-256 of 'cplm_tree2_budget_controller'";
+            return false;
+        }
+    }
+    parsed.enabled = true;
+    parsed.payload_sha256 = psha_it->second.str_val;
+    parsed.sha256 = std::move(validated_sha256);
+    out_ctrl = std::move(parsed);
+    return true;
+}
+
+int SelectTree2SpeculativeBudget(
+    const Tree2BudgetController& ctrl,
+    const Tree2BudgetFeatures& feats,
+    float temperature,
+    int remaining_max_tokens,
+    int context_room,
+    int kv_room,
+    int scratch_seqs,
+    double preview_overhead_ratio) noexcept {
+    int max_b = 4;
+    max_b = std::min(max_b, std::max(1, remaining_max_tokens));
+    max_b = std::min(max_b, std::max(1, context_room));
+    max_b = std::min(max_b, std::max(1, kv_room));
+    if (scratch_seqs <= 0) {
+        max_b = std::min(max_b, 2);
+    }
+    if (!ctrl.enabled || !ctrl.prices.valid() || !std::isfinite(temperature) || temperature < 0.0F) {
+        return max_b;
+    }
+    if (temperature <= 0.0F && !ctrl.dynamic_greedy) {
+        return std::min(2, max_b);
+    }
+    if (!feats.has_primary) {
+        return 1;
+    }
+    const std::size_t base = (temperature <= 0.0F) ? 0u : 12u;
+    auto sigmoid = [](double z) noexcept -> double {
+        if (!std::isfinite(z)) return std::isnan(z) ? 0.0 : (z > 0.0 ? 1.0 : 0.0);
+        const double zc = std::clamp(z, -30.0, 30.0);
+        return 1.0 / (1.0 + std::exp(-zc));
+    };
+    const double x_prim[kCplmTree2BudgetPrimaryFeatures] = {
+        1.0,
+        feats.pointer_match_prob,
+        feats.lexical_match_prob,
+        feats.primary_top_score,
+        feats.lex_top2_mass,
+        feats.entropy_top1_top2_rem,
+        feats.suffix_len_over_sqrt_lag,
+        feats.decl_cue,
+        0.0,
+    };
+    const double x_child[kCplmTree2BudgetPrimaryFeatures] = {
+        1.0,
+        feats.pointer_match_prob,
+        feats.lexical_match_prob,
+        feats.primary_top_score,
+        feats.lex_top2_mass,
+        feats.entropy_top1_top2_rem,
+        feats.suffix_len_over_sqrt_lag,
+        feats.decl_cue,
+        1.0,
+    };
+    double zp = 0.0;
+    double zc = 0.0;
+    for (std::size_t j = 0u; j < kCplmTree2BudgetPrimaryFeatures; ++j) {
+        const double w = static_cast<double>(ctrl.weights[base + j]);
+        if (!std::isfinite(w)) return 1;
+        zp += w * (std::isfinite(x_prim[j]) ? x_prim[j] : 0.0);
+        zc += w * (std::isfinite(x_child[j]) ? x_child[j] : 0.0);
+    }
+    const double a = std::clamp(sigmoid(zp), 0.0, 1.0);
+    const double c = feats.has_child ? std::clamp(sigmoid(zc), 0.0, 1.0) : 0.0;
+    double zs = static_cast<double>(ctrl.weights[base + 9u]) +
+                static_cast<double>(ctrl.weights[base + 10u]) * (std::isfinite(feats.secondary_conf) ? feats.secondary_conf : 0.0) +
+                static_cast<double>(ctrl.weights[base + 11u]) * (std::isfinite(feats.other_raw_score) ? feats.other_raw_score : 0.0);
+    const double b = feats.has_sibling ? std::clamp(sigmoid(zs), 0.0, 1.0) : 0.0;
+
+    const double overhead = (std::isfinite(preview_overhead_ratio) && preview_overhead_ratio > 0.0)
+                                ? preview_overhead_ratio * ctrl.prices.b1
+                                : 0.0;
+    const double cost[4] = {
+        ctrl.prices.b1 + overhead,
+        ctrl.prices.b2 + overhead,
+        ctrl.prices.b3 + overhead,
+        ctrl.prices.b4 + overhead,
+    };
+    const double expected[4] = {
+        1.0,
+        1.0 + a,
+        1.0 + a + (1.0 - a) * b,
+        1.0 + a + (1.0 - a) * b + a * c,
+    };
+    int best_b = 1;
+    double best_score = expected[0] / cost[0];
+    for (int cand_b = 2; cand_b <= max_b; ++cand_b) {
+        if (cand_b >= 3 && !feats.has_sibling) continue;
+        if (cand_b == 4 && !feats.has_child) continue;
+        const double score = expected[cand_b - 1] / cost[cand_b - 1];
+        if (std::isfinite(score) && score > best_score) {
+            best_score = score;
+            best_b = cand_b;
+        }
+    }
+    return best_b;
 }
 
 bool CplmHead::ProposeTree2RoutedDraft(
@@ -6401,6 +7077,33 @@ bool CplmHead::ProposeTree2RoutedDraft(
     double conf[2]{0.0, 0.0};
     predict(s, conf);
     out_proposal.confidence = {conf[0], conf[1]};
+    out_proposal.lex_top2_mass = s.lex.w[0] + s.lex.w[1];
+    {
+        const double p1 = std::clamp(std::max(s.ptr.w[0], s.lex.w[0]), 0.0, 1.0);
+        const double p2 = std::clamp(std::min(s.ptr.w[0], s.lex.w[0]) * 0.5, 0.0, 1.0 - p1);
+        const double rem = std::max(0.0, 1.0 - p1 - p2);
+        auto hterm = [](double p) noexcept -> double { return (p > 1.0e-12) ? (-p * std::log(p)) : 0.0; };
+        out_proposal.entropy_top1_top2_rem = hterm(p1) + hterm(p2) + hterm(rem);
+    }
+    {
+        int best_lag = 0;
+        int best_len = 0;
+        for (int j = n - 2; j >= 0; --j) {
+            if (win[j] == win[n - 1]) {
+                int len = 1;
+                while (j - len >= 0 && n - 1 - len >= 0 && win[j - len] == win[n - 1 - len]) {
+                    ++len;
+                }
+                if (len > best_len) {
+                    best_len = len;
+                    best_lag = (n - 1) - j;
+                }
+            }
+        }
+        out_proposal.suffix_len_over_sqrt_lag =
+            (best_lag > 0) ? (static_cast<double>(best_len) / std::sqrt(static_cast<double>(best_lag))) : 0.0;
+    }
+    out_proposal.decl_cue = (s.f[10] > 0.0 || s.f[11] > 0.0) ? 1.0 : 0.0;
     if (s.ptr.id[0] < 0 && s.lex.id[0] < 0) {
         return true;  // Clean abstention (empty support).
     }

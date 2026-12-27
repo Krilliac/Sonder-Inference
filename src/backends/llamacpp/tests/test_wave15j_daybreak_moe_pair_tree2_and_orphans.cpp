@@ -581,7 +581,21 @@ TEST_CASE("wave15j cross-repo Orrery 10f_noc3 + D2_routed envelope, crypto paylo
     ptr_w[0] = 2.0F;
     lex_w[0] = -2.0F;
     const auto [b64, psha] = PackTree2Payload(ptr_w, lex_w);
-    const std::string t2_sha(64u, 'd');
+    const std::string t2_gate_json =
+        "{\"expert_order\":[\"pointer\",\"lexical\"],"
+        "\"feature_names\":[\"bias\",\"length/32\",\"distinct_successors/32\",\"ind_hit\","
+        "\"ind_fraction\",\"ptr_top\",\"ptr_next\",\"lex_hit\",\"lex_top\",\"lex_next\","
+        "\"bi_hit\",\"skip_hit\",\"log1p_bi\",\"log1p_skip_half\",\"log(.001+ptr_top)\","
+        "\"log(.001+lex_top)\"],"
+        "\"param_bytes\":128,"
+        "\"payload_b64\":\"" + b64 + "\","
+        "\"payload_sha256\":\"" + psha + "\","
+        "\"schema_version\":\"cplm_tree2_draft_gate_2x16_v1\","
+        "\"target_schema\":\"contextual_richgate_10f_noc3_v1\","
+        "\"weights_f32\":[" + FmtFloatRow(ptr_w.data(), 16u) + "," + FmtFloatRow(lex_w.data(), 16u) + "]}";
+    const auto t2_digest = Ocsr14Sha256(
+        reinterpret_cast<const std::uint8_t*>(t2_gate_json.data()), t2_gate_json.size());
+    const std::string t2_sha = Ocsr14BytesToHex(t2_digest.data(), t2_digest.size());
     const std::string rg_sha(64u, 'e');
 
     // Exact Orrery envelope bundling contextual_richgate_10f_noc3 (6f=null) + tree2_draft_gate.
@@ -600,7 +614,7 @@ TEST_CASE("wave15j cross-repo Orrery 10f_noc3 + D2_routed envelope, crypto paylo
     const std::string envelope =
         "{\"schema_version\":\"orrery_cplm_lex_activation_v1\"," + rg10_json + ","
         "\"tree2_draft_sha256\":\"" + t2_sha + "\","
-        "\"tree2_draft_gate\":" + MakeOrreryTree2GateObject(ptr_w, lex_w, b64, psha) + "}";
+        "\"tree2_draft_gate\":" + t2_gate_json + "}";
 
     std::string err;
     const auto st_env = BuildDenseCplmSafetensors(16u, 8u, 64u, envelope);

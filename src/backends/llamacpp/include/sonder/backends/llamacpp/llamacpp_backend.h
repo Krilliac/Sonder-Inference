@@ -255,6 +255,10 @@ struct LoadOptions {
     bool enable_cplm_q8_projections = false;
     // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Opt-in Wave-15L V-Cache capacity tier: PQ2_0 x Q8_0 grouped routed MoE (default off; Q4_0 stays default).
+    bool enable_pq2_routed_cpu_moe = false;
+    // Opt-in speculative verifier distribution observation (expected acceptance + TV distance).
+    bool spec_observe_distributions = false;
     // Load-time down-projection encoding for fused Q4_0 CPU MoE (default kAuto).
     CpuMoeDownEncoding cpu_moe_down_encoding = CpuMoeDownEncoding::kAuto;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
@@ -972,6 +976,80 @@ struct FusedQ4CpuMoeDiagnostics {
     std::uint64_t resident_bytes = 0;
 };
 
+// Diagnostics for opt-in Wave-15L PQ2_0 x Q8_0 grouped routed MoE V-Cache capacity tier.
+// Q4_0 remains the default execution path when Q4_0 weights are loaded/fit.
+struct Pq2RoutedCpuMoeDiagnostics {
+    bool requested = false;
+    bool compiled = false;
+    bool effective = false;
+    bool down_had32 = false;
+    std::uint64_t executed = 0;
+    std::uint64_t resident_bytes = 0;
+    std::string encoding = "pq2_0_q8_0";
+    std::string fallback_reason{};
+};
+
+// Result of scoped prefix invalidation (`EraseCachedPrefix` -> `RadixPrefixCache::ErasePrefix`).
+struct PrefixEraseResult {
+    std::size_t invalidated_entries = 0;
+    std::uint64_t cache_revision = 0;
+    std::size_t retained_bytes = 0;
+};
+
+// Closed numeric explanation snapshot for `InspectCachedPrefix` (`RadixPrefixCache::InspectEntry`).
+// Omits raw session IDs and token contents.
+struct CachedPrefixExplanation {
+    bool present = false;
+    std::uint64_t cache_revision = 0;
+    std::size_t bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t hit_count = 0;
+    double cost_estimate = 0.0;
+    bool lease_active = false;
+    bool pinned = false;
+    double eviction_score = 0.0;
+};
+
+[[nodiscard]] std::string FormatCachedPrefixExplanationJson(const CachedPrefixExplanation& exp) noexcept;
+
+// Pure eligibility helper for Wave-15L PQ2_0 x Q8_0 routed CPU MoE capacity tier.
+[[nodiscard]] inline Pq2RoutedCpuMoeDiagnostics EvaluatePq2RoutedCpuMoeEligibility(
+    bool requested, bool compiled, bool cpu_only, bool has_avx2,
+    bool has_pq2_bank, bool layout_compatible,
+    bool down_had32 = false, std::uint64_t resident_bytes = 0) {
+    Pq2RoutedCpuMoeDiagnostics out{};
+    out.requested = requested;
+    out.compiled = compiled;
+    out.down_had32 = down_had32;
+    out.resident_bytes = resident_bytes;
+    if (!requested) {
+        out.fallback_reason = "disabled";
+        return out;
+    }
+    if (!compiled) {
+        out.fallback_reason = "wave15l_not_compiled";
+        return out;
+    }
+    if (!cpu_only) {
+        out.fallback_reason = "gpu_offload_active";
+        return out;
+    }
+    if (!has_avx2) {
+        out.fallback_reason = "missing_avx2_fma_f16c";
+        return out;
+    }
+    if (!has_pq2_bank) {
+        out.fallback_reason = "no_pq2_bank_loaded";
+        return out;
+    }
+    if (!layout_compatible) {
+        out.fallback_reason = "incompatible_layer_layout";
+        return out;
+    }
+    out.effective = true;
+    return out;
+}
+
 // Pure eligibility helper for CPU Q4 MoE SwiGLU fusion (Wave-16 lane07 Rank 2).
 [[nodiscard]] inline FusedQ4CpuMoeDiagnostics EvaluateFusedQ4CpuMoeEligibility(
     bool requested, bool cpu_only, bool has_avx2, bool layout_compatible) {
@@ -1087,6 +1165,8 @@ struct ModelBackendStatsSnapshot {
     PrefixCheckpointCounters prefix_checkpoint_stats{};
     std::uint64_t kv_observe_dropped = 0;
     FusedQ4CpuMoeDiagnostics fused_q4_moe{};
+    Pq2RoutedCpuMoeDiagnostics pq2_routed_moe{};
+    sonder::inference::SpeculativeDistributionDiagnostics spec_dist{};
     BatchPlannerDiagnostics batch_planner{};
     CplmDiagnostics cplm{};
     SwaRollbackDiagnostics swa_rollback{};
@@ -1157,6 +1237,33 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q4_moe.resident_bytes += s.fused_q4_moe.resident_bytes;
         if (!s.fused_q4_moe.fallback_reason.empty()) {
             agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
+        }
+        agg.pq2_routed_moe.requested = agg.pq2_routed_moe.requested || s.pq2_routed_moe.requested;
+        agg.pq2_routed_moe.compiled = agg.pq2_routed_moe.compiled || s.pq2_routed_moe.compiled;
+        agg.pq2_routed_moe.effective = agg.pq2_routed_moe.effective || s.pq2_routed_moe.effective;
+        agg.pq2_routed_moe.down_had32 = agg.pq2_routed_moe.down_had32 || s.pq2_routed_moe.down_had32;
+        agg.pq2_routed_moe.executed += s.pq2_routed_moe.executed;
+        agg.pq2_routed_moe.resident_bytes += s.pq2_routed_moe.resident_bytes;
+        if (!s.pq2_routed_moe.fallback_reason.empty()) {
+            agg.pq2_routed_moe.fallback_reason = s.pq2_routed_moe.fallback_reason;
+        }
+        if (s.spec_dist.sample_count > 0u) {
+            const double prev_n = static_cast<double>(agg.spec_dist.sample_count);
+            const double cur_n = static_cast<double>(s.spec_dist.sample_count);
+            const double tot_n = prev_n + cur_n;
+            agg.spec_dist.mean_expected_acceptance =
+                (agg.spec_dist.mean_expected_acceptance * prev_n +
+                 s.spec_dist.mean_expected_acceptance * cur_n) / tot_n;
+            agg.spec_dist.mean_tv_distance =
+                (agg.spec_dist.mean_tv_distance * prev_n +
+                 s.spec_dist.mean_tv_distance * cur_n) / tot_n;
+            agg.spec_dist.observed_accept_rate =
+                (agg.spec_dist.observed_accept_rate * prev_n +
+                 s.spec_dist.observed_accept_rate * cur_n) / tot_n;
+            agg.spec_dist.sample_count += s.spec_dist.sample_count;
+            agg.spec_dist.window_capacity = std::max(agg.spec_dist.window_capacity, s.spec_dist.window_capacity);
+            agg.spec_dist.verifier_mode = s.spec_dist.verifier_mode;
+            agg.spec_dist.finite = agg.spec_dist.finite && s.spec_dist.finite;
         }
 
         if (s.swa_rollback.compact_active) {
@@ -1488,6 +1595,27 @@ public:
     [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
     [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
+    [[nodiscard]] Pq2RoutedCpuMoeDiagnostics GetPq2RoutedCpuMoeDiagnostics() const;
+    // Wave-15L Part A: opt-in PQ2_0 x Q8_0 routed CPU MoE bank binding & dispatch.
+    bool BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_bytes,
+                           int experts, int width, int ffn, bool down_had32 = false);
+    [[nodiscard]] bool ExecutePq2RoutedMoe(int batch, int slots,
+                                           const int (&ids)[4][3],
+                                           const float (&weights)[4][3],
+                                           const void* x_jq8, std::size_t nx,
+                                           void* hidden_jq8, std::size_t nh,
+                                           float* y, std::size_t ny) noexcept;
+    // Wave-15L Part C: Rank #2 scoped prefix invalidation, Rank #6 redacted prefix explanation,
+    // and Ranks #10/#14 speculative verifier distribution observation.
+    PrefixEraseResult EraseCachedPrefix(std::string_view cache_scope, std::span<const Token> prefix);
+    [[nodiscard]] CachedPrefixExplanation InspectCachedPrefix(std::string_view cache_scope,
+                                                              std::span<const Token> prefix) const;
+    bool ObserveProposalDistribution(std::span<const double> target_probs,
+                                     std::span<const double> proposal_probs,
+                                     int accepted_outcome = -1) noexcept;
+    [[nodiscard]] sonder::inference::SpeculativeDistributionDiagnostics
+    GetSpeculativeDistributionDiagnostics() const noexcept;
+    [[nodiscard]] std::string FormatSpeculativeDistributionDiagnosticsJson() const;
     [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
     // Wave-15K production hooks for Rank #2 (single-slot scoped LoRA override)
     // and Rank #10 (CPU-only single-flight offline STT slice job).

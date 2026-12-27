@@ -256,4 +256,15 @@ inline constexpr std::string_view kLlamaCppDeviceUnhealthyError = "device_unheal
 [[nodiscard]] bool is_llamacpp_device_unhealthy_error(const Status& status) noexcept;
 Status recover_llamacpp_device(Backend& backend, std::string_view device);
 
+// Wave-15L scoped prefix cache control & redacted explanation helpers (Ranks #2 & #6).
+struct LlamaCppPrefixEraseSummary {
+    std::size_t invalidated_entries = 0;
+    std::uint64_t cache_revision = 0;
+    std::size_t retained_bytes = 0;
+};
+[[nodiscard]] LlamaCppPrefixEraseSummary invalidate_llamacpp_prefix(
+    Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix);
+[[nodiscard]] std::string explain_llamacpp_prefix_json(
+    const Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix);
+
 }  // namespace sonder::inference

@@ -513,6 +513,7 @@ struct RuntimeState {
     GpuMemoryStatus gpu_memory;
     std::uint64_t next_model_id = 1;
     std::vector<ActiveModelEntry> active_models;
+    std::vector<std::pair<std::uint64_t, lc::LlamaCppBackend*>> active_runtimes;
 
     // Observed runtime evidence (updated on actual request completions).
     bool observed_speculation_active = false;
@@ -653,6 +654,8 @@ struct RuntimeState {
         snap.prefix_checkpoint_stats = runtime.GetPrefixCheckpointStats();
         snap.kv_observe_dropped = runtime.GetKvObserveDropped();
         snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
+        snap.pq2_routed_moe = runtime.GetPq2RoutedCpuMoeDiagnostics();
+        snap.spec_dist = runtime.GetSpeculativeDistributionDiagnostics();
         snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
         snap.cplm = runtime.GetCplmDiagnostics();
         snap.swa_rollback = runtime.GetSwaRollbackDiagnostics();
@@ -672,6 +675,49 @@ struct RuntimeState {
             }
         }
         backend_stats_by_model.push_back(std::move(snap));
+    }
+
+    void BindRuntime(std::uint64_t model_id, lc::LlamaCppBackend* runtime) {
+        if (model_id == 0 || runtime == nullptr) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        active_runtimes.emplace_back(model_id, runtime);
+    }
+
+    void UnbindRuntime(std::uint64_t model_id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        active_runtimes.erase(
+            std::remove_if(active_runtimes.begin(), active_runtimes.end(),
+                           [model_id](const auto& p) noexcept { return p.first == model_id; }),
+            active_runtimes.end());
+    }
+
+    lc::PrefixEraseResult ErasePrefixAcrossActive(std::string_view cache_scope,
+                                                  std::span<const lc::Token> prefix) {
+        lc::PrefixEraseResult total{};
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& [id, rt] : active_runtimes) {
+            (void)id;
+            if (rt == nullptr) continue;
+            const auto r = rt->EraseCachedPrefix(cache_scope, prefix);
+            total.invalidated_entries += r.invalidated_entries;
+            total.cache_revision = std::max(total.cache_revision, r.cache_revision);
+            total.retained_bytes += r.retained_bytes;
+        }
+        return total;
+    }
+
+    std::string ExplainPrefixAcrossActiveJson(std::string_view cache_scope,
+                                              std::span<const lc::Token> prefix) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& [id, rt] : active_runtimes) {
+            (void)id;
+            if (rt == nullptr) continue;
+            const auto exp = rt->InspectCachedPrefix(cache_scope, prefix);
+            if (exp.present) {
+                return lc::FormatCachedPrefixExplanationJson(exp);
+            }
+        }
+        return lc::FormatCachedPrefixExplanationJson({});
     }
 
     void RecordExecution(const EffectiveExecutionReport& report) {
@@ -1174,6 +1220,28 @@ struct RuntimeState {
                     {"down_had32", fused_q4_moe.down_had32},
                     {"down_encoding", fused_q4_moe.down_encoding},
                     {"resident_bytes", fused_q4_moe.resident_bytes}});
+                const auto& pq2_moe = agg.pq2_routed_moe;
+                if (pq2_moe.compiled || pq2_moe.requested || pq2_moe.effective || pq2_moe.executed > 0u) {
+                    diag.set("pq2_routed_cpu_moe", json::Object{
+                        {"requested", pq2_moe.requested},
+                        {"compiled", pq2_moe.compiled},
+                        {"effective", pq2_moe.effective},
+                        {"down_had32", pq2_moe.down_had32},
+                        {"executed", pq2_moe.executed},
+                        {"resident_bytes", pq2_moe.resident_bytes},
+                        {"encoding", pq2_moe.encoding},
+                        {"fallback_reason", pq2_moe.fallback_reason}});
+                }
+                if (agg.spec_dist.sample_count > 0u) {
+                    diag.set("speculative_distribution", json::Object{
+                        {"verifier_mode", std::string(sonder::inference::to_string(agg.spec_dist.verifier_mode))},
+                        {"sample_count", agg.spec_dist.sample_count},
+                        {"window_capacity", agg.spec_dist.window_capacity},
+                        {"mean_expected_acceptance", agg.spec_dist.mean_expected_acceptance},
+                        {"mean_tv_distance", agg.spec_dist.mean_tv_distance},
+                        {"observed_accept_rate", agg.spec_dist.observed_accept_rate},
+                        {"finite", agg.spec_dist.finite}});
+                }
 #if defined(SONDER_HAS_SERVER)
                 if (moe_telemetry) {
                     const MoeRoutingSnapshot moe_snap = moe_telemetry->snapshot();
@@ -1538,11 +1606,6 @@ public:
         chat_template_id_ = ChatFormatId(llamacpp_detail::ToString(chat_cfg_.engine), "sonder-hermes",
                                          detail::sha256_hex(legacy_source));
         template_tools_id_ = ChatFormatId("jinja", chat_cfg_.info.handler, chat_cfg_.info.source_sha256);
-        if (runtime_state_ && !gpu_devices_.empty()) {
-            if (auto dh = runtime_state_->DeviceHealth()) {
-                lc::BindBackendDeviceHealth(&runtime_, std::move(dh), gpu_devices_);
-            }
-        }
         if (spec_controller_) {
             const auto& sc = spec_controller_->config();
             const bool has_class_rule =
@@ -1556,9 +1619,31 @@ public:
         const std::vector<lc::ChatTurn> probe{lc::ChatTurn{"user", "x"}};
         std::string ignored;
         native_chat_ = apply_legacy_template(probe, true, ignored).ok() || chat_cfg_.use_jinja;
+        // Register external pointers only after every throwing constructor operation succeeds
+        // so a failed ctor never leaves a dangling LlamaCppBackend* in active registries.
+        bool dh_bound = false;
+        if (runtime_state_ && !gpu_devices_.empty()) {
+            if (auto dh = runtime_state_->DeviceHealth()) {
+                lc::BindBackendDeviceHealth(&runtime_, std::move(dh), gpu_devices_);
+                dh_bound = true;
+            }
+        }
+        if (runtime_state_ && runtime_model_id_ != 0) {
+            try {
+                runtime_state_->BindRuntime(runtime_model_id_, &runtime_);
+            } catch (...) {
+                if (dh_bound) {
+                    lc::UnbindBackendDeviceHealth(&runtime_);
+                }
+                throw;
+            }
+        }
     }
 
     ~LlamaCppModel() override {
+        if (runtime_state_ && runtime_model_id_ != 0) {
+            runtime_state_->UnbindRuntime(runtime_model_id_);
+        }
         runtime_.Unload();
         runtime_.SetTelemetrySink({});
         lc::UnbindBackendDeviceHealth(&runtime_);
@@ -3352,6 +3437,22 @@ public:
         return dh->RecoverDevice(device);
     }
 
+    // Production cache-control entry points wiring Wave-8 orphans (`ErasePrefix` / `InspectEntry`)
+    // against live registered model runtimes (zero dummy objects).
+    lc::PrefixEraseResult InvalidateModelPrefix(std::string_view cache_scope,
+                                                std::span<const lc::Token> prefix) {
+        if (!runtime_state_) return {};
+        return runtime_state_->ErasePrefixAcrossActive(cache_scope, prefix);
+    }
+
+    std::string ExplainModelPrefixJson(std::string_view cache_scope,
+                                       std::span<const lc::Token> prefix) const {
+        if (!runtime_state_) {
+            return lc::FormatCachedPrefixExplanationJson({});
+        }
+        return runtime_state_->ExplainPrefixAcrossActiveJson(cache_scope, prefix);
+    }
+
 private:
     std::string Resolve(const std::string& model) const {
         std::error_code ec;
@@ -3392,6 +3493,31 @@ Status recover_llamacpp_device(Backend& backend, std::string_view device) {
         return lc::RecoverCoreBackendDevice(backend, device);
     }
     return core->RecoverDevice(device);
+}
+
+LlamaCppPrefixEraseSummary invalidate_llamacpp_prefix(
+    Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix) {
+    LlamaCppPrefixEraseSummary out{};
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return out;
+    }
+    const lc::PrefixEraseResult res = core->InvalidateModelPrefix(cache_scope, prefix);
+    out.invalidated_entries = res.invalidated_entries;
+    out.cache_revision = res.cache_revision;
+    out.retained_bytes = res.retained_bytes;
+    return out;
+}
+
+std::string explain_llamacpp_prefix_json(
+    const Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix) {
+    const auto* core = dynamic_cast<const LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return "{\"present\":false,\"cache_revision\":0,\"bytes\":0,\"token_count\":0,"
+               "\"hit_count\":0,\"cost_estimate\":0.000000,\"lease_active\":false,"
+               "\"pinned\":false,\"eviction_score\":0.000000}";
+    }
+    return core->ExplainModelPrefixJson(cache_scope, prefix);
 }
 
 Status validate_llamacpp_options(const LlamaCppBackendOptions& options) {

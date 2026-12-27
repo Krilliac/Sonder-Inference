@@ -44,4 +44,28 @@ bool Evaluate(const Layer& layer, int m, const float* x, float* y, Scratch& scra
 bool Run(std::span<const Layer> layers, int n_cpu_moe, int m, std::span<float> state,
          Scratch& scratch, RoutedMoeTeam& team, Path path = Path::Fused,
          std::span<Phase> profiles = {});
+
+// Opt-in Wave-15L PQ2_0 x Q8_0 V-Cache capacity tier (dispatches `sonder_pq2_routed_l`).
+// Q4_0 remains the default path whenever Q4_0 weights are loaded/fit.
+struct Pq2Layer {
+    const std::uint8_t* bank = nullptr;
+    std::size_t bank_bytes = 0;
+    int experts = 0;
+    int width = 0;
+    int ffn = 0;
+    int mode = 0;
+    bool down_had32 = false;
+};
+
+[[nodiscard]] bool EvaluatePq2Routed(const Pq2Layer& layer,
+                                     int batch,
+                                     int slots,
+                                     const int (&ids)[4][3],
+                                     const float (&weights)[4][3],
+                                     const RoutedMoeQ8* x,
+                                     std::size_t nx,
+                                     RoutedMoeQ8* hidden,
+                                     std::size_t nh,
+                                     float* y,
+                                     std::size_t ny) noexcept;
 } // namespace sonder::backends::llamacpp::cpu_moe

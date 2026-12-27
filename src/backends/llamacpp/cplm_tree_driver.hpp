@@ -60,11 +60,88 @@ struct PriorRow {
     }
 };
 
-// Allocation-free, immutable-snapshot Wave-22 lane04 D2_routed TREE2 drafter.
-// Strictly greedy-only by default (temperature == 0.0F): stochastic T > 0 stays disabled
-// per lane04 cost-ratio findings. Builds a (2, 1) tree for max_nodes >= 3 (B=4) or
-// (1, 1) for max_nodes == 2 (B=3), falling back to empty Draft (ordinary decode) on
-// empty support, EOG/separator, disabled gate, or T > 0. Never mutates `session`.
+// Allocation-free, immutable-snapshot Wave-22/24 lane04 D2_routed TREE2 drafter.
+// - When `budget_controller_active == false`, preserves Wave-15J greedy-only behavior:
+//   temperature == 0.0F, max_nodes >= 2.
+// - When `budget_controller_active == true`, honors `selected_budget_b` in {1, 2, 3, 4}
+//   and allows stochastic T > 0 SequentialResidual routed drafting:
+//     B == 1 -> deliberate abstention (`*out_deliberate_abstention = true`, returns false)
+//     B == 2 -> 1 primary root node
+//     B == 3 -> 2 sibling root nodes
+//     B == 4 -> 2 sibling root nodes + 1 primary child node
+// Never mutates `session`.
+// Builds a Draft directly from an already-computed `Tree2DraftProposal` so callers
+// like `TryTreeBatch` invoke `ProposeTree2RoutedDraft` exactly once per prefix.
+[[nodiscard]] inline bool BuildTree2DraftFromProposal(const Tree2DraftProposal& prop,
+                                                      Id pending,
+                                                      Stops stop,
+                                                      int depth,
+                                                      int max_nodes,
+                                                      float temperature,
+                                                      bool budget_controller_active,
+                                                      int selected_budget_b,
+                                                      Draft& out_draft,
+                                                      bool* out_deliberate_abstention = nullptr) noexcept {
+    out_draft = Draft{};
+    if (out_deliberate_abstention != nullptr) {
+        *out_deliberate_abstention = false;
+    }
+    if (pending < 0 || stop.end(pending)) {
+        return false;
+    }
+    int effective_nodes = max_nodes;
+    int max_children = 0;
+    bool allow_sibling = false;
+    if (budget_controller_active) {
+        if (IsTree2BudgetAbstention(true, selected_budget_b)) {
+            if (out_deliberate_abstention != nullptr) {
+                *out_deliberate_abstention = true;
+            }
+            return false;
+        }
+        if (depth <= 0 || max_nodes < 1 || !std::isfinite(temperature) || temperature < 0.0F) {
+            return false;
+        }
+        const int budget_nodes = Tree2DraftNodesForBudget(selected_budget_b);
+        effective_nodes = std::min(max_nodes, budget_nodes);
+        if (effective_nodes < 1) {
+            return false;
+        }
+        allow_sibling = (selected_budget_b >= 3 && effective_nodes >= 2);
+        max_children = (selected_budget_b >= 4 && effective_nodes >= 3 && depth >= 2) ? 1 : 0;
+    } else {
+        if (temperature != 0.0F || depth <= 0 || max_nodes < 2) {
+            return false;
+        }
+        allow_sibling = (max_nodes >= 2);
+        max_children = (max_nodes >= 3) ? 1 : 0;
+    }
+    if (prop.root_id[0] < 0) {
+        return false;  // Clean abstention on empty support.
+    }
+    auto safe_weight = [](double w) noexcept -> double {
+        return (std::isfinite(w) && w > 0.0) ? w : 1.0e-6;
+    };
+    const double w0 = safe_weight(prop.root_weight[0]);
+    out_draft.a.token[0] = prop.root_id[0];
+    out_draft.a.mass[0] = w0;
+    out_draft.a.len = 1;
+    if (max_children > 0 && prop.child_id[0] >= 0 && !stop.end(prop.root_id[0])) {
+        out_draft.a.token[1] = prop.child_id[0];
+        out_draft.a.mass[1] = w0;
+        out_draft.a.len = 2;
+    }
+    if (allow_sibling && prop.root_id[1] >= 0 && prop.root_id[1] != prop.root_id[0]) {
+        out_draft.b.token[0] = prop.root_id[1];
+        out_draft.b.mass[0] = safe_weight(prop.root_weight[1]);
+        out_draft.b.len = 1;
+    }
+    out_draft.f.nodes = out_draft.Nodes();
+    out_draft.f.depth = std::max(out_draft.a.len, out_draft.b.len);
+    out_draft.f.leaves = (out_draft.b.len > 0) ? 2 : 1;
+    return out_draft.a.len > 0;
+}
+
 [[nodiscard]] inline bool ProposeTree2Routed(const CplmHead& head,
                                              const CplmSession& session,
                                              Id pending,
@@ -72,10 +149,21 @@ struct PriorRow {
                                              int depth,
                                              int max_nodes,
                                              float temperature,
-                                             Draft& out_draft) noexcept {
+                                             bool budget_controller_active,
+                                             int selected_budget_b,
+                                             Draft& out_draft,
+                                             bool* out_deliberate_abstention = nullptr) noexcept {
     out_draft = Draft{};
-    if (!head.tree2_draft_active() || temperature != 0.0F || depth <= 0 || max_nodes < 2 ||
-        pending < 0 || stop.end(pending)) {
+    if (out_deliberate_abstention != nullptr) {
+        *out_deliberate_abstention = false;
+    }
+    if (!head.tree2_draft_active() || pending < 0 || stop.end(pending)) {
+        return false;
+    }
+    if (budget_controller_active && IsTree2BudgetAbstention(true, selected_budget_b)) {
+        if (out_deliberate_abstention != nullptr) {
+            *out_deliberate_abstention = true;
+        }
         return false;
     }
     const auto doc_start = session.current_doc_start();
@@ -93,34 +181,29 @@ struct PriorRow {
     const std::span<const std::int32_t> window(win, hist_take + 1u);
 
     Tree2DraftProposal prop{};
-    const int max_children = (max_nodes >= 3) ? 1 : 0;
+    const int max_children = (budget_controller_active ? (selected_budget_b >= 4 && max_nodes >= 3 && depth >= 2)
+                                                       : (max_nodes >= 3))
+                                 ? 1
+                                 : 0;
     if (!head.ProposeTree2RoutedDraft(window, max_children, stop.eos, stop.sep, prop)) {
         return false;
     }
-    if (prop.root_id[0] < 0) {
-        return false;  // Clean abstention on empty support.
-    }
-    auto safe_weight = [](double w) noexcept -> double {
-        return (std::isfinite(w) && w > 0.0) ? w : 1.0e-6;
-    };
-    const double w0 = safe_weight(prop.root_weight[0]);
-    out_draft.a.token[0] = prop.root_id[0];
-    out_draft.a.mass[0] = w0;
-    out_draft.a.len = 1;
-    if (max_nodes >= 3 && prop.child_id[0] >= 0 && !stop.end(prop.root_id[0])) {
-        out_draft.a.token[1] = prop.child_id[0];
-        out_draft.a.mass[1] = w0;
-        out_draft.a.len = 2;
-    }
-    if (max_nodes >= 2 && prop.root_id[1] >= 0 && prop.root_id[1] != prop.root_id[0]) {
-        out_draft.b.token[0] = prop.root_id[1];
-        out_draft.b.mass[0] = safe_weight(prop.root_weight[1]);
-        out_draft.b.len = 1;
-    }
-    out_draft.f.nodes = out_draft.Nodes();
-    out_draft.f.depth = std::max(out_draft.a.len, out_draft.b.len);
-    out_draft.f.leaves = (out_draft.b.len > 0) ? 2 : 1;
-    return out_draft.a.len > 0;
+    return BuildTree2DraftFromProposal(prop, pending, stop, depth, max_nodes, temperature,
+                                       budget_controller_active, selected_budget_b,
+                                       out_draft, out_deliberate_abstention);
+}
+
+// Backward-compatible Wave-15J overload (budget controller disabled; greedy-only).
+[[nodiscard]] inline bool ProposeTree2Routed(const CplmHead& head,
+                                             const CplmSession& session,
+                                             Id pending,
+                                             Stops stop,
+                                             int depth,
+                                             int max_nodes,
+                                             float temperature,
+                                             Draft& out_draft) noexcept {
+    return ProposeTree2Routed(head, session, pending, stop, depth, max_nodes, temperature,
+                              /*budget_controller_active=*/false, /*selected_budget_b=*/4, out_draft, nullptr);
 }
 
 #if defined(SONDER_TREE2_PROBE)

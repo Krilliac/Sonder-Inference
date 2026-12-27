@@ -559,6 +559,19 @@ struct Capacity {
     bool unified{};
 };
 
+// Maps a selected TREE2 budget B in {1, 2, 3, 4} to total draft nodes (B - 1).
+// B == 1 is deliberate abstention (0 draft nodes; execute ordinary single-token decode).
+[[nodiscard]] constexpr int Tree2DraftNodesForBudget(int budget_b) noexcept {
+    if (budget_b <= 1) return 0;
+    if (budget_b == 2) return 1;
+    if (budget_b == 3) return 2;
+    return 3;
+}
+
+[[nodiscard]] constexpr bool IsTree2BudgetAbstention(bool budget_active, int budget_b) noexcept {
+    return budget_active && budget_b <= 1;
+}
+
 // `Batch` has `llama_batch`'s ABI fields. No batch or plan changes on error.
 // Caller supplies actual allocation limits, including width (not `n_seq_max`).
 template <class Batch>

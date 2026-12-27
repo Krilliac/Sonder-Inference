@@ -31,9 +31,12 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -344,41 +347,66 @@ template <typename Real>
     return std::clamp(sum, 0.0, 1.0);
 }
 
+// Zero-allocation single/two-pass computation of both analytic StochasticRejection
+// acceptance (`sum_v min(p_v, q_v)`) and total variation distance (`0.5 * sum_v |p_v - q_v|`)
+// directly over raw nonnegative finite spans. Never throws or allocates.
+template <typename Real>
+[[nodiscard]] inline bool compute_distribution_stats_noalloc(std::span<const Real> raw_p,
+                                                             std::span<const Real> raw_q,
+                                                             double& out_expected_accept,
+                                                             double& out_tv_distance) noexcept {
+    out_expected_accept = 0.0;
+    out_tv_distance = 0.0;
+    if (raw_p.size() != raw_q.size() || raw_p.empty()) return false;
+    double sum_p = 0.0;
+    double sum_q = 0.0;
+    for (std::size_t i = 0; i < raw_p.size(); ++i) {
+        const double pv = static_cast<double>(raw_p[i]);
+        const double qv = static_cast<double>(raw_q[i]);
+        if (!std::isfinite(pv) || pv < 0.0 || !std::isfinite(qv) || qv < 0.0) {
+            return false;
+        }
+        sum_p += pv;
+        sum_q += qv;
+    }
+    if (!(sum_p > 0.0) || !std::isfinite(sum_p) || !(sum_q > 0.0) || !std::isfinite(sum_q)) {
+        return false;
+    }
+    const double inv_p = 1.0 / sum_p;
+    const double inv_q = 1.0 / sum_q;
+    double acc = 0.0;
+    double l1 = 0.0;
+    for (std::size_t i = 0; i < raw_p.size(); ++i) {
+        const double pv = static_cast<double>(raw_p[i]) * inv_p;
+        const double qv = static_cast<double>(raw_q[i]) * inv_q;
+        acc += (pv < qv) ? pv : qv;
+        l1 += std::abs(pv - qv);
+    }
+    if (!std::isfinite(acc) || !std::isfinite(l1)) {
+        return false;
+    }
+    out_expected_accept = std::clamp(acc, 0.0, 1.0);
+    out_tv_distance = std::clamp(0.5 * l1, 0.0, 1.0);
+    return true;
+}
+
 // Analytic expected acceptance rate for StochasticRejection:
 // `A_reject = sum_v min(p(v), q(v)) = 1 - TV(p, q)`.
 template <typename Real>
 [[nodiscard]] inline double expected_stochastic_rejection_acceptance(std::span<const Real> raw_p,
-                                                                     std::span<const Real> raw_q) {
-    if (raw_p.size() != raw_q.size() || raw_p.empty()) return 0.0;
-    std::vector<double> p;
-    std::vector<double> q;
-    if (!normalize_probability_distribution(raw_p, p) ||
-        !normalize_probability_distribution(raw_q, q)) {
-        return 0.0;
-    }
-    double sum = 0.0;
-    for (std::size_t i = 0; i < p.size(); ++i) {
-        sum += (p[i] < q[i]) ? p[i] : q[i];
-    }
-    return std::clamp(sum, 0.0, 1.0);
+                                                                     std::span<const Real> raw_q) noexcept {
+    double exp_acc = 0.0;
+    double tv = 0.0;
+    return compute_distribution_stats_noalloc(raw_p, raw_q, exp_acc, tv) ? exp_acc : 0.0;
 }
 
 // Total variation distance `TV(p, q) = 0.5 * sum_v |p(v) - q(v)|`.
 template <typename Real>
 [[nodiscard]] inline double total_variation_distance(std::span<const Real> raw_p,
-                                                     std::span<const Real> raw_q) {
-    if (raw_p.size() != raw_q.size() || raw_p.empty()) return 0.0;
-    std::vector<double> p;
-    std::vector<double> q;
-    if (!normalize_probability_distribution(raw_p, p) ||
-        !normalize_probability_distribution(raw_q, q)) {
-        return 0.0;
-    }
-    double l1 = 0.0;
-    for (std::size_t i = 0; i < p.size(); ++i) {
-        l1 += std::abs(p[i] - q[i]);
-    }
-    return std::clamp(0.5 * l1, 0.0, 1.0);
+                                                     std::span<const Real> raw_q) noexcept {
+    double exp_acc = 0.0;
+    double tv = 0.0;
+    return compute_distribution_stats_noalloc(raw_p, raw_q, exp_acc, tv) ? tv : 0.0;
 }
 
 // Cumulative verification overhead and acceptance metrics.
@@ -448,9 +476,25 @@ struct SpeculativeSequenceResult {
     std::vector<std::int32_t> emitted_tokens;
 };
 
+// Windowed redacted distribution-mismatch summary comparing analytic
+// StochasticRejection acceptance and TV distance against observed accepts.
+// Suppresses raw token IDs and full probability vectors.
+struct SpeculativeDistributionDiagnostics {
+    SpeculativeVerificationMode verifier_mode = SpeculativeVerificationMode::TargetMatch;
+    std::uint64_t sample_count = 0;
+    std::uint64_t window_capacity = 1024;
+    double mean_expected_acceptance = 0.0;
+    double mean_tv_distance = 0.0;
+    double observed_accept_rate = 0.0;
+    bool finite = true;
+};
+
 struct SpeculativeVerifierConfig {
     SpeculativeVerificationMode mode = SpeculativeVerificationMode::TargetMatch;
     double residual_min_mass = kDefaultResidualMinMass;
+    bool observe_distributions = false;
+    std::size_t observation_window_size = 1024u;
+    std::size_t max_observation_support = 262144u;
 };
 
 // Reusable speculative decoding verifier holding scratch buffers and metrics.
@@ -461,9 +505,13 @@ public:
         metrics_.verifier_mode = config_.mode;
     }
 
-    [[nodiscard]] SpeculativeVerificationMode requested_mode() const noexcept { return config_.mode; }
+    [[nodiscard]] SpeculativeVerificationMode requested_mode() const noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        return config_.mode;
+    }
 
     void set_mode(SpeculativeVerificationMode mode) noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
         config_.mode = is_valid_speculative_verification_mode(mode)
                            ? mode
                            : SpeculativeVerificationMode::TargetMatch;
@@ -471,15 +519,142 @@ public:
 
     [[nodiscard]] double residual_min_mass() const noexcept { return config_.residual_min_mass; }
 
-    [[nodiscard]] const SpeculativeVerifierMetrics& metrics() const noexcept { return metrics_; }
+    [[nodiscard]] bool observe_distributions() const noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        return config_.observe_distributions;
+    }
 
-    void reset_metrics() noexcept { metrics_.reset(config_.mode); }
+    void set_observe_distributions(bool enabled) noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        config_.observe_distributions = enabled;
+    }
+
+    [[nodiscard]] SpeculativeVerifierMetrics metrics() const noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        return metrics_;
+    }
+
+    void reset_metrics() noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        metrics_.reset(config_.mode);
+        obs_count_ = 0u;
+        obs_accept_count_ = 0u;
+        obs_accept_sum_ = 0.0;
+        obs_expected_accept_sum_ = 0.0;
+        obs_tv_distance_sum_ = 0.0;
+        obs_finite_ = true;
+    }
+
+    void reset_distribution_observations() noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        obs_count_ = 0u;
+        obs_accept_count_ = 0u;
+        obs_accept_sum_ = 0.0;
+        obs_expected_accept_sum_ = 0.0;
+        obs_tv_distance_sum_ = 0.0;
+        obs_finite_ = true;
+    }
+
+    // Zero-allocation, thread-safe opt-in observation of post-filtered target and proposal
+    // probability vectors with matching support. Calls both
+    // `expected_stochastic_rejection_acceptance` and `total_variation_distance` (via the
+    // shared zero-alloc helper) and accumulates bounded windowed aggregates.
+    // Returns false and leaves state unchanged on empty, mismatched, oversized, or
+    // malformed (non-finite / negative / zero-sum) inputs.
+    bool observe_proposal_distribution(std::span<const double> target_probs,
+                                       std::span<const double> proposal_probs,
+                                       int accepted_outcome = -1) noexcept {
+        if (target_probs.empty() || target_probs.size() != proposal_probs.size() ||
+            target_probs.size() > config_.max_observation_support) {
+            return false;
+        }
+        double exp_acc = 0.0;
+        double tv_dist = 0.0;
+        if (!compute_distribution_stats_noalloc(target_probs, proposal_probs, exp_acc, tv_dist)) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        if (!std::isfinite(exp_acc) || !std::isfinite(tv_dist)) {
+            obs_finite_ = false;
+            return false;
+        }
+        const std::uint64_t cap =
+            config_.observation_window_size > 0u ? static_cast<std::uint64_t>(config_.observation_window_size)
+                                                 : 1024u;
+        if (obs_count_ >= cap) {
+            const double w = static_cast<double>(cap);
+            obs_expected_accept_sum_ = (obs_expected_accept_sum_ / w) * (w - 1.0) + exp_acc;
+            obs_tv_distance_sum_ = (obs_tv_distance_sum_ / w) * (w - 1.0) + tv_dist;
+            obs_count_ = cap;
+        } else {
+            obs_expected_accept_sum_ += exp_acc;
+            obs_tv_distance_sum_ += tv_dist;
+            ++obs_count_;
+        }
+        if (accepted_outcome == 0 || accepted_outcome == 1) {
+            const double hit = accepted_outcome ? 1.0 : 0.0;
+            if (obs_accept_count_ >= cap) {
+                const double w = static_cast<double>(cap);
+                obs_accept_sum_ = (obs_accept_sum_ / w) * (w - 1.0) + hit;
+                obs_accept_count_ = cap;
+            } else {
+                obs_accept_sum_ += hit;
+                ++obs_accept_count_;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] SpeculativeDistributionDiagnostics distribution_diagnostics() const noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
+        SpeculativeDistributionDiagnostics out{};
+        out.verifier_mode = metrics_.verifier_mode;
+        out.sample_count = obs_count_;
+        out.window_capacity =
+            config_.observation_window_size > 0u ? static_cast<std::uint64_t>(config_.observation_window_size)
+                                                 : 1024u;
+        out.finite = obs_finite_ && std::isfinite(obs_expected_accept_sum_) &&
+                     std::isfinite(obs_tv_distance_sum_) && std::isfinite(metrics_.accept_rate);
+        if (obs_count_ > 0u && out.finite) {
+            const double denom = static_cast<double>(obs_count_);
+            out.mean_expected_acceptance = std::clamp(obs_expected_accept_sum_ / denom, 0.0, 1.0);
+            out.mean_tv_distance = std::clamp(obs_tv_distance_sum_ / denom, 0.0, 1.0);
+        }
+        if (obs_accept_count_ > 0u && std::isfinite(obs_accept_sum_)) {
+            out.observed_accept_rate = std::clamp(obs_accept_sum_ / static_cast<double>(obs_accept_count_), 0.0, 1.0);
+        } else {
+            out.observed_accept_rate = std::isfinite(metrics_.accept_rate)
+                                           ? std::clamp(metrics_.accept_rate, 0.0, 1.0)
+                                           : 0.0;
+        }
+        return out;
+    }
+
+    // Redacted closed numeric JSON summary (omits raw token IDs and probability arrays).
+    [[nodiscard]] std::string format_distribution_diagnostics_json() const {
+        const auto d = distribution_diagnostics();
+        char buf[320]{};
+        const std::string_view mode = to_string(d.verifier_mode);
+        const int n = std::snprintf(
+            buf, sizeof(buf),
+            "{\"verifier_mode\":\"%.*s\",\"sample_count\":%llu,\"window_capacity\":%llu,"
+            "\"mean_expected_acceptance\":%.8f,\"mean_tv_distance\":%.8f,"
+            "\"observed_accept_rate\":%.8f,\"finite\":%s}",
+            static_cast<int>(mode.size()), mode.data(),
+            static_cast<unsigned long long>(d.sample_count),
+            static_cast<unsigned long long>(d.window_capacity),
+            d.mean_expected_acceptance, d.mean_tv_distance, d.observed_accept_rate,
+            d.finite ? "true" : "false");
+        return (n > 0) ? std::string(buf, static_cast<std::size_t>(std::min<int>(n, static_cast<int>(sizeof(buf) - 1u))))
+                       : std::string("{}");
+    }
 
     // Records an external verification step (e.g., direct llama.cpp fast-path
     // TargetMatch verification) into the same metrics summary.
     void record_external_step(SpeculativeVerificationMode effective_mode, std::size_t k_drafted,
                               std::size_t n_accepted, bool rejected, bool sampled_bonus,
                               double elapsed_us) noexcept {
+        std::lock_guard<std::mutex> lk(obs_mu_);
         metrics_.record_step(effective_mode, k_drafted, n_accepted, rejected,
                              /*used_residual_resample=*/false, /*used_residual_fallback=*/false,
                              sampled_bonus, elapsed_us);
@@ -498,6 +673,7 @@ public:
             verify_token_impl(draft_token, target_probs, proposal_probs, rng);
         if (decision.ok) {
             const double us = detail::elapsed_microseconds(start);
+            std::lock_guard<std::mutex> lk(obs_mu_);
             metrics_.record_step(decision.effective_mode, /*k_drafted=*/1u,
                                  decision.accepted ? 1u : 0u, !decision.accepted,
                                  decision.used_residual_resample, decision.used_residual_fallback,
@@ -573,8 +749,13 @@ public:
         SpeculativeSequenceResult res;
         const std::size_t k = draft_tokens.size();
         res.draft_tokens = k;
+        SpeculativeVerificationMode req_mode = SpeculativeVerificationMode::TargetMatch;
+        {
+            std::lock_guard<std::mutex> lk(obs_mu_);
+            req_mode = config_.mode;
+        }
         res.effective_mode =
-            resolve_speculative_verification_mode(config_.mode, has_proposal_dists && k > 0u);
+            resolve_speculative_verification_mode(req_mode, has_proposal_dists && k > 0u);
         res.emitted_tokens.reserve(k + 1u);
 
         for (std::size_t j = 0; j < k; ++j) {
@@ -600,6 +781,9 @@ public:
                     return {};
                 }
                 step = verify_normalized_stochastic(draft_tok, p_norm_, q_norm_, rng);
+                if (step.ok && observe_distributions()) {
+                    (void)observe_proposal_distribution(p_norm_, q_norm_, step.accepted ? 1 : 0);
+                }
             } else {
                 step = verify_normalized_target_match(draft_tok, p_norm_, rng);
             }
@@ -637,9 +821,12 @@ public:
 
         res.ok = true;
         res.verify_overhead_us = detail::elapsed_microseconds(start);
-        metrics_.record_step(res.effective_mode, k, res.accepted_draft_tokens, res.rejected,
-                             res.used_residual_resample, res.used_residual_fallback,
-                             res.sampled_bonus, res.verify_overhead_us);
+        {
+            std::lock_guard<std::mutex> lk(obs_mu_);
+            metrics_.record_step(res.effective_mode, k, res.accepted_draft_tokens, res.rejected,
+                                 res.used_residual_resample, res.used_residual_fallback,
+                                 res.sampled_bonus, res.verify_overhead_us);
+        }
         return res;
     }
 
@@ -664,8 +851,13 @@ private:
         if (draft_token < 0 || static_cast<std::size_t>(draft_token) >= p_norm_.size()) {
             return {};
         }
+        SpeculativeVerificationMode req_mode = SpeculativeVerificationMode::TargetMatch;
+        {
+            std::lock_guard<std::mutex> lk(obs_mu_);
+            req_mode = config_.mode;
+        }
         const SpeculativeVerificationMode effective =
-            resolve_speculative_verification_mode(config_.mode, !proposal_probs.empty());
+            resolve_speculative_verification_mode(req_mode, !proposal_probs.empty());
         if (effective == SpeculativeVerificationMode::StochasticRejection) {
             if (proposal_probs.size() != p_norm_.size() ||
                 !normalize_probability_distribution(proposal_probs, q_norm_)) {
@@ -741,7 +933,14 @@ private:
     }
 
     SpeculativeVerifierConfig config_{};
+    mutable std::mutex obs_mu_;
     SpeculativeVerifierMetrics metrics_{};
+    std::uint64_t obs_count_ = 0u;
+    std::uint64_t obs_accept_count_ = 0u;
+    double obs_accept_sum_ = 0.0;
+    double obs_expected_accept_sum_ = 0.0;
+    double obs_tv_distance_sum_ = 0.0;
+    bool obs_finite_ = true;
     std::vector<double> p_scratch_;
     std::vector<double> q_scratch_;
     std::vector<double> p_norm_;

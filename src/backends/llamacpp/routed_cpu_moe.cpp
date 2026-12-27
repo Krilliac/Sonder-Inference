@@ -6,6 +6,9 @@
 #if defined(SONDER_WAVE15J)
 #include "routed_moe_batch.h"
 #endif
+#if defined(SONDER_WAVE15L)
+#include "sonder_pq2_routed_group.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -186,5 +189,42 @@ bool Run(std::span<const Layer> layers, int n_cpu_moe, int m, std::span<float> s
         for (std::size_t j = 0; j < state.size(); ++j) state[j] += s.delta[j];
     }
     return true;
+}
+
+bool EvaluatePq2Routed(const Pq2Layer& layer,
+                       int batch,
+                       int slots,
+                       const int (&ids)[4][3],
+                       const float (&weights)[4][3],
+                       const RoutedMoeQ8* x,
+                       std::size_t nx,
+                       RoutedMoeQ8* hidden,
+                       std::size_t nh,
+                       float* y,
+                       std::size_t ny) noexcept {
+#if defined(SONDER_WAVE15L)
+    if (!layer.bank || layer.bank_bytes == 0u || !x || !hidden || !y ||
+        !HasRoutedMoeAvx2Support() || batch < 1 || batch > 4 || slots < 1 || slots > 3) {
+        return false;
+    }
+    SonderPQ2Routes plan{};
+    plan.batch = batch;
+    plan.slots = slots;
+    plan.experts = layer.experts;
+    plan.width = layer.width;
+    plan.ffn = layer.ffn;
+    plan.mode = layer.mode | (layer.down_had32 ? static_cast<int>(SONDER_PQ2_HAD32) : 0);
+    for (int t = 0; t < batch; ++t) {
+        for (int s = 0; s < slots; ++s) {
+            plan.id[t][s] = ids[t][s];
+            plan.weight[t][s] = weights[t][s];
+        }
+    }
+    return sonder_pq2_routed_l(&plan, layer.bank, layer.bank_bytes, x, nx, hidden, nh, y, ny) == 1;
+#else
+    (void)layer; (void)batch; (void)slots; (void)ids; (void)weights;
+    (void)x; (void)nx; (void)hidden; (void)nh; (void)y; (void)ny;
+    return false;
+#endif
 }
 } // namespace sonder::backends::llamacpp::cpu_moe
