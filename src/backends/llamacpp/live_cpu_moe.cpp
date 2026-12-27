@@ -39,6 +39,8 @@ struct LiveCpuMoe {
     std::uint64_t resident_bytes = 0;
     bool down_had32 = false;
     std::string down_encoding = "native";
+    LiveCpuMoePq2DispatchFn pq2_dispatch = nullptr;
+    void* pq2_ctx = nullptr;
 };
 
 namespace {
@@ -244,6 +246,10 @@ bool PrepareBlock(LiveCpuMoe::Block& dst, int layer_idx, const llama_sonder_moe_
     // Wire unconditionally once at load time so SetLiveCpuMoeRouteObserver never mutates layer fields concurrently.
     dst.layer.route_observer = &RouteObserverTrampoline;
     dst.layer.route_observer_ctx = dst.owner;
+    if (dst.owner != nullptr && dst.owner->pq2_dispatch != nullptr) {
+        dst.layer.pq2_routed_dispatch = dst.owner->pq2_dispatch;
+        dst.layer.pq2_routed_ctx = dst.owner->pq2_ctx;
+    }
     return true;
 }
 
@@ -283,7 +289,9 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
                                           std::atomic<std::uint64_t>& counter, std::string& reason,
                                           CpuMoeDownEncoding requested_encoding,
                                           LiveCpuMoeInstallResult* out_info,
-                                          LiveCpuMoeRouteObserver route_observer) {
+                                          LiveCpuMoeRouteObserver route_observer,
+                                          LiveCpuMoePq2DispatchFn pq2_dispatch,
+                                          void* pq2_ctx) {
     if (out_info) *out_info = {};
     if (!ctx || std::endian::native != std::endian::little) {
         reason = "unsupported_context_or_endianness";
@@ -304,6 +312,8 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
         const int count = llama_model_n_layer(llama_get_model(ctx));
         auto state = std::make_shared<LiveCpuMoe>();
         state->counter = &counter;
+        state->pq2_dispatch = pq2_dispatch;
+        state->pq2_ctx = pq2_ctx;
         if (route_observer) {
             state->route_observer = std::move(route_observer);
             state->has_route_observer.store(true, std::memory_order_release);

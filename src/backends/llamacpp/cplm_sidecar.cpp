@@ -16,6 +16,13 @@
 #include <set>
 #include <utility>
 
+#if !defined(_WIN32)
+#include <locale.h>
+#if defined(__APPLE__)
+#include <xlocale.h>
+#endif
+#endif
+
 #include "cplm_sidecar_avx2_internal.hpp"
 #include "ocsr14_unpack.hpp"
 
@@ -1787,6 +1794,15 @@ struct CplmHead::HelperState {
 };
 
 namespace detail {
+bool ParseScientificDoubleWithLocale(
+    const char* cstr,
+    std::size_t tok_len,
+    bool is_neg,
+    bool exp_is_negative,
+    void* locale_handle,
+    double& out,
+    std::string& err);
+
 bool ParseTree2DraftGateWithCanonicalSha(
     std::string_view json_text,
     Tree2DraftGate& out_gate,
@@ -5751,23 +5767,22 @@ private:
                 heap_buf.assign(beg, tok_len);
                 cstr = heap_buf.c_str();
             }
-            errno = 0;
-            char* endp = nullptr;
+            double sval = 0.0;
 #if defined(_WIN32)
             static const _locale_t kCLocale = _create_locale(LC_NUMERIC, "C");
-            const double sval = kCLocale ? _strtod_l(cstr, &endp, kCLocale) : std::strtod(cstr, &endp);
+            void* loc_ptr = static_cast<void*>(kCLocale);
 #else
-            const double sval = std::strtod(cstr, &endp);
+            static const locale_t kCLocale = newlocale(LC_NUMERIC_MASK, "C", static_cast<locale_t>(0));
+            void* loc_ptr = static_cast<void*>(kCLocale);
 #endif
-            if (endp == cstr + tok_len && std::isfinite(sval) &&
-                (sval != 0.0 || exp_is_negative)) {
-                out = (sval == 0.0 && is_neg) ? -0.0 : sval;
-                out_is_int_token = false;
-                out_raw = (out == 0.0 && is_neg) ? "-0.0" : std::string(beg, tok_len);
-                return true;
+            if (!detail::ParseScientificDoubleWithLocale(
+                    cstr, tok_len, is_neg, exp_is_negative, loc_ptr, sval, err)) {
+                return false;
             }
-            err = "non-finite or out-of-range number in receipt JSON";
-            return false;
+            out = sval;
+            out_is_int_token = false;
+            out_raw = (out == 0.0 && is_neg) ? "-0.0" : std::string(beg, tok_len);
+            return true;
         }
         if (res.ec != std::errc{} || !std::isfinite(val)) {
             err = "non-finite or out-of-range number in receipt JSON";
@@ -7110,8 +7125,11 @@ std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
         double sum = 0.0;
         double mx = 0.0;
         for (std::uint32_t i = beg; i < end; ++i) {
-            const double val = tbl.cnts_is_u16 ? static_cast<double>(tbl.cnts_u16[i])
-                                               : static_cast<double>(tbl.cnts_f32[i]);
+            const double val = tbl.cnts_is_u16
+                                   ? static_cast<double>(tbl.is_mkn_u16
+                                                             ? DecodeMknU16(tbl.cnts_u16[i], !tbl.is_bigram)
+                                                             : static_cast<float>(tbl.cnts_u16[i]))
+                                   : static_cast<double>(tbl.cnts_f32[i]);
             if (std::isfinite(val) && val > 0.0) {
                 sum += val;
                 if (val > mx) mx = val;
@@ -7120,7 +7138,7 @@ std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
         if (sum <= 0.0 || mx <= 0.0) return 0u;
         const double top_p = std::clamp(mx / sum, 0.0, 1.0);
         const std::size_t dec = static_cast<std::size_t>(std::floor(top_p * 10.0));
-        return std::min<std::size_t>(std::max<std::size_t>(dec, 1u), 10u);
+        return 1u + std::min<std::size_t>(dec, 9u);
     };
     auto find_csr_range = [](const CplmCsrLexTable& tbl, bool is_bi,
                              std::int32_t p, std::int32_t cur,
@@ -7189,6 +7207,42 @@ std::size_t CplmHead::ComputeTree2LazyBucket(std::int32_t prev_tok,
 }
 
 namespace detail {
+bool ParseScientificDoubleWithLocale(
+    const char* cstr,
+    std::size_t tok_len,
+    bool is_neg,
+    bool exp_is_negative,
+    void* locale_handle,
+    double& out,
+    std::string& err) {
+    if (cstr == nullptr || tok_len == 0u) {
+        err = "non-finite or out-of-range number in receipt JSON";
+        return false;
+    }
+    errno = 0;
+    char* endp = nullptr;
+#if defined(_WIN32)
+    if (locale_handle == nullptr) {
+        err = "C numeric locale unavailable in receipt JSON";
+        return false;
+    }
+    const double sval = _strtod_l(cstr, &endp, static_cast<_locale_t>(locale_handle));
+#else
+    if (locale_handle == nullptr) {
+        err = "C numeric locale unavailable in receipt JSON";
+        return false;
+    }
+    const double sval = strtod_l(cstr, &endp, static_cast<locale_t>(locale_handle));
+#endif
+    if (endp == cstr + tok_len && std::isfinite(sval) &&
+        (sval != 0.0 || exp_is_negative)) {
+        out = (sval == 0.0 && is_neg) ? -0.0 : sval;
+        return true;
+    }
+    err = "non-finite or out-of-range number in receipt JSON";
+    return false;
+}
+
 bool ParseTree2DraftGateWithCanonicalSha(
     std::string_view json_text,
     Tree2DraftGate& out_gate,
@@ -7590,10 +7644,39 @@ bool ParseTree2BudgetControllerFromReceiptJson(
         }
         parsed.weights[i] = v;
     }
-    // Optional `weights_f32` mirror must match decoded 96 B payload bitwise.
+    // Optional `weights_f32` mirror accepts Orrery's 2x12 nested array or flat-24,
+    // and must match the decoded 96 B payload bitwise.
     if (const auto wf_it = obj.find("weights_f32"); wf_it != obj.end()) {
         std::array<float, kCplmTree2BudgetControllerWeights> listed{};
-        if (!ExtractFiniteFloatArray(obj, "weights_f32", /*require_positive=*/false, listed, err_out)) {
+        if (wf_it->second.kind != ReceiptJsonValue::Kind::Array) {
+            err_out = "cplm_tree2_budget_controller 'weights_f32' must be a 2x12 or flat-24 array";
+            return false;
+        }
+        const auto& outer = wf_it->second.arr_val;
+        if (outer.size() == 2u &&
+            outer[0].kind == ReceiptJsonValue::Kind::Array &&
+            outer[1].kind == ReceiptJsonValue::Kind::Array) {
+            if (outer[0].arr_val.size() != 12u || outer[1].arr_val.size() != 12u) {
+                err_out = "cplm_tree2_budget_controller 'weights_f32' nested rows must each have length 12";
+                return false;
+            }
+            for (std::size_t row = 0u; row < 2u; ++row) {
+                for (std::size_t col = 0u; col < 12u; ++col) {
+                    const auto& elem = outer[row].arr_val[col];
+                    if (elem.kind != ReceiptJsonValue::Kind::Number || !std::isfinite(elem.num_val)) {
+                        err_out = "cplm_tree2_budget_controller 'weights_f32' contains non-finite or non-numeric element";
+                        return false;
+                    }
+                    const float f = static_cast<float>(elem.num_val);
+                    if (!std::isfinite(f)) {
+                        err_out = "cplm_tree2_budget_controller 'weights_f32' overflows float32";
+                        return false;
+                    }
+                    listed[row * 12u + col] = f;
+                }
+            }
+        } else if (!ExtractFiniteFloatArray(obj, "weights_f32", /*require_positive=*/false, listed, err_out,
+                                            "cplm_tree2_budget_controller")) {
             return false;
         }
         for (std::size_t i = 0u; i < kCplmTree2BudgetControllerWeights; ++i) {
@@ -7655,12 +7738,46 @@ bool ParseTree2BudgetControllerFromReceiptJson(
         err_out = "cplm_tree2_budget_controller 'price_profile' must be an object or 4-element array";
         return false;
     }
-    if (const auto dg_it = obj.find("dynamic_greedy"); dg_it != obj.end()) {
-        if (dg_it->second.kind != ReceiptJsonValue::Kind::Bool) {
+    const auto dg_legacy_it = obj.find("dynamic_greedy");
+    const auto dg_opt_in_it = obj.find("greedy_dynamic_opt_in");
+    bool has_dg_legacy = false;
+    bool dg_legacy = false;
+    if (dg_legacy_it != obj.end()) {
+        if (dg_legacy_it->second.kind != ReceiptJsonValue::Kind::Bool) {
             err_out = "cplm_tree2_budget_controller 'dynamic_greedy' must be boolean";
             return false;
         }
-        parsed.dynamic_greedy = dg_it->second.bool_val;
+        has_dg_legacy = true;
+        dg_legacy = dg_legacy_it->second.bool_val;
+    }
+    bool has_dg_opt_in = false;
+    bool dg_opt_in = false;
+    if (dg_opt_in_it != obj.end()) {
+        if (dg_opt_in_it->second.kind != ReceiptJsonValue::Kind::Bool) {
+            err_out = "cplm_tree2_budget_controller 'greedy_dynamic_opt_in' must be boolean";
+            return false;
+        }
+        has_dg_opt_in = true;
+        dg_opt_in = dg_opt_in_it->second.bool_val;
+    }
+    if (has_dg_legacy && has_dg_opt_in && dg_legacy != dg_opt_in) {
+        err_out = "cplm_tree2_budget_controller 'greedy_dynamic_opt_in' and 'dynamic_greedy' disagree";
+        return false;
+    }
+    if (has_dg_opt_in) {
+        parsed.dynamic_greedy = dg_opt_in;
+    } else if (has_dg_legacy) {
+        parsed.dynamic_greedy = dg_legacy;
+    }
+    if (const auto gf_it = obj.find("greedy_fixed_budget"); gf_it != obj.end()) {
+        if (gf_it->second.kind != ReceiptJsonValue::Kind::Number ||
+            !gf_it->second.is_int_token || !std::isfinite(gf_it->second.num_val) ||
+            gf_it->second.num_val < 1.0 || gf_it->second.num_val > 4.0 ||
+            std::floor(gf_it->second.num_val) != gf_it->second.num_val) {
+            err_out = "cplm_tree2_budget_controller 'greedy_fixed_budget' must be an integer in [1, 4]";
+            return false;
+        }
+        parsed.greedy_fixed_budget = static_cast<int>(gf_it->second.num_val);
     }
     if (!validated_sha256.empty()) {
         std::string canonical_bc;
@@ -7700,7 +7817,8 @@ int SelectTree2SpeculativeBudget(
         return max_b;
     }
     if (temperature <= 0.0F && !ctrl.dynamic_greedy) {
-        return std::min(2, max_b);
+        const int fixed_b = std::clamp(ctrl.greedy_fixed_budget, 1, 4);
+        return std::min(fixed_b, max_b);
     }
     if (!feats.has_primary) {
         return 1;
@@ -7711,27 +7829,34 @@ int SelectTree2SpeculativeBudget(
         const double zc = std::clamp(z, -30.0, 30.0);
         return 1.0 / (1.0 + std::exp(-zc));
     };
+    const double ptr_top_feat = feats.has_split_primary_scores
+                                    ? feats.pointer_top_if_primary
+                                    : (feats.routed_lexical_primary ? 0.0 : feats.primary_top_score);
+    const double lex_top_feat = feats.has_split_primary_scores
+                                    ? feats.lex_top_if_primary
+                                    : (feats.routed_lexical_primary ? feats.primary_top_score : 0.0);
+    // Ordered vector matching Orrery `TREE2_BUDGET_PRIMARY_FEATURES`.
     const double x_prim[kCplmTree2BudgetPrimaryFeatures] = {
         1.0,
         feats.pointer_match_prob,
         feats.lexical_match_prob,
-        feats.primary_top_score,
+        ptr_top_feat,
+        lex_top_feat,
         feats.lex_top2_mass,
         feats.entropy_top1_top2_rem,
         feats.suffix_len_over_sqrt_lag,
         feats.decl_cue,
-        0.0,
     };
     const double x_child[kCplmTree2BudgetPrimaryFeatures] = {
         1.0,
-        feats.pointer_match_prob,
-        feats.lexical_match_prob,
-        feats.primary_top_score,
-        feats.lex_top2_mass,
-        feats.entropy_top1_top2_rem,
-        feats.suffix_len_over_sqrt_lag,
-        feats.decl_cue,
-        1.0,
+        feats.has_child_features ? feats.child_pointer_match_prob : feats.pointer_match_prob,
+        feats.has_child_features ? feats.child_lexical_match_prob : feats.lexical_match_prob,
+        feats.has_child_features ? feats.child_pointer_top_if_primary : ptr_top_feat,
+        feats.has_child_features ? feats.child_lex_top_if_primary : lex_top_feat,
+        feats.has_child_features ? feats.child_lex_top2_mass : feats.lex_top2_mass,
+        feats.has_child_features ? feats.child_entropy_top1_top2_rem : feats.entropy_top1_top2_rem,
+        feats.has_child_features ? feats.child_suffix_len_over_sqrt_lag : feats.suffix_len_over_sqrt_lag,
+        feats.has_child_features ? feats.child_decl_cue : feats.decl_cue,
     };
     double zp = 0.0;
     double zc = 0.0;
@@ -7946,37 +8071,41 @@ bool CplmHead::ProposeTree2RoutedDraft(
         win[i] = prefix_tokens[start + static_cast<std::size_t>(i)];
     }
 
-    const State s = scan(win, n);
-    double conf[2]{0.0, 0.0};
-    predict(s, conf);
-    out_proposal.confidence = {conf[0], conf[1]};
-    out_proposal.lex_top2_mass = s.lex.w[0] + s.lex.w[1];
-    {
-        const double p1 = std::clamp(std::max(s.ptr.w[0], s.lex.w[0]), 0.0, 1.0);
-        const double p2 = std::clamp(std::min(s.ptr.w[0], s.lex.w[0]) * 0.5, 0.0, 1.0 - p1);
-        const double rem = std::max(0.0, 1.0 - p1 - p2);
-        auto hterm = [](double p) noexcept -> double { return (p > 1.0e-12) ? (-p * std::log(p)) : 0.0; };
-        out_proposal.entropy_top1_top2_rem = hterm(p1) + hterm(p2) + hterm(rem);
-    }
-    {
+    auto lex_entropy = [](double x_top1, double y_top2) noexcept -> double {
+        const double rest = std::max(0.0, 1.0 - x_top1 - y_top2);
+        auto hterm = [](double p) noexcept -> double { return (p > 0.0) ? (-p * std::log(p)) : 0.0; };
+        return hterm(x_top1) + hterm(y_top2) + hterm(rest);
+    };
+    auto suffix_score_of = [](const std::int32_t* w, int len_w) noexcept -> double {
         int best_lag = 0;
         int best_len = 0;
-        for (int j = n - 2; j >= 0; --j) {
-            if (win[j] == win[n - 1]) {
+        for (int j = len_w - 2; j >= 0; --j) {
+            if (w[j] == w[len_w - 1]) {
                 int len = 1;
-                while (j - len >= 0 && n - 1 - len >= 0 && win[j - len] == win[n - 1 - len]) {
+                while (j - len >= 0 && len_w - 1 - len >= 0 && w[j - len] == w[len_w - 1 - len]) {
                     ++len;
                 }
                 if (len > best_len) {
                     best_len = len;
-                    best_lag = (n - 1) - j;
+                    best_lag = (len_w - 1) - j;
                 }
             }
         }
-        out_proposal.suffix_len_over_sqrt_lag =
-            (best_lag > 0) ? (static_cast<double>(best_len) / std::sqrt(static_cast<double>(best_lag))) : 0.0;
-    }
-    out_proposal.decl_cue = (s.f[10] > 0.0 || s.f[11] > 0.0) ? 1.0 : 0.0;
+        return (best_lag > 0) ? (static_cast<double>(best_len) / std::sqrt(static_cast<double>(best_lag))) : 0.0;
+    };
+
+    const State s = scan(win, n);
+    double conf[2]{0.0, 0.0};
+    predict(s, conf);
+    out_proposal.confidence = {conf[0], conf[1]};
+    out_proposal.pointer_top_score = s.ptr.w[0];
+    out_proposal.pointer_second_score = s.ptr.w[1];
+    out_proposal.lex_top_score = s.lex.w[0];
+    out_proposal.lex_second_score = s.lex.w[1];
+    out_proposal.lex_top2_mass = s.lex.w[0] + s.lex.w[1];
+    out_proposal.entropy_top1_top2_rem = lex_entropy(s.lex.w[0], s.lex.w[1]);
+    out_proposal.suffix_len_over_sqrt_lag = suffix_score_of(win, n);
+    out_proposal.decl_cue = 0.0;  // Caller overrides from declaration_ring when configured.
     if (s.ptr.id[0] < 0 && s.lex.id[0] < 0) {
         return true;  // Clean abstention (empty support).
     }
@@ -8008,10 +8137,24 @@ bool CplmHead::ProposeTree2RoutedDraft(
             next[j - skip] = win[j];
         }
         next[n - skip] = tok;
-        const State u = scan(next, n + 1 - skip);
+        const int next_len = n + 1 - skip;
+        const State u = scan(next, next_len);
         double pc[2]{0.0, 0.0};
         predict(u, pc);
-        out_proposal.child_id[static_cast<std::size_t>(i)] = (pc[1] > pc[0] ? u.lex : u.ptr).id[0];
+        const std::int32_t cid = (pc[1] > pc[0] ? u.lex : u.ptr).id[0];
+        out_proposal.child_id[static_cast<std::size_t>(i)] = cid;
+        if (i == 0 && cid >= 0) {
+            const bool child_lex_wins = (pc[1] > pc[0]);
+            out_proposal.has_child_features = true;
+            out_proposal.child_routed_lexical_primary = child_lex_wins;
+            out_proposal.child_pointer_prob = pc[0];
+            out_proposal.child_lexical_prob = pc[1];
+            out_proposal.child_pointer_top_score = u.ptr.w[0];
+            out_proposal.child_lex_top_score = u.lex.w[0];
+            out_proposal.child_lex_top2_mass = u.lex.w[0] + u.lex.w[1];
+            out_proposal.child_entropy_top1_top2_rem = lex_entropy(u.lex.w[0], u.lex.w[1]);
+            out_proposal.child_suffix_len_over_sqrt_lag = suffix_score_of(next, next_len);
+        }
     }
     return true;
 }

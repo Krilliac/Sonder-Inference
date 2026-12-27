@@ -559,7 +559,7 @@ json::Object kv_usage_json(const KvUsage& k) {
 }
 
 json::Object scheduler_counters_json(const SchedulerCounters& c) {
-    return json::Object{
+    json::Object obj{
         {"steps", c.steps},
         {"empty_steps", c.empty_steps},
         {"prefill_tokens", c.prefill_tokens},
@@ -580,6 +580,13 @@ json::Object scheduler_counters_json(const SchedulerCounters& c) {
         {"spill_budget_fallbacks", c.spill_budget_fallbacks},
         {"anti_starvation_protections", c.anti_starvation_protections},
         {"batch_token_occupancy", c.batch_token_occupancy}};
+    if (c.plan_in_flight.has_value()) {
+        obj.set("plan_in_flight", *c.plan_in_flight);
+    }
+    if (c.mean_batch_sequences.has_value() && std::isfinite(*c.mean_batch_sequences)) {
+        obj.set("mean_batch_sequences", *c.mean_batch_sequences);
+    }
+    return obj;
 }
 
 const char* scheduler_mode_name(SchedulerPolicy p) noexcept {

@@ -93,6 +93,30 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
         l.route_observer(l.route_observer_ctx, l.layer_id, expert_ids, count);
     }
     const auto routed = profile ? Clock::now() : Clock::time_point{};
+    if (m >= 1 && m <= 4 && l.pq2_routed_dispatch != nullptr) {
+        int pq2_ids[4][3]{};
+        float pq2_w[4][3]{};
+        for (int i = 0; i < m; ++i) {
+            pq2_ids[i][0] = 0;
+            pq2_w[i][0] = l.shared_weight;
+            pq2_ids[i][1] = 1 + s.routes[i].ids[0];
+            pq2_w[i][1] = s.routes[i].weights[0];
+            pq2_ids[i][2] = 1 + s.routes[i].ids[1];
+            pq2_w[i][2] = s.routes[i].weights[1];
+        }
+        if (l.pq2_routed_dispatch(l.pq2_routed_ctx, l.layer_id, bank.num_experts, bank.ffn_dim,
+                                  m, 3, pq2_ids, pq2_w,
+                                  s.q.x_q8.data(), s.q.x_q8.size(),
+                                  s.q.h_q8.data(), s.q.h_q8.size(),
+                                  y, tokens * static_cast<std::size_t>(width))) {
+            if (profile) {
+                using Us = std::chrono::duration<double, std::micro>;
+                const auto done = Clock::now();
+                *profile = {Us(routed - start).count(), 0.0, Us(done - routed).count(), active};
+            }
+            return true;
+        }
+    }
 #if defined(SONDER_WAVE15J)
     if (m >= 2 && m <= 4 && HasRoutedMoeAvx2Support()) {
         if (profile) {

@@ -29,7 +29,7 @@ DEFAULT_BLOCK_SIZE = 64
 DEFAULT_MAX_CONTEXT_LENGTH = 32768
 DEFAULT_IDLE_GAP_CAP_S = 10.0
 DEFAULT_CONCURRENCY_LEVELS = (1, 2, 4, 8)
-TRACE_FIT_MODES = ("scale", "drop")
+TRACE_FIT_MODES = ("scale", "drop", "skip_oversized")
 DEFAULT_TRACE_FIT = "scale"
 
 
@@ -432,7 +432,16 @@ def load_and_fit_weka_traces(
         for trace in gen:
             loaded += 1
             peak = trace.peak_context_tokens
-            if peak <= limit:
+            if trace_fit == "skip_oversized":
+                kept_one, skipped_one = filter_traces_by_context([trace], limit)
+                if kept_one:
+                    kept.extend(kept_one)
+                else:
+                    for item in skipped_one:
+                        item["policy"] = "skip_oversized"
+                    skipped.extend(skipped_one)
+                    del trace
+            elif peak <= limit:
                 kept.append(trace)
             elif trace_fit == "drop" or limit < 2:
                 skipped.append({

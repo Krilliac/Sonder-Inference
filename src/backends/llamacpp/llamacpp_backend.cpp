@@ -1532,7 +1532,67 @@ struct LlamaCppBackend::Impl {
     mutable std::mutex pq2_routed_moe_mu;
     Pq2RoutedCpuMoeDiagnostics pq2_routed_moe_diag{};
     cpu_moe::Pq2Layer pq2_routed_layer{};
+    std::shared_ptr<const std::vector<std::uint8_t>> pq2_routed_bank_storage;
+    int pq2_routed_bound_layer_id = -1;
     std::atomic<std::uint64_t> stat_pq2_routed_moe_executed{0};
+
+    [[nodiscard]] bool ExecutePq2RoutedMoeImpl(int n_batch, int n_slots,
+                                               const int (&ids)[4][3],
+                                               const float (&weights)[4][3],
+                                               const void* x_jq8, std::size_t nx,
+                                               void* hidden_jq8, std::size_t nh,
+                                               float* y, std::size_t ny,
+                                               int expected_layer_id,
+                                               int expected_experts,
+                                               int expected_ffn) noexcept {
+        cpu_moe::Pq2Layer layer_snap{};
+        std::shared_ptr<const std::vector<std::uint8_t>> pin;
+        bool effective = false;
+        {
+            std::lock_guard<std::mutex> lk(pq2_routed_moe_mu);
+            effective = pq2_routed_moe_diag.effective && pq2_routed_bank_storage != nullptr;
+            if (effective) {
+                if ((expected_layer_id >= 0 && expected_layer_id != pq2_routed_bound_layer_id) ||
+                    (expected_experts > 0 && expected_experts != pq2_routed_layer.experts) ||
+                    (expected_ffn > 0 && expected_ffn != pq2_routed_layer.ffn)) {
+                    return false;
+                }
+                pin = pq2_routed_bank_storage;
+                layer_snap = pq2_routed_layer;
+                layer_snap.bank = pin->data();
+            }
+        }
+        if (!effective || !pin) {
+            return false;
+        }
+        const bool ok = cpu_moe::EvaluatePq2Routed(
+            layer_snap, n_batch, n_slots, ids, weights,
+            static_cast<const RoutedMoeQ8*>(x_jq8), nx,
+            static_cast<RoutedMoeQ8*>(hidden_jq8), nh,
+            y, ny);
+        if (ok) {
+            stat_pq2_routed_moe_executed.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return ok;
+    }
+
+    [[nodiscard]] bool TryDispatchPq2RoutedMoeImpl(int n_batch, int n_slots,
+                                                   const int (&ids)[4][3],
+                                                   const float (&weights)[4][3],
+                                                   const void* x_jq8, std::size_t nx,
+                                                   void* hidden_jq8, std::size_t nh,
+                                                   float* y, std::size_t ny,
+                                                   int expected_layer_id,
+                                                   int expected_experts,
+                                                   int expected_ffn) noexcept {
+        if (!options.enable_pq2_routed_cpu_moe) {
+            return false;
+        }
+        return ExecutePq2RoutedMoeImpl(n_batch, n_slots, ids, weights,
+                                       x_jq8, nx, hidden_jq8, nh, y, ny,
+                                       expected_layer_id, expected_experts, expected_ffn);
+    }
+
     mutable std::mutex radix_control_mu;
     std::uint64_t radix_policy_revision = 0;
     mutable std::atomic<std::uint64_t> stat_fused_q8_lm_head_calls{0};
@@ -1675,6 +1735,8 @@ struct LlamaCppBackend::Impl {
     bool mtp_model_supported = false;
     NgramMatcher ngram_matcher{true};
     std::unique_ptr<NgramModTable> ngram_mod;
+    std::atomic<bool> ngram_mod_cap_present{false};
+    std::atomic<std::size_t> ngram_mod_last_draft_cap{0};
     std::unique_ptr<SuffixMatcher> suffix_matcher;
     std::vector<Token> draft_scratch;
     std::vector<Token> accepted_scratch;
@@ -2333,6 +2395,8 @@ struct LlamaCppBackend::Impl {
             std::lock_guard<std::mutex> lk(pq2_routed_moe_mu);
             pq2_routed_moe_diag = {};
             pq2_routed_layer = {};
+            pq2_routed_bank_storage.reset();
+            pq2_routed_bound_layer_id = -1;
         }
         stat_pq2_routed_moe_executed.store(0u, std::memory_order_relaxed);
         {
@@ -2363,6 +2427,8 @@ struct LlamaCppBackend::Impl {
         load_draft_identity.clear();
         mtp_model_supported = false;
         ngram_mod.reset();
+        ngram_mod_cap_present.store(false, std::memory_order_release);
+        ngram_mod_last_draft_cap.store(0u, std::memory_order_relaxed);
         suffix_matcher.reset();
         step_cost_estimator.Reset();
         batch_planner_config = BatchPlannerConfig{};
@@ -3770,13 +3836,45 @@ struct LlamaCppBackend::Impl {
                             feats.has_child = (preview.child_id[0] >= 0 && !stop.end(preview.root_id[0]));
                             feats.pointer_match_prob = preview.confidence[0];
                             feats.lexical_match_prob = preview.confidence[1];
-                            feats.primary_top_score = preview.root_weight[0];
+                            feats.routed_lexical_primary = preview.routed_lexical_primary;
+                            feats.has_split_primary_scores = true;
+                            feats.pointer_top_if_primary = preview.routed_lexical_primary ? 0.0 : preview.pointer_top_score;
+                            feats.lex_top_if_primary = preview.routed_lexical_primary ? preview.lex_top_score : 0.0;
+                            feats.primary_top_score = preview.routed_lexical_primary
+                                                          ? preview.lex_top_score
+                                                          : preview.pointer_top_score;
                             feats.lex_top2_mass = preview.lex_top2_mass;
                             feats.entropy_top1_top2_rem = preview.entropy_top1_top2_rem;
                             feats.suffix_len_over_sqrt_lag = preview.suffix_len_over_sqrt_lag;
-                            feats.decl_cue = preview.decl_cue;
+                            const bool ring_decl_hit =
+                                sess.declaration_ring().configured() &&
+                                sess.declaration_ring().Query(job.pending).decl_cue_hit;
+                            const double decl_cue_val = sess.declaration_ring().configured()
+                                                            ? (ring_decl_hit ? 1.0 : 0.0)
+                                                            : preview.decl_cue;
+                            feats.decl_cue = decl_cue_val;
                             feats.secondary_conf = std::min(preview.confidence[0], preview.confidence[1]);
-                            feats.other_raw_score = preview.root_weight[1];
+                            const bool both_active =
+                                (preview.confidence[0] > 0.0 && preview.confidence[1] > 0.0);
+                            feats.other_raw_score =
+                                both_active
+                                    ? (preview.routed_lexical_primary ? preview.pointer_top_score
+                                                                      : preview.lex_top_score)
+                                    : (preview.routed_lexical_primary ? preview.lex_second_score
+                                                                      : preview.pointer_second_score);
+                            if (preview.has_child_features) {
+                                feats.has_child_features = true;
+                                feats.child_pointer_match_prob = preview.child_pointer_prob;
+                                feats.child_lexical_match_prob = preview.child_lexical_prob;
+                                feats.child_pointer_top_if_primary =
+                                    preview.child_routed_lexical_primary ? 0.0 : preview.child_pointer_top_score;
+                                feats.child_lex_top_if_primary =
+                                    preview.child_routed_lexical_primary ? preview.child_lex_top_score : 0.0;
+                                feats.child_lex_top2_mass = preview.child_lex_top2_mass;
+                                feats.child_entropy_top1_top2_rem = preview.child_entropy_top1_top2_rem;
+                                feats.child_suffix_len_over_sqrt_lag = preview.child_suffix_len_over_sqrt_lag;
+                                feats.child_decl_cue = decl_cue_val;
+                            }
                         }
                         selected_b = SelectTree2SpeculativeBudget(
                             cplm_head->tree2_budget_controller(), feats, sp.temperature,
@@ -5593,7 +5691,10 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                 return Status(ErrorCode::kInvalidArgument,
                               "enable_cplm_q8_pointer_keys requires CPLM dim divisible by 32");
             }
-            const std::size_t n_vocab_sz = static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)));
+            const std::size_t n_vocab_sz =
+                (impl_->vocab != nullptr)
+                    ? static_cast<std::size_t>(std::max<int32_t>(0, llama_vocab_n_tokens(impl_->vocab)))
+                    : 0u;
             if (impl_->cplm_head->weights().contextual_richgate_12f_decl.enabled && impl_->vocab != nullptr) {
                 std::string piece_slab;
                 piece_slab.reserve(n_vocab_sz * 6u);
@@ -5663,10 +5764,27 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                     std::lock_guard<std::mutex> olk(impl_->moe_route_observer_mu);
                     obs = impl_->moe_route_observer;
                 }
+                LiveCpuMoePq2DispatchFn pq2_cb = nullptr;
+                void* pq2_ctx = nullptr;
+                if (options.enable_pq2_routed_cpu_moe) {
+                    pq2_cb = [](void* ctx, int layer_id, int expected_experts, int expected_ffn,
+                                int batch, int slots,
+                                const int (&ids)[4][3], const float (&weights)[4][3],
+                                const RoutedMoeQ8* x, std::size_t nx,
+                                RoutedMoeQ8* hidden, std::size_t nh,
+                                float* y, std::size_t ny) noexcept -> bool {
+                        auto* impl_ptr = static_cast<Impl*>(ctx);
+                        return impl_ptr != nullptr &&
+                               impl_ptr->TryDispatchPq2RoutedMoeImpl(batch, slots, ids, weights,
+                                                                     x, nx, hidden, nh, y, ny,
+                                                                     layer_id, expected_experts, expected_ffn);
+                    };
+                    pq2_ctx = impl_.get();
+                }
                 impl_->live_cpu_moe = InstallCpuMoe(impl_->ctx, moe_threads,
                                                     impl_->stat_fused_q4_moe_executed, reason,
                                                     options.cpu_moe_down_encoding, &install_info,
-                                                    std::move(obs));
+                                                    std::move(obs), pq2_cb, pq2_ctx);
             }
             const bool layout_compatible = static_cast<bool>(impl_->live_cpu_moe);
             auto diag = EvaluateFusedQ4CpuMoeEligibility(requested, moe_cpu, avx2, layout_compatible);
@@ -6024,6 +6142,13 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
         info.cplm_tree2_draft_active = impl_->cplm_head->tree2_draft_active();
         info.cplm_tree2_draft_schema = std::string(impl_->cplm_head->tree2_draft_schema());
         info.cplm_tree2_draft_sha256 = impl_->cplm_head->tree2_draft_sha256();
+        info.cplm_tree2_budget_active = impl_->cplm_head->tree2_budget_active();
+        info.cplm_tree2_budget_schema = std::string(impl_->cplm_head->tree2_budget_schema());
+        info.cplm_tree2_budget_sha256 = impl_->cplm_head->tree2_budget_sha256();
+    }
+    {
+        std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
+        info.pq2_routed_moe_resident_bytes = impl_->pq2_routed_moe_diag.resident_bytes;
     }
     info.kv_rotation_support = std::string(ToString(impl_->kv_rotation_probe.support));
     info.kv_rotation_reason = impl_->kv_rotation_probe.reason;
@@ -6407,14 +6532,15 @@ Pq2RoutedCpuMoeDiagnostics LlamaCppBackend::GetPq2RoutedCpuMoeDiagnostics() cons
 }
 
 bool LlamaCppBackend::BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_bytes,
-                                        int experts, int width, int ffn, bool down_had32) {
+                                        int experts, int width, int ffn, bool down_had32,
+                                        int layer_id) {
     if (!impl_) return false;
 #if defined(SONDER_WAVE15L)
     constexpr bool kWave15lCompiled = true;
 #else
     constexpr bool kWave15lCompiled = false;
 #endif
-    bool valid_args = (bank_ptr != nullptr && bank_bytes > 0u &&
+    bool valid_args = (bank_ptr != nullptr && bank_bytes > 0u && layer_id >= 0 &&
                        experts >= 1 && width > 0 && (width % 128) == 0 &&
                        ffn > 0 && (ffn % 128) == 0);
     if (valid_args) {
@@ -6437,16 +6563,29 @@ bool LlamaCppBackend::BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_b
             }
         }
     }
+    std::shared_ptr<const std::vector<std::uint8_t>> owned;
+    if (valid_args) {
+        try {
+            const auto* src = static_cast<const std::uint8_t*>(bank_ptr);
+            owned = std::make_shared<const std::vector<std::uint8_t>>(src, src + bank_bytes);
+        } catch (...) {
+            valid_args = false;
+        }
+    }
     std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
-    if (!valid_args) {
+    if (!valid_args || !owned) {
         impl_->pq2_routed_layer = {};
+        impl_->pq2_routed_bank_storage.reset();
+        impl_->pq2_routed_bound_layer_id = -1;
         impl_->pq2_routed_moe_diag = EvaluatePq2RoutedCpuMoeEligibility(
             impl_->options.enable_pq2_routed_cpu_moe, kWave15lCompiled,
             impl_->options.n_gpu_layers == 0, HasRoutedMoeAvx2Support(),
             false, false, false, 0u);
         return false;
     }
-    impl_->pq2_routed_layer.bank = static_cast<const std::uint8_t*>(bank_ptr);
+    impl_->pq2_routed_bank_storage = std::move(owned);
+    impl_->pq2_routed_bound_layer_id = layer_id;
+    impl_->pq2_routed_layer.bank = impl_->pq2_routed_bank_storage->data();
     impl_->pq2_routed_layer.bank_bytes = bank_bytes;
     impl_->pq2_routed_layer.experts = experts;
     impl_->pq2_routed_layer.width = width;
@@ -6465,21 +6604,45 @@ bool LlamaCppBackend::ExecutePq2RoutedMoe(int batch, int slots,
                                           const float (&weights)[4][3],
                                           const void* x_jq8, std::size_t nx,
                                           void* hidden_jq8, std::size_t nh,
-                                          float* y, std::size_t ny) noexcept {
+                                          float* y, std::size_t ny,
+                                          int expected_layer_id,
+                                          int expected_experts,
+                                          int expected_ffn) noexcept {
     if (!impl_) return false;
-    std::lock_guard<std::mutex> lk(impl_->pq2_routed_moe_mu);
-    if (!impl_->pq2_routed_moe_diag.effective) {
-        return false;
-    }
-    const bool ok = cpu_moe::EvaluatePq2Routed(
-        impl_->pq2_routed_layer, batch, slots, ids, weights,
-        static_cast<const RoutedMoeQ8*>(x_jq8), nx,
-        static_cast<RoutedMoeQ8*>(hidden_jq8), nh,
-        y, ny);
-    if (ok) {
-        impl_->stat_pq2_routed_moe_executed.fetch_add(1u, std::memory_order_relaxed);
-    }
-    return ok;
+    return impl_->ExecutePq2RoutedMoeImpl(batch, slots, ids, weights,
+                                          x_jq8, nx, hidden_jq8, nh, y, ny,
+                                          expected_layer_id, expected_experts, expected_ffn);
+}
+
+bool LlamaCppBackend::TryDispatchPq2RoutedMoe(int batch, int slots,
+                                              const int (&ids)[4][3],
+                                              const float (&weights)[4][3],
+                                              const void* x_jq8, std::size_t nx,
+                                              void* hidden_jq8, std::size_t nh,
+                                              float* y, std::size_t ny,
+                                              int expected_layer_id,
+                                              int expected_experts,
+                                              int expected_ffn) noexcept {
+    if (!impl_) return false;
+    return impl_->TryDispatchPq2RoutedMoeImpl(batch, slots, ids, weights,
+                                              x_jq8, nx, hidden_jq8, nh, y, ny,
+                                              expected_layer_id, expected_experts, expected_ffn);
+}
+
+void LlamaCppBackend::SetPq2RoutedCpuMoeEnabledForTest(bool enabled, int n_gpu_layers) noexcept {
+    if (!impl_) return;
+    impl_->options.enable_pq2_routed_cpu_moe = enabled;
+    impl_->options.n_gpu_layers = n_gpu_layers;
+}
+
+NgramModDiagnostics LlamaCppBackend::GetNgramModDiagnostics() const noexcept {
+    NgramModDiagnostics out{};
+    if (!impl_) return out;
+    out.active = impl_->ngram_mod_cap_present.load(std::memory_order_acquire);
+    out.current_draft_cap = out.active
+                                ? impl_->ngram_mod_last_draft_cap.load(std::memory_order_relaxed)
+                                : 0u;
+    return out;
 }
 
 PrefixEraseResult LlamaCppBackend::EraseCachedPrefix(std::string_view cache_scope,
@@ -6493,10 +6656,9 @@ PrefixEraseResult LlamaCppBackend::EraseCachedPrefix(std::string_view cache_scop
         out.retained_bytes = impl_->radix_cache.retained_bytes();
         return out;
     }
-    const auto res = impl_->radix_cache.ErasePrefixWithRevision(prefix, cache_scope);
-    out.invalidated_entries = res.erased_count;
-    out.cache_revision = res.revision;
-    out.retained_bytes = res.retained_bytes;
+    out.invalidated_entries = impl_->radix_cache.ErasePrefix(prefix, cache_scope);
+    out.cache_revision = impl_->radix_cache.revision();
+    out.retained_bytes = impl_->radix_cache.retained_bytes();
     return out;
 }
 
@@ -6510,9 +6672,8 @@ CachedPrefixExplanation LlamaCppBackend::InspectCachedPrefix(std::string_view ca
         out.cache_revision = impl_->radix_cache.revision();
         return out;
     }
-    std::uint64_t rev = 0u;
-    const auto snap = impl_->radix_cache.InspectEntryWithRevision(prefix, cache_scope, rev);
-    out.cache_revision = rev;
+    const auto snap = impl_->radix_cache.InspectEntry(prefix, cache_scope);
+    out.cache_revision = impl_->radix_cache.revision();
     if (!snap.has_value()) {
         return out;
     }
@@ -6555,6 +6716,17 @@ bool LlamaCppBackend::ObserveProposalDistribution(std::span<const double> target
                                                   int accepted_outcome) noexcept {
     if (!impl_) return false;
     return impl_->spec_verifier.observe_proposal_distribution(target_probs, proposal_probs, accepted_outcome);
+}
+
+bool LlamaCppBackend::ValidateProposalDistributionPair(std::span<const double> target_probs,
+                                                       std::span<const double> proposal_probs,
+                                                       double& out_expected_accept,
+                                                       double& out_tv_distance) const noexcept {
+    out_expected_accept = 0.0;
+    out_tv_distance = 0.0;
+    if (!impl_) return false;
+    return impl_->spec_verifier.validate_distribution_pair(
+        target_probs, proposal_probs, out_expected_accept, out_tv_distance);
 }
 
 sonder::inference::SpeculativeDistributionDiagnostics
@@ -6901,8 +7073,10 @@ KvPrefixHintOutcome LlamaCppBackend::ApplyKvPrefixHintJson(
     if (res == kv_hint::Result::accepted && !linked.tokens.empty() && !linked.session_key.empty()) {
         // Release kv_hint_receiver.mu_ before acquiring radix_control_mu (strict lock ordering).
         std::lock_guard<std::mutex> lk(impl_->radix_control_mu);
-        (void)impl_->radix_cache.RefreshSoftLease(
-            linked.tokens, linked.session_key, linked.ttl_ms, linked.cache_scope);
+        if (!impl_->radix_cache.RefreshSoftLease(
+                linked.tokens, linked.session_key, linked.ttl_ms, linked.cache_scope)) {
+            return KvPrefixHintOutcome::kMiss;
+        }
     }
     switch (res) {
         case kv_hint::Result::accepted: return KvPrefixHintOutcome::kAccepted;
@@ -10007,6 +10181,10 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
             if (ngram_mod->Observe(k, n_accepted)) {
                 ngram_indexed = 0;
             }
+            const std::size_t cap_now = std::clamp<std::size_t>(
+                ngram_mod->current_draft_cap(), ngram_mod->n_min(), ngram_mod->n_max());
+            ngram_mod_last_draft_cap.store(cap_now, std::memory_order_relaxed);
+            ngram_mod_cap_present.store(true, std::memory_order_release);
         } else if (use_ngram_short) {
             adaptive_ctrl.Observe(static_cast<std::int32_t>(k), static_cast<std::int32_t>(n_accepted));
         }
@@ -12248,6 +12426,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 RecordSuffixCostSnapshot(s.local_suffix_matcher.get());
             } else if (s.ngram_mod_enabled && ngram_mod != nullptr) {
                 if (ngram_mod->Observe(k, n_accepted)) s.ngram_indexed = 0;
+                const std::size_t cap_now = std::clamp<std::size_t>(
+                    ngram_mod->current_draft_cap(), ngram_mod->n_min(), ngram_mod->n_max());
+                ngram_mod_last_draft_cap.store(cap_now, std::memory_order_relaxed);
+                ngram_mod_cap_present.store(true, std::memory_order_release);
             } else if (s.ngram_short_enabled) {
                 s.adaptive_ctrl.Observe(static_cast<std::int32_t>(k), static_cast<std::int32_t>(n_accepted));
             }

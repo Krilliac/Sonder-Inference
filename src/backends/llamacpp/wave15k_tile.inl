@@ -165,20 +165,31 @@ KINLINE void take_best(W15KItem *best,__m256 z,int first,int init) {
 // subnormals) effective for equal logits. These caller-owned terms are
 // immutable after publication and require no allocation or shared state.
 KINLINE int sample_better(float logit,float log2_noise,int id,
-                          const W15KResult *best,float temperature) {
-    const double delta=((double)logit-(double)best->sample_logit)-
+                          float best_logit,float best_noise,int best_id,float temperature) {
+    const double delta=((double)logit-(double)best_logit)-
         (double)temperature*(double)w15k_math.ln2*
-        ((double)log2_noise-(double)best->sample_log2);
-    return delta>0 || (delta==0 && id<best->sample.id);
+        ((double)log2_noise-(double)best_noise);
+    return delta>0 || (delta==0 && id<best_id);
 }
 KINLINE void take_sample(W15KResult *h,__m256 z,__m256 log2_noise,
-                          __m256 shifted,int first,int init,float temperature) {
+                          __m256 shifted,int first,int init,float temperature,
+                          unsigned excluded,int has_drafts) {
     float logits[8],noise[8],scores[8];
     _mm256_storeu_ps(logits,z);
     _mm256_storeu_ps(noise,log2_noise);
     _mm256_storeu_ps(scores,shifted);
     for(int j=0;j<8;++j) {
-        if((init && j==0) || sample_better(logits[j],noise[j],first+j,h,temperature)) {
+        // A rejection only changes weights at proposal IDs. Keep an
+        // independent-of-acceptance draw over their complement in this pass.
+        if(has_drafts && !(excluded & (1u<<j))) {
+            if(h->outside.id<0 || sample_better(logits[j],noise[j],first+j,
+               h->outside_logit,h->outside_log2,h->outside.id,temperature)) {
+                h->outside.z=scores[j]; h->outside.id=first+j;
+                h->outside_logit=logits[j]; h->outside_log2=noise[j];
+            }
+        }
+        if((init && j==0) || sample_better(logits[j],noise[j],first+j,
+            h->sample_logit,h->sample_log2,h->sample.id,temperature)) {
             h->sample.z=scores[j]; h->sample.id=first+j;
             h->sample_logit=logits[j]; h->sample_log2=noise[j];
         }
@@ -193,11 +204,17 @@ KINLINE int consume8(const W15KPlan *p,int b,W15KResult *h,__m256 z,int tile,int
     if(invalid8(z)) return 0;
     const float old=h->greedy.z;
     take_best(&h->greedy,z,first,init);
+    unsigned excluded=0;
+    if(init) { h->outside.id=-1; h->outside_mass=0.0; }
     if(p->temperature>0) {
+        for(int i=0;i<r->count;++i) {
+            const unsigned j=(unsigned)(r->id[i]-first);
+            if(j<8u) excluded|=1u<<j;
+        }
         __m256 log2_noise;
         const __m256 s=perturb(z,p->temperature,r->seed,tile,&log2_noise);
         if(invalid8(s) || invalid8(log2_noise)) return 0;
-        take_sample(h,z,log2_noise,s,first,init,p->temperature);
+        take_sample(h,z,log2_noise,s,first,init,p->temperature,excluded,r->count);
     } else {
         h->sample=h->greedy;
         h->sample_logit=h->greedy.z; h->sample_log2=0;
@@ -221,8 +238,16 @@ KINLINE int consume8(const W15KPlan *p,int b,W15KResult *h,__m256 z,int tile,int
         }
         if(p->lse) {
             const double t=divisor(p), m=h->greedy.z;
-            if(!init && old<m) h->mass*=exp(((double)old-m)/t);
-            for(int j=0;j<8;++j) h->mass+=exp(((double)a[j]-m)/t);
+            if(!init && old<m) {
+                const double scale=exp(((double)old-m)/t);
+                h->mass*=scale;
+                h->outside_mass*=scale;
+            }
+            for(int j=0;j<8;++j) {
+                const double v=exp(((double)a[j]-m)/t);
+                h->mass+=v;
+                if(r->count && p->temperature>0 && !(excluded & (1u<<j))) h->outside_mass+=v;
+            }
         }
     }
     return 1;

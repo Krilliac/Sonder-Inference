@@ -262,6 +262,57 @@ std::vector<GroupCpu> SelectVcacheWorkerGroupCpus(
         topo.vcache_physical_core_group_cpus.begin() + static_cast<std::ptrdiff_t>(num_threads));
 }
 
+std::vector<GroupCpu> SelectBackgroundNonVcacheGroupCpus(
+    const VcacheTopologySummary& topo,
+    const VcachePinConfig& cfg,
+    std::size_t num_threads) {
+    if (!cfg.enable_vcache_pinning || !topo.asymmetric_vcache || num_threads == 0u ||
+        topo.l3_domains.size() != 2u || topo.vcache_domain_index >= 2u) {
+        return {};
+    }
+    const auto& vcache = topo.l3_domains[topo.vcache_domain_index];
+    const auto& background = topo.l3_domains[1u - topo.vcache_domain_index];
+    if (vcache.cache_bytes <= kVcacheThresholdBytes ||
+        background.cache_bytes == 0u || background.cache_bytes >= vcache.cache_bytes ||
+        topo.max_l3_bytes != vcache.cache_bytes || topo.min_l3_bytes != background.cache_bytes ||
+        topo.vcache_physical_core_group_cpus != vcache.physical_core_group_cpus ||
+        background.physical_core_group_cpus.size() < num_threads ||
+        vcache.physical_core_group_cpus.size() < num_threads ||
+        (vcache.group == background.group && (vcache.mask & background.mask) != 0u)) {
+        return {};
+    }
+    const auto valid_domain = [](const L3DomainInfo& domain) {
+        const auto& cpus = domain.physical_core_group_cpus;
+        if (domain.mask == 0u || cpus.empty()) {
+            return false;
+        }
+        for (std::size_t i = 0; i < cpus.size(); ++i) {
+            const auto& cpu = cpus[i];
+            if (cpu.logical_cpu >= 64u ||
+                (cpu.group == domain.group &&
+                 (domain.mask & (std::uint64_t{1} << cpu.logical_cpu)) == 0u) ||
+                std::find(cpus.begin(), cpus.begin() + static_cast<std::ptrdiff_t>(i), cpu)
+                    != cpus.begin() + static_cast<std::ptrdiff_t>(i)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if (!valid_domain(vcache) || !valid_domain(background)) {
+        return {};
+    }
+    for (const auto& cpu : background.physical_core_group_cpus) {
+        if (std::find(vcache.physical_core_group_cpus.begin(),
+                      vcache.physical_core_group_cpus.end(), cpu)
+            != vcache.physical_core_group_cpus.end()) {
+            return {};
+        }
+    }
+    return std::vector<GroupCpu>(
+        background.physical_core_group_cpus.begin(),
+        background.physical_core_group_cpus.begin() + static_cast<std::ptrdiff_t>(num_threads));
+}
+
 std::vector<std::uint16_t> SelectVcacheWorkerCpus(
     const VcacheTopologySummary& topo,
     const VcachePinConfig& cfg,

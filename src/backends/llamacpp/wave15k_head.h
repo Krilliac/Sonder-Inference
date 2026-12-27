@@ -32,6 +32,11 @@ typedef struct {
     // Internal draw comparison terms, retained across tiles and partition merges.
     // sample.z remains the FP32 shifted score; it must not decide the winner.
     float sample_logit, sample_log2; // raw logit and log2(-log2(u))
+    // Conditional draw outside all draft IDs, valid for count>0 and T>0.
+    // The mass uses greedy.z as origin, just like mass (lse required).
+    W15KItem outside;
+    float outside_logit, outside_log2;
+    double outside_mass;
 } W15KResult;
 typedef struct {
     W15KResult row[4];

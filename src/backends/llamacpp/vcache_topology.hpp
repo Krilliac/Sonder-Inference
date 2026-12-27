@@ -82,6 +82,16 @@ private:
     const VcachePinConfig& cfg,
     std::size_t num_threads);
 
+// Opt-in background selection for a uniquely resolved two-domain asymmetric
+// host. Returns distinct physical-core representatives from the smaller L3.
+// Disabled, single-domain, ambiguous, overlapping or incomplete topology yields
+// an empty result and leaves the caller under the OS scheduler's affinity.
+// Reads topo/cfg, owns the returned vector, and never changes affinity.
+[[nodiscard]] std::vector<GroupCpu> SelectBackgroundNonVcacheGroupCpus(
+    const VcacheTopologySummary& topo,
+    const VcachePinConfig& cfg,
+    std::size_t num_threads);
+
 // Opt-in team pinning helper: returns the physical core logical CPU reps to pin `num_threads`
 // workers onto the largest asymmetric L3 V-Cache domain (`CCD0`), or empty if disabled /
 // not asymmetric / insufficient distinct physical cores.

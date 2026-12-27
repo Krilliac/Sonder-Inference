@@ -712,7 +712,10 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
             sonder_q8_lm_head_fused_epilogue_avx2.c
             wave15k_constants.c
             pq2_avx2.c
+            sonder_w2_repack_avx2.c
+            sonder_w2_repack_avx2.h
             wave15k_head.hpp
+            wave15n_lazy_tree2.hpp
             pq2_dispatch.hpp)
         target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15K=1)
         target_include_directories(sonder_backend_llamacpp PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
@@ -720,6 +723,7 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
             sonder_q8_lm_head_fused_epilogue_avx2.c
             wave15k_constants.c
             pq2_avx2.c
+            sonder_w2_repack_avx2.c
             PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
     endif()
     option(SONDER_WAVE15L "Build opt-in post-routing PQ2_0 x Q8_0 expert API for 1-4 tokens" ON)

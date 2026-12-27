@@ -1046,6 +1046,8 @@ public:
         c.spill_budget_fallbacks = s.spill_budget_fallbacks;
         c.anti_starvation_protections = s.anti_starvation_protections;
         c.batch_token_occupancy = s.batch_token_occupancy();
+        c.plan_in_flight = scheduler_.plan_in_flight();
+        c.mean_batch_sequences = s.mean_batch_sequences();
         return c;
     }
 

@@ -899,6 +899,10 @@ struct ModelInfo {
     bool cplm_tree2_draft_active = false;
     std::string cplm_tree2_draft_schema{};
     std::string cplm_tree2_draft_sha256{};
+    bool cplm_tree2_budget_active = false;
+    std::string cplm_tree2_budget_schema{};
+    std::string cplm_tree2_budget_sha256{};
+    std::uint64_t pq2_routed_moe_resident_bytes = 0;
     std::string kv_rotation_support{"unknown"};
     std::string kv_rotation_reason{};
     sonder::inference::ModelArchitecture architecture =
@@ -1215,6 +1219,12 @@ struct QueueStats {
     std::uint64_t cancelled_pending_requests = 0;
 };
 
+// Wave-10 Rank #2: instantaneous bounded ngram_mod draft cap observed under table ownership.
+struct NgramModDiagnostics {
+    bool active = false;
+    std::size_t current_draft_cap = 0;
+};
+
 // Per-model backend stats snapshot keyed by `model_id` (Daybreak Rank 9).
 struct ModelBackendStatsSnapshot {
     std::uint64_t model_id = 0;
@@ -1234,6 +1244,7 @@ struct ModelBackendStatsSnapshot {
     CplmDiagnostics cplm{};
     SwaRollbackDiagnostics swa_rollback{};
     SuffixCostDiagnostics suffix_cost{};
+    NgramModDiagnostics ngram_mod{};
 };
 
 // Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
@@ -1309,6 +1320,10 @@ struct ModelBackendStatsSnapshot {
         agg.pq2_routed_moe.resident_bytes += s.pq2_routed_moe.resident_bytes;
         if (!s.pq2_routed_moe.fallback_reason.empty()) {
             agg.pq2_routed_moe.fallback_reason = s.pq2_routed_moe.fallback_reason;
+        }
+        if (s.ngram_mod.active) {
+            agg.ngram_mod.active = true;
+            agg.ngram_mod.current_draft_cap = s.ngram_mod.current_draft_cap;
         }
         agg.fused_q8_lm_head.calls += s.fused_q8_lm_head.calls;
         agg.fused_q8_lm_head.hits += s.fused_q8_lm_head.hits;
@@ -1675,13 +1690,32 @@ public:
     [[nodiscard]] Pq2RoutedCpuMoeDiagnostics GetPq2RoutedCpuMoeDiagnostics() const;
     // Wave-15L Part A: opt-in PQ2_0 x Q8_0 routed CPU MoE bank binding & dispatch.
     bool BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_bytes,
-                           int experts, int width, int ffn, bool down_had32 = false);
+                           int experts, int width, int ffn, bool down_had32 = false,
+                           int layer_id = 0);
     [[nodiscard]] bool ExecutePq2RoutedMoe(int batch, int slots,
                                            const int (&ids)[4][3],
                                            const float (&weights)[4][3],
                                            const void* x_jq8, std::size_t nx,
                                            void* hidden_jq8, std::size_t nh,
-                                           float* y, std::size_t ny) noexcept;
+                                           float* y, std::size_t ny,
+                                           int expected_layer_id = -1,
+                                           int expected_experts = 0,
+                                           int expected_ffn = 0) noexcept;
+    // Seam 5: opt-in hot-step CPU routed-MoE dispatch hook for a bank previously bound
+    // via `BindPq2RoutedBank` at load/placement time. Never re-binds on the hot path;
+    // returns false cleanly when unbound, mismatched, disabled, or ineligible so callers fall back.
+    [[nodiscard]] bool TryDispatchPq2RoutedMoe(int batch, int slots,
+                                               const int (&ids)[4][3],
+                                               const float (&weights)[4][3],
+                                               const void* x_jq8, std::size_t nx,
+                                               void* hidden_jq8, std::size_t nh,
+                                               float* y, std::size_t ny,
+                                               int expected_layer_id = -1,
+                                               int expected_experts = 0,
+                                               int expected_ffn = 0) noexcept;
+    void SetPq2RoutedCpuMoeEnabledForTest(bool enabled, int n_gpu_layers = 0) noexcept;
+    // Wave-10 Rank #2: instantaneous ngram_mod draft cap snapshot.
+    [[nodiscard]] NgramModDiagnostics GetNgramModDiagnostics() const noexcept;
     // Wave-15L Part C: Rank #2 scoped prefix invalidation, Rank #6 redacted prefix explanation,
     // and Ranks #10/#14 speculative verifier distribution observation.
     PrefixEraseResult EraseCachedPrefix(std::string_view cache_scope, std::span<const Token> prefix);
@@ -1690,6 +1724,10 @@ public:
     bool ObserveProposalDistribution(std::span<const double> target_probs,
                                      std::span<const double> proposal_probs,
                                      int accepted_outcome = -1) noexcept;
+    [[nodiscard]] bool ValidateProposalDistributionPair(std::span<const double> target_probs,
+                                                        std::span<const double> proposal_probs,
+                                                        double& out_expected_accept,
+                                                        double& out_tv_distance) const noexcept;
     [[nodiscard]] sonder::inference::SpeculativeDistributionDiagnostics
     GetSpeculativeDistributionDiagnostics() const noexcept;
     [[nodiscard]] std::string FormatSpeculativeDistributionDiagnosticsJson() const;

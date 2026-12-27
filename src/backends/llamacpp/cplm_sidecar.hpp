@@ -388,11 +388,24 @@ struct Tree2DraftProposal {
     std::array<double, 2> root_weight{0.0, 0.0};
     std::array<std::int32_t, 2> child_id{-1, -1};
     std::array<double, 2> confidence{0.0, 0.0};
+    double pointer_top_score = 0.0;
+    double pointer_second_score = 0.0;
+    double lex_top_score = 0.0;
+    double lex_second_score = 0.0;
     double lex_top2_mass = 0.0;
     double entropy_top1_top2_rem = 0.0;
     double suffix_len_over_sqrt_lag = 0.0;
     double decl_cue = 0.0;
     bool routed_lexical_primary = false;
+    bool has_child_features = false;
+    bool child_routed_lexical_primary = false;
+    double child_pointer_prob = 0.0;
+    double child_lexical_prob = 0.0;
+    double child_pointer_top_score = 0.0;
+    double child_lex_top_score = 0.0;
+    double child_lex_top2_mass = 0.0;
+    double child_entropy_top1_top2_rem = 0.0;
+    double child_suffix_len_over_sqrt_lag = 0.0;
 };
 
 // Wave-24 lane04 positive B1..B4 verification price profile for the 96 B TREE2 budget controller.
@@ -416,6 +429,7 @@ struct Tree2BudgetPrices {
 struct Tree2BudgetController {
     bool enabled = false;
     bool dynamic_greedy = false;
+    int greedy_fixed_budget = 2;
     std::array<float, kCplmTree2BudgetControllerWeights> weights{};
     Tree2BudgetPrices prices{};
     std::string payload_sha256;  // lowercase 64-hex SHA-256 of decoded 96-byte payload
@@ -423,16 +437,33 @@ struct Tree2BudgetController {
 };
 
 // Per-prefix feature snapshot supplied to `SelectTree2SpeculativeBudget`.
+// Ordered primary/child vector matches Orrery `TREE2_BUDGET_PRIMARY_FEATURES`:
+//   [bias, D2_pointer, D2_lexical, pointer_top_if_primary, lex_top_if_primary,
+//    lex_top2_mass, lex_H_top1_top2_rest_nats, longest_previous_suffix/sqrt(lag),
+//    declaration_cue]
 struct Tree2BudgetFeatures {
     double pointer_match_prob = 0.0;
     double lexical_match_prob = 0.0;
-    double primary_top_score = 0.0;
+    double primary_top_score = 0.0;  // legacy combined fallback when has_split_primary_scores == false
+    double pointer_top_if_primary = 0.0;
+    double lex_top_if_primary = 0.0;
     double lex_top2_mass = 0.0;
     double entropy_top1_top2_rem = 0.0;
     double suffix_len_over_sqrt_lag = 0.0;
     double decl_cue = 0.0;
     double secondary_conf = 0.0;
     double other_raw_score = 0.0;
+    double child_pointer_match_prob = 0.0;
+    double child_lexical_match_prob = 0.0;
+    double child_pointer_top_if_primary = 0.0;
+    double child_lex_top_if_primary = 0.0;
+    double child_lex_top2_mass = 0.0;
+    double child_entropy_top1_top2_rem = 0.0;
+    double child_suffix_len_over_sqrt_lag = 0.0;
+    double child_decl_cue = 0.0;
+    bool routed_lexical_primary = false;
+    bool has_split_primary_scores = false;
+    bool has_child_features = false;
     bool has_primary = false;
     bool has_sibling = false;
     bool has_child = false;
@@ -1102,5 +1133,18 @@ void QuantizeCplmKeyFp32ToQ8_0(const float* src, std::size_t num_blocks32,
 void PointerDotsCplmQ8_0(const float* q_fp32, const CplmPointerBlockQ8_0* keys, std::size_t n_keys,
                          std::size_t num_blocks32, float scale, float* out_scores,
                          bool allow_avx2 = true);
+
+namespace detail {
+// Exposed for Wave-15N fail-closed C-locale unit testing: passing nullptr on
+// Windows MUST fail closed without falling back to ambient std::strtod.
+[[nodiscard]] bool ParseScientificDoubleWithLocale(
+    const char* cstr,
+    std::size_t tok_len,
+    bool is_neg,
+    bool exp_is_negative,
+    void* locale_handle,
+    double& out,
+    std::string& err);
+}  // namespace detail
 
 }  // namespace sonder::backends::llamacpp

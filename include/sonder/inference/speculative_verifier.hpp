@@ -573,7 +573,19 @@ public:
         if (!compute_distribution_stats_noalloc(target_probs, proposal_probs, exp_acc, tv_dist)) {
             return false;
         }
+        // On the cold first observation (after init/reset), cross-check via the exact
+        // public Wave-8 helpers without adding extra passes to subsequent hot steps.
         std::lock_guard<std::mutex> lk(obs_mu_);
+        if (obs_count_ == 0u) {
+            const double pub_acc = expected_stochastic_rejection_acceptance<double>(target_probs, proposal_probs);
+            const double pub_tv = total_variation_distance<double>(target_probs, proposal_probs);
+            if (!std::isfinite(pub_acc) || !std::isfinite(pub_tv)) {
+                obs_finite_ = false;
+                return false;
+            }
+            exp_acc = pub_acc;
+            tv_dist = pub_tv;
+        }
         if (!std::isfinite(exp_acc) || !std::isfinite(tv_dist)) {
             obs_finite_ = false;
             return false;
@@ -602,6 +614,34 @@ public:
                 ++obs_accept_count_;
             }
         }
+        return true;
+    }
+
+    // On-demand single-pair diagnostic validation: calls `compute_distribution_stats_noalloc`
+    // plus both exact public Wave-8 helpers (`expected_stochastic_rejection_acceptance` and
+    // `total_variation_distance`) outside the hot steady-state decode loop.
+    [[nodiscard]] bool validate_distribution_pair(std::span<const double> target_probs,
+                                                  std::span<const double> proposal_probs,
+                                                  double& out_expected_accept,
+                                                  double& out_tv_distance) const noexcept {
+        out_expected_accept = 0.0;
+        out_tv_distance = 0.0;
+        if (target_probs.empty() || target_probs.size() != proposal_probs.size() ||
+            target_probs.size() > config_.max_observation_support) {
+            return false;
+        }
+        double check_acc = 0.0;
+        double check_tv = 0.0;
+        if (!compute_distribution_stats_noalloc(target_probs, proposal_probs, check_acc, check_tv)) {
+            return false;
+        }
+        const double exp_acc = expected_stochastic_rejection_acceptance<double>(target_probs, proposal_probs);
+        const double tv_dist = total_variation_distance<double>(target_probs, proposal_probs);
+        if (!std::isfinite(exp_acc) || !std::isfinite(tv_dist)) {
+            return false;
+        }
+        out_expected_accept = exp_acc;
+        out_tv_distance = tv_dist;
         return true;
     }
 

@@ -70,6 +70,7 @@ int w15k_merge(const W15KPlan *p,const W15KPart *parts,int nt,W15KResult *out) {
     for(int b=0;b<p->batch;++b) {
         W15KResult *h=&out[b];
         memset(h,0,sizeof(*h));
+        h->outside.id=-1;
         for(int t=0;t<nt;++t) {
             const W15KPart *part=&parts[t];
             if(part->begin==part->end) continue;
@@ -78,9 +79,16 @@ int w15k_merge(const W15KPlan *p,const W15KPart *parts,int nt,W15KResult *out) {
             if(v->n!=(count<p->k?count:p->k) || (h->mask & v->mask)) return 0;
             if(!part->begin || better(v->greedy,h->greedy)) h->greedy=v->greedy;
             if(!part->begin || sample_better(v->sample_logit,v->sample_log2,
-                                           v->sample.id,h,p->temperature)) {
+                                           v->sample.id,h->sample_logit,h->sample_log2,
+                                           h->sample.id,p->temperature)) {
                 h->sample=v->sample;
                 h->sample_logit=v->sample_logit; h->sample_log2=v->sample_log2;
+            }
+            if(v->outside.id>=0 && (h->outside.id<0 ||
+                sample_better(v->outside_logit,v->outside_log2,v->outside.id,
+                    h->outside_logit,h->outside_log2,h->outside.id,p->temperature))) {
+                h->outside=v->outside;
+                h->outside_logit=v->outside_logit; h->outside_log2=v->outside_log2;
             }
             for(int i=0;i<v->n;++i) offer(h,v->top[i],p->k);
             for(int i=0;i<p->row[b].count;++i)
@@ -103,7 +111,9 @@ int w15k_merge(const W15KPlan *p,const W15KPart *parts,int nt,W15KResult *out) {
             const double temp=divisor(p), m=h->greedy.z;
             for(int t=0;t<nt;++t) if(parts[t].begin!=parts[t].end) {
                 const W15KResult *v=&parts[t].row[b];
-                h->mass+=v->mass*exp(((double)v->greedy.z-m)/temp);
+                const double scale=exp(((double)v->greedy.z-m)/temp);
+                h->mass+=v->mass*scale;
+                h->outside_mass+=v->outside_mass*scale;
             }
             const double log_mass=log(h->mass);
             h->logsumexp=m/temp+log_mass;

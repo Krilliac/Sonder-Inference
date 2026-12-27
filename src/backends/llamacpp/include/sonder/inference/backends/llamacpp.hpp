@@ -307,4 +307,30 @@ struct LlamaCppRadixPolicySnapshot {
 [[nodiscard]] LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(
     Backend& backend, const LlamaCppRadixPolicyUpdate& update);
 
+namespace llamacpp_detail {
+// Production JSON builders used directly by LlamaCppCoreBackend::runtime_status()
+// and exposed here for exact-path unit tests (zero duplicated test logic).
+[[nodiscard]] std::string BuildPrefixCheckpointEventJsonForTest(
+    std::int32_t tokens,
+    double elapsed_ms,
+    const std::string& detail,
+    const std::vector<std::pair<std::string, std::uint64_t>>& fields);
+[[nodiscard]] std::string BuildCplmTree2BudgetDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256);
+[[nodiscard]] std::string BuildSpeculativeDistributionJsonForTest(
+    SpeculativeVerificationMode mode,
+    std::uint64_t sample_count,
+    std::uint64_t window_capacity,
+    double mean_expected_acceptance,
+    double mean_tv_distance,
+    double observed_accept_rate,
+    bool finite);
+[[nodiscard]] std::uint64_t ComputeObservedRamWorkspaceBytesForTest(
+    std::uint64_t fused_q4_bytes,
+    std::uint64_t pq2_routed_bytes) noexcept;
+}  // namespace llamacpp_detail
+
 }  // namespace sonder::inference

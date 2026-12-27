@@ -17,6 +17,15 @@ struct Layer {
     int layer_id = -1;
     void (*route_observer)(void* ctx, int layer_id, const int* expert_ids, int count) = nullptr;
     void* route_observer_ctx = nullptr;
+    // Optional Wave-15N Seam 5 hook for opt-in bound PQ2_0 routed CPU MoE dispatch.
+    // Returns false when no PQ2 bank is bound or ineligible so Evaluate falls back to Q4_0.
+    bool (*pq2_routed_dispatch)(void* ctx, int layer_id, int expected_experts, int expected_ffn,
+                                int batch, int slots,
+                                const int (&ids)[4][3], const float (&weights)[4][3],
+                                const RoutedMoeQ8* x, std::size_t nx,
+                                RoutedMoeQ8* hidden, std::size_t nh,
+                                float* y, std::size_t ny) noexcept = nullptr;
+    void* pq2_routed_ctx = nullptr;
 };
 bool Prepare(Layer& dst, const RoutedMoeLayerPacked& bank, std::span<const float> rows,
              std::span<const float> gamma, float eps = 1e-5F, float shared_weight = 1.f);
