@@ -26,15 +26,6 @@ std::uint16_t LowestSetBit(std::uint64_t mask) noexcept {
     }
     return 0;
 }
-#else
-std::uint16_t LowestSetBit(std::uint64_t mask) noexcept {
-    for (std::uint16_t bit = 0; bit < 64u; ++bit) {
-        if ((mask & (std::uint64_t{1} << bit)) != 0u) {
-            return bit;
-        }
-    }
-    return 0;
-}
 #endif
 
 void FinalizeSummary(VcacheTopologySummary& summary) {
