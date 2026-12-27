@@ -30,6 +30,7 @@
 #include "server_policy.hpp"
 #include "socket.hpp"
 #include "tool_call_parser.hpp"
+#include "wave15i_server_helpers.hpp"
 #include "sonder/inference/engine.hpp"
 #include "sonder/inference/json.hpp"
 #if defined(SONDER_HAS_SCHEDULER)
@@ -266,7 +267,8 @@ struct Server::Impl {
                 observed.ram.kv_cache_bytes = std::max(observed.ram.kv_cache_bytes, bfp->ram_kv_cache_bytes);
                 observed.ram.workspace_bytes = std::max(observed.ram.workspace_bytes, bfp->ram_workspace_bytes);
             }
-            if (observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
+            const bool partial_gpu = detail::is_partial_gpu_offload(model->backend_model().offload_summary());
+            if (!partial_gpu && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
                 model->descriptor().size_bytes > 0) {
                 if (model->device_id().rfind("gpu:", 0) == 0) {
                     observed.vram.weights_bytes = model->descriptor().size_bytes;
@@ -305,10 +307,7 @@ struct Server::Impl {
     }
 
     static bool is_terminal_sse_frame(std::string_view data) noexcept {
-        return data.find("data: [DONE]") != std::string_view::npos ||
-               data.find("event: message_stop\n") != std::string_view::npos ||
-               data.find("event: response.completed\n") != std::string_view::npos ||
-               data.find("event: response.incomplete\n") != std::string_view::npos;
+        return detail::is_terminal_sse_frame(data);
     }
 
     struct ReconcileGuard {
@@ -352,20 +351,15 @@ struct Server::Impl {
             kv_cap_geometry.v_format = scheduler::KvQuantFormat::f16;
             kv_cap_geometry_valid = true;
         }
-        // Update geometry from configured profile metadata when available (non-zero overrides).
+        // A configured byte count is exact, including odd values. Do not floor it
+        // through a fabricated f16 K+V geometry.
         if (opts.kv_bytes_per_token && *opts.kv_bytes_per_token > 0) {
-            // Preserve valid geometry fields while letting update_from_vram_budget recompute blocks.
-            const std::uint64_t bpt = *opts.kv_bytes_per_token;
-            const std::uint64_t half_elems = std::max<std::uint64_t>(1u, bpt / 4u);  // f16 K+V => 4 B/elem
-            kv_cap_geometry.kv_layers = 1;
-            kv_cap_geometry.kv_heads = 1;
-            kv_cap_geometry.head_dim_k = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(half_elems, std::numeric_limits<std::uint32_t>::max()));
-            kv_cap_geometry.head_dim_v = 0;
-            kv_cap_geometry.k_format = scheduler::KvQuantFormat::f16;
-            kv_cap_geometry.v_format = scheduler::KvQuantFormat::f16;
+            const std::uint64_t blocks = detail::compute_exact_kv_blocks(
+                remaining, *opts.kv_bytes_per_token, dynamic_kv_capacity.block_size_tokens());
+            dynamic_kv_capacity.set_total_blocks(blocks);
+        } else {
+            dynamic_kv_capacity.update_from_vram_budget(remaining, kv_cap_geometry);
         }
-        dynamic_kv_capacity.update_from_vram_budget(remaining, kv_cap_geometry);
         std::uint64_t observed_used_blocks = dynamic_kv_capacity.used_blocks();
         if (engine_ptr() && engine_ptr()->scheduling_active()) {
             const KvUsage u = engine_ptr()->kv_usage();

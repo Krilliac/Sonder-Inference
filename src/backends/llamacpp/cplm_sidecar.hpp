@@ -63,6 +63,7 @@ struct ContextualRichgate6F {
     std::array<float, kCplmContextualRichgateWeights> weights{};
     std::array<float, kCplmContextualRichgateFeatures> feature_mean{};
     std::array<float, kCplmContextualRichgateFeatures> feature_std{1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+    std::string richgate_sha256;  // optional normalized lowercase 64-hex digest from receipt JSON
 };
 
 // Pure evaluator for ContextualRichgate6F (overflow/NaN/Inf-safe; returns value in [0, 1]).
@@ -117,6 +118,7 @@ struct CplmConfig {
     std::string lex_score_encoding = "raw_counts_v1";  // "raw_counts_v1" (or "count_v1"), "mkn_u16_v1", or "none".
     bool use_q8_pointer_keys = false;    // Opt-in 72 B/key/stream symmetric Q8_0 pointer ring (`dim % 32 == 0`).
     bool use_q8_projections = false;      // Wave-15B lane10 Q2 fused Q8_0 4-projection (`dim % 8 == 0 && D % 32 == 0`).
+    bool use_stats_worker = false;        // Wave-15I Orphan #2: opt-in owned CplmStatsWorker for Score/ScoreLast.
     double rope_theta = 10000.0;
     float rms_norm_eps = 1.0e-6F;
     std::int32_t bos_token_id = -1;   // `< 0` disables `<|file_sep|>` doc resets
@@ -458,6 +460,13 @@ private:
 
 class CplmHead {
 public:
+    CplmHead();
+    ~CplmHead();
+    CplmHead(CplmHead&&) noexcept;
+    CplmHead& operator=(CplmHead&&) noexcept;
+    CplmHead(const CplmHead&) = delete;
+    CplmHead& operator=(const CplmHead&) = delete;
+
     // Returns `<model_path>.cplm.safetensors` if it exists as a regular file, `nullopt` if absent.
     // On unexpected stat/type error (e.g. directory at sidecar path), returns `nullopt` and populates `err_out`.
     static std::optional<std::filesystem::path> DiscoverSidecarPath(
@@ -485,6 +494,26 @@ public:
     [[nodiscard]] const ContextualRichgate6F& contextual_richgate_6f() const noexcept {
         return w_.contextual_richgate_6f;
     }
+    [[nodiscard]] bool richgate_active() const noexcept {
+        return w_.contextual_richgate_6f.enabled;
+    }
+    [[nodiscard]] std::string_view richgate_schema() const noexcept {
+        return w_.contextual_richgate_6f.enabled ? std::string_view("contextual_richgate_6f_v1")
+                                                 : std::string_view{};
+    }
+    [[nodiscard]] const std::string& richgate_sha256() const noexcept {
+        return w_.contextual_richgate_6f.richgate_sha256;
+    }
+    // Wave-15I Orphan #2: opt-in owned CplmStatsWorker for Score / ScoreLast.
+    void SetUseStatsWorker(bool enabled);
+    void ResetStatsWorker() noexcept;
+    [[nodiscard]] bool use_stats_worker() const noexcept { return use_stats_worker_; }
+    [[nodiscard]] std::uint64_t stats_worker_calls() const noexcept;
+    // Wave-15I Orphan #9: opt-in owned Ocsr14Decoder4T reused across .ocsr14 sidecar loads.
+    void SetUseParallelOcsr14Decoder(bool enabled);
+    void ResetOcsr14Decoder() noexcept;
+    [[nodiscard]] bool use_parallel_ocsr14_decoder() const noexcept { return use_parallel_ocsr14_decoder_; }
+    [[nodiscard]] std::uint64_t ocsr14_decoder_calls() const noexcept;
     [[nodiscard]] std::size_t LexicalResidentBytes() const noexcept;
     [[nodiscard]] std::size_t LexicalAllocatedBytes() const noexcept;
     // Wave-15B lane10 Q2 fused Q8_0 4-projection toggle (`[q_sym; k_sym; q_ind; k_ind]`).
@@ -564,11 +593,16 @@ private:
                        bool helper_already_started = false,
                        const detail::CplmVocabStatsRaw* precomputed_stats = nullptr) const;
 
+    struct HelperState;
+
     CplmConfig cfg_{};
     CplmWeights w_{};
     std::string lex_receipt_sha256_;
     std::string lex_format_ = "none";
     bool use_q8_projections_ = false;
+    bool use_stats_worker_ = false;
+    bool use_parallel_ocsr14_decoder_ = false;
+    mutable std::unique_ptr<HelperState> helper_state_;
     std::vector<CplmQ8ProjTile8> q8_proj_tiles_;
     std::vector<float> inv_freq_sym_;       // [d_c / 2]
     std::vector<float> inv_freq_ind_;       // [ind_rope_dim / 2]

@@ -1,5 +1,8 @@
 #include "routed_cpu_moe.hpp"
 #include "routed_moe_geometry.hpp"
+#if defined(SONDER_WAVE15I)
+#include "wave21.hpp"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -93,6 +96,35 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
     });
     const auto packed = profile ? Clock::now() : Clock::time_point{};
     Parallel(team, nt, [&](int tid, int n) {
+#if defined(SONDER_WAVE15I)
+        // Assign disjoint output panels. Group matching experts within each slot,
+        // preserving the shared then first then second routed accumulation order.
+        if (bank.down_had32 && m >= 2 && m <= 4 && HasRoutedMoeAvx2Support()) {
+            const int begin = (width / 8) * tid / n;
+            const int end = (width / 8) * (tid + 1) / n;
+            for (int slot = 0; slot < 3; ++slot) {
+                bool used[4]{};
+                for (int first = 0; first < m; ++first) {
+                    if (used[first]) continue;
+                    const int id = slot ? 1 + s.routes[first].ids[slot - 1] : 0;
+                    const RoutedMoeQ8* inputs[4];
+                    float* outputs[4];
+                    float weights[4];
+                    int batch = 0;
+                    for (int a = first; a < m; ++a) {
+                        if (used[a] || (slot && 1 + s.routes[a].ids[slot - 1] != id)) continue;
+                        used[a] = true;
+                        inputs[batch] = s.q.h_q8.data() + static_cast<std::size_t>(a * 3 + slot) * h_blocks;
+                        outputs[batch] = y + a * width + begin * 8;
+                        weights[batch++] = slot ? s.routes[a].weights[slot - 1] : l.shared_weight;
+                    }
+                    const auto* w = bank.experts[id].down.data() + static_cast<std::size_t>(begin) * h_blocks;
+                    w21_b5(batch, w, inputs, outputs, h_blocks, end - begin, weights, slot != 0);
+                }
+            }
+            return;
+        }
+#endif
         for (std::size_t j = tid; j < down_count; j += n) {
             const auto tok = j / (width / 8);
             const auto panel = j % (width / 8);

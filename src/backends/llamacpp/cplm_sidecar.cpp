@@ -1612,6 +1612,15 @@ std::optional<std::filesystem::path> CplmHead::DiscoverSidecarPath(
     return candidate;
 }
 
+struct CplmHead::HelperState {
+    std::mutex stats_mu;
+    std::unique_ptr<CplmStatsWorker> stats_worker;
+    std::atomic<std::uint64_t> stats_worker_calls{0u};
+    std::mutex ocsr14_mu;
+    std::unique_ptr<Ocsr14Decoder4T> ocsr14_decoder;
+    std::atomic<std::uint64_t> ocsr14_decoder_calls{0u};
+};
+
 bool CplmHead::LoadFromSafetensors(const std::filesystem::path& path,
                                    std::size_t expected_hidden_size,
                                    std::size_t expected_vocab_size,
@@ -2639,9 +2648,41 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 return false;
             }
             Ocsr14Unpacked unpacked;
-            if (!UnpackOcsr14Ans(payload + blob_it->second.begin,
-                                 static_cast<std::size_t>(blob_len),
-                                 unpacked, err_out, UseCplmAvx2(), expected_blob_ptr)) {
+            const std::uint8_t* blob_ptr = payload + blob_it->second.begin;
+            const std::size_t blob_sz = static_cast<std::size_t>(blob_len);
+            bool unpacked_ok = false;
+            bool used_reusable = false;
+            if (out_head.use_parallel_ocsr14_decoder_) {
+                if (!out_head.helper_state_) {
+                    out_head.helper_state_ = std::make_unique<HelperState>();
+                }
+                std::lock_guard<std::mutex> dec_lock(out_head.helper_state_->ocsr14_mu);
+                if (!out_head.helper_state_->ocsr14_decoder) {
+                    try {
+                        out_head.helper_state_->ocsr14_decoder = std::make_unique<Ocsr14Decoder4T>();
+                    } catch (const std::system_error&) {
+                        out_head.helper_state_->ocsr14_decoder.reset();
+                    } catch (const std::bad_alloc&) {
+                        out_head.helper_state_->ocsr14_decoder.reset();
+                    }
+                }
+                if (out_head.helper_state_->ocsr14_decoder) {
+                    used_reusable = true;
+                    unpacked_ok = out_head.helper_state_->ocsr14_decoder->unpack(
+                        blob_ptr, blob_sz, unpacked, err_out, expected_blob_ptr);
+                    if (unpacked_ok) {
+                        out_head.helper_state_->ocsr14_decoder_calls.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                } else {
+                    unpacked_ok = UnpackOcsr14Ans1T(
+                        blob_ptr, blob_sz, unpacked, err_out, UseCplmAvx2(), expected_blob_ptr);
+                }
+            }
+            if (!used_reusable && !out_head.use_parallel_ocsr14_decoder_) {
+                unpacked_ok = UnpackOcsr14Ans(
+                    blob_ptr, blob_sz, unpacked, err_out, UseCplmAvx2(), expected_blob_ptr);
+            }
+            if (!unpacked_ok) {
                 return false;
             }
             if (const auto tsha_it = meta.find("orrery_cplm_lex_rans_tokenizer_sha256"); tsha_it != meta.end()) {
@@ -3349,7 +3390,17 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
     if (!candidate.Finalize(err_out)) {
         return false;
     }
+    const bool keep_parallel_ocsr14 = out_head.use_parallel_ocsr14_decoder_;
+    auto keep_helper_state = std::move(out_head.helper_state_);
     out_head = std::move(candidate);
+    out_head.use_stats_worker_ = cfg.use_stats_worker;
+    out_head.use_parallel_ocsr14_decoder_ = keep_parallel_ocsr14;
+    if (keep_helper_state) {
+        out_head.helper_state_ = std::move(keep_helper_state);
+    }
+    if (!out_head.use_stats_worker_) {
+        out_head.ResetStatsWorker();
+    }
     return true;
 }
 
@@ -3726,6 +3777,15 @@ bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_nor
                      const float* lm_w_mean_opt, float softcap,
                      float* out_log_probs, CplmScoreResult& out_result,
                      bool commit_to_session, std::string* err_out) const {
+    if (use_stats_worker_ && helper_state_) {
+        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+        if (!helper_state_->stats_worker) {
+            helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
+        }
+        return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
+                               softcap, out_log_probs, out_result, helper_state_->stats_worker.get(),
+                               commit_to_session, err_out);
+    }
     return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
                            softcap, out_log_probs, out_result, nullptr, commit_to_session, err_out);
 }
@@ -3831,7 +3891,7 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
                              0u, doc_len, dp_q,
                              ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
                              ws, h_normed, base_logits, lm_w_mean_opt, softcap,
-                             out_log_probs, out_result, err_out);
+                             out_log_probs, out_result, err_out, helper, false, nullptr);
     }
 
     std::vector<float> tmp_ks(doc_len * cfg_.dim);
@@ -3858,13 +3918,21 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
                          0u, doc_len, dp_q,
                          ws.q_sym.data(), cfg_.use_induction ? ws.q_ind.data() : nullptr,
                          ws, h_normed, base_logits, lm_w_mean_opt, softcap,
-                         out_log_probs, out_result, err_out);
+                         out_log_probs, out_result, err_out, helper, false, nullptr);
 }
 
 bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const float* h_normed,
                          const float* base_logits, const float* lm_w_mean_opt, float softcap,
                          float* out_log_probs, CplmScoreResult& out_result,
                          std::string* err_out) const {
+    if (use_stats_worker_ && helper_state_) {
+        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+        if (!helper_state_->stats_worker) {
+            helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
+        }
+        return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                                   out_log_probs, out_result, helper_state_->stats_worker.get(), err_out);
+    }
     return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
                                out_log_probs, out_result, nullptr, err_out);
 }
@@ -3912,6 +3980,9 @@ bool CplmHead::ScoreLastWithHelper(const CplmSession& session, CplmWorkspace& ws
     bool helper_started = false;
     if (helper != nullptr && !cfg_.use_pmi_prior && softcap <= 0.0F && !need_support) {
         helper->Begin(base_logits, cfg_.vocab_size, nullptr, 0u, UseCplmAvx2());
+        if (helper_state_ && helper == helper_state_->stats_worker.get()) {
+            helper_state_->stats_worker_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
         helper_started = true;
     }
 
@@ -4022,6 +4093,9 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
     bool helper_active = helper_guard.active;
     if (helper != nullptr && precomputed_stats == nullptr && !helper_active) {
         helper->Begin(eff_logits, v, seen_ptr, cur_seen, UseCplmAvx2());
+        if (helper_state_ && helper == helper_state_->stats_worker.get()) {
+            helper_state_->stats_worker_calls.fetch_add(1u, std::memory_order_relaxed);
+        }
         helper_guard.active = true;
         helper_active = true;
     }
@@ -5502,8 +5576,25 @@ bool ParseContextualRichgate6FFromReceiptJson(
         err_out = "receipt JSON root must be an object";
         return false;
     }
+    std::string validated_richgate_sha256;
+    if (const auto sha_it = root.obj_val.find("richgate_sha256"); sha_it != root.obj_val.end()) {
+        if (sha_it->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "receipt JSON 'richgate_sha256' must be a 64-hex string";
+            return false;
+        }
+        std::array<std::uint8_t, 32> digest{};
+        if (!Ocsr14ParseHexSha256(sha_it->second.str_val, digest)) {
+            err_out = "receipt JSON 'richgate_sha256' must be 64 hex chars";
+            return false;
+        }
+        validated_richgate_sha256 = Ocsr14BytesToHex(digest.data(), digest.size());
+    }
     const auto it = root.obj_val.find("contextual_richgate_6f");
     if (it == root.obj_val.end() || it->second.kind == ReceiptJsonValue::Kind::Null) {
+        if (!validated_richgate_sha256.empty()) {
+            err_out = "receipt JSON 'richgate_sha256' requires an active 'contextual_richgate_6f' object";
+            return false;
+        }
         return true;  // Absent => disabled legacy behavior.
     }
     if (it->second.kind != ReceiptJsonValue::Kind::Object) {
@@ -5532,8 +5623,63 @@ bool ParseContextualRichgate6FFromReceiptJson(
         return false;
     }
     parsed.enabled = true;
-    out_gate = parsed;
+    parsed.richgate_sha256 = std::move(validated_richgate_sha256);
+    out_gate = std::move(parsed);
     return true;
+}
+
+CplmHead::CplmHead() : helper_state_(std::make_unique<HelperState>()) {}
+CplmHead::~CplmHead() {
+    ResetStatsWorker();
+    ResetOcsr14Decoder();
+}
+CplmHead::CplmHead(CplmHead&&) noexcept = default;
+CplmHead& CplmHead::operator=(CplmHead&&) noexcept = default;
+
+void CplmHead::SetUseStatsWorker(bool enabled) {
+    if (enabled) {
+        if (!helper_state_) {
+            helper_state_ = std::make_unique<HelperState>();
+        }
+        use_stats_worker_ = true;
+    } else {
+        use_stats_worker_ = false;
+        ResetStatsWorker();
+    }
+}
+
+void CplmHead::ResetStatsWorker() noexcept {
+    if (!helper_state_) return;
+    std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+    helper_state_->stats_worker.reset();
+}
+
+std::uint64_t CplmHead::stats_worker_calls() const noexcept {
+    if (!helper_state_) return 0u;
+    return helper_state_->stats_worker_calls.load(std::memory_order_relaxed);
+}
+
+void CplmHead::SetUseParallelOcsr14Decoder(bool enabled) {
+    if (enabled) {
+        if (!helper_state_) {
+            helper_state_ = std::make_unique<HelperState>();
+        }
+        use_parallel_ocsr14_decoder_ = true;
+    } else {
+        use_parallel_ocsr14_decoder_ = false;
+        ResetOcsr14Decoder();
+    }
+}
+
+void CplmHead::ResetOcsr14Decoder() noexcept {
+    if (!helper_state_) return;
+    std::lock_guard<std::mutex> lk(helper_state_->ocsr14_mu);
+    helper_state_->ocsr14_decoder.reset();
+}
+
+std::uint64_t CplmHead::ocsr14_decoder_calls() const noexcept {
+    if (!helper_state_) return 0u;
+    return helper_state_->ocsr14_decoder_calls.load(std::memory_order_relaxed);
 }
 
 }  // namespace sonder::backends::llamacpp

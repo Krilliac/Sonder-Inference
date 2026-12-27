@@ -5613,6 +5613,9 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
         info.cplm_lexical_resident_bytes = impl_->cplm_head->LexicalResidentBytes();
         info.cplm_lexical_allocated_bytes = impl_->cplm_head->LexicalAllocatedBytes();
         info.cplm_lex_receipt_sha256 = impl_->cplm_head->lex_receipt_sha256();
+        info.cplm_richgate_active = impl_->cplm_head->richgate_active();
+        info.cplm_richgate_schema = std::string(impl_->cplm_head->richgate_schema());
+        info.cplm_richgate_sha256 = impl_->cplm_head->richgate_sha256();
     }
     info.architecture = impl_->architecture;
     return info;
@@ -6173,6 +6176,10 @@ Status LlamaCppBackend::SaveSlot(std::int32_t slot_id, std::string_view root_dir
             if (impl_->worker_stop.load(std::memory_order_acquire)) {
                 return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
             }
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
             impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
@@ -6193,6 +6200,10 @@ Status LlamaCppBackend::SaveSlot(std::int32_t slot_id, std::string_view root_dir
             impl_->single_slot_active = true;
             run_immediately = true;
         } else {
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
         }
@@ -6308,6 +6319,10 @@ Status LlamaCppBackend::RestoreSlot(std::int32_t slot_id, std::string_view root_
             if (impl_->worker_stop.load(std::memory_order_acquire)) {
                 return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
             }
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
             impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
@@ -6328,6 +6343,10 @@ Status LlamaCppBackend::RestoreSlot(std::int32_t slot_id, std::string_view root_
             impl_->single_slot_active = true;
             run_immediately = true;
         } else {
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
         }
@@ -6430,6 +6449,10 @@ Status LlamaCppBackend::ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std
             if (impl_->worker_stop.load(std::memory_order_acquire)) {
                 return Status::Error(ErrorCode::kNotLoaded, "backend is unloading");
             }
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
             impl_->pending_exclusive_count.fetch_add(1, std::memory_order_release);
@@ -6450,6 +6473,10 @@ Status LlamaCppBackend::ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std
             impl_->single_slot_active = true;
             run_immediately = true;
         } else {
+            const std::size_t max_reqs = impl_->effective_max_pending_requests.load(std::memory_order_relaxed);
+            if (impl_->pending_queue.size() >= max_reqs) {
+                return Status::Error(ErrorCode::kOverloaded, "pending request queue full");
+            }
             impl_->pending_queue.push_back(&task);
             impl_->pending_count.fetch_add(1, std::memory_order_release);
         }

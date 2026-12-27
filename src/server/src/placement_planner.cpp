@@ -1003,10 +1003,10 @@ PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector
         }
         if (policy_gpus.empty()) {
             plan.warnings.emplace_back(
-                "device_policy 'igpu-only' found no integrated UMA GPU; falling back to CPU-only execution (0.0 MiB discrete GPU VRAM)");
+                "device_policy 'igpu-only' found no integrated UMA GPU; planning CPU-only execution");
         } else {
             plan.reasons.emplace_back(
-                "device_policy 'igpu-only' filtered out discrete GPUs (0.0 MiB discrete GPU VRAM allocated)");
+                "device_policy 'igpu-only' selected from integrated adapters in the planner; driver isolation unverified");
         }
     } else if (request.device_policy == DeviceSelectionPolicy::kCpuOnly) {
         request.device_hint = "cpu";

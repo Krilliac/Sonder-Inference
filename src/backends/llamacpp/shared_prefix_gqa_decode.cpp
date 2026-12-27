@@ -4103,6 +4103,10 @@ void GgmlNativeScalarScan(const GgmlQ8ScanDesc& s, bool native_q4) noexcept {
                 for (float& u : row.u) u *= a;
                 row.m = z;
             }
+            if (z == -std::numeric_limits<float>::infinity() &&
+                row.m == -std::numeric_limits<float>::infinity()) {
+                continue;
+            }
             const float w = std::exp(z - row.m);
             row.l += w;
             for (int j = 0; j < kGgmlQ8HeadDim; ++j) {

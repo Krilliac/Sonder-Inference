@@ -889,6 +889,9 @@ struct ModelInfo {
     std::uint64_t cplm_lexical_resident_bytes = 0;
     std::uint64_t cplm_lexical_allocated_bytes = 0;
     std::string cplm_lex_receipt_sha256{};
+    bool cplm_richgate_active = false;
+    std::string cplm_richgate_schema{};
+    std::string cplm_richgate_sha256{};
     sonder::inference::ModelArchitecture architecture =
         sonder::inference::ModelArchitecture::attention_only;
 };

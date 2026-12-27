@@ -75,6 +75,7 @@ sonder_add_module_tests(llamacpp
     test_wave15e_integration.cpp
     test_wave15f_integration.cpp
     test_wave15g_integration.cpp
+    test_wave15i_daybreak_vcache_gumbel_and_seams.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -84,6 +85,10 @@ if(TARGET sonder_llamacpp_tests)
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp sonder::inference)
     target_link_libraries(sonder_llamacpp_tests PRIVATE llama ggml)
     target_include_directories(sonder_llamacpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    if(SONDER_WAVE15I)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15I=1)
+        target_include_directories(sonder_llamacpp_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+    endif()
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"
         SONDER_LLAMACPP_TEMPLATES_DIR="${llamacpp_SOURCE_DIR}/models/templates"

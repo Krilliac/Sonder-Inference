@@ -63,6 +63,7 @@ sonder_add_module_tests(server
     tests/test_server_faults.cpp
     tests/test_server_residency.cpp
     tests/test_server_wave15g.cpp
+    tests/test_server_wave15i.cpp
     tests/test_server_runtime.cpp
     tests/test_residency_config.cpp
     tests/test_warmup_config.cpp

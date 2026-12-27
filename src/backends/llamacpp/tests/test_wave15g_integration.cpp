@@ -11,13 +11,17 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #ifdef _WIN32
@@ -594,4 +598,274 @@ TEST_CASE("wave15g (1): BackendModel observed_footprint and save_slot/restore_sl
     CHECK(had32_v->as_bool() == true);
     CHECK(enc_v->as_string() == "already_had32_rotated");
     CHECK(bytes_v->as_int() > 0);
+}
+
+TEST_CASE("wave15i SI-04: SaveSlot/RestoreSlot/ShiftSlot enforce max_pending_requests in single-slot queue") {
+    TempDir tmp;
+    const auto gguf = WriteSyntheticGlm4MoeGguf(tmp, "glm4moe_si04.gguf", /*mark_had32_metadata=*/false);
+
+    LlamaCppBackend be;
+    LoadOptions lo;
+    lo.model_path = PathToUtf8(gguf);
+    lo.n_ctx = 64;
+    lo.n_batch = 16;
+    lo.n_ubatch = 16;
+    lo.n_threads = 2;
+    lo.n_slots = 1;  // !batch_worker_running single-slot branch!
+    lo.use_mmap = false;
+    lo.max_pending_requests = 1;
+    REQUIRE(be.Load(lo).ok());
+
+    std::mutex mu;
+    std::condition_variable cv;
+    bool in_cb = false;
+    bool release_cb = false;
+
+    std::thread holder([&] {
+        GenerateRequest req;
+        req.prompt = {1, 2};
+        req.max_new_tokens = 2;
+        req.sampling.temperature = 0.0F;
+        (void)be.Generate(req, [&](const TokenEvent&) {
+            std::unique_lock<std::mutex> lk(mu);
+            in_cb = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release_cb; });
+            return true;
+        });
+    });
+
+    {
+        std::unique_lock<std::mutex> lk(mu);
+        REQUIRE(cv.wait_for(lk, std::chrono::seconds(5), [&] { return in_cb; }));
+    }
+
+    std::thread waiter([&] {
+        GenerateRequest req;
+        req.prompt = {1, 3};
+        req.max_new_tokens = 1;
+        req.sampling.temperature = 0.0F;
+        (void)be.Generate(req, {});
+    });
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (be.GetQueueStats().pending_requests < 1u && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::yield();
+    }
+    REQUIRE(be.GetQueueStats().pending_requests >= 1u);
+
+    const std::string root = PathToUtf8(tmp.path());
+    CHECK(be.SaveSlot(0, root, "s.slot").code == ErrorCode::kOverloaded);
+    CHECK(be.RestoreSlot(0, root, "s.slot").code == ErrorCode::kOverloaded);
+    CHECK(be.ShiftSlot(0, 0, 1).code == ErrorCode::kOverloaded);
+
+    {
+        std::lock_guard<std::mutex> lk(mu);
+        release_cb = true;
+    }
+    cv.notify_all();
+    holder.join();
+    waiter.join();
+}
+
+namespace {
+
+std::filesystem::path WriteSyntheticDenseLlamaGguf(const TempDir& dir, const std::string& filename) {
+    constexpr std::uint64_t kAlign = 32u;
+    constexpr std::uint64_t kDim = 64u;
+    constexpr std::uint64_t kFfn = 128u;
+    constexpr std::uint64_t kVocab = 320u;
+
+    std::vector<std::string> tokens;
+    std::vector<std::int32_t> types;
+    tokens.reserve(kVocab);
+    types.reserve(kVocab);
+    tokens.emplace_back("<unk>"); types.push_back(2);
+    tokens.emplace_back("<s>");   types.push_back(3);
+    tokens.emplace_back("</s>");  types.push_back(3);
+    for (int i = 0; i < 256; ++i) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", i);
+        tokens.emplace_back(buf);
+        types.push_back(6);
+    }
+    for (int i = 32; i < 93; ++i) {
+        tokens.emplace_back(1, static_cast<char>(i));
+        types.push_back(1);
+    }
+    std::vector<float> scores(kVocab, 0.0F);
+
+    std::vector<TensorSpec> tensors = {
+        {"token_embd.weight", {kDim, kVocab}, 0u},
+        {"output_norm.weight", {kDim}, 0u},
+        {"output.weight", {kDim, kVocab}, 0u},
+        {"blk.0.attn_norm.weight", {kDim}, 0u},
+        {"blk.0.attn_q.weight", {kDim, kDim}, 0u},
+        {"blk.0.attn_k.weight", {kDim, kDim}, 0u},
+        {"blk.0.attn_v.weight", {kDim, kDim}, 0u},
+        {"blk.0.attn_output.weight", {kDim, kDim}, 0u},
+        {"blk.0.ffn_norm.weight", {kDim}, 0u},
+        {"blk.0.ffn_gate.weight", {kDim, kFfn}, 0u},
+        {"blk.0.ffn_down.weight", {kFfn, kDim}, 0u},
+        {"blk.0.ffn_up.weight", {kDim, kFfn}, 0u},
+    };
+
+    std::vector<std::uint8_t> hdr;
+    hdr.reserve(16384);
+    hdr.push_back('G'); hdr.push_back('G'); hdr.push_back('U'); hdr.push_back('F');
+    PushU32(hdr, 3u);
+    PushU64(hdr, static_cast<std::uint64_t>(tensors.size()));
+    PushU64(hdr, 20u);
+
+    KvStr(hdr, "general.architecture", "llama");
+    KvStr(hdr, "general.name", "si05 dense llama");
+    KvU32(hdr, "general.alignment", static_cast<std::uint32_t>(kAlign));
+    KvU32(hdr, "general.file_type", 0u);
+    KvU32(hdr, "llama.context_length", 128u);
+    KvU32(hdr, "llama.embedding_length", static_cast<std::uint32_t>(kDim));
+    KvU32(hdr, "llama.block_count", 1u);
+    KvU32(hdr, "llama.feed_forward_length", static_cast<std::uint32_t>(kFfn));
+    KvU32(hdr, "llama.attention.head_count", 4u);
+    KvU32(hdr, "llama.attention.head_count_kv", 4u);
+    KvF32(hdr, "llama.attention.layer_norm_rms_epsilon", 1.0e-5F);
+    KvF32(hdr, "llama.rope.freq_base", 10000.0F);
+    KvU32(hdr, "llama.rope.dimension_count", 16u);
+    KvStr(hdr, "tokenizer.ggml.model", "llama");
+    KvStrArr(hdr, "tokenizer.ggml.tokens", tokens);
+    KvF32Arr(hdr, "tokenizer.ggml.scores", scores);
+    KvI32Arr(hdr, "tokenizer.ggml.token_type", types);
+    KvU32(hdr, "tokenizer.ggml.bos_token_id", 1u);
+    KvU32(hdr, "tokenizer.ggml.eos_token_id", 2u);
+    KvU32(hdr, "tokenizer.ggml.unknown_token_id", 0u);
+
+    std::uint64_t offset = 0u;
+    std::vector<std::uint64_t> sizes;
+    for (const auto& t : tensors) {
+        std::uint64_t elems = 1u;
+        for (std::uint64_t d : t.shape) elems *= d;
+        const std::uint64_t bytes = elems * sizeof(float);
+        sizes.push_back(bytes);
+        PushStr(hdr, t.name);
+        PushU32(hdr, static_cast<std::uint32_t>(t.shape.size()));
+        for (std::uint64_t d : t.shape) PushU64(hdr, d);
+        PushU32(hdr, t.ggml_type);
+        PushU64(hdr, offset);
+        offset = (offset + bytes + kAlign - 1u) & ~(kAlign - 1u);
+    }
+    while ((hdr.size() % kAlign) != 0u) hdr.push_back(0u);
+
+    const auto out_path = dir.file(filename);
+    std::ofstream ofs(out_path, std::ios::binary);
+    REQUIRE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(hdr.data()), static_cast<std::streamsize>(hdr.size()));
+    std::vector<float> buf;
+    for (std::size_t i = 0; i < tensors.size(); ++i) {
+        const std::size_t elems = static_cast<std::size_t>(sizes[i] / sizeof(float));
+        const bool is_norm = tensors[i].name.find("norm") != std::string::npos;
+        buf.assign(elems, is_norm ? 1.0F : 0.01F);
+        ofs.write(reinterpret_cast<const char*>(buf.data()), static_cast<std::streamsize>(sizes[i]));
+        const std::uint64_t pad = ((sizes[i] + kAlign - 1u) & ~(kAlign - 1u)) - sizes[i];
+        if (pad > 0u) {
+            const std::vector<char> z(static_cast<std::size_t>(pad), 0);
+            ofs.write(z.data(), static_cast<std::streamsize>(pad));
+        }
+    }
+    ofs.close();
+    return out_path;
+}
+
+}  // namespace
+
+TEST_CASE("wave15i SI-05: failed MoE load and mixed MoE/non-MoE unload reset moe_routing_telemetry") {
+    TempDir tmp;
+    const auto gguf_moe = WriteSyntheticGlm4MoeGguf(tmp, "si05_moe.gguf", /*mark_had32_metadata=*/false);
+    const auto gguf_dense = WriteSyntheticDenseLlamaGguf(tmp, "si05_dense.gguf");
+    const auto gguf_corrupt = tmp.file("si05_corrupt.gguf");
+    {
+        std::ofstream bad(gguf_corrupt, std::ios::binary);
+        const std::string garbage(64u, 'X');
+        bad.write(garbage.data(), static_cast<std::streamsize>(garbage.size()));
+    }
+
+    // 1. Failed MoE load followed by valid non-MoE model on the same backend:
+    //    diagnostics MUST be present and moe_routing_telemetry MUST be absent.
+    {
+        si::LlamaCppBackendOptions bopts;
+        bopts.model_dirs = {PathToUtf8(tmp.path())};
+        bopts.context_length = 64;
+        bopts.batch_size = 16;
+        bopts.ubatch_size = 16;
+        bopts.threads = 2;
+        bopts.slots = 1;
+        bopts.use_mmap = false;
+        bopts.enable_fused_q4_cpu_moe_swiglu = true;
+        auto backend = si::make_llamacpp_backend(bopts);
+        REQUIRE(backend != nullptr);
+
+        si::ModelLoadOptions bad;
+        bad.model = "si05_corrupt.gguf";
+        CHECK_FALSE(backend->load_model(bad).ok());
+
+        si::ModelLoadOptions dense_opt;
+        dense_opt.model = "si05_dense.gguf";
+        auto dense_res = backend->load_model(dense_opt);
+        REQUIRE_MESSAGE(dense_res.ok(), dense_res.status().message());
+        auto dense_model = std::move(dense_res.value());
+        (void)dense_model;
+
+        const auto rt = backend->runtime_status();
+        REQUIRE(rt.has_value());
+        REQUIRE(rt->diagnostics.has_value());
+        CHECK(rt->diagnostics->find("moe_routing_telemetry") == nullptr);
+    }
+
+    // 2. True mixed residency: load MoE + non-MoE simultaneously, verify active,
+    //    then unload ONLY MoE while non-MoE remains loaded; diagnostics MUST stay
+    //    present and moe_routing_telemetry MUST be cleared.
+    {
+        si::LlamaCppBackendOptions bopts;
+        bopts.model_dirs = {PathToUtf8(tmp.path())};
+        bopts.context_length = 64;
+        bopts.batch_size = 16;
+        bopts.ubatch_size = 16;
+        bopts.threads = 2;
+        bopts.slots = 1;
+        bopts.use_mmap = false;
+        bopts.enable_fused_q4_cpu_moe_swiglu = true;
+        bopts.cpu_moe_down_encoding = "already_had32_rotated";
+        auto backend = si::make_llamacpp_backend(bopts);
+        REQUIRE(backend != nullptr);
+
+        si::ModelLoadOptions dense_opt;
+        dense_opt.model = "si05_dense.gguf";
+        auto dense_res = backend->load_model(dense_opt);
+        REQUIRE_MESSAGE(dense_res.ok(), dense_res.status().message());
+        auto dense_model = std::move(dense_res.value());
+        (void)dense_model;
+        {
+            const auto rt0 = backend->runtime_status();
+            REQUIRE(rt0.has_value());
+            REQUIRE(rt0->diagnostics.has_value());
+            CHECK(rt0->diagnostics->find("moe_routing_telemetry") == nullptr);
+        }
+
+        {
+            si::ModelLoadOptions m1;
+            m1.model = "si05_moe.gguf";
+            auto loaded1 = backend->load_model(m1);
+            REQUIRE_MESSAGE(loaded1.ok(), loaded1.status().message());
+            auto moe_model = std::move(loaded1.value());
+            const auto rt1 = backend->runtime_status();
+            REQUIRE(rt1.has_value());
+            REQUIRE(rt1->diagnostics.has_value());
+            const auto* tel = rt1->diagnostics->find("moe_routing_telemetry");
+            REQUIRE(tel != nullptr);
+            CHECK(tel->as_object().find("offload_active")->as_bool() == true);
+        }
+        // Only moe_model left scope; dense_model is STILL loaded.
+        const auto rt2 = backend->runtime_status();
+        REQUIRE(rt2.has_value());
+        REQUIRE(rt2->diagnostics.has_value());
+        CHECK(rt2->diagnostics->find("moe_routing_telemetry") == nullptr);
+    }
 }

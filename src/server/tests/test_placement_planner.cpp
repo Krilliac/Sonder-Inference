@@ -1830,7 +1830,7 @@ TEST_CASE("wave15h: DeviceSelectionPolicy kIntegratedGpuOnly strictly filters di
         CHECK(plan.profile.device == std::optional<std::string>("Vulkan1"));
         CHECK(plan.recommended_devices == std::vector<std::string>{"Vulkan1"});
         CHECK_FALSE(plan.multi_gpu_spread.active);
-        CHECK(any_contains(plan.reasons, "0.0 MiB discrete GPU VRAM"));
+        CHECK(any_contains(plan.reasons, "driver isolation unverified"));
     }
 
     // 2b. Under kDiscreteGpuPreferred, picks discrete RTX 5070 Ti over UMA iGPU.

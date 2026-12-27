@@ -437,7 +437,11 @@ struct ActiveModelEntry {
     std::string target_identity;
     lc::SpeculativeLoadInfo spec_info;
     bool fim = false;  // the model's vocabulary has FIM prefix/suffix/middle tokens
+    bool moe_active = false;
     std::string cplm_lex_receipt_sha256;  // optional bounded receipt SHA-256 (empty on legacy/non-CPLM)
+    bool cplm_richgate_active = false;
+    std::string cplm_richgate_schema;
+    std::string cplm_richgate_sha256;
 };
 
 struct RuntimeState {
@@ -549,13 +553,24 @@ struct RuntimeState {
 
     std::uint64_t RegisterModel(std::uint32_t n_ctx, bool gpu_offload, bool uma_target, std::string target_identity,
                                 lc::SpeculativeLoadInfo spec_info, std::shared_ptr<lc::KvTelemetry> kv,
-                                bool fim = false, std::string cplm_lex_receipt_sha256 = {}) {
+                                bool fim = false, bool moe_active = false,
+                                std::string cplm_lex_receipt_sha256 = {},
+                                bool cplm_richgate_active = false,
+                                std::string cplm_richgate_schema = {},
+                                std::string cplm_richgate_sha256 = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             id = next_model_id++;
             active_models.push_back(ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity,
-                                                     std::move(spec_info), fim, std::move(cplm_lex_receipt_sha256)});
+                                                     std::move(spec_info), fim, moe_active,
+                                                     std::move(cplm_lex_receipt_sha256),
+                                                     cplm_richgate_active,
+                                                     std::move(cplm_richgate_schema),
+                                                     std::move(cplm_richgate_sha256)});
+#if defined(SONDER_HAS_SERVER)
+            if (moe_active && moe_telemetry) moe_telemetry->set_offload_active(true);
+#endif
         }
         if (kv) {
             kv_registry->Register(id, std::move(target_identity), std::move(kv));
@@ -574,9 +589,11 @@ struct RuntimeState {
                                [id](const lc::ModelBackendStatsSnapshot& s) noexcept { return s.model_id == id; }),
                 backend_stats_by_model.end());
 #if defined(SONDER_HAS_SERVER)
-            if (active_models.empty() && moe_telemetry) {
-                moe_telemetry->set_offload_active(false);
-                moe_telemetry->reset();
+            if (moe_telemetry) {
+                const bool any_moe = std::any_of(active_models.begin(), active_models.end(),
+                    [](const ActiveModelEntry& e) noexcept { return e.moe_active; });
+                moe_telemetry->set_offload_active(any_moe);
+                if (!any_moe) moe_telemetry->reset();
             }
 #endif
         }
@@ -1028,13 +1045,16 @@ struct RuntimeState {
         status.effective_execution = BuildEffectiveExecutionLocked();
         const bool has_backend_stats = !backend_stats_by_model.empty();
         bool has_any_lex_receipt = false;
+        bool has_any_richgate = false;
         for (const ActiveModelEntry& e : active_models) {
             if (!e.cplm_lex_receipt_sha256.empty()) {
                 has_any_lex_receipt = true;
-                break;
+            }
+            if (e.cplm_richgate_active || !e.cplm_richgate_sha256.empty()) {
+                has_any_richgate = true;
             }
         }
-        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt) {
+        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt || has_any_richgate) {
             json::Object diag;
             if (configured_chat_template_override) {
                 json::Object tpl{{"overridden", true}};
@@ -1140,12 +1160,21 @@ struct RuntimeState {
                     {"scored_tokens", cplm.scored_tokens},
                     {"total_touched_vocab", cplm.total_touched_vocab},
                     {"max_touched_vocab", cplm.max_touched_vocab},
-                    {"last_touched_vocab", cplm.last_touched_vocab}};
-                if (has_any_lex_receipt) {
-                    for (const ActiveModelEntry& e : active_models) {
-                        if (!e.cplm_lex_receipt_sha256.empty()) {
-                            cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
-                        }
+                    {"last_touched_vocab", cplm.last_touched_vocab},
+                    {"richgate_active", false}};
+                for (const ActiveModelEntry& e : active_models) {
+                    if (!e.cplm_lex_receipt_sha256.empty()) {
+                        cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                    }
+                    if (e.cplm_richgate_active) {
+                        cplm_obj.set("richgate_active", true);
+                        cplm_obj.set("richgate_schema",
+                                     e.cplm_richgate_schema.empty()
+                                         ? std::string("contextual_richgate_6f_v1")
+                                         : e.cplm_richgate_schema);
+                    }
+                    if (!e.cplm_richgate_sha256.empty()) {
+                        cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
                     }
                 }
                 diag.set("cplm", std::move(cplm_obj));
@@ -1154,11 +1183,21 @@ struct RuntimeState {
                         {"rollback_checks", swa_rollback.rollback_checks},
                         {"rollback_rejections", swa_rollback.rollback_rejections}});
                 }
-            } else if (has_any_lex_receipt) {
-                json::Object cplm_obj;
+            } else if (has_any_lex_receipt || has_any_richgate) {
+                json::Object cplm_obj{{"richgate_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
                     if (!e.cplm_lex_receipt_sha256.empty()) {
                         cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                    }
+                    if (e.cplm_richgate_active) {
+                        cplm_obj.set("richgate_active", true);
+                        cplm_obj.set("richgate_schema",
+                                     e.cplm_richgate_schema.empty()
+                                         ? std::string("contextual_richgate_6f_v1")
+                                         : e.cplm_richgate_schema);
+                    }
+                    if (!e.cplm_richgate_sha256.empty()) {
+                        cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
                     }
                 }
                 diag.set("cplm", std::move(cplm_obj));
@@ -1445,6 +1484,9 @@ public:
     [[nodiscard]] std::optional<BackendModelFootprint> observed_footprint() const override {
         BackendModelFootprint fp{};
         const bool is_gpu = offload_ && offload_->gpu_layers > 0;
+        const bool partial_gpu = is_gpu &&
+            (offload_->gpu_layers < offload_->total_layers || offload_->tensor_overrides ||
+             !offload_->output_on_gpu);
         const std::uint64_t bpt = kv_telemetry_handle_ ? kv_telemetry_handle_->BytesPerToken() : 0u;
         const std::uint64_t ctx = static_cast<std::uint64_t>(desc_.context_length);
         const std::uint64_t kv_bytes =
@@ -1455,7 +1497,7 @@ public:
                        : bpt * ctx);
         const auto moe_diag = runtime_.GetFusedQ4CpuMoeDiagnostics();
         if (is_gpu) {
-            fp.vram_weights_bytes = desc_.size_bytes;
+            if (!partial_gpu) fp.vram_weights_bytes = desc_.size_bytes;
             fp.vram_kv_cache_bytes = kv_bytes;
             fp.ram_workspace_bytes = moe_diag.resident_bytes;
         } else {
@@ -2998,10 +3040,6 @@ public:
         runtime.SetKvTelemetry(kv_telemetry);
 #if defined(SONDER_HAS_SERVER)
         if (runtime_state_ && runtime_state_->moe_telemetry) {
-            const bool moe_active = lo.enable_fused_q4_cpu_moe_swiglu || lo.moe_cache_mib > 0;
-            if (moe_active) {
-                runtime_state_->moe_telemetry->set_offload_active(true);
-            }
             runtime.SetMoeRoutingObserver(
                 [tel = runtime_state_->moe_telemetry](std::uint32_t layer_id, std::uint32_t expert_id) {
                     tel->record_expert_access(layer_id, expert_id, /*cache_hit=*/true);
@@ -3145,9 +3183,12 @@ public:
         }
         const std::uint32_t loaded_slots = std::max<std::uint32_t>(1u, runtime.SlotCount());
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
+        const bool moe_active_for_model =
+            runtime.GetFusedQ4CpuMoeDiagnostics().effective || lo.moe_cache_mib > 0;
         const std::uint64_t model_id = runtime_state_->RegisterModel(
             info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim,
-            info.cplm_lex_receipt_sha256);
+            moe_active_for_model, info.cplm_lex_receipt_sha256,
+            info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256);
         runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {
             // Direct kv.sequence.usage emission from the decode thread: a bounded,

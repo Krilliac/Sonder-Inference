@@ -682,10 +682,19 @@ add_library(sonder_backend_llamacpp STATIC
     routed_predispatch_avx2.cpp
     routed_cpu_moe.cpp
     live_cpu_moe.cpp
+    vcache_topology.cpp
 )
 if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
    AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
    AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM64|aarch64|arm64")
+    option(SONDER_WAVE15I "CPU fused Gumbel head and batched B=2..4 Had32/Q4_0 micro-GEMM" ON)
+    if(SONDER_WAVE15I)
+        target_sources(sonder_backend_llamacpp PRIVATE wave21_vcache_gumbel.cpp constants21.cpp wave15i_head.hpp)
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15I=1)
+        target_include_directories(sonder_backend_llamacpp PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+        set_source_files_properties(wave21_vcache_gumbel.cpp PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
+    endif()
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
         shared_prefix_gqa_q4_avx2.cpp

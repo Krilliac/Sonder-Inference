@@ -1303,6 +1303,12 @@ int cmd_help(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // The restricted worker path is disabled until an OS admission broker and
+    // a Vulkan-only worker are available. A request or this marker grants no lease.
+    if (cli::detail::env_value({}, "SONDER_REQUIRE_IGPU_ISOLATION").has_value()) {
+        err() << "error: isolated iGPU worker unavailable in this build\n";
+        return cli::kExitUsage;
+    }
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
     if (args.empty()) {
