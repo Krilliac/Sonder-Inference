@@ -92,6 +92,7 @@ sonder_add_module_tests(llamacpp
     test_wave15w_si.cpp
     test_wave15x_si.cpp
     test_wave15y_si.cpp
+    test_wave15z_si.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -100,6 +101,9 @@ if(TARGET sonder_llamacpp_tests)
     # after the backend so single-pass GNU ld sees it after the archive that needs it.
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp sonder::inference)
     target_link_libraries(sonder_llamacpp_tests PRIVATE llama ggml)
+    if(WIN32)
+        target_link_libraries(sonder_llamacpp_tests PRIVATE ws2_32)
+    endif()
     target_include_directories(sonder_llamacpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
     if(SONDER_WAVE15I)
         target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15I=1)

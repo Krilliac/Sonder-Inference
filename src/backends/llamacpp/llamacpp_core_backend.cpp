@@ -957,6 +957,7 @@ struct RuntimeState {
         snap.ngram_mod = runtime.GetNgramModDiagnostics();
         snap.w2_repack = runtime.GetW2RepackDiagnostics();
         snap.tree2_lazy = runtime.GetTree2LazyDiagnostics();
+        snap.concurrent_spec_cost_gate = runtime.GetConcurrentSpecCostDiagnostics();
         std::lock_guard<std::mutex> lock(mutex);
         const bool is_active = std::any_of(active_models.begin(), active_models.end(),
                                            [model_id](const ActiveModelEntry& e) noexcept {
@@ -1601,6 +1602,8 @@ struct RuntimeState {
                 }
 #endif
                 diag.set("batch_planner", lc::BuildBatchPlannerDiagnosticsJson(batch_planner));
+                diag.set("concurrent_spec_cost_gate",
+                         lc::BuildConcurrentSpecCostGateDiagnosticsJson(agg.concurrent_spec_cost_gate));
                 json::Object cplm_obj{
                     {"scored_tokens", cplm.scored_tokens},
                     {"total_touched_vocab", cplm.total_touched_vocab},

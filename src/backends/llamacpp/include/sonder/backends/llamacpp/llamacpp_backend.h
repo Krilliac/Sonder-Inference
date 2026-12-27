@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -1428,6 +1429,17 @@ struct NgramModDiagnostics {
     std::size_t current_draft_cap = 0;
 };
 
+// Bounded read-only ConcurrentSpecCostGate regression diagnostics (Wave-15Z).
+struct ConcurrentSpecCostDiagnostics {
+    double plain_ms_per_tok_ema = 0.0;
+    double spec_ms_per_tok_ema = 0.0;
+    std::uint32_t plain_samples = 0;
+    std::uint32_t spec_samples = 0;
+    std::uint32_t cooldown_remaining = 0;
+    std::uint32_t regression_trips = 0;
+    bool regressed = false;
+};
+
 // Per-model backend stats snapshot keyed by `model_id` (Daybreak Rank 9).
 struct ModelBackendStatsSnapshot {
     std::uint64_t model_id = 0;
@@ -1451,12 +1463,20 @@ struct ModelBackendStatsSnapshot {
     NgramModDiagnostics ngram_mod{};
     W2RepackDiagnostics w2_repack{};
     Tree2LazyDiagnostics tree2_lazy{};
+    ConcurrentSpecCostDiagnostics concurrent_spec_cost_gate{};
 };
 
 // Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
 [[nodiscard]] inline ModelBackendStatsSnapshot AggregateModelBackendStats(
     std::span<const ModelBackendStatsSnapshot> snapshots) {
     ModelBackendStatsSnapshot agg{};
+    double conc_plain_wsum = 0.0;
+    std::uint64_t conc_plain_w = 0u;
+    double conc_spec_wsum = 0.0;
+    std::uint64_t conc_spec_w = 0u;
+    std::uint64_t conc_plain_samples = 0u;
+    std::uint64_t conc_spec_samples = 0u;
+    std::uint64_t conc_regression_trips = 0u;
     for (const ModelBackendStatsSnapshot& s : snapshots) {
         agg.queue_stats.pending_requests += s.queue_stats.pending_requests;
         agg.queue_stats.pending_prompt_bytes += s.queue_stats.pending_prompt_bytes;
@@ -1687,6 +1707,43 @@ struct ModelBackendStatsSnapshot {
                 agg.tree2_lazy.sha256 = s.tree2_lazy.sha256;
             }
         }
+
+        const auto& cg = s.concurrent_spec_cost_gate;
+        conc_plain_samples += cg.plain_samples;
+        conc_spec_samples += cg.spec_samples;
+        conc_regression_trips += cg.regression_trips;
+        if (cg.plain_samples > 0u && std::isfinite(cg.plain_ms_per_tok_ema) &&
+            cg.plain_ms_per_tok_ema > 0.0) {
+            conc_plain_wsum += cg.plain_ms_per_tok_ema * static_cast<double>(cg.plain_samples);
+            conc_plain_w += cg.plain_samples;
+        }
+        if (cg.spec_samples > 0u && std::isfinite(cg.spec_ms_per_tok_ema) &&
+            cg.spec_ms_per_tok_ema > 0.0) {
+            conc_spec_wsum += cg.spec_ms_per_tok_ema * static_cast<double>(cg.spec_samples);
+            conc_spec_w += cg.spec_samples;
+        }
+        if (cg.cooldown_remaining > agg.concurrent_spec_cost_gate.cooldown_remaining) {
+            agg.concurrent_spec_cost_gate.cooldown_remaining = cg.cooldown_remaining;
+        }
+        agg.concurrent_spec_cost_gate.regressed =
+            agg.concurrent_spec_cost_gate.regressed || cg.regressed;
+    }
+    const auto clamp_u32 = [](std::uint64_t v) noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(v, std::numeric_limits<std::uint32_t>::max()));
+    };
+    agg.concurrent_spec_cost_gate.plain_samples = clamp_u32(conc_plain_samples);
+    agg.concurrent_spec_cost_gate.spec_samples = clamp_u32(conc_spec_samples);
+    agg.concurrent_spec_cost_gate.regression_trips = clamp_u32(conc_regression_trips);
+    if (conc_plain_w > 0u && std::isfinite(conc_plain_wsum) && conc_plain_wsum > 0.0) {
+        const double avg = conc_plain_wsum / static_cast<double>(conc_plain_w);
+        agg.concurrent_spec_cost_gate.plain_ms_per_tok_ema =
+            (std::isfinite(avg) && avg > 0.0) ? avg : 0.0;
+    }
+    if (conc_spec_w > 0u && std::isfinite(conc_spec_wsum) && conc_spec_wsum > 0.0) {
+        const double avg = conc_spec_wsum / static_cast<double>(conc_spec_w);
+        agg.concurrent_spec_cost_gate.spec_ms_per_tok_ema =
+            (std::isfinite(avg) && avg > 0.0) ? avg : 0.0;
     }
     return agg;
 }
@@ -2254,6 +2311,7 @@ public:
     [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
     [[nodiscard]] SwaRollbackDiagnostics GetSwaRollbackDiagnostics() const noexcept;
     [[nodiscard]] SuffixCostDiagnostics GetSuffixCostDiagnostics() const noexcept;
+    [[nodiscard]] ConcurrentSpecCostDiagnostics GetConcurrentSpecCostDiagnostics() const noexcept;
 
 private:
     struct Impl;

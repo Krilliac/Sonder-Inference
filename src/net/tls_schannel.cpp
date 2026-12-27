@@ -490,7 +490,7 @@ Result<std::unique_ptr<TlsStream>> tls_connect(NativeSocket socket, const std::s
         }
         pins.push_back(std::move(fp).value());
     }
-    const bool pin_only = !pins.empty() && options.ca_bundle_path.empty() && !options.insecure_skip_verify;
+    const bool pin_only = options.has_pin() && options.ca_bundle_path.empty() && !options.insecure_skip_verify;
     const bool verify_chain = !options.insecure_skip_verify && !pin_only;
     const std::string& name = options.server_name.empty() ? host : options.server_name;
     StorePtr bundle;

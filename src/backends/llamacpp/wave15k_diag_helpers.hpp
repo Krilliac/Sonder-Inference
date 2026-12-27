@@ -2,6 +2,7 @@
 // Seam 3 BatchPlannerDiagnostics JSON serialization.
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -111,6 +112,27 @@ struct PartialOffloadWeightSplit {
         {"estimator_decode_samples", batch_planner.estimator_decode_samples},
         {"estimator_mixed_samples", batch_planner.estimator_mixed_samples},
         {"estimator_last_observed_ms", batch_planner.estimator_last_observed_ms}};
+}
+
+[[nodiscard]] inline sonder::inference::json::Object BuildConcurrentSpecCostGateDiagnosticsJson(
+    const ConcurrentSpecCostDiagnostics& cost_gate) {
+    namespace json = sonder::inference::json;
+    const double plain_ema =
+        (std::isfinite(cost_gate.plain_ms_per_tok_ema) && cost_gate.plain_ms_per_tok_ema > 0.0)
+            ? cost_gate.plain_ms_per_tok_ema
+            : 0.0;
+    const double spec_ema =
+        (std::isfinite(cost_gate.spec_ms_per_tok_ema) && cost_gate.spec_ms_per_tok_ema > 0.0)
+            ? cost_gate.spec_ms_per_tok_ema
+            : 0.0;
+    return json::Object{
+        {"plain_ms_per_tok_ema", plain_ema},
+        {"spec_ms_per_tok_ema", spec_ema},
+        {"plain_samples", static_cast<std::uint64_t>(cost_gate.plain_samples)},
+        {"spec_samples", static_cast<std::uint64_t>(cost_gate.spec_samples)},
+        {"regression_trips", static_cast<std::uint64_t>(cost_gate.regression_trips)},
+        {"cooldown_remaining", static_cast<std::uint64_t>(cost_gate.cooldown_remaining)},
+        {"regressed", cost_gate.regressed}};
 }
 
 }  // namespace sonder::backends::llamacpp

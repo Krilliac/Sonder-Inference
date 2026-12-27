@@ -1718,6 +1718,29 @@ struct LlamaCppBackend::Impl {
         suffix_cost_diag = snap;
     }
 
+    // Wave-15Z: bounded read-only ConcurrentSpecCostGate regression diagnostics.
+    mutable std::mutex concurrent_cost_diag_mu;
+    ConcurrentSpecCostDiagnostics concurrent_cost_diag{};
+
+    void RecordConcurrentSpecCostSnapshot(const ConcurrentSpecCostSnapshot& st) noexcept {
+        ConcurrentSpecCostDiagnostics snap{};
+        snap.plain_ms_per_tok_ema =
+            (std::isfinite(st.plain_ms_per_tok_ema) && st.plain_ms_per_tok_ema > 0.0)
+                ? st.plain_ms_per_tok_ema
+                : 0.0;
+        snap.spec_ms_per_tok_ema =
+            (std::isfinite(st.spec_ms_per_tok_ema) && st.spec_ms_per_tok_ema > 0.0)
+                ? st.spec_ms_per_tok_ema
+                : 0.0;
+        snap.plain_samples = st.plain_samples;
+        snap.spec_samples = st.spec_samples;
+        snap.cooldown_remaining = st.cooldown_remaining;
+        snap.regression_trips = st.regression_trips;
+        snap.regressed = st.regressed;
+        std::lock_guard<std::mutex> lk(concurrent_cost_diag_mu);
+        concurrent_cost_diag = snap;
+    }
+
     // Wave-16 lane07 Rank 11: committed CPLM touched_vocab aggregate counters (zero token IDs).
     std::atomic<std::uint64_t> stat_cplm_scored_tokens{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_total{0};
@@ -2627,6 +2650,10 @@ struct LlamaCppBackend::Impl {
         {
             std::lock_guard<std::mutex> lk(suffix_cost_diag_mu);
             suffix_cost_diag = {};
+        }
+        {
+            std::lock_guard<std::mutex> lk(concurrent_cost_diag_mu);
+            concurrent_cost_diag = {};
         }
         stat_cplm_scored_tokens.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_total.store(0u, std::memory_order_relaxed);
@@ -7933,6 +7960,14 @@ SuffixCostDiagnostics LlamaCppBackend::GetSuffixCostDiagnostics() const noexcept
     if (!impl_) return out;
     std::lock_guard<std::mutex> lk(impl_->suffix_cost_diag_mu);
     out = impl_->suffix_cost_diag;
+    return out;
+}
+
+ConcurrentSpecCostDiagnostics LlamaCppBackend::GetConcurrentSpecCostDiagnostics() const noexcept {
+    ConcurrentSpecCostDiagnostics out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->concurrent_cost_diag_mu);
+    out = impl_->concurrent_cost_diag;
     return out;
 }
 
@@ -14767,6 +14802,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
                     (void)concurrent_cost_gate.ObserveSpecStep(step_ms, total_committed_step, total_drafted_step,
                                                                total_accepted_step, concurrent_spec_policy);
+                    RecordConcurrentSpecCostSnapshot(concurrent_cost_gate.Snapshot());
 
                     active.erase(std::remove_if(active.begin(), active.end(),
                                                 [](const auto& sp) { return sp->task == nullptr; }),
@@ -15506,6 +15542,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             if (concurrent_cost_gate.IsRegressed()) {
                 concurrent_cost_gate.NotePlainStepInCooldown();
             }
+            RecordConcurrentSpecCostSnapshot(concurrent_cost_gate.Snapshot());
         }
 
         active.erase(std::remove_if(active.begin(), active.end(),

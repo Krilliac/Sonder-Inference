@@ -2999,7 +2999,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             const std::size_t blob_sz = static_cast<std::size_t>(blob_len);
             bool unpacked_ok = false;
             bool used_reusable = false;
-            if (out_head.use_parallel_ocsr14_decoder_) {
+            if (out_head.use_parallel_ocsr14_decoder()) {
                 if (!out_head.helper_state_) {
                     out_head.helper_state_ = std::make_unique<HelperState>();
                 }
@@ -3025,7 +3025,7 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                         blob_ptr, blob_sz, unpacked, err_out, UseCplmAvx2(), expected_blob_ptr);
                 }
             }
-            if (!used_reusable && !out_head.use_parallel_ocsr14_decoder_) {
+            if (!used_reusable && !out_head.use_parallel_ocsr14_decoder()) {
                 unpacked_ok = UnpackOcsr14Ans(
                     blob_ptr, blob_sz, unpacked, err_out, UseCplmAvx2(), expected_blob_ptr);
             }
@@ -3737,7 +3737,7 @@ bool CplmHead::BuildFromWeights(const CplmConfig& cfg, CplmWeights weights,
     if (!candidate.Finalize(err_out)) {
         return false;
     }
-    const bool keep_parallel_ocsr14 = out_head.use_parallel_ocsr14_decoder_;
+    const bool keep_parallel_ocsr14 = out_head.use_parallel_ocsr14_decoder();
     auto keep_helper_state = std::move(out_head.helper_state_);
     out_head = std::move(candidate);
     out_head.use_stats_worker_ = cfg.use_stats_worker;
@@ -3976,8 +3976,9 @@ void CplmHead::ProjectSymQK(const float* h_normed, std::int32_t doc_pos, float* 
     DispatchCplmMatVec(w_.k_sym_proj.data(), h_normed, dc, d, out_k);
     RmsNormInPlace(out_q, w_.q_sym_norm.data(), dc, cfg_.rms_norm_eps);
     RmsNormInPlace(out_k, w_.k_sym_norm.data(), dc, cfg_.rms_norm_eps);
-    ApplySplitHalfRopeInPlace(out_q, dc, doc_pos, inv_freq_sym_);
-    ApplySplitHalfRopeInPlace(out_k, dc, doc_pos, inv_freq_sym_);
+    const auto freqs = inv_freq_sym();
+    ApplySplitHalfRopeInPlace(out_q, dc, doc_pos, freqs);
+    ApplySplitHalfRopeInPlace(out_k, dc, doc_pos, freqs);
 }
 
 void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* out_q, float* out_k) const noexcept {
@@ -3989,8 +3990,9 @@ void CplmHead::ProjectIndQK(const float* h_normed, std::int32_t doc_pos, float* 
     DispatchCplmMatVec(w_.k_ind_proj.data(), h_normed, dc, d, out_k);
     RmsNormInPlace(out_q, w_.q_ind_norm.data(), dc, cfg_.rms_norm_eps);
     RmsNormInPlace(out_k, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
-    ApplySplitHalfRopeInPlace(out_q + off, rdim, doc_pos, inv_freq_ind_);
-    ApplySplitHalfRopeInPlace(out_k + off, rdim, doc_pos, inv_freq_ind_);
+    const auto freqs = inv_freq_ind();
+    ApplySplitHalfRopeInPlace(out_q + off, rdim, doc_pos, freqs);
+    ApplySplitHalfRopeInPlace(out_k + off, rdim, doc_pos, freqs);
 }
 
 void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
@@ -4104,8 +4106,9 @@ void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
     std::memcpy(out_k_sym, out_buf + 1u * dc, dc * sizeof(float));
     RmsNormInPlace(out_q_sym, w_.q_sym_norm.data(), dc, cfg_.rms_norm_eps);
     RmsNormInPlace(out_k_sym, w_.k_sym_norm.data(), dc, cfg_.rms_norm_eps);
-    ApplySplitHalfRopeInPlace(out_q_sym, dc, doc_pos, inv_freq_sym_);
-    ApplySplitHalfRopeInPlace(out_k_sym, dc, doc_pos, inv_freq_sym_);
+    const auto sym_freqs = inv_freq_sym();
+    ApplySplitHalfRopeInPlace(out_q_sym, dc, doc_pos, sym_freqs);
+    ApplySplitHalfRopeInPlace(out_k_sym, dc, doc_pos, sym_freqs);
 
     if (cfg_.use_induction && out_q_ind != nullptr && out_k_ind != nullptr) {
         const std::size_t rdim = cfg_.ind_rope_dim;
@@ -4114,8 +4117,9 @@ void CplmHead::ProjectAllQK(const float* h_normed, std::int32_t doc_pos,
         std::memcpy(out_k_ind, out_buf + 3u * dc, dc * sizeof(float));
         RmsNormInPlace(out_q_ind, w_.q_ind_norm.data(), dc, cfg_.rms_norm_eps);
         RmsNormInPlace(out_k_ind, w_.k_ind_norm.data(), dc, cfg_.rms_norm_eps);
-        ApplySplitHalfRopeInPlace(out_q_ind + off, rdim, doc_pos, inv_freq_ind_);
-        ApplySplitHalfRopeInPlace(out_k_ind + off, rdim, doc_pos, inv_freq_ind_);
+        const auto ind_freqs = inv_freq_ind();
+        ApplySplitHalfRopeInPlace(out_q_ind + off, rdim, doc_pos, ind_freqs);
+        ApplySplitHalfRopeInPlace(out_k_ind + off, rdim, doc_pos, ind_freqs);
     }
 }
 

@@ -238,6 +238,9 @@ json::Object effective_execution_diagnostics(const std::shared_ptr<Backend>& bac
         if (const auto* rsl = runtime->diagnostics->find("radix_soft_leases")) {
             out.set("radix_soft_leases", *rsl);
         }
+        if (const auto* cscg = runtime->diagnostics->find("concurrent_spec_cost_gate")) {
+            out.set("concurrent_spec_cost_gate", *cscg);
+        }
     }
     return out;
 }
