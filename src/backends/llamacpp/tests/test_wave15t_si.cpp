@@ -288,6 +288,7 @@ HttpReply HttpGet(std::uint16_t port, std::string_view path, const std::string& 
     return SendRawHttp(port, req);
 }
 
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
 HttpReply HttpPost(std::uint16_t port,
                    std::string_view path,
                    const std::string& body,
@@ -302,6 +303,7 @@ HttpReply HttpPost(std::uint16_t port,
     req += "Content-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body;
     return SendRawHttp(port, req);
 }
+#endif
 
 std::vector<float> MakeRandVec(std::size_t n, std::mt19937& rng, float scale = 0.25F) {
     std::normal_distribution<float> dist(0.0F, scale);

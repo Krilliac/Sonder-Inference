@@ -81,6 +81,7 @@ struct SplitMix64 {
     }
 };
 
+#if defined(SONDER_WAVE15K)
 std::uint16_t FloatToHalfBits(float value) {
     std::uint32_t f = 0;
     std::memcpy(&f, &value, sizeof(f));
@@ -98,6 +99,7 @@ std::uint16_t FloatToHalfBits(float value) {
     }
     return static_cast<std::uint16_t>(sign | (static_cast<std::uint32_t>(exp) << 10u) | (mant >> 13u));
 }
+#endif
 
 // Fake LoraRuntimeOps for Rank #2 ScopedLoraApplication tests.
 struct FakeLoraRuntimeOps final : LoraRuntimeOps {
