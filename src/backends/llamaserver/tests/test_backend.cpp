@@ -1,8 +1,10 @@
 #include <doctest/doctest.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <exception>
 #include <limits>
 #include <optional>
@@ -10,6 +12,23 @@
 #include <thread>
 #include <utility>
 #include <vector>
+
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
+#endif
 
 #include "../llamaserver_options.hpp"
 #include "../llamaserver_protocol.hpp"
@@ -1933,5 +1952,165 @@ TEST_CASE("validate_backend_options rejects TLS pins on non-HTTPS attach URLs") 
         CHECK(llamaserver::validate_backend_options(opts).ok());
     }
 }
+
+#if defined(SONDER_FAULT_CHILD_PATH)
+TEST_CASE("spawn mode executes loopback HTTP requests cleanly when options.tls.pinned_sha256 is set") {
+    LlamaServerBackendOptions opts;
+    opts.mode = LlamaServerMode::spawn;
+    opts.executable = SONDER_FAULT_CHILD_PATH;
+    opts.args = {"--fake-openai"};
+    opts.native_completion = true;
+    opts.spill_guard.enabled = false;
+    opts.stall_guard.enabled = false;
+    opts.diagnostics.kv_pairing_check = false;
+    opts.startup_timeout = std::chrono::seconds(10);
+    // Valid 64-hex-char SHA-256 pin (must NOT trigger http_client non-TLS pin rejection on spawned loopback HTTP).
+    opts.tls.pinned_sha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const auto val_st = llamaserver::validate_backend_options(opts);
+    REQUIRE_MESSAGE(val_st.ok(), val_st.to_string());
+
+    auto backend = make_llamaserver_backend(opts);
+    REQUIRE(backend != nullptr);
+
+    // 1. Live probe() -> list_models() -> prepare() -> HttpClient over loopback HTTP.
+    const auto probed = backend->probe();
+    REQUIRE_MESSAGE(probed.ok(), probed.status().to_string());
+
+    const auto listed = backend->list_models();
+    REQUIRE_MESSAGE(listed.ok(), listed.status().to_string());
+    REQUIRE(listed.value().size() == 1u);
+    CHECK(listed.value()[0].name == "spawn-pin-model");
+
+    // 2. load_model() -> GET /props + chat() -> POST /v1/chat/completions over loopback HTTP.
+    auto model = backend->load_model({"spawn-pin-model", "cpu:0"});
+    REQUIRE_MESSAGE(model.ok(), model.status().to_string());
+    ChatRequest req;
+    req.messages = {{"user", "ping"}};
+    std::string out;
+    const auto res = model.value()->chat(req, {}, [&](const TokenChunk &chunk) {
+        out += chunk.text;
+        return true;
+    });
+    REQUIRE_MESSAGE(res.ok(), res.status().to_string());
+    CHECK(out == "ok");
+
+    // 3. Direct bounded loopback TCP /health probe against the spawned child's port.
+    const auto rt = backend->runtime_status();
+    REQUIRE(rt.has_value());
+    REQUIRE(rt->child.has_value());
+    const auto *port_v = rt->child->find("port");
+    REQUIRE(port_v != nullptr);
+    const std::int64_t port_i64 = port_v->as_int(0);
+    REQUIRE(port_i64 > 0);
+    REQUIRE(port_i64 <= 65535);
+    const auto port = static_cast<std::uint16_t>(port_i64);
+
+    const std::string raw_req =
+        "GET /health HTTP/1.1\r\n"
+        "Host: 127.0.0.1\r\n"
+        "Connection: close\r\n\r\n";
+    std::string raw_resp;
+#if defined(_WIN32)
+    struct ScopedWsa {
+        bool active = false;
+        explicit ScopedWsa(bool ok) noexcept : active(ok) {}
+        ScopedWsa(const ScopedWsa &) = delete;
+        ScopedWsa &operator=(const ScopedWsa &) = delete;
+        ScopedWsa(ScopedWsa &&) = delete;
+        ScopedWsa &operator=(ScopedWsa &&) = delete;
+        ~ScopedWsa() noexcept {
+            if (active) WSACleanup();
+        }
+    };
+    struct ScopedSocket {
+        SOCKET fd = INVALID_SOCKET;
+        explicit ScopedSocket(SOCKET s) noexcept : fd(s) {}
+        ScopedSocket(const ScopedSocket &) = delete;
+        ScopedSocket &operator=(const ScopedSocket &) = delete;
+        ScopedSocket(ScopedSocket &&) = delete;
+        ScopedSocket &operator=(ScopedSocket &&) = delete;
+        ~ScopedSocket() noexcept {
+            if (fd != INVALID_SOCKET) closesocket(fd);
+        }
+    };
+    WSADATA wsa{};
+    const ScopedWsa wsa_guard{WSAStartup(MAKEWORD(2, 2), &wsa) == 0};
+    REQUIRE(wsa_guard.active);
+    const ScopedSocket sock{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    REQUIRE(sock.fd != INVALID_SOCKET);
+    const DWORD timeout_ms = 5000;
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout_ms),
+                     sizeof(timeout_ms)) == 0);
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout_ms),
+                     sizeof(timeout_ms)) == 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    REQUIRE(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    REQUIRE(connect(sock.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+    std::size_t sent = 0u;
+    while (sent < raw_req.size()) {
+        const int chunk = static_cast<int>(std::min<std::size_t>(
+            raw_req.size() - sent,
+            static_cast<std::size_t>(std::numeric_limits<int>::max())));
+        const int n = send(sock.fd, raw_req.data() + sent, chunk, 0);
+        REQUIRE(n > 0);
+        sent += static_cast<std::size_t>(n);
+    }
+    char buf[1024];
+    for (;;) {
+        const int n = recv(sock.fd, buf, static_cast<int>(sizeof(buf)), 0);
+        if (n <= 0) break;
+        raw_resp.append(buf, static_cast<std::size_t>(n));
+    }
+#else
+    struct ScopedFd {
+        int fd = -1;
+        explicit ScopedFd(int f) noexcept : fd(f) {}
+        ScopedFd(const ScopedFd &) = delete;
+        ScopedFd &operator=(const ScopedFd &) = delete;
+        ScopedFd(ScopedFd &&) = delete;
+        ScopedFd &operator=(ScopedFd &&) = delete;
+        ~ScopedFd() noexcept {
+            if (fd >= 0) close(fd);
+        }
+    };
+    const ScopedFd sock{socket(AF_INET, SOCK_STREAM, 0)};
+    REQUIRE(sock.fd >= 0);
+    timeval tv{};
+    tv.tv_sec = 5;
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    REQUIRE(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+    REQUIRE(connect(sock.fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) == 0);
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
+    std::size_t sent = 0u;
+    while (sent < raw_req.size()) {
+        const ssize_t n = send(sock.fd, raw_req.data() + sent, raw_req.size() - sent, kSendFlags);
+        REQUIRE(n > 0);
+        sent += static_cast<std::size_t>(n);
+    }
+    char buf[1024];
+    for (;;) {
+        const ssize_t n = recv(sock.fd, buf, sizeof(buf), 0);
+        if (n <= 0) break;
+        raw_resp.append(buf, static_cast<std::size_t>(n));
+    }
+#endif
+    CHECK(raw_resp.rfind("HTTP/1.1 200 ", 0) == 0);
+    CHECK(raw_resp.find(R"({"status":"ok"})") != std::string::npos);
+
+    // Deterministic child shutdown before leaving scope.
+    model.value().reset();
+    backend.reset();
+}
+#endif
 
 }  // TEST_SUITE("llamaserver_backend")

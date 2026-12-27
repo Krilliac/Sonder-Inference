@@ -12,6 +12,9 @@ sonder_set_warnings(sonder_fault_child)
 
 # The supervisor lives in the llamaserver module; skip when it is not built.
 if(TARGET sonder_llamaserver_tests)
+    add_dependencies(sonder_llamaserver_tests sonder_fault_child)
+    target_compile_definitions(sonder_llamaserver_tests PRIVATE
+        "SONDER_FAULT_CHILD_PATH=\"$<TARGET_FILE:sonder_fault_child>\"")
     # Same steps as sonder_add_module_tests, inline so RUN_SERIAL can be set:
     # these cases assert wall-clock bounds and port/pid state, and the
     # hardening workflow runs ctest -j 4 under sanitizers.

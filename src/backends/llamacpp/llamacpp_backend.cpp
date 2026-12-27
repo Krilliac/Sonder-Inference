@@ -6420,6 +6420,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
         impl_->step_cost_estimator.Reset();
         {
             std::lock_guard<std::mutex> lk(impl_->batch_planner_diag_mu);
+            impl_->batch_planner_diag = {};
             impl_->RecordStepCostEstimatorSnapshotLocked();
         }
         impl_->batch_planner_config = BatchPlannerConfig{};
@@ -12397,12 +12398,64 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         return true;
     };
 
-    auto record_spec_suspend_delta = [&](const ActiveBatchSlot& s, std::uint32_t prev_suspends) {
-        const std::uint32_t next_suspends = s.spec_transition.suspend_count();
-        if (next_suspends > prev_suspends) {
-            std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
-            batch_planner_diag.spec_batch_suspends +=
-                static_cast<std::uint64_t>(next_suspends - prev_suspends);
+    struct SpecTransitionSnap {
+        bool perm_disabled = false;
+        std::uint32_t suspends = 0;
+        std::uint32_t reactivations = 0;
+        std::uint64_t low_steps = 0;
+        std::uint8_t reason = 0;
+    };
+    auto snapshot_spec_transition = [](const SpeculationTransitionState& st) noexcept -> SpecTransitionSnap {
+        return {st.permanently_disabled(), st.suspend_count(), st.reactivation_count(),
+                static_cast<std::uint64_t>(st.low_concurrency_steps()),
+                static_cast<std::uint8_t>(st.last_suspend_reason())};
+    };
+    auto record_spec_transition_delta = [&](const SpeculationTransitionState& st,
+                                            const SpecTransitionSnap& prev,
+                                            bool count_perm_disable = true,
+                                            std::uint32_t peak_low_steps = 0u) {
+        const auto sat_add_u64 = [](std::uint64_t& dst, std::uint64_t delta) noexcept {
+            dst = (dst > std::numeric_limits<std::uint64_t>::max() - delta)
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : (dst + delta);
+        };
+        const bool next_perm_disabled = st.permanently_disabled();
+        const std::uint32_t next_suspends = st.suspend_count();
+        const std::uint32_t next_reactivations = st.reactivation_count();
+        const std::uint64_t next_low_steps = static_cast<std::uint64_t>(st.low_concurrency_steps());
+        const std::uint64_t eff_low_steps =
+            std::max<std::uint64_t>(next_low_steps, static_cast<std::uint64_t>(peak_low_steps));
+        const std::uint8_t next_reason = static_cast<std::uint8_t>(st.last_suspend_reason());
+        // Callers pass count_perm_disable = (cap.configured_mode != SlotSpecMode::kNone) at Configure(cap)
+        // so plain non-speculative requests never count as disables, while MarkMtpRuntimeFailure()
+        // (which clears capability_.configured_mode to kNone) still records its permanent disable.
+        const bool perm_delta = count_perm_disable && !prev.perm_disabled && next_perm_disabled;
+        const std::uint64_t suspend_delta =
+            (next_suspends > prev.suspends) ? static_cast<std::uint64_t>(next_suspends - prev.suspends) : 0u;
+        const std::uint64_t react_delta =
+            (next_reactivations > prev.reactivations)
+                ? static_cast<std::uint64_t>(next_reactivations - prev.reactivations)
+                : 0u;
+        const bool reason_update =
+            (next_reason != 0u) && (next_reason != prev.reason || suspend_delta > 0u || perm_delta);
+        if (!perm_delta && suspend_delta == 0u && react_delta == 0u &&
+            eff_low_steps <= prev.low_steps && !reason_update) {
+            return;
+        }
+        std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
+        if (perm_delta) {
+            sat_add_u64(batch_planner_diag.spec_permanently_disabled_slots, 1u);
+        }
+        if (suspend_delta > 0u) {
+            sat_add_u64(batch_planner_diag.spec_batch_suspends, suspend_delta);
+        }
+        if (react_delta > 0u) {
+            sat_add_u64(batch_planner_diag.spec_reactivations, react_delta);
+        }
+        batch_planner_diag.spec_max_low_concurrency_steps =
+            std::max<std::uint64_t>(batch_planner_diag.spec_max_low_concurrency_steps, eff_low_steps);
+        if (reason_update) {
+            batch_planner_diag.spec_last_suspend_reason = next_reason;
         }
     };
 
@@ -12410,9 +12463,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         if (s.local_suffix_matcher != nullptr) {
             s.local_suffix_matcher->ClearActive();
         }
-        const std::uint32_t prev_suspends = s.spec_transition.suspend_count();
+        const SpecTransitionSnap prev = snapshot_spec_transition(s.spec_transition);
         s.spec_transition.SuspendForBatch(reason);
-        record_spec_suspend_delta(s, prev_suspends);
+        record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.spec_initialized = false;
         s.local_matcher_synced = false;
@@ -12446,7 +12499,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
     auto invalidate_slot = [&](ActiveBatchSlot& s) {
         s.slot_valid = false;
+        const SpecTransitionSnap prev = snapshot_spec_transition(s.spec_transition);
         s.spec_transition.MarkSlotInvalidated();
+        record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.committed_tokens.clear();
         s.local_matcher_synced = false;
@@ -13069,6 +13124,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             cap.fallback_suffix_draft_max = options.spec_draft_max;
         }
         s->spec_transition.Configure(cap);
+        record_spec_transition_delta(s->spec_transition, SpecTransitionSnap{},
+                                     cap.configured_mode != SlotSpecMode::kNone);
         sync_slot_flags_from_transition(*s);
         s->adaptive_ctrl.Reset(s->effective_draft_max);
         s->result.configured_spec_method = !req.spec_configured_method.empty()
@@ -13220,7 +13277,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
     // Track monotonic queue-cancellation count so self-pruning arrivals between
     // iterations still reset sustained low-concurrency cooldown timers.
     std::uint64_t seen_queue_cancelled = stat_queue_cancelled.load(std::memory_order_acquire);
-    auto note_pending_disruption = [&](bool before_prune) noexcept {
+    auto note_pending_disruption = [&](bool before_prune) {
         const std::uint64_t cur_qc = stat_queue_cancelled.load(std::memory_order_acquire);
         const bool saw_qc = (cur_qc != seen_queue_cancelled);
         if (saw_qc) seen_queue_cancelled = cur_qc;
@@ -13232,7 +13289,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 ? SpecSuspendReason::kExclusivePending
                 : SpecSuspendReason::kPendingRequest;
         for (auto& sp : active) {
+            const SpecTransitionSnap prev_spec = snapshot_spec_transition(sp->spec_transition);
             sp->spec_transition.NoteConcurrencyDisruption(reason);
+            record_spec_transition_delta(sp->spec_transition, prev_spec);
         }
     };
 
@@ -13396,7 +13455,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         // 3. Evict cancelled or selectively suspended slots before running the next batch step.
         for (auto it = active.begin(); it != active.end();) {
             if ((*it)->IsCancelled()) {
+                const SpecTransitionSnap prev = snapshot_spec_transition((*it)->spec_transition);
                 (*it)->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+                record_spec_transition_delta((*it)->spec_transition, prev);
                 finish_slot(**it, StopReason::kCancelled);
                 it = active.erase(it);
             } else if (poll_slot_safe_point(**it)) {
@@ -13450,14 +13511,20 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 for (std::size_t j = 0; j < jobs.size(); ++j) {
                     if (jobs[j].stop) {
                         if (*jobs[j].stop == StopReason::kCancelled) {
+                            const SpecTransitionSnap prev = snapshot_spec_transition(active[j]->spec_transition);
                             active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+                            record_spec_transition_delta(active[j]->spec_transition, prev);
                         } else if (jobs.size() > 1u) {
+                            const SpecTransitionSnap prev = snapshot_spec_transition(active[j]->spec_transition);
                             active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
+                            record_spec_transition_delta(active[j]->spec_transition, prev);
                         }
                         finish_slot(*active[j], *jobs[j].stop);
                     } else {
                         if (jobs.size() > 1u) {
+                            const SpecTransitionSnap prev = snapshot_spec_transition(active[j]->spec_transition);
                             active[j]->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
+                            record_spec_transition_delta(active[j]->spec_transition, prev);
                         }
                         active[j]->last_service_time_us = NowUs();
                     }
@@ -13711,8 +13778,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     s.slot_valid && s.pos > 0 && s.committed_tokens.size() == static_cast<std::size_t>(s.pos);
                 rin.mtp_readiness = build_mtp_readiness(s);
 
+                const SpecTransitionSnap prev = snapshot_spec_transition(s.spec_transition);
                 const SpeculationTransitionDecision dec =
                     s.spec_transition.EvaluateSingleRequestStep(rin, reactivation_policy);
+                const std::uint32_t step_low = s.spec_transition.low_concurrency_steps();
                 if (!dec.should_reactivate &&
                     (dec.block_reason == SpecSuspendReason::kMultiRequestBatch ||
                      dec.block_reason == SpecSuspendReason::kPendingRequest ||
@@ -13727,6 +13796,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     }
                     if (ready_ok) {
                         s.spec_transition.CommitReactivation(dec);
+                        record_spec_transition_delta(s.spec_transition, prev, /*count_perm_disable=*/true, step_low);
                         sync_slot_flags_from_transition(s);
                         s.adaptive_ctrl.Reset(s.effective_draft_max);
                         s.result.spec_transitioned_during_request = true;
@@ -13751,7 +13821,11 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             s.result.draft_identity = "ngram";
                             s.result.spec_fallback_reason = load_spec_fallback_reason;
                         }
+                    } else {
+                        record_spec_transition_delta(s.spec_transition, prev);
                     }
+                } else {
+                    record_spec_transition_delta(s.spec_transition, prev);
                 }
             } else if (!s.spec_initialized && s.spec_transition.active_mode() != SlotSpecMode::kNone) {
                 const SlotSpecMode cur_mode = s.spec_transition.active_mode();
@@ -13789,7 +13863,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     fast_dec_slice_guard = aux_gate->AcquireAuxSlice(aux_domain, batch_abort_fn);
                     if (!fast_dec_slice_guard.acquired()) {
                         batch_abort_fn = nullptr;
+                        const SpecTransitionSnap prev = snapshot_spec_transition(s.spec_transition);
                         s.spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+                        record_spec_transition_delta(s.spec_transition, prev);
                         finish_slot(s, StopReason::kCancelled);
                         active.clear();
                         continue;
@@ -13849,8 +13925,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                                 active.clear();
                                 continue;
                             }
+                            const SpecTransitionSnap prev = snapshot_spec_transition(s.spec_transition);
                             s.spec_transition.MarkMtpRuntimeFailure();
                             s.spec_transition.MarkSlotInvalidated();
+                            record_spec_transition_delta(s.spec_transition, prev);
                             sync_slot_flags_from_transition(s);
                             s.result.spec_transitioned_during_request = true;
                             s.result.effective_spec_method = "none";
@@ -14660,12 +14738,14 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
 
                         mark_slot_mtp_drifted(*s);
                         if (s->spec_transition.configured_mode() == SlotSpecMode::kDraftMtp) {
-                            const std::uint32_t prev_suspends = s->spec_transition.suspend_count();
+                            const SpecTransitionSnap prev = snapshot_spec_transition(s->spec_transition);
                             s->spec_transition.SuspendForBatch(SpecSuspendReason::kMultiRequestBatch);
-                            record_spec_suspend_delta(*s, prev_suspends);
+                            record_spec_transition_delta(s->spec_transition, prev);
                             sync_slot_flags_from_transition(*s);
                         } else if (s->spec_transition.suspended_for_batch()) {
+                            const SpecTransitionSnap prev = snapshot_spec_transition(s->spec_transition);
                             s->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kMultiRequestBatch);
+                            record_spec_transition_delta(s->spec_transition, prev);
                         }
 
                         if (s->step_sample_deadlock) {
@@ -14860,7 +14940,9 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             const bool slot_cancelled = sp->IsCancelled();
             suspend_slot_for_batch(*sp, batch_suspend_reason);
             if (slot_cancelled) {
+                const SpecTransitionSnap prev = snapshot_spec_transition(sp->spec_transition);
                 sp->spec_transition.NoteConcurrencyDisruption(SpecSuspendReason::kCancelled);
+                record_spec_transition_delta(sp->spec_transition, prev);
             }
             if (had_spec_enabled) {
                 sp->result.spec_transitioned_during_request = true;

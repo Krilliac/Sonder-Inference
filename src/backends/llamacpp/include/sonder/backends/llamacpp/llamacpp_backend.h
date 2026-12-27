@@ -1369,6 +1369,10 @@ struct BatchPlannerDiagnostics {
     double estimator_ms_per_decode_token = 0.0;
     double estimator_ms_per_kv_ktoken = 0.0;
     std::uint64_t spec_batch_suspends = 0;
+    std::uint64_t spec_permanently_disabled_slots = 0;
+    std::uint64_t spec_max_low_concurrency_steps = 0;
+    std::uint64_t spec_reactivations = 0;
+    std::uint8_t spec_last_suspend_reason = 0;
 };
 
 // Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
@@ -1661,11 +1665,21 @@ struct ModelBackendStatsSnapshot {
         agg.batch_planner.estimator_total_samples += s.batch_planner.estimator_total_samples;
         agg.batch_planner.estimator_decode_samples += s.batch_planner.estimator_decode_samples;
         agg.batch_planner.estimator_mixed_samples += s.batch_planner.estimator_mixed_samples;
-        agg.batch_planner.spec_batch_suspends =
-            (agg.batch_planner.spec_batch_suspends >
-             std::numeric_limits<std::uint64_t>::max() - s.batch_planner.spec_batch_suspends)
-                ? std::numeric_limits<std::uint64_t>::max()
-                : (agg.batch_planner.spec_batch_suspends + s.batch_planner.spec_batch_suspends);
+        const auto sat_add_u64 = [](std::uint64_t& dst, std::uint64_t delta) noexcept {
+            dst = (dst > std::numeric_limits<std::uint64_t>::max() - delta)
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : (dst + delta);
+        };
+        sat_add_u64(agg.batch_planner.spec_batch_suspends, s.batch_planner.spec_batch_suspends);
+        sat_add_u64(agg.batch_planner.spec_permanently_disabled_slots,
+                    s.batch_planner.spec_permanently_disabled_slots);
+        sat_add_u64(agg.batch_planner.spec_reactivations, s.batch_planner.spec_reactivations);
+        if (s.batch_planner.spec_max_low_concurrency_steps > agg.batch_planner.spec_max_low_concurrency_steps) {
+            agg.batch_planner.spec_max_low_concurrency_steps = s.batch_planner.spec_max_low_concurrency_steps;
+        }
+        if (s.batch_planner.spec_last_suspend_reason != 0u) {
+            agg.batch_planner.spec_last_suspend_reason = s.batch_planner.spec_last_suspend_reason;
+        }
         if (s.batch_planner.estimator_total_samples > 0u) {
             agg.batch_planner.estimator_last_observed_ms = s.batch_planner.estimator_last_observed_ms;
             if (std::isfinite(s.batch_planner.estimator_base_ms) && s.batch_planner.estimator_base_ms >= 0.0) {

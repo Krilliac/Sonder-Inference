@@ -59,6 +59,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -322,12 +323,22 @@ HttpReply SendRawHttp(std::uint16_t port, const std::string& raw_request) {
 #if defined(_WIN32)
     struct ScopedWsa {
         bool active = false;
+        explicit ScopedWsa(bool ok) noexcept : active(ok) {}
+        ScopedWsa(const ScopedWsa&) = delete;
+        ScopedWsa& operator=(const ScopedWsa&) = delete;
+        ScopedWsa(ScopedWsa&&) = delete;
+        ScopedWsa& operator=(ScopedWsa&&) = delete;
         ~ScopedWsa() noexcept {
             if (active) WSACleanup();
         }
     };
     struct ScopedSocket {
         SOCKET fd = INVALID_SOCKET;
+        explicit ScopedSocket(SOCKET s) noexcept : fd(s) {}
+        ScopedSocket(const ScopedSocket&) = delete;
+        ScopedSocket& operator=(const ScopedSocket&) = delete;
+        ScopedSocket(ScopedSocket&&) = delete;
+        ScopedSocket& operator=(ScopedSocket&&) = delete;
         ~ScopedSocket() noexcept {
             if (fd != INVALID_SOCKET) closesocket(fd);
         }
@@ -338,8 +349,10 @@ HttpReply SendRawHttp(std::uint16_t port, const std::string& raw_request) {
     const ScopedSocket sock{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
     REQUIRE(sock.fd != INVALID_SOCKET);
     const DWORD timeout_ms = 5000;
-    setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
-    setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms), sizeof(timeout_ms));
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms)) == 0);
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout_ms),
+                     sizeof(timeout_ms)) == 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -365,6 +378,11 @@ HttpReply SendRawHttp(std::uint16_t port, const std::string& raw_request) {
 #else
     struct ScopedFd {
         int fd = -1;
+        explicit ScopedFd(int f) noexcept : fd(f) {}
+        ScopedFd(const ScopedFd&) = delete;
+        ScopedFd& operator=(const ScopedFd&) = delete;
+        ScopedFd(ScopedFd&&) = delete;
+        ScopedFd& operator=(ScopedFd&&) = delete;
         ~ScopedFd() noexcept {
             if (fd >= 0) close(fd);
         }
@@ -373,17 +391,22 @@ HttpReply SendRawHttp(std::uint16_t port, const std::string& raw_request) {
     REQUIRE(sock.fd >= 0);
     timeval tv{};
     tv.tv_sec = 5;
-    setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0);
+    CHECK(setsockopt(sock.fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0);
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
     REQUIRE(inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
     REQUIRE(connect(sock.fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) == 0);
 
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
     std::size_t sent = 0u;
     while (sent < raw_request.size()) {
-        const ssize_t n = send(sock.fd, raw_request.data() + sent, raw_request.size() - sent, 0);
+        const ssize_t n = send(sock.fd, raw_request.data() + sent, raw_request.size() - sent, kSendFlags);
         REQUIRE(n > 0);
         sent += static_cast<std::size_t>(n);
     }
@@ -628,30 +651,36 @@ TEST_CASE("wave16a: synthetic mock GET /v1/models preserves 5-key sonder without
         REQUIRE(models.status == 200);
         const auto doc = json::parse(models.body);
         REQUIRE(doc.ok());
+        REQUIRE(doc.value().is_object());
         const auto* data_v = doc.value().as_object().find("data");
         REQUIRE((data_v != nullptr && data_v->is_array()));
         const auto& arr = data_v->as_array();
         REQUIRE(arr.size() == 1u);
 
         // Current build_models_body emits 4 top-level keys (id, object, owned_by, sonder; no created).
+        REQUIRE(arr[0].is_object());
         const json::Object& entry = arr[0].as_object();
         CHECK(entry.size() == 4u);
         CHECK(entry.find("id") != nullptr);
         CHECK(entry.find("object") != nullptr);
         CHECK(entry.find("owned_by") != nullptr);
         CHECK(entry.find("created") == nullptr);
-        REQUIRE(entry.find("sonder") != nullptr);
+        const auto* sonder_v = entry.find("sonder");
+        REQUIRE((sonder_v != nullptr && sonder_v->is_object()));
 
         // Synthetic mock data[0].sonder stays exact 5 keys and is NOT polluted with tool_calling_posture.
-        const json::Object& s_ext = entry.find("sonder")->as_object();
+        const json::Object& s_ext = sonder_v->as_object();
         CHECK(s_ext.size() == 5u);
-        REQUIRE(s_ext.find("backend") != nullptr);
-        CHECK(s_ext.find("backend")->as_string() == "mock");
+        const auto* backend_v = s_ext.find("backend");
+        REQUIRE((backend_v != nullptr && backend_v->is_string()));
+        CHECK(backend_v->as_string() == "mock");
         CHECK(s_ext.find("default") != nullptr);
-        REQUIRE(s_ext.find("synthetic") != nullptr);
-        CHECK(s_ext.find("synthetic")->as_bool() == true);
-        REQUIRE(s_ext.find("resident") != nullptr);
-        CHECK(s_ext.find("resident")->as_bool() == true);
+        const auto* synthetic_v = s_ext.find("synthetic");
+        REQUIRE((synthetic_v != nullptr && synthetic_v->is_bool()));
+        CHECK(synthetic_v->as_bool() == true);
+        const auto* resident_v = s_ext.find("resident");
+        REQUIRE((resident_v != nullptr && resident_v->is_bool()));
+        CHECK(resident_v->as_bool() == true);
         CHECK(s_ext.find("context_length") != nullptr);
 
         CHECK(s_ext.find("tool_calling") == nullptr);
@@ -704,6 +733,7 @@ TEST_CASE("wave16a: synthetic mock GET /v1/models preserves 5-key sonder without
         REQUIRE(models.status == 200);
         const auto doc = json::parse(models.body);
         REQUIRE(doc.ok());
+        REQUIRE(doc.value().is_object());
         const auto* data_v = doc.value().as_object().find("data");
         REQUIRE((data_v != nullptr && data_v->is_array() && !data_v->as_array().empty()));
         const auto* s_ext_v = data_v->as_array()[0].as_object().find("sonder");
