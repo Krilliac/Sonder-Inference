@@ -471,4 +471,45 @@ struct AuxSliceRunSummary {
     const CudaPriorityStream* cuda_stream = nullptr,
     AuxSliceRunSummary* out_summary = nullptr);
 
+// ---- Wave-15K Rank #10: CPU-only single-flight offline STT slice runner ----
+struct CpuSttRunConfig {
+    SttSlicePlanConfig plan{};
+    std::uint64_t max_pcm_bytes = 64ull * 1024ull * 1024ull;  // 64 MiB PCM cap
+    std::uint32_t max_sample_rate_hz = 48000u;
+    std::uint32_t max_duration_s = 600u;
+    std::size_t max_slices = 256u;
+    std::size_t bytes_per_sample = 2u;  // PCM16 default
+};
+
+class CpuSttSingleFlightPermit {
+public:
+    CpuSttSingleFlightPermit() = default;
+    CpuSttSingleFlightPermit(const CpuSttSingleFlightPermit&) = delete;
+    CpuSttSingleFlightPermit& operator=(const CpuSttSingleFlightPermit&) = delete;
+
+    [[nodiscard]] bool TryAcquire() noexcept {
+        bool expected = false;
+        return active_.compare_exchange_strong(expected, true, std::memory_order_acq_rel);
+    }
+    void Release() noexcept { active_.store(false, std::memory_order_release); }
+    [[nodiscard]] bool active() const noexcept { return active_.load(std::memory_order_acquire); }
+
+private:
+    std::atomic<bool> active_{false};
+};
+
+// Bounded CPU-only offline STT execution helper using PlanSttAudioSlices.
+// Rejects concurrent audio jobs without blocking foreground LLM admission and
+// skips CUDA stream priority hooks completely (zero GPU calls).
+[[nodiscard]] Status RunCpuOfflineSttSlices(
+    DecodeAwareAuxGate& gate,
+    std::string_view domain,
+    CpuSttSingleFlightPermit& permit,
+    std::uint64_t total_pcm_samples,
+    const CpuSttRunConfig& config,
+    const std::function<Status(const SttAudioSlice& slice, bool decode_active)>& run_slice,
+    const std::function<bool()>& should_cancel = {},
+    AuxSliceRunSummary* out_summary = nullptr,
+    SttSlicePlan* out_plan = nullptr);
+
 }  // namespace sonder::backends::llamacpp

@@ -469,3 +469,25 @@ TEST_CASE("wave15g server (5): live runtime reconcile_footprint updates observed
         mserver.stop();
     }
 }
+
+TEST_CASE("wave15k SI-RAM-01: budgeted admission rejects model with size_bytes == 0") {
+    si::ModelDescriptor desc;
+    desc.name = "m_zero";
+    desc.backend = "fake_slot";
+    desc.size_bytes = 0u;
+    auto fake_model = std::make_shared<FakeSlotModel>(desc, /*vram_bytes=*/0u);
+    auto fake_backend = std::make_shared<FakeSlotBackend>(fake_model);
+
+    srv::ServerOptions opts;
+    opts.host = "127.0.0.1";
+    opts.port = 0;
+    opts.backend_instance = fake_backend;
+    opts.models = {"m_zero"};
+    opts.max_resident_ram_bytes = 1024u * 1024u;
+    srv::Server server(opts);
+    const si::Status st = server.start();
+    CHECK_FALSE(st.ok());
+    CHECK(st.code() == si::ErrorCode::invalid_state);
+    CHECK(st.message().find("size_bytes=0") != std::string::npos);
+    server.stop();
+}

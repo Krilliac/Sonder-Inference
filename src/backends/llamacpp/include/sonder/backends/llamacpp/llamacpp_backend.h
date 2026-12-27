@@ -1021,6 +1021,7 @@ struct BatchPlannerDiagnostics {
     std::int32_t last_prefill_budget = 0;
     bool last_used_cost_estimator = false;
     bool last_used_fallback_default = false;
+    bool has_last_preemption_choice = false;
     bool last_preemption_used_spill = false;
 };
 
@@ -1038,6 +1039,17 @@ struct SwaRollbackDiagnostics {
     bool compact_active = false;
     std::uint64_t rollback_checks = 0;
     std::uint64_t rollback_rejections = 0;
+};
+
+// Bounded read-only SuffixMatcher adaptive cost diagnostics (Wave-15K Rank #13).
+struct SuffixCostDiagnostics {
+    bool active = false;
+    double baseline_ms_per_tok = 0.0;
+    double suffix_ms_per_tok = 0.0;
+    std::uint32_t baseline_samples = 0;
+    std::uint32_t suffix_samples = 0;
+    std::uint32_t regression_count = 0;
+    bool cost_paused = false;
 };
 
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
@@ -1078,6 +1090,7 @@ struct ModelBackendStatsSnapshot {
     BatchPlannerDiagnostics batch_planner{};
     CplmDiagnostics cplm{};
     SwaRollbackDiagnostics swa_rollback{};
+    SuffixCostDiagnostics suffix_cost{};
 };
 
 // Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
@@ -1151,6 +1164,19 @@ struct ModelBackendStatsSnapshot {
             agg.swa_rollback.rollback_checks += s.swa_rollback.rollback_checks;
             agg.swa_rollback.rollback_rejections += s.swa_rollback.rollback_rejections;
         }
+        if (s.suffix_cost.active) {
+            agg.suffix_cost.active = true;
+            agg.suffix_cost.baseline_samples += s.suffix_cost.baseline_samples;
+            agg.suffix_cost.suffix_samples += s.suffix_cost.suffix_samples;
+            agg.suffix_cost.regression_count += s.suffix_cost.regression_count;
+            agg.suffix_cost.cost_paused = agg.suffix_cost.cost_paused || s.suffix_cost.cost_paused;
+            if (s.suffix_cost.baseline_samples > 0u) {
+                agg.suffix_cost.baseline_ms_per_tok = s.suffix_cost.baseline_ms_per_tok;
+            }
+            if (s.suffix_cost.suffix_samples > 0u) {
+                agg.suffix_cost.suffix_ms_per_tok = s.suffix_cost.suffix_ms_per_tok;
+            }
+        }
 
         agg.batch_planner.planned_steps += s.batch_planner.planned_steps;
         agg.batch_planner.observed_steps += s.batch_planner.observed_steps;
@@ -1165,7 +1191,10 @@ struct ModelBackendStatsSnapshot {
         agg.batch_planner.preemption_budget_exceeded += s.batch_planner.preemption_budget_exceeded;
         agg.batch_planner.preemption_requeue_limit_hits += s.batch_planner.preemption_requeue_limit_hits;
         agg.batch_planner.preemption_protected_bypasses += s.batch_planner.preemption_protected_bypasses;
-        if (s.batch_planner.active_preemptions > 0u) {
+        if (s.batch_planner.has_last_preemption_choice ||
+            s.batch_planner.preemption_spills > 0u ||
+            s.batch_planner.preemption_recomputes > 0u) {
+            agg.batch_planner.has_last_preemption_choice = true;
             agg.batch_planner.last_preemption_recompute_cost_us = s.batch_planner.last_preemption_recompute_cost_us;
             agg.batch_planner.last_preemption_spill_cost_us = s.batch_planner.last_preemption_spill_cost_us;
             agg.batch_planner.last_preemption_used_spill = s.batch_planner.last_preemption_used_spill;
@@ -1460,8 +1489,38 @@ public:
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
     [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
     [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
+    // Wave-15K production hooks for Rank #2 (single-slot scoped LoRA override)
+    // and Rank #10 (CPU-only single-flight offline STT slice job).
+    Status ExecuteScopedLoraSingleSlot(
+        const std::vector<std::pair<std::string, float>>& adapters,
+        const std::function<Status()>& generate_fn,
+        bool* out_restored = nullptr);
+    Status RunOfflineCpuSttJob(
+        std::uint64_t total_pcm_samples,
+        std::uint32_t sample_rate_hz,
+        std::uint32_t frame_hop_samples,
+        std::uint32_t encoder_downsample,
+        std::uint32_t overlap_tokens,
+        const std::function<Status(std::size_t slice_index, std::uint64_t offset, std::uint64_t count, bool decode_active)>& run_slice,
+        const std::function<bool()>& should_cancel = {});
+    // Wave-15K production caller for TryWave15kOrWave15iHead (B=1..4 Q8_0 lm_head summary).
+    [[nodiscard]] bool TryFusedQ8LmHeadSummary(
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int vocab,
+        int blocks,
+        int batch,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp = nullptr) const;
+
     [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
     [[nodiscard]] SwaRollbackDiagnostics GetSwaRollbackDiagnostics() const noexcept;
+    [[nodiscard]] SuffixCostDiagnostics GetSuffixCostDiagnostics() const noexcept;
 
 private:
     struct Impl;

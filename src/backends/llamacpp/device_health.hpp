@@ -252,6 +252,14 @@ void BindBackendDeviceHealth(const LlamaCppBackend* backend,
                              std::vector<std::string> gpu_devices);
 void MoveBackendDeviceHealth(const LlamaCppBackend* from, const LlamaCppBackend* to) noexcept;
 void UnbindBackendDeviceHealth(const LlamaCppBackend* backend) noexcept;
+
+// Wave-15K Rank #5: Read-only validated single-device diagnostic query against an
+// authoritative backend device inventory (zero driver/hardware probes, never clears faults).
+[[nodiscard]] bool QueryValidatedDeviceHealthJson(
+    const DeviceHealthTracker& tracker,
+    std::string_view device,
+    std::span<const std::string> authoritative_inventory,
+    sonder::inference::json::Object& out_json);
 [[nodiscard]] bool HasBoundBackendDeviceTracker(const LlamaCppBackend* backend) noexcept;
 [[nodiscard]] DeviceHealthError CheckBoundBackendDeviceHealth(const LlamaCppBackend* backend);
 [[nodiscard]] std::int32_t RunBoundBackendDecode(

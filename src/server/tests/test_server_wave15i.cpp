@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 
+#include "../src/server_endpoints.hpp"
 #include "../src/wave15i_server_helpers.hpp"
 
 namespace {
@@ -76,4 +77,37 @@ TEST_CASE("wave15i SI-06: production compute_exact_kv_blocks overflow-safe arith
     CHECK(det::compute_exact_kv_blocks(64u, 0u, 16u) == 0u);
     CHECK(det::compute_exact_kv_blocks(64u, 5u, 0u) == 0u);
     CHECK(det::compute_exact_kv_blocks(64u, std::numeric_limits<std::uint64_t>::max(), 16u) == 0u);
+}
+
+TEST_CASE("wave15k Seam 4: effective device_policy published in health and node JSON") {
+    si::server::ServerOptions opts;
+    opts.device = "igpu-only";
+    det::ModelResidency residency(
+        {},
+        [](const std::string&) { return si::Status(si::ErrorCode::not_found, "none"); },
+        [](det::Eviction&) {});
+    const std::string inst = "inst-1";
+    const std::string node = "node-1";
+    const det::HealthSnapshot hs{
+        opts, det::State::ready, false, "", nullptr, residency, {}, 0, 0, {0, 0, 0},
+        {}, inst, node, std::chrono::steady_clock::now(), true, {}, {}, {}, {}};
+    const det::NodeSnapshot ns{opts, false, "", nullptr, residency, inst, node, true};
+
+    CHECK(det::build_health_body(hs).find("device_policy")->as_string() == "igpu-only");
+    CHECK(det::build_node_body(ns).find("device_policy")->as_string() == "igpu-only");
+
+    opts.device = "gpu:0";
+    CHECK(det::build_health_body(hs).find("device_policy")->as_string() == "dgpu-preferred");
+    CHECK(det::build_node_body(ns).find("device_policy")->as_string() == "dgpu-preferred");
+
+    opts.device = "cpu-only";
+    CHECK(det::build_health_body(hs).find("device_policy")->as_string() == "cpu-only");
+    CHECK(det::build_node_body(ns).find("device_policy")->as_string() == "cpu-only");
+
+    opts.device = "auto";
+    si::server::ModelProfileBinding cpu_binding;
+    cpu_binding.model = "m";
+    cpu_binding.devices = {"cpu"};
+    opts.profile_bindings.push_back(cpu_binding);
+    CHECK(det::build_health_body(hs).find("device_policy")->as_string() == "cpu-only");
 }

@@ -248,7 +248,29 @@ struct Server::Impl {
             return Status(ErrorCode::unavailable, "sonder-inference is draining");
         }
         // Every load goes through here: eager, lazy and after an eviction.
-        return e->load_model(backend_name, make_model_load_options(opts, id));
+        auto loaded = e->load_model(backend_name, make_model_load_options(opts, id));
+        if (!loaded.ok()) {
+            return loaded;
+        }
+        const bool has_budget = opts.max_resident_vram_bytes > 0 || opts.max_resident_ram_bytes > 0;
+        if (has_budget && loaded.value() && loaded.value()->descriptor().size_bytes == 0u) {
+            const ModelProfileBinding* binding = find_profile_binding(opts, id);
+            const bool estimated_empty = (binding == nullptr) || binding->estimated_footprint.empty();
+            if (estimated_empty) {
+                const bool partial_gpu =
+                    detail::is_partial_gpu_offload(loaded.value()->backend_model().offload_summary());
+                const auto bfp = loaded.value()->backend_model().observed_footprint();
+                if (partial_gpu || !bfp || (bfp->ram_weights_bytes == 0u && bfp->vram_weights_bytes == 0u)) {
+                    const std::string model_instance = loaded.value()->instance_id();
+                    loaded.value().reset();
+                    (void)e->unload_model(model_instance);
+                    return Status(ErrorCode::invalid_state,
+                                  "cannot admit model '" + id +
+                                      "' under active RAM/VRAM budget: weight footprint unknown (size_bytes=0)");
+                }
+            }
+        }
+        return loaded;
     }
 
     // Reconciles a freshly loaded model's pre-load byte reservation against
@@ -268,8 +290,16 @@ struct Server::Impl {
                 observed.ram.workspace_bytes = std::max(observed.ram.workspace_bytes, bfp->ram_workspace_bytes);
             }
             const bool partial_gpu = detail::is_partial_gpu_offload(model->backend_model().offload_summary());
-            if (!partial_gpu && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
-                model->descriptor().size_bytes > 0) {
+            if (partial_gpu && model->descriptor().size_bytes > 0) {
+                // Wave-15K SI-RAM-01: partial offload must never leave host RAM weights at 0.
+                if (observed.ram.weights_bytes == 0) {
+                    observed.ram.weights_bytes = model->descriptor().size_bytes;
+                }
+                if (observed.vram.weights_bytes == 0) {
+                    observed.vram.weights_bytes = model->descriptor().size_bytes;
+                }
+            } else if (!partial_gpu && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
+                       model->descriptor().size_bytes > 0) {
                 if (model->device_id().rfind("gpu:", 0) == 0) {
                     observed.vram.weights_bytes = model->descriptor().size_bytes;
                 } else {
@@ -2530,6 +2560,8 @@ struct Server::Impl {
             if (const ModelProfileBinding* binding = find_profile_binding(opts, ids[i])) {
                 estimated = binding->estimated_footprint;
             }
+            const bool has_budget = opts.max_resident_vram_bytes > 0 || opts.max_resident_ram_bytes > 0;
+            const bool estimated_empty = estimated.empty();
             (void)residency->add(ids[i], backend_name, i == 0, std::move(estimated));
             if (opts.lazy_models || (opts.max_resident_models != 0 && i >= opts.max_resident_models)) {
                 continue;
@@ -2538,6 +2570,18 @@ struct Server::Impl {
             if (!loaded.ok()) {
                 return Status(loaded.status().code(), "cannot load model '" + ids[i] + "' on " + backend_name + ": " +
                                                           loaded.status().message());
+            }
+            if (has_budget && estimated_empty && loaded.value().model() &&
+                loaded.value().model()->descriptor().size_bytes == 0u) {
+                const bool partial_gpu =
+                    detail::is_partial_gpu_offload(loaded.value().model()->backend_model().offload_summary());
+                const auto bfp = loaded.value().model()->backend_model().observed_footprint();
+                if (partial_gpu || !bfp || (bfp->ram_weights_bytes == 0u && bfp->vram_weights_bytes == 0u)) {
+                    loaded.value().release();
+                    return Status(ErrorCode::invalid_state,
+                                  "cannot admit model '" + ids[i] +
+                                      "' under active RAM/VRAM budget: weight footprint unknown (size_bytes=0)");
+                }
             }
         }
         {

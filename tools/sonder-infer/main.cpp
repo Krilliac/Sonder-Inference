@@ -20,6 +20,7 @@
 #endif
 #include "sonder/inference.hpp"
 #include "sonder/inference/coopmat_canary.hpp"
+#include "sonder/inference/igpu_lease_verifier.hpp"
 #include "sonder_inference.h"
 // Header-only CLI helpers (option specs, checked values, environment, chat
 // files and the chat loop); shared with the unit tests (tests/test_cli_*.cpp).
@@ -1303,14 +1304,54 @@ int cmd_help(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    // The restricted worker path is disabled until an OS admission broker and
-    // a Vulkan-only worker are available. A request or this marker grants no lease.
-    if (cli::detail::env_value({}, "SONDER_REQUIRE_IGPU_ISOLATION").has_value()) {
-        err() << "error: isolated iGPU worker unavailable in this build\n";
-        return cli::kExitUsage;
-    }
+    // Fail-closed preflight for SONDER_REQUIRE_IGPU_ISOLATION / --igpu-lease-file.
+    // Zero GPU driver calls occur if key/token/evidence is missing, expired, or READY_DRY_RUN.
     std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    std::optional<std::string> igpu_lease_file_arg;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--igpu-lease-file") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                err() << "error: --igpu-lease-file requires a non-empty path\n";
+                return cli::kExitUsage;
+            }
+            igpu_lease_file_arg = std::string(argv[++i]);
+            continue;
+        }
+        if (arg.rfind("--igpu-lease-file=", 0) == 0) {
+            const std::string_view val = arg.substr(18);
+            if (val.empty()) {
+                err() << "error: --igpu-lease-file requires a non-empty path\n";
+                return cli::kExitUsage;
+            }
+            igpu_lease_file_arg = std::string(val);
+            continue;
+        }
+        args.emplace_back(arg);
+    }
+    const auto require_isolation = cli::detail::env_value({}, "SONDER_REQUIRE_IGPU_ISOLATION");
+    if (require_isolation.has_value() || igpu_lease_file_arg.has_value()) {
+        std::string lease_path;
+        if (igpu_lease_file_arg.has_value()) {
+            lease_path = *igpu_lease_file_arg;
+        } else if (auto env_lease = cli::detail::env_value({}, "SONDER_IGPU_LEASE_FILE"); env_lease.has_value()) {
+            lease_path = *env_lease;
+        }
+        if (lease_path.empty()) {
+            err() << "error: iGPU isolation lease missing (--igpu-lease-file / SONDER_IGPU_LEASE_FILE)\n";
+            return cli::kExitUsage;
+        }
+        const sonder::inference::IgpuLeaseVerifier verifier;
+        const auto verdict = verifier.verify_file(std::filesystem::path(lease_path));
+        if (!verdict.ok) {
+            err() << "error: iGPU isolation lease rejected (" << verdict.reason << ")\n";
+            return cli::kExitUsage;
+        }
+        if (require_isolation.has_value()) {
+            err() << "error: isolated iGPU worker unavailable in this build\n";
+            return cli::kExitUsage;
+        }
+    }
     if (args.empty()) {
         err() << cli::short_usage();
         return cli::kExitUsage;

@@ -43,6 +43,7 @@ include(SonderBuildInfo)
 
 add_library(sonder_inference
     src/common/error.cpp
+    src/common/igpu_lease_verifier.cpp
     src/common/json.cpp
     src/common/log_queue.cpp
     src/common/diag_log.cpp
@@ -93,7 +94,7 @@ target_link_libraries(sonder_inference PUBLIC Threads::Threads)
 if(WIN32)
     # ntdll: NtCreateFile for handle-relative opens (src/common/safe_file_win32.cpp).
     # pdh: shared per-process GPU counters in src/devices/gpu_memory.cpp.
-    target_link_libraries(sonder_inference PRIVATE ws2_32 advapi32 ntdll pdh)
+    target_link_libraries(sonder_inference PRIVATE ws2_32 advapi32 ntdll pdh bcrypt)
     target_compile_definitions(sonder_inference PRIVATE _WIN32_WINNT=0x0A00)
 elseif(UNIX AND NOT APPLE)
     target_link_libraries(sonder_inference PRIVATE ${CMAKE_DL_LIBS})

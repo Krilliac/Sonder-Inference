@@ -125,6 +125,14 @@ struct ContextualRichgate10FNoc3 {
     ContextualRichgate10FNoc3& out_gate,
     std::string& err_out);
 
+// Wave-15K Seam 1: validates optional `contextual_richgate_12f_decl` and
+// `richgate_12f_decl_sha256` keys; rejects malformed/orphan digests and surfaces
+// an explicit unsupported verdict when 12f_decl is present without ring activation.
+[[nodiscard]] bool ValidateContextualRichgate12FDeclFromReceiptJson(
+    std::string_view json_text,
+    bool has_other_richgate,
+    std::string& err_out);
+
 // Wave-22 lane04 D2_routed 128-byte 2-head match-gated TREE2 draft gate.
 // Strictly separate from target richgate (`ContextualRichgate6F`).
 // Heads: [0] = "pointer", [1] = "lexical"; each row has 16 IEEE-754 float32 weights.
@@ -605,7 +613,7 @@ public:
     // Wave-15I Orphan #2: opt-in owned CplmStatsWorker for Score / ScoreLast.
     void SetUseStatsWorker(bool enabled);
     void ResetStatsWorker() noexcept;
-    [[nodiscard]] bool use_stats_worker() const noexcept { return use_stats_worker_; }
+    [[nodiscard]] bool use_stats_worker() const noexcept;
     [[nodiscard]] std::uint64_t stats_worker_calls() const noexcept;
     // Wave-15I Orphan #9: opt-in owned Ocsr14Decoder4T reused across .ocsr14 sidecar loads.
     void SetUseParallelOcsr14Decoder(bool enabled);

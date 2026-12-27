@@ -35,6 +35,7 @@
 #include "common/diag_log.hpp"
 #include "common/sha256.hpp"
 #include "device_health.hpp"
+#include "wave15k_diag_helpers.hpp"
 #include "fim_prompt.hpp"
 #include "graph_telemetry.hpp"
 #include "kv_sequence_events.hpp"
@@ -447,6 +448,7 @@ struct ActiveModelEntry {
     std::string cplm_tree2_draft_sha256;
     std::string kv_rotation_support{"unknown"};
     std::string kv_rotation_reason;
+    std::vector<std::string> gpu_devices;
 };
 
 struct RuntimeState {
@@ -577,7 +579,8 @@ struct RuntimeState {
                                 std::string cplm_tree2_draft_schema = {},
                                 std::string cplm_tree2_draft_sha256 = {},
                                 std::string kv_rotation_support = "unknown",
-                                std::string kv_rotation_reason = {}) {
+                                std::string kv_rotation_reason = {},
+                                std::vector<std::string> gpu_devices = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -592,7 +595,8 @@ struct RuntimeState {
                                                      std::move(cplm_tree2_draft_schema),
                                                      std::move(cplm_tree2_draft_sha256),
                                                      std::move(kv_rotation_support),
-                                                     std::move(kv_rotation_reason)});
+                                                     std::move(kv_rotation_reason),
+                                                     std::move(gpu_devices)});
 #if defined(SONDER_HAS_SERVER)
             if (moe_active && moe_telemetry) moe_telemetry->set_offload_active(true);
 #endif
@@ -652,6 +656,7 @@ struct RuntimeState {
         snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
         snap.cplm = runtime.GetCplmDiagnostics();
         snap.swa_rollback = runtime.GetSwaRollbackDiagnostics();
+        snap.suffix_cost = runtime.GetSuffixCostDiagnostics();
         std::lock_guard<std::mutex> lock(mutex);
         const bool is_active = std::any_of(active_models.begin(), active_models.end(),
                                            [model_id](const ActiveModelEntry& e) noexcept {
@@ -1177,30 +1182,7 @@ struct RuntimeState {
                     }
                 }
 #endif
-                diag.set("batch_planner", json::Object{
-                    {"planned_steps", batch_planner.planned_steps},
-                    {"observed_steps", batch_planner.observed_steps},
-                    {"floor_bound_steps", batch_planner.floor_bound_steps},
-                    {"starvation_floor_steps", batch_planner.starvation_floor_steps},
-                    {"min_chunk_floor_steps", batch_planner.min_chunk_floor_steps},
-                    {"retry_steps", batch_planner.retry_steps},
-                    {"aborted_plans", batch_planner.aborted_plans},
-                    {"active_preemptions", batch_planner.active_preemptions},
-                    {"preemption_spills", batch_planner.preemption_spills},
-                    {"preemption_recomputes", batch_planner.preemption_recomputes},
-                    {"preemption_budget_exceeded", batch_planner.preemption_budget_exceeded},
-                    {"preemption_requeue_limit_hits", batch_planner.preemption_requeue_limit_hits},
-                    {"preemption_protected_bypasses", batch_planner.preemption_protected_bypasses},
-                    {"last_preemption_recompute_cost_us", batch_planner.last_preemption_recompute_cost_us},
-                    {"last_preemption_spill_cost_us", batch_planner.last_preemption_spill_cost_us},
-                    {"last_preemption_used_spill", batch_planner.last_preemption_used_spill},
-                    {"last_predicted_step_ms", batch_planner.last_predicted_step_ms},
-                    {"last_observed_step_ms", batch_planner.last_observed_step_ms},
-                    {"last_target_itl_ms", batch_planner.last_target_itl_ms},
-                    {"last_effective_budget", static_cast<std::int64_t>(batch_planner.last_effective_budget)},
-                    {"last_prefill_budget", static_cast<std::int64_t>(batch_planner.last_prefill_budget)},
-                    {"last_used_cost_estimator", batch_planner.last_used_cost_estimator},
-                    {"last_used_fallback_default", batch_planner.last_used_fallback_default}});
+                diag.set("batch_planner", lc::BuildBatchPlannerDiagnosticsJson(batch_planner));
                 json::Object cplm_obj{
                     {"scored_tokens", cplm.scored_tokens},
                     {"total_touched_vocab", cplm.total_touched_vocab},
@@ -1239,6 +1221,15 @@ struct RuntimeState {
                         {"rollback_checks", swa_rollback.rollback_checks},
                         {"rollback_rejections", swa_rollback.rollback_rejections}});
                 }
+                if (agg.suffix_cost.active) {
+                    diag.set("suffix_cost", json::Object{
+                        {"baseline_ms_per_tok", agg.suffix_cost.baseline_ms_per_tok},
+                        {"suffix_ms_per_tok", agg.suffix_cost.suffix_ms_per_tok},
+                        {"baseline_samples", static_cast<std::uint64_t>(agg.suffix_cost.baseline_samples)},
+                        {"suffix_samples", static_cast<std::uint64_t>(agg.suffix_cost.suffix_samples)},
+                        {"regression_count", static_cast<std::uint64_t>(agg.suffix_cost.regression_count)},
+                        {"cost_paused", agg.suffix_cost.cost_paused}});
+                }
             } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft) {
                 json::Object cplm_obj{{"richgate_active", false}, {"tree2_draft_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
@@ -1273,6 +1264,28 @@ struct RuntimeState {
                 diag.set("kv_rotation", json::Object{
                     {"support", latest.kv_rotation_support},
                     {"reason", latest.kv_rotation_reason}});
+            }
+            if (device_health && !active_models.empty()) {
+                std::vector<std::string> inventory;
+                for (const ActiveModelEntry& e : active_models) {
+                    for (const std::string& d : e.gpu_devices) {
+                        if (std::find(inventory.begin(), inventory.end(), d) == inventory.end()) {
+                            inventory.push_back(d);
+                        }
+                    }
+                }
+                if (!inventory.empty()) {
+                    json::Array dh_states;
+                    for (const std::string& d : inventory) {
+                        json::Object entry_obj;
+                        if (lc::QueryValidatedDeviceHealthJson(*device_health, d, inventory, entry_obj)) {
+                            dh_states.emplace_back(std::move(entry_obj));
+                        }
+                    }
+                    if (!dh_states.empty()) {
+                        diag.set("device_health_states", std::move(dh_states));
+                    }
+                }
             }
             if (last_prefix_checkpoint.present) {
                 json::Object cp_fields;
@@ -1569,9 +1582,6 @@ public:
     [[nodiscard]] std::optional<BackendModelFootprint> observed_footprint() const override {
         BackendModelFootprint fp{};
         const bool is_gpu = offload_ && offload_->gpu_layers > 0;
-        const bool partial_gpu = is_gpu &&
-            (offload_->gpu_layers < offload_->total_layers || offload_->tensor_overrides ||
-             !offload_->output_on_gpu);
         const std::uint64_t bpt = kv_telemetry_handle_ ? kv_telemetry_handle_->BytesPerToken() : 0u;
         const std::uint64_t ctx = static_cast<std::uint64_t>(desc_.context_length);
         const std::uint64_t kv_bytes =
@@ -1581,15 +1591,15 @@ public:
                        ? std::numeric_limits<std::uint64_t>::max()
                        : bpt * ctx);
         const auto moe_diag = runtime_.GetFusedQ4CpuMoeDiagnostics();
+        const auto split = lc::ComputePartialOffloadWeightBytes(desc_.size_bytes, offload_);
+        fp.ram_weights_bytes = split.ram_weights_bytes;
+        fp.vram_weights_bytes = split.vram_weights_bytes;
         if (is_gpu) {
-            if (!partial_gpu) fp.vram_weights_bytes = desc_.size_bytes;
             fp.vram_kv_cache_bytes = kv_bytes;
-            fp.ram_workspace_bytes = moe_diag.resident_bytes;
         } else {
-            fp.ram_weights_bytes = desc_.size_bytes;
             fp.ram_kv_cache_bytes = kv_bytes;
-            fp.ram_workspace_bytes = moe_diag.resident_bytes;
         }
+        fp.ram_workspace_bytes = moe_diag.resident_bytes;
         return fp;
     }
 
@@ -3286,7 +3296,7 @@ public:
             moe_active_for_model, info.cplm_lex_receipt_sha256,
             info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256,
             info.cplm_tree2_draft_active, info.cplm_tree2_draft_schema, info.cplm_tree2_draft_sha256,
-            rot_support, rot_reason);
+            rot_support, rot_reason, active_gpu_devices);
         model_id_slot->store(model_id, std::memory_order_release);
         runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {

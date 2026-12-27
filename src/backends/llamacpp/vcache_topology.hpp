@@ -13,13 +13,24 @@ namespace sonder::backends::llamacpp {
 
 inline constexpr std::uint64_t kVcacheThresholdBytes = 64ull * 1024ull * 1024ull;  // 64 MiB
 
+struct GroupCpu {
+    std::uint16_t group = 0;
+    std::uint16_t logical_cpu = 0;
+
+    bool operator==(const GroupCpu&) const noexcept = default;
+    bool operator<(const GroupCpu& other) const noexcept {
+        return (group != other.group) ? (group < other.group) : (logical_cpu < other.logical_cpu);
+    }
+};
+
 struct L3DomainInfo {
     std::uint16_t group = 0;
     std::uint32_t associativity = 0;
     std::uint64_t mask = 0;
     std::uint64_t cache_bytes = 0;
     std::uint32_t line_size = 0;
-    std::vector<std::uint16_t> physical_core_cpus;  // 1 logical CPU per distinct physical core (non-SMT)
+    std::vector<std::uint16_t> physical_core_cpus;      // group-0 backwards-compatible projection
+    std::vector<GroupCpu> physical_core_group_cpus;     // 1 (group, logical_cpu) per distinct physical core across all groups
 };
 
 struct VcacheTopologySummary {
@@ -29,6 +40,7 @@ struct VcacheTopologySummary {
     std::uint64_t max_l3_bytes = 0;
     std::uint64_t min_l3_bytes = 0;
     std::vector<std::uint16_t> vcache_physical_core_cpus;
+    std::vector<GroupCpu> vcache_physical_core_group_cpus;
 };
 
 struct VcachePinConfig {
@@ -62,6 +74,13 @@ private:
     std::uint16_t prev_group_ = 0;
     std::uint64_t prev_mask_ = 0;
 };
+
+// Group-aware opt-in team pinning helper: returns `(group, logical_cpu)` reps across one or
+// more processor groups covering the largest asymmetric L3 V-Cache domain.
+[[nodiscard]] std::vector<GroupCpu> SelectVcacheWorkerGroupCpus(
+    const VcacheTopologySummary& topo,
+    const VcachePinConfig& cfg,
+    std::size_t num_threads);
 
 // Opt-in team pinning helper: returns the physical core logical CPU reps to pin `num_threads`
 // workers onto the largest asymmetric L3 V-Cache domain (`CCD0`), or empty if disabled /

@@ -62,6 +62,9 @@
 #include "spec_controller.hpp"
 #include "speculation_transition.hpp"
 #include "suffix_matcher.hpp"
+#if defined(SONDER_WAVE15K)
+#include "wave15k_head.hpp"
+#endif
 
 #include "ggml-backend.h"
 #include "gguf.h"
@@ -1396,6 +1399,34 @@ struct LlamaCppBackend::Impl {
     mutable std::mutex batch_planner_diag_mu;
     BatchPlannerDiagnostics batch_planner_diag{};
 
+    // Wave-15K Rank #10: single-flight permit for opt-in CPU-only offline STT jobs.
+    CpuSttSingleFlightPermit cpu_stt_permit;
+
+    // Wave-15K Rank #13: bounded read-only SuffixMatcher cost diagnostics.
+    mutable std::mutex suffix_cost_diag_mu;
+    SuffixCostDiagnostics suffix_cost_diag{};
+
+    void RecordSuffixCostSnapshot(const SuffixMatcher* m) noexcept {
+        if (m == nullptr) return;
+        const SuffixCostStats st = m->cost_stats();
+        SuffixCostDiagnostics snap{};
+        snap.active = true;
+        snap.baseline_ms_per_tok = (std::isfinite(st.baseline_ms_per_committed_token) &&
+                                    st.baseline_ms_per_committed_token >= 0.0)
+                                       ? st.baseline_ms_per_committed_token
+                                       : 0.0;
+        snap.suffix_ms_per_tok = (std::isfinite(st.suffix_ms_per_committed_token) &&
+                                  st.suffix_ms_per_committed_token >= 0.0)
+                                     ? st.suffix_ms_per_committed_token
+                                     : 0.0;
+        snap.baseline_samples = st.baseline_cost_samples;
+        snap.suffix_samples = st.suffix_cost_samples;
+        snap.regression_count = st.cost_regressions;
+        snap.cost_paused = st.cost_paused;
+        std::lock_guard<std::mutex> lk(suffix_cost_diag_mu);
+        suffix_cost_diag = snap;
+    }
+
     // Wave-16 lane07 Rank 11: committed CPLM touched_vocab aggregate counters (zero token IDs).
     std::atomic<std::uint64_t> stat_cplm_scored_tokens{0};
     std::atomic<std::uint64_t> stat_cplm_touched_vocab_total{0};
@@ -2151,6 +2182,10 @@ struct LlamaCppBackend::Impl {
         {
             std::lock_guard<std::mutex> lk(batch_planner_diag_mu);
             batch_planner_diag = {};
+        }
+        {
+            std::lock_guard<std::mutex> lk(suffix_cost_diag_mu);
+            suffix_cost_diag = {};
         }
         stat_cplm_scored_tokens.store(0u, std::memory_order_relaxed);
         stat_cplm_touched_vocab_total.store(0u, std::memory_order_relaxed);
@@ -5499,10 +5534,12 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             // Hybrid draft-mtp + suffix escalation maintains a bounded zero-VRAM
             // SuffixMatcher alongside MTP to burst 6..16 tokens on verbatim matches.
             impl_->suffix_matcher = std::make_unique<SuffixMatcher>();
+            impl_->RecordSuffixCostSnapshot(impl_->suffix_matcher.get());
             impl_->load_draft_identity = "mtp:native+suffix";
         } else if (impl_->active_spec == SpeculativeType::kSuffix) {
             impl_->active_draft_max = options.spec_draft_max > 0 ? options.spec_draft_max : kDefaultSuffixDraftMax;
             impl_->suffix_matcher = std::make_unique<SuffixMatcher>();
+            impl_->RecordSuffixCostSnapshot(impl_->suffix_matcher.get());
             impl_->load_draft_identity = "suffix";
         } else if (impl_->active_spec == SpeculativeType::kNgramMod) {
             impl_->active_draft_max = options.spec_draft_max > 0 ? options.spec_draft_max : kDefaultNgramModDraftMax;
@@ -6027,6 +6064,157 @@ SwaRollbackDiagnostics LlamaCppBackend::GetSwaRollbackDiagnostics() const noexce
     std::lock_guard<std::mutex> lk(impl_->swa_rollback_diag_mu);
     out = impl_->swa_rollback_diag;
     return out;
+}
+
+SuffixCostDiagnostics LlamaCppBackend::GetSuffixCostDiagnostics() const noexcept {
+    SuffixCostDiagnostics out{};
+    if (!impl_) return out;
+    std::lock_guard<std::mutex> lk(impl_->suffix_cost_diag_mu);
+    out = impl_->suffix_cost_diag;
+    return out;
+}
+
+Status LlamaCppBackend::ExecuteScopedLoraSingleSlot(
+    const std::vector<std::pair<std::string, float>>& adapters,
+    const std::function<Status()>& generate_fn,
+    bool* out_restored) {
+    if (out_restored) *out_restored = false;
+    if (!impl_ || !IsLoaded() || impl_->lora_manager == nullptr) {
+        return Status::Error(ErrorCode::kNotLoaded, "LoRA manager unavailable");
+    }
+    std::vector<LoraAdapterSpec> specs;
+    specs.reserve(adapters.size());
+    for (const auto& [path, scale] : adapters) {
+        specs.push_back(LoraAdapterSpec{path, scale});
+    }
+    const auto outcome = ExecuteSingleSlotLoraOverride(
+        *impl_->lora_manager,
+        static_cast<std::int32_t>(SlotCount()),
+        impl_->batch_worker_running.load(std::memory_order_acquire),
+        specs,
+        [&]() -> bool {
+            std::lock_guard<std::mutex> qlock(impl_->queue_mu);
+            if (impl_->worker_stop.load(std::memory_order_acquire) ||
+                impl_->batch_worker_running.load(std::memory_order_acquire) ||
+                impl_->single_slot_active ||
+                !impl_->pending_queue.empty()) {
+                return false;
+            }
+            impl_->single_slot_active = true;
+            return true;
+        },
+        [&]() { impl_->HandOffOrReleaseSingleSlot(); },
+        generate_fn,
+        [&](const Status&) {
+            if (impl_->ctx != nullptr) {
+                llama_memory_clear(llama_get_memory(impl_->ctx), true);
+            }
+            // Latch backend unhealthy AND drain queued single-slot waiters without
+            // deadlocking on single_slot_active (still held by ticket_guard).
+            std::deque<Impl::PendingRequest*> leftover;
+            {
+                std::lock_guard<std::mutex> qlock(impl_->queue_mu);
+                impl_->worker_stop.store(true, std::memory_order_release);
+                leftover.swap(impl_->pending_queue);
+                impl_->queued_prompt_bytes_locked = 0;
+                impl_->pending_prompt_bytes.store(0, std::memory_order_release);
+                impl_->pending_count.store(0, std::memory_order_release);
+                impl_->pending_exclusive_count.store(0, std::memory_order_release);
+            }
+            for (Impl::PendingRequest* task : leftover) {
+                GenerateResult res;
+                res.status = Status::Error(ErrorCode::kDecodeFailed,
+                                           "backend unhealthy after scoped LoRA restore failure");
+                res.stop_reason = StopReason::kError;
+                std::lock_guard<std::mutex> dlock(task->done_mu);
+                task->result = std::move(res);
+                task->done = true;
+                task->done_cv.notify_one();
+            }
+        });
+    if (out_restored) *out_restored = outcome.restored;
+    return outcome.status;
+}
+
+Status LlamaCppBackend::RunOfflineCpuSttJob(
+    std::uint64_t total_pcm_samples,
+    std::uint32_t sample_rate_hz,
+    std::uint32_t frame_hop_samples,
+    std::uint32_t encoder_downsample,
+    std::uint32_t overlap_tokens,
+    const std::function<Status(std::size_t slice_index, std::uint64_t offset, std::uint64_t count, bool decode_active)>& run_slice,
+    const std::function<bool()>& should_cancel) {
+    if (!impl_ || !IsLoaded() || !impl_->aux_gate) {
+        return Status::Error(ErrorCode::kNotLoaded, "backend aux gate unavailable");
+    }
+    if (!run_slice) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT run_slice callback is empty");
+    }
+    CpuSttRunConfig cfg{};
+    cfg.plan.sample_rate_hz = sample_rate_hz;
+    cfg.plan.frame_hop_samples = frame_hop_samples;
+    cfg.plan.encoder_downsample = encoder_downsample;
+    cfg.plan.overlap_tokens = overlap_tokens;
+    return RunCpuOfflineSttSlices(
+        *impl_->aux_gate,
+        impl_->aux_domain,
+        impl_->cpu_stt_permit,
+        total_pcm_samples,
+        cfg,
+        [&](const SttAudioSlice& slice, bool decode_active) -> Status {
+            return run_slice(slice.slice_index, slice.sample_offset, slice.sample_count, decode_active);
+        },
+        should_cancel);
+}
+
+bool LlamaCppBackend::TryFusedQ8LmHeadSummary(
+    const void* q8_weights,
+    std::size_t weight_blocks,
+    const void* hidden_acts,
+    std::size_t act_blocks,
+    int vocab,
+    int blocks,
+    int batch,
+    float temperature,
+    bool compute_lse,
+    int threads,
+    std::int32_t* out_greedy_ids,
+    double* out_logsumexp) const {
+#if defined(SONDER_WAVE15K)
+    if (!q8_weights || !hidden_acts || !out_greedy_ids || batch < 1 || batch > 4 ||
+        (threads != 1 && threads != 2 && threads != 4 && threads != 8)) {
+        return false;
+    }
+    sonder::inference::sampling::SamplerConfig cfg{};
+    cfg.top_k = 0;
+    cfg.top_p = 1.0F;
+    cfg.min_p = 0.0F;
+    cfg.greedy = (temperature == 0.0F);
+    cfg.temperature = temperature;
+    W15KRow rows[4]{};
+    W15KResult results[4]{};
+    RoutedMoeTeam team(threads);
+    const bool ok = TryWave15kOrWave15iHead(
+        std::span<const Q8>(static_cast<const Q8*>(q8_weights), weight_blocks),
+        std::span<const Act>(static_cast<const Act*>(hidden_acts), act_blocks),
+        vocab, blocks, batch,
+        std::span<const W15KRow>(rows, static_cast<std::size_t>(batch)),
+        cfg, compute_lse, team,
+        std::span<W15KResult>(results, static_cast<std::size_t>(batch)));
+    if (!ok) return false;
+    for (int b = 0; b < batch; ++b) {
+        out_greedy_ids[b] = results[b].greedy.id;
+        if (out_logsumexp != nullptr && compute_lse) {
+            out_logsumexp[b] = results[b].logsumexp;
+        }
+    }
+    return true;
+#else
+    (void)q8_weights; (void)weight_blocks; (void)hidden_acts; (void)act_blocks;
+    (void)vocab; (void)blocks; (void)batch; (void)temperature; (void)compute_lse;
+    (void)threads; (void)out_greedy_ids; (void)out_logsumexp;
+    return false;
+#endif
 }
 
 std::shared_ptr<DecodeAwareAuxGate> LlamaCppBackend::GetAuxGate() const noexcept {
@@ -7884,6 +8072,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
     if (!request.no_cache_retain) {
         if (req_spec == SpeculativeType::kSuffix && suffix_matcher == nullptr) {
             suffix_matcher = std::make_unique<SuffixMatcher>();
+            RecordSuffixCostSnapshot(suffix_matcher.get());
         } else if (req_spec == SpeculativeType::kNgramMod && req_draft_max > 0) {
             const std::size_t min_draft =
                 std::min<std::size_t>(NgramModTable::kDefaultMinDraft, static_cast<std::size_t>(req_draft_max));
@@ -8901,6 +9090,7 @@ GenerateResult LlamaCppBackend::Impl::GenerateSingleLocked(const GenerateRequest
         result.draft_accepted_tokens += static_cast<std::int32_t>(n_accepted);
         if (step_used_suffix && suffix_matcher != nullptr) {
             suffix_matcher->Observe(k, n_accepted);
+            RecordSuffixCostSnapshot(suffix_matcher.get());
         } else if (use_ngram_mod && ngram_mod != nullptr) {
             if (ngram_mod->Observe(k, n_accepted)) {
                 ngram_indexed = 0;
@@ -11039,6 +11229,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 if ((s.suffix_enabled || s.hybrid_suffix_enabled) && s.local_suffix_matcher != nullptr) {
                     s.local_suffix_matcher->CommitToken(s.cur_tok);
                     s.local_suffix_matcher->ObserveBaselineStep(decode_call_ms, 1u);
+                    RecordSuffixCostSnapshot(s.local_suffix_matcher.get());
                 }
                 if (s.ngram_mod_enabled && ngram_mod != nullptr) {
                     s.ngram_indexed = ngram_mod->IndexRange(s.committed_tokens, s.ngram_indexed, s.committed_tokens.size());
@@ -11138,6 +11329,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             s.result.draft_accepted_tokens += static_cast<std::int32_t>(n_accepted);
             if (step_used_suffix && s.local_suffix_matcher != nullptr) {
                 s.local_suffix_matcher->ObserveWithCost(k, n_accepted, decode_call_ms, accepted_tokens.size());
+                RecordSuffixCostSnapshot(s.local_suffix_matcher.get());
             } else if (s.ngram_mod_enabled && ngram_mod != nullptr) {
                 if (ngram_mod->Observe(k, n_accepted)) s.ngram_indexed = 0;
             } else if (s.ngram_short_enabled) {
@@ -11683,6 +11875,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             if (s->concurrent_step_mode == SlotSpecMode::kSuffix && s->local_suffix_matcher != nullptr) {
                                 s->local_suffix_matcher->ObserveWithCost(k_i, s->step_n_accepted, decode_call_ms,
                                                                          s->accepted_tokens.size());
+                                RecordSuffixCostSnapshot(s->local_suffix_matcher.get());
                             } else if (s->concurrent_step_mode == SlotSpecMode::kNgramShort) {
                                 s->adaptive_ctrl.Observe(static_cast<std::int32_t>(k_i),
                                                          static_cast<std::int32_t>(s->step_n_accepted));
@@ -12214,6 +12407,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                     if (choice.bypassed_protected_peer) {
                         ++batch_planner_diag.preemption_protected_bypasses;
                     }
+                    batch_planner_diag.has_last_preemption_choice = true;
                     batch_planner_diag.last_preemption_recompute_cost_us = choice.recompute_cost_us;
                     batch_planner_diag.last_preemption_spill_cost_us = choice.spill_restore_cost_us;
                     batch_planner_diag.last_preemption_used_spill = use_spill;

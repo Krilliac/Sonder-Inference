@@ -703,6 +703,22 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
         set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_DEFINITIONS SONDER_WAVE15J=1)
         set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
     endif()
+    option(SONDER_WAVE15K "Enable Wave-15K fused B=1..4 Q8 lm_head & PQ2 AVX2 kernels" ON)
+    if(SONDER_WAVE15K)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_q8_lm_head_fused_epilogue_avx2.c
+            wave15k_constants.c
+            pq2_avx2.c
+            wave15k_head.hpp
+            pq2_dispatch.hpp)
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15K=1)
+        target_include_directories(sonder_backend_llamacpp PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+        set_source_files_properties(
+            sonder_q8_lm_head_fused_epilogue_avx2.c
+            wave15k_constants.c
+            pq2_avx2.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
         shared_prefix_gqa_q4_avx2.cpp

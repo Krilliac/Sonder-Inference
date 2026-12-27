@@ -602,6 +602,34 @@ json::Object build_scheduler_health(const ServerOptions& opts, const SchedulerHe
 
 }  // namespace
 
+const char* effective_device_policy_name(const ServerOptions& opts,
+                                         const std::shared_ptr<Backend>& backend) noexcept {
+    (void)backend;
+    const std::string& dev = opts.device;
+    if (dev == "cpu" || dev == "cpu-only") return "cpu-only";
+    if (dev == "igpu" || dev == "igpu-only") return "igpu-only";
+    if (dev == "dgpu-only") return "dgpu-only";
+    if (dev == "dgpu-preferred") return "dgpu-preferred";
+    if (dev.rfind("gpu:", 0) == 0) return "dgpu-preferred";
+    if (dev.empty() || dev == "auto") {
+        if (opts.profile_bindings.empty()) {
+            return "auto";
+        }
+        bool any_non_cpu = false;
+        for (const auto& b : opts.profile_bindings) {
+            for (const std::string& d : b.devices) {
+                if (!d.empty() && d != "cpu" && d != "cpu-only" && d != "CPU") {
+                    any_non_cpu = true;
+                    break;
+                }
+            }
+            if (any_non_cpu) break;
+        }
+        return any_non_cpu ? "auto" : "cpu-only";
+    }
+    return "auto";
+}
+
 json::Object build_health_body(const HealthSnapshot& s) {
     std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
     // Health speaks for the default model (the first --model).
@@ -635,6 +663,7 @@ json::Object build_health_body(const HealthSnapshot& s) {
         {"process", json::Object{{"pid", current_process_id()}}},
         {"uptime_s", seconds_since(s.started_at)},
         {"synthetic", s.synthetic},
+        {"device_policy", effective_device_policy_name(s.opts, s.backend)},
         {"auth_required", !s.opts.token.empty()},
         {"backends", std::move(backends)},
         {"models", build_health_models(s.residency)},
@@ -1201,6 +1230,7 @@ json::Object build_node_body(const NodeSnapshot& s) {
                         {"abi_version", SONDER_ABI_VERSION},
                         {"api_version", kApiVersion},
                         {"synthetic", s.synthetic},
+                        {"device_policy", effective_device_policy_name(s.opts, s.backend)},
                         {"host_memory", std::move(host_memory)},
                         {"devices", std::move(devices)},
                         {"gpus", gpu_inventory_json(gpus)},

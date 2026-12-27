@@ -676,12 +676,52 @@ MoeRoutingTelemetryConfig make_moe_routing_telemetry_config(const VramEstimate& 
 }
 
 json::Object moe_routing_telemetry_to_json(const MoeRoutingSnapshot& snapshot) {
+    constexpr std::size_t kMaxMoeTelemetryJsonBytes = 24576u;  // keeps /v1/sonder/health under 65,536 B
+    constexpr std::size_t kMaxHealthLayers = 32u;
+    constexpr std::size_t kMaxHealthExpertsPerLayer = 8u;
+
+    std::size_t omitted_layers = 0u;
+    std::size_t omitted_experts = 0u;
+    bool truncated = false;
+
+    json::Object out{{"schema", "sonder.inference.moe_routing_telemetry/1"},
+                     {"offload_active", snapshot.offload_active},
+                     {"total_routes", snapshot.total_routes},
+                     {"expert_hits", snapshot.expert_hits},
+                     {"expert_misses", snapshot.expert_misses},
+                     {"hit_rate", snapshot.hit_rate()},
+                     {"transfer_count", snapshot.transfer_count},
+                     {"transfer_bytes", snapshot.transfer_bytes},
+                     {"transfer_wait_ms", snapshot.transfer_wait_ms},
+                     {"max_transfer_wait_ms", snapshot.max_transfer_wait_ms},
+                     {"dropped_layer_observations", snapshot.dropped_layer_observations},
+                     {"tracked_layers", static_cast<std::uint64_t>(snapshot.tracked_layers)},
+                     {"max_layers", static_cast<std::uint64_t>(snapshot.max_layers)},
+                     {"max_experts_per_layer", static_cast<std::uint64_t>(snapshot.max_experts_per_layer)},
+                     {"truncated", false},
+                     {"omitted_layers", std::uint64_t{0}},
+                     {"omitted_experts", std::uint64_t{0}},
+                     {"layers", json::Array{}}};
+
+    // Reserve headroom for worst-case truncation fields when estimating serialized byte budget.
+    std::size_t used_bytes = json::Value(out).dump().size() + 64u;
     json::Array layers_arr;
-    layers_arr.reserve(snapshot.layers.size());
-    for (const auto& l : snapshot.layers) {
+    layers_arr.reserve(std::min(snapshot.layers.size(), kMaxHealthLayers));
+
+    for (std::size_t li = 0u; li < snapshot.layers.size(); ++li) {
+        const auto& l = snapshot.layers[li];
+        if (li >= kMaxHealthLayers) {
+            truncated = true;
+            ++omitted_layers;
+            omitted_experts += l.top_experts.size();
+            continue;
+        }
+        const std::size_t expert_cap = std::min(l.top_experts.size(), kMaxHealthExpertsPerLayer);
+        std::size_t layer_omitted_experts = l.top_experts.size() - expert_cap;
         json::Array experts_arr;
-        experts_arr.reserve(l.top_experts.size());
-        for (const auto& e : l.top_experts) {
+        experts_arr.reserve(expert_cap);
+        for (std::size_t ei = 0u; ei < expert_cap; ++ei) {
+            const auto& e = l.top_experts[ei];
             experts_arr.emplace_back(json::Object{{"expert_id", static_cast<std::uint64_t>(e.expert_id)},
                                                   {"activations", e.activations},
                                                   {"hits", e.hits},
@@ -689,32 +729,47 @@ json::Object moe_routing_telemetry_to_json(const MoeRoutingSnapshot& snapshot) {
                                                   {"overestimate_error", e.overestimate_error},
                                                   {"share", e.share}});
         }
-        layers_arr.emplace_back(json::Object{{"layer_id", static_cast<std::uint64_t>(l.layer_id)},
-                                             {"total_routes", l.total_routes},
-                                             {"hits", l.hits},
-                                             {"misses", l.misses},
-                                             {"transfer_bytes", l.transfer_bytes},
-                                             {"transfer_wait_ms", l.transfer_wait_ms},
-                                             {"tracked_experts", static_cast<std::uint64_t>(l.tracked_experts)},
-                                             {"table_evictions", l.table_evictions},
-                                             {"top_experts", std::move(experts_arr)}});
+        json::Object layer_obj{{"layer_id", static_cast<std::uint64_t>(l.layer_id)},
+                               {"total_routes", l.total_routes},
+                               {"hits", l.hits},
+                               {"misses", l.misses},
+                               {"transfer_bytes", l.transfer_bytes},
+                               {"transfer_wait_ms", l.transfer_wait_ms},
+                               {"tracked_experts", static_cast<std::uint64_t>(l.tracked_experts)},
+                               {"table_evictions", l.table_evictions},
+                               {"top_experts", std::move(experts_arr)}};
+        std::size_t layer_bytes = json::Value(layer_obj).dump().size() + 1u;
+        if (used_bytes + layer_bytes > kMaxMoeTelemetryJsonBytes) {
+            // Try shrinking top_experts to fit just the layer summary; if still too large, omit layer.
+            if (!layer_obj.find("top_experts")->as_array().empty()) {
+                layer_omitted_experts += layer_obj.find("top_experts")->as_array().size();
+                layer_obj.set("top_experts", json::Array{});
+                layer_bytes = json::Value(layer_obj).dump().size() + 1u;
+            }
+            if (used_bytes + layer_bytes > kMaxMoeTelemetryJsonBytes) {
+                truncated = true;
+                ++omitted_layers;
+                omitted_experts += l.top_experts.size();
+                continue;
+            }
+        }
+        if (layer_omitted_experts > 0u) {
+            truncated = true;
+            omitted_experts += layer_omitted_experts;
+        }
+        used_bytes += layer_bytes;
+        layers_arr.emplace_back(std::move(layer_obj));
     }
 
-    return json::Object{{"schema", "sonder.inference.moe_routing_telemetry/1"},
-                        {"offload_active", snapshot.offload_active},
-                        {"total_routes", snapshot.total_routes},
-                        {"expert_hits", snapshot.expert_hits},
-                        {"expert_misses", snapshot.expert_misses},
-                        {"hit_rate", snapshot.hit_rate()},
-                        {"transfer_count", snapshot.transfer_count},
-                        {"transfer_bytes", snapshot.transfer_bytes},
-                        {"transfer_wait_ms", snapshot.transfer_wait_ms},
-                        {"max_transfer_wait_ms", snapshot.max_transfer_wait_ms},
-                        {"dropped_layer_observations", snapshot.dropped_layer_observations},
-                        {"tracked_layers", static_cast<std::uint64_t>(snapshot.tracked_layers)},
-                        {"max_layers", static_cast<std::uint64_t>(snapshot.max_layers)},
-                        {"max_experts_per_layer", static_cast<std::uint64_t>(snapshot.max_experts_per_layer)},
-                        {"layers", std::move(layers_arr)}};
+    if (snapshot.tracked_layers > snapshot.layers.size()) {
+        truncated = true;
+        omitted_layers += (snapshot.tracked_layers - snapshot.layers.size());
+    }
+    out.set("truncated", truncated);
+    out.set("omitted_layers", static_cast<std::uint64_t>(omitted_layers));
+    out.set("omitted_experts", static_cast<std::uint64_t>(omitted_experts));
+    out.set("layers", std::move(layers_arr));
+    return out;
 }
 
 }  // namespace sonder::inference

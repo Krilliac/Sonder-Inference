@@ -1384,10 +1384,14 @@ Status RunGatedAuxSlices(
 
         Status slice_status = Status::Ok();
         {
-            ScopedGgmlCudaStreamPriority prio_guard(stream_priority);
+            const bool use_cuda_prio = (cuda_stream != nullptr && cuda_stream->valid());
+            std::optional<ScopedGgmlCudaStreamPriority> prio_guard;
+            if (use_cuda_prio) {
+                prio_guard.emplace(stream_priority);
+            }
             const bool decode_active = scope.gated() || gate.IsDecodeActive(domain);
             slice_status = run_slice(i, decode_active);
-            if (slice_status.ok() && cuda_stream != nullptr && cuda_stream->valid()) {
+            if (slice_status.ok() && use_cuda_prio) {
                 slice_status = cuda_stream->Synchronize();
                 if (slice_status.ok()) {
                     scope.MarkSynchronized();
@@ -1414,6 +1418,69 @@ Status RunGatedAuxSlices(
         out_summary->gate_wait_ms = static_cast<double>(wait_ns_total) / 1e6;
     }
     return Status::Ok();
+}
+
+Status RunCpuOfflineSttSlices(
+    DecodeAwareAuxGate& gate,
+    std::string_view domain,
+    CpuSttSingleFlightPermit& permit,
+    std::uint64_t total_pcm_samples,
+    const CpuSttRunConfig& config,
+    const std::function<Status(const SttAudioSlice& slice, bool decode_active)>& run_slice,
+    const std::function<bool()>& should_cancel,
+    AuxSliceRunSummary* out_summary,
+    SttSlicePlan* out_plan) {
+    if (out_summary != nullptr) *out_summary = {};
+    if (out_plan != nullptr) *out_plan = {};
+    if (!run_slice) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT run_slice callback is empty");
+    }
+    if (config.bytes_per_sample == 0u || config.bytes_per_sample > 8u) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT bytes_per_sample out of bounds");
+    }
+    if (config.plan.sample_rate_hz == 0u || config.plan.sample_rate_hz > config.max_sample_rate_hz) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT sample_rate_hz out of bounds");
+    }
+    if (config.max_duration_s == 0u ||
+        total_pcm_samples > static_cast<std::uint64_t>(config.plan.sample_rate_hz) * config.max_duration_s) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT audio duration exceeds cap");
+    }
+    if (total_pcm_samples > config.max_pcm_bytes / config.bytes_per_sample) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT PCM byte size exceeds cap");
+    }
+    if (!permit.TryAcquire()) {
+        return Status::Error(ErrorCode::kDecodeFailed, "CPU offline STT job already active (single-flight)");
+    }
+    struct PermitGuard {
+        CpuSttSingleFlightPermit& p;
+        ~PermitGuard() noexcept { p.Release(); }
+    } guard{permit};
+
+    SttSlicePlanConfig plan_cfg = config.plan;
+    plan_cfg.decode_active = gate.IsDecodeActive(domain);
+    SttSlicePlan plan = PlanSttAudioSlices(total_pcm_samples, plan_cfg);
+    if (!plan.ok) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             plan.error.empty() ? "PlanSttAudioSlices failed" : plan.error);
+    }
+    if (plan.slices.size() > config.max_slices) {
+        return Status::Error(ErrorCode::kInvalidArgument, "STT slice count exceeds cap");
+    }
+    Status st = RunGatedAuxSlices(
+        gate,
+        domain,
+        plan.slices.size(),
+        [&](std::size_t idx, bool decode_active) -> Status {
+            return run_slice(plan.slices[idx], decode_active);
+        },
+        should_cancel,
+        StreamPriority::kLow,
+        /*cuda_stream=*/nullptr,  // strictly CPU-only; skips ScopedGgmlCudaStreamPriority
+        out_summary);
+    if (out_plan != nullptr) {
+        *out_plan = std::move(plan);
+    }
+    return st;
 }
 
 }  // namespace sonder::backends::llamacpp

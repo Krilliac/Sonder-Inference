@@ -61,6 +61,7 @@ void FinalizeSummary(VcacheTopologySummary& summary) {
         (max_bytes > kVcacheThresholdBytes) && (max_bytes > min_bytes);
     if (summary.asymmetric_vcache) {
         summary.vcache_physical_core_cpus = summary.l3_domains[max_idx].physical_core_cpus;
+        summary.vcache_physical_core_group_cpus = summary.l3_domains[max_idx].physical_core_group_cpus;
     }
 }
 
@@ -78,6 +79,7 @@ VcacheTopologySummary ParseL3TopologyBuffers(
     };
     std::vector<CoreRep> cores;
     constexpr std::size_t kProcOff = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Processor);
+    constexpr std::size_t kProcMasksOff = offsetof(PROCESSOR_RELATIONSHIP, GroupMask);
     constexpr std::size_t kMinCoreRec = kProcOff + sizeof(PROCESSOR_RELATIONSHIP);
     if (core_buf != nullptr && core_len >= kMinCoreRec) {
         std::size_t off = 0u;
@@ -90,13 +92,22 @@ VcacheTopologySummary ParseL3TopologyBuffers(
                 break;
             }
             if (rel == RelationProcessorCore && rec_size >= kMinCoreRec) {
-                PROCESSOR_RELATIONSHIP proc{};
-                std::memcpy(&proc, core_buf + off + kProcOff, sizeof(proc));
-                if (proc.GroupCount >= 1u) {
-                    const GROUP_AFFINITY& ga = proc.GroupMask[0];
-                    const std::uint64_t m = static_cast<std::uint64_t>(ga.Mask);
-                    if (m != 0u) {
-                        cores.push_back(CoreRep{ga.Group, m, LowestSetBit(m)});
+                const std::size_t payload_bytes = rec_size - kProcOff;
+                WORD group_count = 0u;
+                std::memcpy(&group_count, core_buf + off + kProcOff + offsetof(PROCESSOR_RELATIONSHIP, GroupCount), sizeof(group_count));
+                if (group_count >= 1u) {
+                    const std::size_t max_groups = (payload_bytes >= kProcMasksOff)
+                        ? (payload_bytes - kProcMasksOff) / sizeof(GROUP_AFFINITY)
+                        : 0u;
+                    if (static_cast<std::size_t>(group_count) <= max_groups) {
+                        for (WORD gi = 0u; gi < group_count; ++gi) {
+                            GROUP_AFFINITY ga{};
+                            std::memcpy(&ga, core_buf + off + kProcOff + kProcMasksOff + static_cast<std::size_t>(gi) * sizeof(GROUP_AFFINITY), sizeof(ga));
+                            const std::uint64_t m = static_cast<std::uint64_t>(ga.Mask);
+                            if (m != 0u) {
+                                cores.push_back(CoreRep{ga.Group, m, LowestSetBit(m)});
+                            }
+                        }
                     }
                 }
             }
@@ -105,6 +116,7 @@ VcacheTopologySummary ParseL3TopologyBuffers(
     }
 
     constexpr std::size_t kCacheOff = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache);
+    constexpr std::size_t kCacheMasksOff = offsetof(CACHE_RELATIONSHIP, GroupMask);
     constexpr std::size_t kMinCacheRec = kCacheOff + sizeof(CACHE_RELATIONSHIP);
     if (cache_buf != nullptr && cache_len >= kMinCacheRec) {
         std::size_t off = 0u;
@@ -117,25 +129,47 @@ VcacheTopologySummary ParseL3TopologyBuffers(
                 break;
             }
             if (rel == RelationCache && rec_size >= kMinCacheRec) {
+                const std::size_t payload_bytes = rec_size - kCacheOff;
                 CACHE_RELATIONSHIP cache{};
                 std::memcpy(&cache, cache_buf + off + kCacheOff, sizeof(cache));
                 if (cache.Level == 3u) {
-                    L3DomainInfo d{};
-                    d.group = cache.GroupMask.Group;
-                    d.associativity = cache.Associativity;
-                    d.mask = static_cast<std::uint64_t>(cache.GroupMask.Mask);
-                    d.cache_bytes = static_cast<std::uint64_t>(cache.CacheSize);
-                    d.line_size = cache.LineSize;
-                    for (const auto& c : cores) {
-                        if (c.group == d.group && (c.mask & d.mask) != 0u) {
-                            d.physical_core_cpus.push_back(c.rep_cpu);
+                    const WORD declared_groups = (cache.GroupCount == 0u) ? 1u : cache.GroupCount;
+                    const std::size_t max_groups = (payload_bytes >= kCacheMasksOff)
+                        ? (payload_bytes - kCacheMasksOff) / sizeof(GROUP_AFFINITY)
+                        : 0u;
+                    if (static_cast<std::size_t>(declared_groups) <= max_groups) {
+                        std::vector<GROUP_AFFINITY> masks(declared_groups);
+                        for (WORD gi = 0u; gi < declared_groups; ++gi) {
+                            std::memcpy(&masks[gi],
+                                        cache_buf + off + kCacheOff + kCacheMasksOff + static_cast<std::size_t>(gi) * sizeof(GROUP_AFFINITY),
+                                        sizeof(GROUP_AFFINITY));
                         }
+                        L3DomainInfo d{};
+                        d.group = masks[0].Group;
+                        d.associativity = cache.Associativity;
+                        d.mask = static_cast<std::uint64_t>(masks[0].Mask);
+                        d.cache_bytes = static_cast<std::uint64_t>(cache.CacheSize);
+                        d.line_size = cache.LineSize;
+                        for (const auto& ga : masks) {
+                            const std::uint64_t gm = static_cast<std::uint64_t>(ga.Mask);
+                            if (gm == 0u) continue;
+                            for (const auto& c : cores) {
+                                if (c.group == ga.Group && (c.mask & gm) != 0u) {
+                                    d.physical_core_group_cpus.push_back(GroupCpu{c.group, c.rep_cpu});
+                                }
+                            }
+                        }
+                        std::sort(d.physical_core_group_cpus.begin(), d.physical_core_group_cpus.end());
+                        d.physical_core_group_cpus.erase(
+                            std::unique(d.physical_core_group_cpus.begin(), d.physical_core_group_cpus.end()),
+                            d.physical_core_group_cpus.end());
+                        for (const auto& gc : d.physical_core_group_cpus) {
+                            if (gc.group == d.group) {
+                                d.physical_core_cpus.push_back(gc.logical_cpu);
+                            }
+                        }
+                        summary.l3_domains.push_back(std::move(d));
                     }
-                    std::sort(d.physical_core_cpus.begin(), d.physical_core_cpus.end());
-                    d.physical_core_cpus.erase(
-                        std::unique(d.physical_core_cpus.begin(), d.physical_core_cpus.end()),
-                        d.physical_core_cpus.end());
-                    summary.l3_domains.push_back(std::move(d));
                 }
             }
             off += rec_size;
@@ -214,11 +248,47 @@ ScopedVcacheThreadPin::~ScopedVcacheThreadPin() noexcept {
 #endif
 }
 
+std::vector<GroupCpu> SelectVcacheWorkerGroupCpus(
+    const VcacheTopologySummary& topo,
+    const VcachePinConfig& cfg,
+    std::size_t num_threads) {
+    if (!cfg.enable_vcache_pinning || !topo.asymmetric_vcache || num_threads == 0u ||
+        topo.vcache_domain_index >= topo.l3_domains.size() ||
+        topo.vcache_physical_core_group_cpus.size() < num_threads) {
+        return {};
+    }
+    return std::vector<GroupCpu>(
+        topo.vcache_physical_core_group_cpus.begin(),
+        topo.vcache_physical_core_group_cpus.begin() + static_cast<std::ptrdiff_t>(num_threads));
+}
+
 std::vector<std::uint16_t> SelectVcacheWorkerCpus(
     const VcacheTopologySummary& topo,
     const VcachePinConfig& cfg,
     std::size_t num_threads,
     std::uint16_t* out_group) {
+    const auto group_cpus = SelectVcacheWorkerGroupCpus(topo, cfg, num_threads);
+    if (!group_cpus.empty()) {
+        const std::uint16_t primary_group = group_cpus.front().group;
+        bool single_group = true;
+        for (const auto& gc : group_cpus) {
+            if (gc.group != primary_group) {
+                single_group = false;
+                break;
+            }
+        }
+        if (single_group) {
+            if (out_group != nullptr) {
+                *out_group = primary_group;
+            }
+            std::vector<std::uint16_t> out;
+            out.reserve(group_cpus.size());
+            for (const auto& gc : group_cpus) {
+                out.push_back(gc.logical_cpu);
+            }
+            return out;
+        }
+    }
     if (!cfg.enable_vcache_pinning || !topo.asymmetric_vcache || num_threads == 0u ||
         topo.vcache_domain_index >= topo.l3_domains.size() ||
         topo.vcache_physical_core_cpus.size() < num_threads) {

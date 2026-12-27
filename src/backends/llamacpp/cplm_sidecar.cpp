@@ -2174,6 +2174,13 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                           "contextual_richgate_6f and contextual_richgate_10f_noc3 are mutually exclusive";
                 return false;
             }
+            if (!ValidateContextualRichgate12FDeclFromReceiptJson(
+                    rj_it->second,
+                    w.contextual_richgate_6f.enabled || w.contextual_richgate_10f_noc3.enabled,
+                    err_out)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
             if (!ParseTree2DraftGateFromReceiptJson(rj_it->second, w.tree2_draft_gate, err_out)) {
                 err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
                 return false;
@@ -3903,14 +3910,20 @@ bool CplmHead::Score(CplmSession& session, CplmWorkspace& ws, const float* h_nor
                      const float* lm_w_mean_opt, float softcap,
                      float* out_log_probs, CplmScoreResult& out_result,
                      bool commit_to_session, std::string* err_out) const {
-    if (use_stats_worker_ && helper_state_) {
-        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
-        if (!helper_state_->stats_worker) {
-            helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
-        }
+    if (!helper_state_) {
         return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
-                               softcap, out_log_probs, out_result, helper_state_->stats_worker.get(),
-                               commit_to_session, err_out);
+                               softcap, out_log_probs, out_result, nullptr, commit_to_session, err_out);
+    }
+    {
+        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+        if (use_stats_worker_) {
+            if (!helper_state_->stats_worker) {
+                helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
+            }
+            return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
+                                   softcap, out_log_probs, out_result, helper_state_->stats_worker.get(),
+                                   commit_to_session, err_out);
+        }
     }
     return ScoreWithHelper(session, ws, h_normed, current_token_id, base_logits, lm_w_mean_opt,
                            softcap, out_log_probs, out_result, nullptr, commit_to_session, err_out);
@@ -4051,13 +4064,19 @@ bool CplmHead::ScoreLast(const CplmSession& session, CplmWorkspace& ws, const fl
                          const float* base_logits, const float* lm_w_mean_opt, float softcap,
                          float* out_log_probs, CplmScoreResult& out_result,
                          std::string* err_out) const {
-    if (use_stats_worker_ && helper_state_) {
-        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
-        if (!helper_state_->stats_worker) {
-            helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
-        }
+    if (!helper_state_) {
         return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
-                                   out_log_probs, out_result, helper_state_->stats_worker.get(), err_out);
+                                   out_log_probs, out_result, nullptr, err_out);
+    }
+    {
+        std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+        if (use_stats_worker_) {
+            if (!helper_state_->stats_worker) {
+                helper_state_->stats_worker = std::make_unique<CplmStatsWorker>();
+            }
+            return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
+                                       out_log_probs, out_result, helper_state_->stats_worker.get(), err_out);
+        }
     }
     return ScoreLastWithHelper(session, ws, h_normed, base_logits, lm_w_mean_opt, softcap,
                                out_log_probs, out_result, nullptr, err_out);
@@ -5943,6 +5962,58 @@ bool ParseContextualRichgate10FNoc3FromReceiptJson(
     return true;
 }
 
+bool ValidateContextualRichgate12FDeclFromReceiptJson(
+    std::string_view json_text,
+    bool has_other_richgate,
+    std::string& err_out) {
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    std::string rg12_sha;
+    if (const auto s12 = root.obj_val.find("richgate_12f_decl_sha256"); s12 != root.obj_val.end()) {
+        if (s12->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "receipt JSON 'richgate_12f_decl_sha256' must be a 64-hex string";
+            return false;
+        }
+        std::array<std::uint8_t, 32> digest12{};
+        if (!Ocsr14ParseHexSha256(s12->second.str_val, digest12)) {
+            err_out = "receipt JSON 'richgate_12f_decl_sha256' must be 64 hex chars";
+            return false;
+        }
+        rg12_sha = Ocsr14BytesToHex(digest12.data(), digest12.size());
+    }
+    const auto it12 = root.obj_val.find("contextual_richgate_12f_decl");
+    const bool has_12f_obj = (it12 != root.obj_val.end() && it12->second.kind != ReceiptJsonValue::Kind::Null);
+    if (!has_12f_obj) {
+        if (!rg12_sha.empty()) {
+            err_out = "receipt JSON 'richgate_12f_decl_sha256' requires an active 'contextual_richgate_12f_decl' object";
+            return false;
+        }
+        return true;
+    }
+    if (it12->second.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "contextual_richgate_12f_decl must be a JSON object";
+        return false;
+    }
+    if (has_other_richgate) {
+        err_out = "contextual_richgate_12f_decl is mutually exclusive with 6f/10f_noc3";
+        return false;
+    }
+    err_out = "contextual_richgate_12f_decl unsupported: requires ring activation not enabled in this build";
+    return false;
+}
+
 bool ParseTree2DraftGateFromReceiptJson(
     std::string_view json_text,
     Tree2DraftGate& out_gate,
@@ -6378,15 +6449,20 @@ CplmHead::CplmHead(CplmHead&&) noexcept = default;
 CplmHead& CplmHead::operator=(CplmHead&&) noexcept = default;
 
 void CplmHead::SetUseStatsWorker(bool enabled) {
-    if (enabled) {
-        if (!helper_state_) {
-            helper_state_ = std::make_unique<HelperState>();
-        }
-        use_stats_worker_ = true;
-    } else {
-        use_stats_worker_ = false;
-        ResetStatsWorker();
+    if (!helper_state_) {
+        helper_state_ = std::make_unique<HelperState>();
     }
+    std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+    use_stats_worker_ = enabled;
+    if (!enabled) {
+        helper_state_->stats_worker.reset();
+    }
+}
+
+bool CplmHead::use_stats_worker() const noexcept {
+    if (!helper_state_) return false;
+    std::lock_guard<std::mutex> lk(helper_state_->stats_mu);
+    return use_stats_worker_;
 }
 
 void CplmHead::ResetStatsWorker() noexcept {
