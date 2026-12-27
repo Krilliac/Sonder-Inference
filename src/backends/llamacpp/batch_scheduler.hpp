@@ -127,16 +127,23 @@ struct PhysicalPreemptionChoice {
             ? params.fixed_spill_overhead_us
             : 0.0;
 
-    if (valid_prefill) {
-        out.recompute_cost_us =
-            fixed_recompute + (static_cast<double>(tokens) / params.prefill_tokens_per_sec) * 1'000'000.0;
-    }
-    if (valid_spill && valid_restore && out.estimated_spill_bytes > 0) {
-        const double b = static_cast<double>(out.estimated_spill_bytes);
-        out.spill_restore_cost_us = fixed_spill + ((b / params.spill_bytes_per_sec) + (b / params.restore_bytes_per_sec)) * 1'000'000.0;
-    } else {
-        out.spill_restore_cost_us = fixed_spill;
-    }
+    const double raw_recompute_us =
+        valid_prefill ? (fixed_recompute + (static_cast<double>(tokens) / params.prefill_tokens_per_sec) * 1'000'000.0)
+                      : 0.0;
+    const double raw_spill_us =
+        (valid_spill && valid_restore && out.estimated_spill_bytes > 0)
+            ? (fixed_spill + ((static_cast<double>(out.estimated_spill_bytes) / params.spill_bytes_per_sec) +
+                              (static_cast<double>(out.estimated_spill_bytes) / params.restore_bytes_per_sec)) *
+                                 1'000'000.0)
+            : fixed_spill;
+    auto saturate_finite_us = [](double v) noexcept -> double {
+        if (!std::isfinite(v) || v > std::numeric_limits<double>::max()) {
+            return std::numeric_limits<double>::max();
+        }
+        return v < 0.0 ? 0.0 : v;
+    };
+    out.recompute_cost_us = saturate_finite_us(raw_recompute_us);
+    out.spill_restore_cost_us = saturate_finite_us(raw_spill_us);
 
     if (!allow_spill || kv_tokens < params.min_spill_tokens || !valid_prefill || !valid_spill || !valid_restore ||
         out.estimated_spill_bytes == 0) {
@@ -148,7 +155,9 @@ struct PhysicalPreemptionChoice {
         return out;
     }
     const double margin = (std::isfinite(params.spill_margin) && params.spill_margin >= 1.0) ? params.spill_margin : 1.0;
-    if (out.spill_restore_cost_us * margin < out.recompute_cost_us) {
+    const double scaled_spill_us = raw_spill_us * margin;
+    if (std::isfinite(scaled_spill_us) &&
+        ((!std::isfinite(raw_recompute_us) && raw_recompute_us > 0.0) || scaled_spill_us < raw_recompute_us)) {
         out.policy = PhysicalPreemptionPolicy::kSpillToCheckpoint;
     }
     return out;

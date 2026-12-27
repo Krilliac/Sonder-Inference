@@ -892,6 +892,11 @@ struct ModelInfo {
     bool cplm_richgate_active = false;
     std::string cplm_richgate_schema{};
     std::string cplm_richgate_sha256{};
+    bool cplm_tree2_draft_active = false;
+    std::string cplm_tree2_draft_schema{};
+    std::string cplm_tree2_draft_sha256{};
+    std::string kv_rotation_support{"unknown"};
+    std::string kv_rotation_reason{};
     sonder::inference::ModelArchitecture architecture =
         sonder::inference::ModelArchitecture::attention_only;
 };
@@ -910,6 +915,7 @@ struct TelemetryEvent {
     std::int32_t tokens = 0;   // tokens covered by this event
     double elapsed_ms = 0.0;   // wall time covered by this event
     std::string detail;
+    std::vector<std::pair<std::string, std::uint64_t>> fields{};
 };
 
 using TelemetrySink = std::function<void(const TelemetryEvent&)>;
@@ -1437,6 +1443,8 @@ public:
     void SetMoeRoutingObserver(MoeRoutingObserver observer);
 
     void SetTelemetrySink(TelemetrySink sink);
+    // Test hook: invokes production EmitPrefixCheckpoint under telemetry_mu.
+    void EmitPrefixCheckpointForTest(std::string_view event, std::size_t tokens, double ms) const;
     // Physical KV telemetry (kv_telemetry.hpp). Set before Load(): the backend
     // queues kv.pool.configured when the context is created, kv.usage as slots
     // change and kv.evicted on idle-slot eviction; the owner drains the queue.

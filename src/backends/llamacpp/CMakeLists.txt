@@ -695,6 +695,14 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
         set_source_files_properties(wave21_vcache_gumbel.cpp PROPERTIES
             COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
     endif()
+    option(SONDER_WAVE15J "Group shared and routed experts across winner ranks for 2-4 tokens on MSVC x64" ON)
+    if(SONDER_WAVE15J)
+        target_sources(sonder_backend_llamacpp PRIVATE routed_moe_batch_avx2.c)
+        set_source_files_properties(routed_moe_batch_avx2.c PROPERTIES
+            COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+        set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_DEFINITIONS SONDER_WAVE15J=1)
+        set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+    endif()
     set_source_files_properties(
         shared_prefix_gqa_decode_avx2.cpp
         shared_prefix_gqa_q4_avx2.cpp

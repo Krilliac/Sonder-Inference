@@ -571,6 +571,118 @@ struct JsonValue {
     std::map<std::string, JsonValue> obj_val;
 };
 
+// Strict RFC 3629 UTF-8 validator shared by outer header and inner receipt JSON parsers.
+bool ConsumeValidUtf8Byte(unsigned char uc,
+                          const char* data,
+                          std::size_t size,
+                          std::size_t& pos,
+                          std::string& out,
+                          std::string& err) {
+    if (uc < 0x80u) {
+        out.push_back(static_cast<char>(uc));
+        return true;
+    }
+    auto is_cont = [](unsigned char b) noexcept -> bool { return (b & 0xC0u) == 0x80u; };
+    if (uc >= 0xC2u && uc <= 0xDFu) {
+        if (size - pos < 1u) {
+            err = "truncated 2-byte UTF-8 sequence in JSON string";
+            return false;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(data[pos++]);
+        if (!is_cont(b1)) {
+            err = "invalid 2-byte UTF-8 continuation in JSON string";
+            return false;
+        }
+        out.push_back(static_cast<char>(uc));
+        out.push_back(static_cast<char>(b1));
+        return true;
+    }
+    if (uc >= 0xE0u && uc <= 0xEFu) {
+        if (size - pos < 2u) {
+            err = "truncated 3-byte UTF-8 sequence in JSON string";
+            return false;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(data[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(data[pos++]);
+        if (!is_cont(b1) || !is_cont(b2) ||
+            (uc == 0xE0u && b1 < 0xA0u) ||
+            (uc == 0xEDu && b1 > 0x9Fu)) {
+            err = "invalid 3-byte UTF-8 sequence in JSON string";
+            return false;
+        }
+        out.push_back(static_cast<char>(uc));
+        out.push_back(static_cast<char>(b1));
+        out.push_back(static_cast<char>(b2));
+        return true;
+    }
+    if (uc >= 0xF0u && uc <= 0xF4u) {
+        if (size - pos < 3u) {
+            err = "truncated 4-byte UTF-8 sequence in JSON string";
+            return false;
+        }
+        const unsigned char b1 = static_cast<unsigned char>(data[pos++]);
+        const unsigned char b2 = static_cast<unsigned char>(data[pos++]);
+        const unsigned char b3 = static_cast<unsigned char>(data[pos++]);
+        if (!is_cont(b1) || !is_cont(b2) || !is_cont(b3) ||
+            (uc == 0xF0u && b1 < 0x90u) ||
+            (uc == 0xF4u && b1 > 0x8Fu)) {
+            err = "invalid 4-byte UTF-8 sequence in JSON string";
+            return false;
+        }
+        out.push_back(static_cast<char>(uc));
+        out.push_back(static_cast<char>(b1));
+        out.push_back(static_cast<char>(b2));
+        out.push_back(static_cast<char>(b3));
+        return true;
+    }
+    err = "invalid UTF-8 lead byte in JSON string";
+    return false;
+}
+
+// Strict canonical RFC 4648 Base64 decoder (no whitespace, canonical padding bits & re-encode).
+bool DecodeCanonicalBase64(std::string_view input, std::vector<std::uint8_t>& out) {
+    out.clear();
+    if (input.empty() || (input.size() % 4u) != 0u) return false;
+    auto b64_val = [](unsigned char c) noexcept -> int {
+        if (c >= 'A' && c <= 'Z') return static_cast<int>(c - 'A');
+        if (c >= 'a' && c <= 'z') return static_cast<int>(c - 'a' + 26);
+        if (c >= '0' && c <= '9') return static_cast<int>(c - '0' + 52);
+        if (c == '+') return 62;
+        if (c == '/') return 63;
+        return -1;
+    };
+    const std::size_t n = input.size();
+    std::size_t pad = 0u;
+    if (input[n - 1u] == '=') ++pad;
+    if (input[n - 2u] == '=') ++pad;
+    if (pad > 2u) return false;
+    out.reserve((n / 4u) * 3u - pad);
+    for (std::size_t i = 0u; i < n; i += 4u) {
+        const bool last = (i + 4u == n);
+        const int v0 = b64_val(static_cast<unsigned char>(input[i]));
+        const int v1 = b64_val(static_cast<unsigned char>(input[i + 1u]));
+        if (v0 < 0 || v1 < 0) return false;
+        const bool p2 = (input[i + 2u] == '=');
+        const bool p3 = (input[i + 3u] == '=');
+        if (!last && (p2 || p3)) return false;
+        if (p2 && !p3) return false;
+        const int v2 = p2 ? 0 : b64_val(static_cast<unsigned char>(input[i + 2u]));
+        const int v3 = p3 ? 0 : b64_val(static_cast<unsigned char>(input[i + 3u]));
+        if (v2 < 0 || v3 < 0) return false;
+        if (p2 && (v1 & 0x0F) != 0) return false;
+        if (!p2 && p3 && (v2 & 0x03) != 0) return false;
+        const std::uint32_t triple =
+            (static_cast<std::uint32_t>(v0) << 18u) |
+            (static_cast<std::uint32_t>(v1) << 12u) |
+            (static_cast<std::uint32_t>(v2) << 6u) |
+            static_cast<std::uint32_t>(v3);
+        out.push_back(static_cast<std::uint8_t>((triple >> 16u) & 0xFFu));
+        if (!p2) out.push_back(static_cast<std::uint8_t>((triple >> 8u) & 0xFFu));
+        if (!p3) out.push_back(static_cast<std::uint8_t>(triple & 0xFFu));
+    }
+    return true;
+}
+
 class StrictJsonParser {
 public:
     StrictJsonParser(const char* data, std::size_t size) : data_(data), size_(size) {}
@@ -700,8 +812,8 @@ private:
                         err = "invalid JSON escape sequence";
                         return false;
                 }
-            } else {
-                out.push_back(static_cast<char>(uc));
+            } else if (!ConsumeValidUtf8Byte(uc, data_, size_, pos_, out, err)) {
+                return false;
             }
         }
         err = "unterminated JSON string";
@@ -2049,6 +2161,20 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
     if (cfg.use_novel_lexical_mem) {
         if (const auto rj_it = meta.find("orrery_cplm_lex_receipt_json"); rj_it != meta.end()) {
             if (!ParseContextualRichgate6FFromReceiptJson(rj_it->second, w.contextual_richgate_6f, err_out)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
+            if (!ParseContextualRichgate10FNoc3FromReceiptJson(
+                    rj_it->second, w.contextual_richgate_10f_noc3, err_out)) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
+                return false;
+            }
+            if (w.contextual_richgate_6f.enabled && w.contextual_richgate_10f_noc3.enabled) {
+                err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: "
+                          "contextual_richgate_6f and contextual_richgate_10f_noc3 are mutually exclusive";
+                return false;
+            }
+            if (!ParseTree2DraftGateFromReceiptJson(rj_it->second, w.tree2_draft_gate, err_out)) {
                 err_out = "CPLM metadata 'orrery_cplm_lex_receipt_json' invalid: " + err_out;
                 return false;
             }
@@ -4556,7 +4682,7 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                 float log_keep = 0.0F;
                 float log_mem_w = 0.0F;
                 float cand_alpha = 0.0F;
-                if (w_.contextual_richgate_6f.enabled) {
+                if (w_.contextual_richgate_6f.enabled || w_.contextual_richgate_10f_noc3.enabled) {
                     // Exact causal Shannon entropy (nats) of base distribution renormalized on the unseen partition.
                     double novel_sum_d_exp = 0.0;
                     double novel_sum_exp = 0.0;
@@ -4578,13 +4704,60 @@ bool CplmHead::ScoreInternal(const std::int32_t* tok_ptr, const float* k_sym_ptr
                             ? static_cast<float>(std::max(0.0, std::log(novel_sum_exp) - (novel_sum_d_exp / novel_sum_exp)))
                             : 0.0F;
                     const float pointer_seen_mass = std::clamp(1.0F - u_prob, 0.0F, 1.0F);
-                    const float raw_alpha = EvaluateContextualRichgate6F(
-                        w_.contextual_richgate_6f,
-                        base_novel_entropy,
-                        lex_max_prob,
-                        has_bigram_hit,
-                        has_skip_hit,
-                        pointer_seen_mass);
+                    float raw_alpha = 0.0F;
+                    if (w_.contextual_richgate_10f_noc3.enabled) {
+                        const double b_mass = std::max(0.0, static_cast<double>(bi_unseen_sum));
+                        const double s_mass = std::max(0.0, static_cast<double>(sk_unseen_sum)) * 0.5;
+                        double agree = 0.0;
+                        if (b_mass > 0.0 && s_mass > 0.0 && bi_ok && sk_ok) {
+                            double dot = 0.0;
+                            for (std::uint32_t i_b = bi_beg; i_b < bi_end; ++i_b) {
+                                const std::size_t id_b = w_.lex_bi_csr.compact_u16_vocab
+                                                             ? static_cast<std::size_t>(w_.lex_bi_csr.ids_u16[i_b])
+                                                             : static_cast<std::size_t>(w_.lex_bi_csr.ids_u32[i_b]);
+                                if (id_b >= v || ws.seen_gen[id_b] == cur_seen) continue;
+                                const double mb = static_cast<double>(csr_val(w_.lex_bi_csr, i_b));
+                                if (!std::isfinite(mb) || mb <= 0.0) continue;
+                                for (std::uint32_t i_s = sk_beg; i_s < sk_end; ++i_s) {
+                                    const std::size_t id_s =
+                                        w_.lex_skip_csr.compact_u16_vocab
+                                            ? static_cast<std::size_t>(w_.lex_skip_csr.ids_u16[i_s])
+                                            : static_cast<std::size_t>(w_.lex_skip_csr.ids_u32[i_s]);
+                                    if (id_s == id_b) {
+                                        const double ms = static_cast<double>(csr_val(w_.lex_skip_csr, i_s)) * 0.5;
+                                        if (std::isfinite(ms) && ms > 0.0) dot += mb * ms;
+                                    }
+                                }
+                            }
+                            agree = dot / (b_mass * s_mass);
+                        }
+                        const float base_top1_prob =
+                            (stats.top1_idx >= 0 && static_cast<std::size_t>(stats.top1_idx) < v && std::isfinite(lse_base))
+                                ? static_cast<float>(std::clamp(
+                                      std::exp(static_cast<double>(eff_logits[static_cast<std::size_t>(stats.top1_idx)]) -
+                                               static_cast<double>(lse_base)),
+                                      0.0, 1.0))
+                                : 0.0F;
+                        raw_alpha = EvaluateContextualRichgate10FNoc3(
+                            w_.contextual_richgate_10f_noc3,
+                            base_novel_entropy,
+                            lex_max_prob,
+                            has_bigram_hit,
+                            has_skip_hit,
+                            pointer_seen_mass,
+                            static_cast<float>(std::log1p(b_mass)),
+                            static_cast<float>(std::log1p(s_mass)),
+                            static_cast<float>(agree),
+                            base_top1_prob);
+                    } else {
+                        raw_alpha = EvaluateContextualRichgate6F(
+                            w_.contextual_richgate_6f,
+                            base_novel_entropy,
+                            lex_max_prob,
+                            has_bigram_hit,
+                            has_skip_hit,
+                            pointer_seen_mass);
+                    }
                     cand_alpha = std::clamp(raw_alpha, 1.0e-7F, 1.0F - 1.0e-7F);
                     log_keep = std::log(1.0F - cand_alpha);
                     log_mem_w = lu + std::log(cand_alpha);
@@ -5283,8 +5456,8 @@ private:
                         err = "invalid escape in receipt JSON";
                         return false;
                 }
-            } else {
-                out.push_back(static_cast<char>(uc));
+            } else if (!ConsumeValidUtf8Byte(uc, data_, size_, pos_, out, err)) {
+                return false;
             }
         }
         err = "unterminated string in receipt JSON";
@@ -5625,6 +5798,574 @@ bool ParseContextualRichgate6FFromReceiptJson(
     parsed.enabled = true;
     parsed.richgate_sha256 = std::move(validated_richgate_sha256);
     out_gate = std::move(parsed);
+    return true;
+}
+
+float EvaluateContextualRichgate10FNoc3(
+    const ContextualRichgate10FNoc3& gate,
+    float base_novel_entropy,
+    float lex_max_prob,
+    bool has_bigram_hit,
+    bool has_skip_hit,
+    float pointer_seen_mass,
+    float log1p_bigram_mass,
+    float log1p_skip_mass,
+    float bigram_skip_agreement,
+    float base_top1_prob) noexcept {
+    if (!gate.enabled) {
+        return kCplmLegacyRichgateCap;
+    }
+    if (!std::isfinite(base_novel_entropy) || !std::isfinite(lex_max_prob) ||
+        !std::isfinite(pointer_seen_mass) || !std::isfinite(log1p_bigram_mass) ||
+        !std::isfinite(log1p_skip_mass) || !std::isfinite(bigram_skip_agreement) ||
+        !std::isfinite(base_top1_prob) || !std::isfinite(gate.weights[0])) {
+        return 0.0F;
+    }
+    const double x[kCplmContextualRichgate10FFeatures] = {
+        static_cast<double>(base_novel_entropy),
+        std::log1p(std::max(0.0, static_cast<double>(lex_max_prob))),
+        has_bigram_hit ? 1.0 : 0.0,
+        has_skip_hit ? 1.0 : 0.0,
+        static_cast<double>(pointer_seen_mass),
+        static_cast<double>(log1p_bigram_mass),
+        static_cast<double>(log1p_skip_mass),
+        static_cast<double>(bigram_skip_agreement),
+        static_cast<double>(base_top1_prob),
+    };
+    double z = static_cast<double>(gate.weights[0]);
+    for (std::size_t j = 0u; j < kCplmContextualRichgate10FFeatures; ++j) {
+        const double w = static_cast<double>(gate.weights[j + 1u]);
+        const double mu = static_cast<double>(gate.feature_mean[j]);
+        const double sd = static_cast<double>(gate.feature_std[j]);
+        if (!std::isfinite(w) || !std::isfinite(mu) || !std::isfinite(sd) || sd <= 0.0) {
+            return 0.0F;
+        }
+        z += w * ((x[j] - mu) / sd);
+    }
+    if (!std::isfinite(z)) {
+        return (z > 0.0) ? 1.0F : 0.0F;
+    }
+    const double z_clamped = std::clamp(z, -30.0, 30.0);
+    const double alpha = 1.0 / (1.0 + std::exp(-z_clamped));
+    if (!std::isfinite(alpha)) {
+        return (z_clamped >= 0.0) ? 1.0F : 0.0F;
+    }
+    return static_cast<float>(std::clamp(alpha, 0.0, 1.0));
+}
+
+bool ParseContextualRichgate10FNoc3FromReceiptJson(
+    std::string_view json_text,
+    ContextualRichgate10FNoc3& out_gate,
+    std::string& err_out) {
+    out_gate = ContextualRichgate10FNoc3{};
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    std::string validated_sha256;
+    if (const auto sha_it = root.obj_val.find("richgate_10f_noc3_sha256"); sha_it != root.obj_val.end()) {
+        if (sha_it->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "receipt JSON 'richgate_10f_noc3_sha256' must be a 64-hex string";
+            return false;
+        }
+        std::array<std::uint8_t, 32> digest{};
+        if (!Ocsr14ParseHexSha256(sha_it->second.str_val, digest)) {
+            err_out = "receipt JSON 'richgate_10f_noc3_sha256' must be 64 hex chars";
+            return false;
+        }
+        validated_sha256 = Ocsr14BytesToHex(digest.data(), digest.size());
+    }
+    const auto it = root.obj_val.find("contextual_richgate_10f_noc3");
+    if (it == root.obj_val.end() || it->second.kind == ReceiptJsonValue::Kind::Null) {
+        if (!validated_sha256.empty()) {
+            err_out = "receipt JSON 'richgate_10f_noc3_sha256' requires an active 'contextual_richgate_10f_noc3' object";
+            return false;
+        }
+        return true;  // Absent or null => disabled.
+    }
+    if (it->second.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "contextual_richgate_10f_noc3 must be a JSON object";
+        return false;
+    }
+    const auto& obj = it->second.obj_val;
+    const auto sv_it = obj.find("schema_version");
+    if (sv_it == obj.end() || sv_it->second.kind != ReceiptJsonValue::Kind::String ||
+        sv_it->second.str_val != kCplmContextualRichgate10FSchema) {
+        err_out = "contextual_richgate_10f_noc3 requires schema_version=='contextual_richgate_10f_noc3_v1'";
+        return false;
+    }
+    if (const auto pb_it = obj.find("param_bytes"); pb_it != obj.end()) {
+        if (pb_it->second.kind != ReceiptJsonValue::Kind::Number ||
+            !pb_it->second.is_int_token ||
+            pb_it->second.num_val != static_cast<double>(kCplmContextualRichgate10FBytes)) {
+            err_out = "contextual_richgate_10f_noc3 'param_bytes' must be integer 112";
+            return false;
+        }
+    }
+    if (const auto fn_it = obj.find("feature_names"); fn_it != obj.end()) {
+        static constexpr std::array<std::string_view, kCplmContextualRichgate10FWeights> k10fNames = {
+            "intercept", "base_novel_entropy", "log1p_lex_max_prob",
+            "has_bigram_hit", "has_skip_hit", "pointer_seen_mass",
+            "log1p_bigram_mass", "log1p_skip_mass", "bigram_skip_agreement", "base_top1_prob",
+        };
+        if (fn_it->second.kind != ReceiptJsonValue::Kind::Array ||
+            fn_it->second.arr_val.size() != kCplmContextualRichgate10FWeights) {
+            err_out = "contextual_richgate_10f_noc3 'feature_names' must have length 10";
+            return false;
+        }
+        for (std::size_t i = 0u; i < kCplmContextualRichgate10FWeights; ++i) {
+            const auto& elem = fn_it->second.arr_val[i];
+            if (elem.kind != ReceiptJsonValue::Kind::String || elem.str_val != k10fNames[i]) {
+                err_out = "contextual_richgate_10f_noc3 'feature_names' mismatch at index " + std::to_string(i);
+                return false;
+            }
+        }
+    }
+    ContextualRichgate10FNoc3 parsed;
+    if (!ExtractFiniteFloatArray(obj, "weights", /*require_positive=*/false, parsed.weights, err_out) ||
+        !ExtractFiniteFloatArray(obj, "feature_mean", /*require_positive=*/false, parsed.feature_mean, err_out) ||
+        !ExtractFiniteFloatArray(obj, "feature_std", /*require_positive=*/true, parsed.feature_std, err_out)) {
+        return false;
+    }
+    parsed.enabled = true;
+    parsed.richgate_sha256 = std::move(validated_sha256);
+    out_gate = std::move(parsed);
+    return true;
+}
+
+bool ParseTree2DraftGateFromReceiptJson(
+    std::string_view json_text,
+    Tree2DraftGate& out_gate,
+    std::string& err_out) {
+    out_gate = Tree2DraftGate{};
+    err_out.clear();
+    if (json_text.empty()) {
+        err_out = "receipt JSON is empty";
+        return false;
+    }
+    ReceiptJsonValue root;
+    StrictReceiptJsonParser parser(json_text.data(), json_text.size());
+    if (!parser.Parse(root, err_out)) {
+        return false;
+    }
+    if (root.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "receipt JSON root must be an object";
+        return false;
+    }
+    std::string validated_sha256;
+    if (const auto sha_it = root.obj_val.find("tree2_draft_sha256"); sha_it != root.obj_val.end()) {
+        if (sha_it->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "receipt JSON 'tree2_draft_sha256' must be a 64-hex string";
+            return false;
+        }
+        std::array<std::uint8_t, 32> digest{};
+        if (!Ocsr14ParseHexSha256(sha_it->second.str_val, digest)) {
+            err_out = "receipt JSON 'tree2_draft_sha256' must be 64 hex chars";
+            return false;
+        }
+        validated_sha256 = Ocsr14BytesToHex(digest.data(), digest.size());
+    }
+    const auto it = root.obj_val.find("tree2_draft_gate");
+    if (it == root.obj_val.end() || it->second.kind == ReceiptJsonValue::Kind::Null) {
+        if (!validated_sha256.empty()) {
+            err_out = "receipt JSON 'tree2_draft_sha256' requires an active 'tree2_draft_gate' object";
+            return false;
+        }
+        return true;  // Absent => disabled.
+    }
+    if (it->second.kind != ReceiptJsonValue::Kind::Object) {
+        err_out = "tree2_draft_gate must be a JSON object";
+        return false;
+    }
+    const auto& obj = it->second.obj_val;
+    const auto sv_it = obj.find("schema_version");
+    if (sv_it == obj.end() || sv_it->second.kind != ReceiptJsonValue::Kind::String ||
+        sv_it->second.str_val != kCplmTree2DraftGateSchema) {
+        err_out = "tree2_draft_gate requires schema_version=='cplm_tree2_draft_gate_2x16_v1'";
+        return false;
+    }
+    const auto pb_it = obj.find("param_bytes");
+    if (pb_it == obj.end() || pb_it->second.kind != ReceiptJsonValue::Kind::Number ||
+        !pb_it->second.is_int_token ||
+        pb_it->second.num_val != static_cast<double>(kCplmTree2DraftGateBytes)) {
+        err_out = "tree2_draft_gate requires integer 'param_bytes' == 128";
+        return false;
+    }
+    auto check_pair_str = [](const ReceiptJsonValue& v) noexcept -> bool {
+        return v.kind == ReceiptJsonValue::Kind::Array &&
+               v.arr_val.size() == kCplmTree2DraftGateHeads &&
+               v.arr_val[0].kind == ReceiptJsonValue::Kind::String &&
+               v.arr_val[0].str_val == "pointer" &&
+               v.arr_val[1].kind == ReceiptJsonValue::Kind::String &&
+               v.arr_val[1].str_val == "lexical";
+    };
+    const auto eo_it = obj.find("expert_order");
+    const auto hd_it = obj.find("heads");
+    if (eo_it == obj.end() || !check_pair_str(eo_it->second)) {
+        err_out = "tree2_draft_gate requires 'expert_order' == [\"pointer\", \"lexical\"]";
+        return false;
+    }
+    if (hd_it != obj.end() && !check_pair_str(hd_it->second)) {
+        err_out = "tree2_draft_gate optional alias 'heads' must be [\"pointer\", \"lexical\"]";
+        return false;
+    }
+    static constexpr std::array<std::string_view, kCplmTree2DraftGateFeatures> kCanonicalFeatures = {
+        "bias", "length/32", "distinct_successors/32", "ind_hit",
+        "ind_fraction", "ptr_top", "ptr_next", "lex_hit",
+        "lex_top", "lex_next", "bi_hit", "skip_hit",
+        "log1p_bi", "log1p_skip_half", "log(.001+ptr_top)", "log(.001+lex_top)",
+    };
+    const auto fn_it = obj.find("feature_names");
+    if (fn_it == obj.end() || fn_it->second.kind != ReceiptJsonValue::Kind::Array ||
+        fn_it->second.arr_val.size() != kCplmTree2DraftGateFeatures) {
+        err_out = "tree2_draft_gate requires 'feature_names' of length 16";
+        return false;
+    }
+    for (std::size_t i = 0u; i < kCplmTree2DraftGateFeatures; ++i) {
+        const auto& elem = fn_it->second.arr_val[i];
+        if (elem.kind != ReceiptJsonValue::Kind::String || elem.str_val != kCanonicalFeatures[i]) {
+            err_out = "tree2_draft_gate 'feature_names' does not match canonical lane04 ordering at index " +
+                      std::to_string(i);
+            return false;
+        }
+    }
+    auto parse_2x16 = [&](const ReceiptJsonValue& val,
+                          const char* label,
+                          std::array<std::array<float, kCplmTree2DraftGateFeatures>, kCplmTree2DraftGateHeads>& dst)
+        -> bool {
+        if (val.kind != ReceiptJsonValue::Kind::Array || val.arr_val.size() != kCplmTree2DraftGateHeads) {
+            err_out = std::string("tree2_draft_gate '") + label + "' must be a 2x16 float32 array";
+            return false;
+        }
+        for (std::size_t h = 0u; h < kCplmTree2DraftGateHeads; ++h) {
+            const auto& row = val.arr_val[h];
+            if (row.kind != ReceiptJsonValue::Kind::Array ||
+                row.arr_val.size() != kCplmTree2DraftGateFeatures) {
+                err_out = std::string("tree2_draft_gate '") + label + "' rows must each have length 16";
+                return false;
+            }
+            for (std::size_t j = 0u; j < kCplmTree2DraftGateFeatures; ++j) {
+                const auto& elem = row.arr_val[j];
+                if (elem.kind != ReceiptJsonValue::Kind::Number || !std::isfinite(elem.num_val)) {
+                    err_out = std::string("tree2_draft_gate '") + label +
+                              "' contains non-finite or non-numeric element";
+                    return false;
+                }
+                const float f = static_cast<float>(elem.num_val);
+                if (!std::isfinite(f)) {
+                    err_out = std::string("tree2_draft_gate '") + label + "' overflows float32";
+                    return false;
+                }
+                dst[h][j] = f;
+            }
+        }
+        return true;
+    };
+
+    const auto wf_it = obj.find("weights_f32");
+    const auto wa_it = obj.find("weights");
+    if (wf_it == obj.end() && wa_it == obj.end()) {
+        err_out = "tree2_draft_gate requires 'weights_f32' (or legacy 'weights') 2x16 float32 array";
+        return false;
+    }
+    Tree2DraftGate parsed;
+    if (wf_it != obj.end()) {
+        if (!parse_2x16(wf_it->second, "weights_f32", parsed.weights)) return false;
+        if (wa_it != obj.end()) {
+            decltype(parsed.weights) alias{};
+            if (!parse_2x16(wa_it->second, "weights", alias)) return false;
+            for (std::size_t h = 0u; h < kCplmTree2DraftGateHeads; ++h) {
+                for (std::size_t j = 0u; j < kCplmTree2DraftGateFeatures; ++j) {
+                    if (std::bit_cast<std::uint32_t>(parsed.weights[h][j]) !=
+                        std::bit_cast<std::uint32_t>(alias[h][j])) {
+                        err_out = "tree2_draft_gate 'weights_f32' and 'weights' disagree";
+                        return false;
+                    }
+                }
+            }
+        }
+    } else {
+        if (!parse_2x16(wa_it->second, "weights", parsed.weights)) return false;
+    }
+
+    const auto b64_it = obj.find("payload_b64");
+    const auto psha_it = obj.find("payload_sha256");
+    const bool has_b64 = (b64_it != obj.end());
+    const bool has_psha = (psha_it != obj.end());
+    if (has_b64 != has_psha) {
+        err_out = "tree2_draft_gate 'payload_b64' and 'payload_sha256' must be provided together";
+        return false;
+    }
+    if (!validated_sha256.empty() && !has_b64) {
+        err_out = "receipt JSON 'tree2_draft_sha256' requires cryptographic 'payload_b64' + 'payload_sha256'";
+        return false;
+    }
+    if (has_b64) {
+        if (b64_it->second.kind != ReceiptJsonValue::Kind::String ||
+            psha_it->second.kind != ReceiptJsonValue::Kind::String) {
+            err_out = "tree2_draft_gate 'payload_b64' and 'payload_sha256' must be strings";
+            return false;
+        }
+        std::array<std::uint8_t, 32> expected_sha{};
+        if (!Ocsr14ParseHexSha256(psha_it->second.str_val, expected_sha) ||
+            psha_it->second.str_val != Ocsr14BytesToHex(expected_sha.data(), expected_sha.size())) {
+            err_out = "tree2_draft_gate 'payload_sha256' must be lowercase 64-hex";
+            return false;
+        }
+        std::vector<std::uint8_t> raw_payload;
+        if (!DecodeCanonicalBase64(b64_it->second.str_val, raw_payload) ||
+            raw_payload.size() != kCplmTree2DraftGateBytes) {
+            err_out = "tree2_draft_gate 'payload_b64' must decode canonically to 128 bytes";
+            return false;
+        }
+        const auto actual_sha = Ocsr14Sha256(raw_payload.data(), raw_payload.size());
+        if (actual_sha != expected_sha) {
+            err_out = "tree2_draft_gate 'payload_sha256' digest mismatch";
+            return false;
+        }
+        for (std::size_t h = 0u; h < kCplmTree2DraftGateHeads; ++h) {
+            for (std::size_t j = 0u; j < kCplmTree2DraftGateFeatures; ++j) {
+                const std::size_t off = (h * kCplmTree2DraftGateFeatures + j) * sizeof(float);
+                std::uint32_t bits =
+                    static_cast<std::uint32_t>(raw_payload[off]) |
+                    (static_cast<std::uint32_t>(raw_payload[off + 1u]) << 8u) |
+                    (static_cast<std::uint32_t>(raw_payload[off + 2u]) << 16u) |
+                    (static_cast<std::uint32_t>(raw_payload[off + 3u]) << 24u);
+                const float unpacked = std::bit_cast<float>(bits);
+                if (!std::isfinite(unpacked) ||
+                    std::bit_cast<std::uint32_t>(parsed.weights[h][j]) != bits) {
+                    err_out = "tree2_draft_gate 'weights_f32' does not match unpacked 'payload_b64'";
+                    return false;
+                }
+            }
+        }
+    }
+
+    parsed.enabled = true;
+    parsed.sha256 = std::move(validated_sha256);
+    out_gate = std::move(parsed);
+    return true;
+}
+
+bool CplmHead::ProposeTree2RoutedDraft(
+    std::span<const std::int32_t> prefix_tokens,
+    int max_children,
+    std::int32_t eos_token_id,
+    std::int32_t sep_token_id,
+    Tree2DraftProposal& out_proposal) const noexcept {
+    out_proposal = Tree2DraftProposal{};
+    if (!w_.tree2_draft_gate.enabled || prefix_tokens.empty()) {
+        return false;
+    }
+    const bool allow_avx2 = UseCplmAvx2();
+    const auto is_stop = [eos_token_id, sep_token_id](std::int32_t tok) noexcept -> bool {
+        return tok < 0 || (eos_token_id >= 0 && tok == eos_token_id) ||
+               (sep_token_id >= 0 && tok == sep_token_id);
+    };
+    const auto csr_weight = [](const CplmCsrLexTable& tbl, std::uint32_t idx) noexcept -> double {
+        if (tbl.cnts_is_u16) {
+            const std::uint16_t raw = tbl.cnts_u16[idx];
+            return static_cast<double>(tbl.is_mkn_u16 ? DecodeMknU16(raw, !tbl.is_bigram) : static_cast<float>(raw));
+        }
+        return static_cast<double>(tbl.cnts_f32[idx]);
+    };
+
+    struct Pair {
+        std::int32_t id[2]{-1, -1};
+        double w[2]{0.0, 0.0};
+        void add(std::int32_t token, double weight) noexcept {
+            if (token < 0 || !(weight > 0.0) || !std::isfinite(weight)) return;
+            for (int i = 0; i < 2; ++i) {
+                if (weight > w[i] || (weight == w[i] && token < id[i])) {
+                    if (i == 0) {
+                        id[1] = id[0];
+                        w[1] = w[0];
+                    }
+                    id[i] = token;
+                    w[i] = weight;
+                    break;
+                }
+            }
+        }
+    };
+    struct Row {
+        std::int32_t token = -1;
+        double sym = 0.0;
+        double ind = 0.0;
+        double lex = 0.0;
+    };
+    struct State {
+        Pair ptr;
+        Pair lex;
+        double f[kCplmTree2DraftGateFeatures]{};
+    };
+
+    auto scan = [&](const std::int32_t* h, int n) noexcept -> State {
+        State s;
+        constexpr int kMaxRows = 32 + 3 * 32;
+        Row buf[kMaxRows];
+        int used = 0;
+        const std::int32_t last = h[n - 1];
+        double sym = 0.0;
+        double ind = 0.0;
+        for (int j = 1; j < n; ++j) {
+            const std::int32_t tok = h[j];
+            if (tok < 0) continue;
+            int k = 0;
+            while (k < used && buf[k].token != tok) ++k;
+            if (k == used) {
+                if (used >= kMaxRows) continue;
+                buf[used++] = Row{tok, 0.0, 0.0, 0.0};
+            }
+            const double m = 1.0 / std::sqrt(static_cast<double>(n - j));
+            sym += m;
+            buf[k].sym += m;
+            if (h[j - 1] == last) {
+                ind += m;
+                buf[k].ind += m;
+            }
+        }
+        const int seen = used;
+        if (sym > 0.0) {
+            for (int k = 0; k < seen; ++k) {
+                const Row& r = buf[k];
+                const double w_tok = 0.12 * (r.sym / sym) + (ind > 0.0 ? 0.18 * (r.ind / ind) : 0.0);
+                s.ptr.add(r.token, w_tok);
+            }
+        }
+        double mass[3]{0.0, 0.0, 0.0};
+        double total = 0.0;
+        for (int a = 0; a < 3 && a < n; ++a) {
+            const CplmCsrLexTable& tbl = (a == 0) ? w_.lex_uni_csr : (a == 1) ? w_.lex_bi_csr : w_.lex_skip_csr;
+            if (tbl.empty()) continue;
+            const std::int32_t prev_tok = (a == 0) ? -1 : h[n - 1 - a];
+            if (last < 0 || (a > 0 && prev_tok < 0)) continue;
+            std::size_t row_idx = 0u;
+            if (!tbl.find_row(prev_tok, last, row_idx, allow_avx2)) continue;
+            const std::uint32_t beg = tbl.indptr[row_idx];
+            const std::uint32_t end = tbl.indptr[row_idx + 1u];
+            const std::uint32_t capped_end = (end - beg > 32u) ? (beg + 32u) : end;
+            for (std::uint32_t j = beg; j < capped_end; ++j) {
+                const std::int32_t cid = tbl.compact_u16_vocab
+                                             ? static_cast<std::int32_t>(tbl.ids_u16[j])
+                                             : static_cast<std::int32_t>(tbl.ids_u32[j]);
+                if (cid < 0) continue;
+                const double m = csr_weight(tbl, j) * (a == 2 ? 0.5 : 1.0);
+                if (!std::isfinite(m) || m <= 0.0) continue;
+                int k = 0;
+                while (k < used && buf[k].token != cid) ++k;
+                if (k < seen) continue;
+                if (k == used) {
+                    if (used >= kMaxRows) continue;
+                    buf[used++] = Row{cid, 0.0, 0.0, 0.0};
+                }
+                buf[k].lex += m;
+                mass[a] += m;
+                total += m;
+            }
+        }
+        if (total > 0.0) {
+            for (int k = seen; k < used; ++k) {
+                s.lex.add(buf[k].token, buf[k].lex / total);
+            }
+        }
+        double* f = s.f;
+        f[0] = 1.0;
+        f[1] = static_cast<double>(n) / 32.0;
+        f[2] = static_cast<double>(seen) / 32.0;
+        f[3] = ind > 0.0 ? 1.0 : 0.0;
+        f[4] = sym > 0.0 ? (ind / sym) : 0.0;
+        f[5] = s.ptr.w[0];
+        f[6] = s.ptr.w[1];
+        f[7] = total > 0.0 ? 1.0 : 0.0;
+        f[8] = s.lex.w[0];
+        f[9] = s.lex.w[1];
+        f[10] = mass[1] > 0.0 ? 1.0 : 0.0;
+        f[11] = mass[2] > 0.0 ? 1.0 : 0.0;
+        f[12] = std::log1p(mass[1]);
+        f[13] = std::log1p(mass[2]);
+        f[14] = std::log(0.001 + f[5]);
+        f[15] = std::log(0.001 + f[8]);
+        return s;
+    };
+
+    auto predict = [&](const State& s, double (&p)[2]) noexcept {
+        for (int k = 0; k < 2; ++k) {
+            const bool active = (k == 0 ? s.ptr.id[0] : s.lex.id[0]) >= 0;
+            if (!active) {
+                p[k] = 0.0;
+                continue;
+            }
+            double z = 0.0;
+            for (std::size_t j = 0u; j < kCplmTree2DraftGateFeatures; ++j) {
+                z += s.f[j] * static_cast<double>(w_.tree2_draft_gate.weights[static_cast<std::size_t>(k)][j]);
+            }
+            if (!std::isfinite(z)) {
+                p[k] = std::isnan(z) ? 0.0 : (z > 0.0 ? 1.0 : 0.0);
+            } else {
+                p[k] = 1.0 / (1.0 + std::exp(-z));
+            }
+        }
+    };
+
+    std::int32_t win[32];
+    const std::size_t take = std::min<std::size_t>(prefix_tokens.size(), 32u);
+    const std::size_t start = prefix_tokens.size() - take;
+    const int n = static_cast<int>(take);
+    for (int i = 0; i < n; ++i) {
+        win[i] = prefix_tokens[start + static_cast<std::size_t>(i)];
+    }
+
+    const State s = scan(win, n);
+    double conf[2]{0.0, 0.0};
+    predict(s, conf);
+    out_proposal.confidence = {conf[0], conf[1]};
+    if (s.ptr.id[0] < 0 && s.lex.id[0] < 0) {
+        return true;  // Clean abstention (empty support).
+    }
+    if (s.ptr.id[0] < 0) {
+        out_proposal.root_id = {s.lex.id[0], s.lex.id[1]};
+        out_proposal.root_weight = {s.lex.w[0], s.lex.w[1]};
+        out_proposal.routed_lexical_primary = true;
+    } else if (s.lex.id[0] < 0) {
+        out_proposal.root_id = {s.ptr.id[0], s.ptr.id[1]};
+        out_proposal.root_weight = {s.ptr.w[0], s.ptr.w[1]};
+        out_proposal.routed_lexical_primary = false;
+    } else {
+        const bool lex_wins = conf[1] > conf[0];
+        const int l = lex_wins ? 1 : 0;
+        out_proposal.routed_lexical_primary = lex_wins;
+        out_proposal.root_id[static_cast<std::size_t>(l)] = s.ptr.id[0];
+        out_proposal.root_id[static_cast<std::size_t>(1 - l)] = s.lex.id[0];
+        out_proposal.root_weight[static_cast<std::size_t>(l)] = conf[0];
+        out_proposal.root_weight[static_cast<std::size_t>(1 - l)] = conf[1];
+    }
+
+    const int n_children = std::clamp(max_children, 0, 2);
+    for (int i = 0; i < n_children; ++i) {
+        const std::int32_t tok = out_proposal.root_id[static_cast<std::size_t>(i)];
+        if (is_stop(tok)) continue;
+        std::int32_t next[32];
+        const int skip = (n == 32) ? 1 : 0;
+        for (int j = skip; j < n; ++j) {
+            next[j - skip] = win[j];
+        }
+        next[n - skip] = tok;
+        const State u = scan(next, n + 1 - skip);
+        double pc[2]{0.0, 0.0};
+        predict(u, pc);
+        out_proposal.child_id[static_cast<std::size_t>(i)] = (pc[1] > pc[0] ? u.lex : u.ptr).id[0];
+    }
     return true;
 }
 

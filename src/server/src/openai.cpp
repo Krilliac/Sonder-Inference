@@ -1511,6 +1511,11 @@ json::Object timings_json(const GenerationResult& result) {
     // Backend observations: present only when reported (0 is a real value).
     if (has_cached_tokens) {
         t.set("cache_n", cached_tokens);
+        if (evaluated_prompt_tokens <= std::numeric_limits<std::uint64_t>::max() - cached_tokens) {
+            t.set("prompt_total_n", evaluated_prompt_tokens + cached_tokens);
+        }
+    } else {
+        t.set("prompt_total_n", std::max(evaluated_prompt_tokens, result.stats.prompt_tokens));
     }
     if (result.stats.draft_tokens) {
         t.set("draft_n", *result.stats.draft_tokens);

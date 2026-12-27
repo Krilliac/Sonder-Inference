@@ -3,6 +3,9 @@
 #if defined(SONDER_WAVE15I)
 #include "wave21.hpp"
 #endif
+#if defined(SONDER_WAVE15J)
+#include "routed_moe_batch.h"
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -36,6 +39,10 @@ static void Parallel(RoutedMoeTeam& team, int threads, const F& fn) {
     if (threads == 1) fn(0, 1);
     else team.Run(threads, [&fn](int t, int n) { fn(t, n); });
 }
+
+#if defined(SONDER_WAVE15J)
+#include "routed_moe_batch.inl"
+#endif
 
 bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
               RoutedMoeTeam& team, Path path, Phase* profile) {
@@ -79,6 +86,16 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
         l.route_observer(l.route_observer_ctx, l.layer_id, expert_ids, count);
     }
     const auto routed = profile ? Clock::now() : Clock::time_point{};
+#if defined(SONDER_WAVE15J)
+    if (m >= 2 && m <= 4 && HasRoutedMoeAvx2Support()) {
+        if (profile) {
+            profile->dispatch_us = std::chrono::duration<double, std::micro>(routed - start).count();
+            profile->dispatch_threads = active;
+        }
+        EvaluateGrouped(l, m, y, s, team, profile, routed);
+        return true;
+    }
+#endif
     // Run winning experts before shared in the pair phase. Slots remain
     // [shared, winner 0, winner 1] for deterministic down accumulation.
     const auto pair = bank.down_had32 ? sonder_routed_moe_pair_had32_avx2 : sonder_routed_moe_pair_avx2;

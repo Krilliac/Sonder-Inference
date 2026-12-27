@@ -60,6 +60,69 @@ struct PriorRow {
     }
 };
 
+// Allocation-free, immutable-snapshot Wave-22 lane04 D2_routed TREE2 drafter.
+// Strictly greedy-only by default (temperature == 0.0F): stochastic T > 0 stays disabled
+// per lane04 cost-ratio findings. Builds a (2, 1) tree for max_nodes >= 3 (B=4) or
+// (1, 1) for max_nodes == 2 (B=3), falling back to empty Draft (ordinary decode) on
+// empty support, EOG/separator, disabled gate, or T > 0. Never mutates `session`.
+[[nodiscard]] inline bool ProposeTree2Routed(const CplmHead& head,
+                                             const CplmSession& session,
+                                             Id pending,
+                                             Stops stop,
+                                             int depth,
+                                             int max_nodes,
+                                             float temperature,
+                                             Draft& out_draft) noexcept {
+    out_draft = Draft{};
+    if (!head.tree2_draft_active() || temperature != 0.0F || depth <= 0 || max_nodes < 2 ||
+        pending < 0 || stop.end(pending)) {
+        return false;
+    }
+    const auto doc_start = session.current_doc_start();
+    const auto tokens = session.tokens();
+    const auto doc = (doc_start <= tokens.size()) ? tokens.subspan(doc_start) : std::span<const Id>{};
+
+    // Assemble an immutable up-to-32-token sliding window ending with `pending` on the stack.
+    std::int32_t win[32];
+    const std::size_t hist_take = std::min<std::size_t>(doc.size(), 31u);
+    const std::size_t hist_off = doc.size() - hist_take;
+    for (std::size_t i = 0u; i < hist_take; ++i) {
+        win[i] = doc[hist_off + i];
+    }
+    win[hist_take] = pending;
+    const std::span<const std::int32_t> window(win, hist_take + 1u);
+
+    Tree2DraftProposal prop{};
+    const int max_children = (max_nodes >= 3) ? 1 : 0;
+    if (!head.ProposeTree2RoutedDraft(window, max_children, stop.eos, stop.sep, prop)) {
+        return false;
+    }
+    if (prop.root_id[0] < 0) {
+        return false;  // Clean abstention on empty support.
+    }
+    auto safe_weight = [](double w) noexcept -> double {
+        return (std::isfinite(w) && w > 0.0) ? w : 1.0e-6;
+    };
+    const double w0 = safe_weight(prop.root_weight[0]);
+    out_draft.a.token[0] = prop.root_id[0];
+    out_draft.a.mass[0] = w0;
+    out_draft.a.len = 1;
+    if (max_nodes >= 3 && prop.child_id[0] >= 0 && !stop.end(prop.root_id[0])) {
+        out_draft.a.token[1] = prop.child_id[0];
+        out_draft.a.mass[1] = w0;
+        out_draft.a.len = 2;
+    }
+    if (max_nodes >= 2 && prop.root_id[1] >= 0 && prop.root_id[1] != prop.root_id[0]) {
+        out_draft.b.token[0] = prop.root_id[1];
+        out_draft.b.mass[0] = safe_weight(prop.root_weight[1]);
+        out_draft.b.len = 1;
+    }
+    out_draft.f.nodes = out_draft.Nodes();
+    out_draft.f.depth = std::max(out_draft.a.len, out_draft.b.len);
+    out_draft.f.leaves = (out_draft.b.len > 0) ? 2 : 1;
+    return out_draft.a.len > 0;
+}
+
 #if defined(SONDER_TREE2_PROBE)
 // Observation only. Conformance tests may install these before loading.
 inline void (*observe_row)(Id, const Row&, std::span<const float>, std::span<const double>,

@@ -103,7 +103,13 @@ struct KvPolicyRequest {
 
 // Reads GGUF metadata only (gguf_init_from_file with no_alloc=true) plus
 // LLAMA_ATTN_ROT_DISABLE to determine K-cache rotation support for `model_path`.
+struct KvRotationProbeResult {
+    KvRotationSupport support = KvRotationSupport::kUnknown;
+    std::string reason;
+};
+
 [[nodiscard]] KvRotationSupport ProbeGgufKvRotationSupport(const std::string& model_path);
+[[nodiscard]] KvRotationProbeResult ProbeGgufKvRotationSupportWithReason(const std::string& model_path);
 
 // Returns true when model head dims (K, V, and optional SWA) are non-zero
 // multiples of 32 so default "auto" KV cache types can safely resolve to q8_0.
@@ -132,7 +138,8 @@ struct KvPolicyRequest {
     std::string_view configured_type_v,
     bool kv_k_q4_allowed,
     const std::vector<DeviceInfo>& pre_enumerated_devices,
-    const std::string& model_path);
+    const std::string& model_path,
+    KvRotationProbeResult* out_rotation_probe = nullptr);
 
 // Full KV-cache dtype policy check (used at load time and directly in tests).
 [[nodiscard]] sonder::inference::Status EvaluateKvCachePolicy(const KvPolicyRequest& req);

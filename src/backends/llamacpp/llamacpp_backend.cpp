@@ -1193,6 +1193,7 @@ struct LlamaCppBackend::Impl {
     std::shared_ptr<const ChatTemplateSet> chat_templates;
     ChatTemplateInfo chat_template_info;
     LoadOptions options{};
+    mutable std::mutex telemetry_mu;
     TelemetrySink telemetry;
     // Physical KV telemetry queue shared with the owner (null = disabled).
     std::shared_ptr<KvTelemetry> kv_tel;
@@ -1295,6 +1296,7 @@ struct LlamaCppBackend::Impl {
     CheckpointMode checkpoint_mode = CheckpointMode::kOff;
     CheckpointHostTier checkpoint_host_tier;
     PrefixCheckpointStats checkpoint_stats{};
+    KvRotationProbeResult kv_rotation_probe{};
     std::atomic<std::uint64_t> stat_ckpt_planned{0};
     std::atomic<std::uint64_t> stat_ckpt_captured{0};
     std::atomic<std::uint64_t> stat_ckpt_captured_bytes{0};
@@ -2490,19 +2492,29 @@ struct LlamaCppBackend::Impl {
     }
     void ObserveAfterOwnerChange() const noexcept { TryObserveKvUsage(/*force=*/true); }
 
-    void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {}) const {
+    void Emit(TelemetryKind kind, std::int32_t tokens, double ms, std::string detail = {},
+              std::vector<std::pair<std::string, std::uint64_t>> fields = {}) const {
         if (kv_tel && kind != TelemetryKind::kModelLoaded && kind != TelemetryKind::kModelUnloaded) {
             if (tokens > 0) kv_tel->OnTokens(static_cast<std::uint64_t>(tokens));
             TryObserveKvUsage(/*force=*/kind != TelemetryKind::kTokenDecoded);
         }
-        if (telemetry) telemetry(TelemetryEvent{kind, tokens, ms, std::move(detail)});
+        TelemetrySink sink;
+        {
+            std::lock_guard<std::mutex> lk(telemetry_mu);
+            sink = telemetry;
+        }
+        if (sink) sink(TelemetryEvent{kind, tokens, ms, std::move(detail), std::move(fields)});
     }
 
     void EmitPrefixCheckpoint(std::string_view event, std::size_t tokens, double ms) const {
-        if (!telemetry) return;
+        {
+            std::lock_guard<std::mutex> lk(telemetry_mu);
+            if (!telemetry) return;
+        }
+        const PrefixCheckpointStats snap = checkpoint_stats;
         Emit(TelemetryKind::kPrefixCheckpoint,
              static_cast<std::int32_t>(std::min<std::size_t>(tokens, static_cast<std::size_t>(INT32_MAX))), ms,
-             FormatStatsDetail(event, checkpoint_stats));
+             FormatStatsDetail(event, snap), StatsToFields(snap));
     }
 
     static bool AbortCallback(void* data) {
@@ -3449,8 +3461,14 @@ struct LlamaCppBackend::Impl {
                  requested_spec_verification_mode == SpeculativeVerificationMode::StochasticRejection))) {
                 const int depth = std::min({job.limit, room, req.max_new_tokens - job.result.generated_tokens - 1,
                                             static_cast<int>(capacity - job.pos - 1)});
-                draft = tree_prior[job.index].Propose(cplm_sessions[job.index], job.pending,
-                                                      stop, depth, room, job.policy, tree_anchors);
+                const bool used_tree2_routed =
+                    depth > 0 && cplm_head->tree2_draft_active() && sp.temperature == 0.0F &&
+                    tree_spec::ProposeTree2Routed(*cplm_head, cplm_sessions[job.index], job.pending,
+                                                  stop, depth, std::min(room, depth + 1), sp.temperature, draft);
+                if (!used_tree2_routed) {
+                    draft = tree_prior[job.index].Propose(cplm_sessions[job.index], job.pending,
+                                                          stop, depth, room, job.policy, tree_anchors);
+                }
             }
             if (!tree_spec::EmitLlamaBatchTreePlan(batch, cap, job.id, scratch, static_cast<int>(job.pos),
                                                   job.pending, draft, stop, job.plan)) {
@@ -5548,6 +5566,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     impl_->spec_verifier.set_mode(impl_->requested_spec_verification_mode);
     impl_->spec_verifier.reset_metrics();
 
+    impl_->kv_rotation_probe = ProbeGgufKvRotationSupportWithReason(options.model_path);
     impl_->Emit(TelemetryKind::kModelLoaded, 0, MsSince(start), options.model_path);
     return Status::Ok();
 }
@@ -5616,7 +5635,12 @@ ModelInfo LlamaCppBackend::GetModelInfo() const {
         info.cplm_richgate_active = impl_->cplm_head->richgate_active();
         info.cplm_richgate_schema = std::string(impl_->cplm_head->richgate_schema());
         info.cplm_richgate_sha256 = impl_->cplm_head->richgate_sha256();
+        info.cplm_tree2_draft_active = impl_->cplm_head->tree2_draft_active();
+        info.cplm_tree2_draft_schema = std::string(impl_->cplm_head->tree2_draft_schema());
+        info.cplm_tree2_draft_sha256 = impl_->cplm_head->tree2_draft_sha256();
     }
+    info.kv_rotation_support = std::string(ToString(impl_->kv_rotation_probe.support));
+    info.kv_rotation_reason = impl_->kv_rotation_probe.reason;
     info.architecture = impl_->architecture;
     return info;
 }
@@ -5912,7 +5936,15 @@ Status LlamaCppBackend::FormatChat(std::string_view chat_template, const std::ve
         ErrorCode::kTokenizeFailed);
 }
 
-void LlamaCppBackend::SetTelemetrySink(TelemetrySink sink) { impl_->telemetry = std::move(sink); }
+void LlamaCppBackend::SetTelemetrySink(TelemetrySink sink) {
+    if (!impl_) return;
+    std::lock_guard<std::mutex> lk(impl_->telemetry_mu);
+    impl_->telemetry = std::move(sink);
+}
+void LlamaCppBackend::EmitPrefixCheckpointForTest(std::string_view event, std::size_t tokens, double ms) const {
+    if (!impl_) return;
+    impl_->EmitPrefixCheckpoint(event, tokens, ms);
+}
 void LlamaCppBackend::SetKvTelemetry(std::shared_ptr<KvTelemetry> kv) { impl_->kv_tel = std::move(kv); }
 void LlamaCppBackend::SetMoeRoutingObserver(MoeRoutingObserver observer) {
     if (!impl_) return;

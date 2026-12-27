@@ -442,6 +442,11 @@ struct ActiveModelEntry {
     bool cplm_richgate_active = false;
     std::string cplm_richgate_schema;
     std::string cplm_richgate_sha256;
+    bool cplm_tree2_draft_active = false;
+    std::string cplm_tree2_draft_schema;
+    std::string cplm_tree2_draft_sha256;
+    std::string kv_rotation_support{"unknown"};
+    std::string kv_rotation_reason;
 };
 
 struct RuntimeState {
@@ -488,6 +493,16 @@ struct RuntimeState {
     std::uint64_t chat_relaxed_tool_schemas = 0;
     std::uint64_t chat_budget_dropped = 0;      // reasoning budget not enforceable on the plan's syntax
     std::uint64_t chat_budget_close_rejected = 0;  // trip where the forced grammar refused the closer
+
+    struct PrefixCheckpointTelemetryRecord {
+        bool present = false;
+        std::uint64_t model_id = 0;
+        std::int32_t tokens = 0;
+        double elapsed_ms = 0.0;
+        std::string detail;
+        std::vector<std::pair<std::string, std::uint64_t>> fields;
+    };
+    PrefixCheckpointTelemetryRecord last_prefix_checkpoint{};
     std::uint64_t chat_token_id_losses = 0;  // an id-matching parser got text without token ids
 
     bool has_sampled = false;
@@ -557,7 +572,12 @@ struct RuntimeState {
                                 std::string cplm_lex_receipt_sha256 = {},
                                 bool cplm_richgate_active = false,
                                 std::string cplm_richgate_schema = {},
-                                std::string cplm_richgate_sha256 = {}) {
+                                std::string cplm_richgate_sha256 = {},
+                                bool cplm_tree2_draft_active = false,
+                                std::string cplm_tree2_draft_schema = {},
+                                std::string cplm_tree2_draft_sha256 = {},
+                                std::string kv_rotation_support = "unknown",
+                                std::string kv_rotation_reason = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -567,7 +587,12 @@ struct RuntimeState {
                                                      std::move(cplm_lex_receipt_sha256),
                                                      cplm_richgate_active,
                                                      std::move(cplm_richgate_schema),
-                                                     std::move(cplm_richgate_sha256)});
+                                                     std::move(cplm_richgate_sha256),
+                                                     cplm_tree2_draft_active,
+                                                     std::move(cplm_tree2_draft_schema),
+                                                     std::move(cplm_tree2_draft_sha256),
+                                                     std::move(kv_rotation_support),
+                                                     std::move(kv_rotation_reason)});
 #if defined(SONDER_HAS_SERVER)
             if (moe_active && moe_telemetry) moe_telemetry->set_offload_active(true);
 #endif
@@ -588,6 +613,9 @@ struct RuntimeState {
                 std::remove_if(backend_stats_by_model.begin(), backend_stats_by_model.end(),
                                [id](const lc::ModelBackendStatsSnapshot& s) noexcept { return s.model_id == id; }),
                 backend_stats_by_model.end());
+            if (last_prefix_checkpoint.model_id == id) {
+                last_prefix_checkpoint = {};
+            }
 #if defined(SONDER_HAS_SERVER)
             if (moe_telemetry) {
                 const bool any_moe = std::any_of(active_models.begin(), active_models.end(),
@@ -598,6 +626,17 @@ struct RuntimeState {
 #endif
         }
         kv_registry->Unregister(id);
+    }
+
+    void RecordPrefixCheckpointEvent(std::uint64_t model_id, const lc::TelemetryEvent& e) {
+        if (e.kind != lc::TelemetryKind::kPrefixCheckpoint) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        last_prefix_checkpoint.present = true;
+        last_prefix_checkpoint.model_id = model_id;
+        last_prefix_checkpoint.tokens = e.tokens;
+        last_prefix_checkpoint.elapsed_ms = e.elapsed_ms;
+        last_prefix_checkpoint.detail = e.detail;
+        last_prefix_checkpoint.fields = e.fields;
     }
 
     void RecordBackendStats(std::uint64_t model_id, const lc::LlamaCppBackend& runtime) {
@@ -1046,6 +1085,8 @@ struct RuntimeState {
         const bool has_backend_stats = !backend_stats_by_model.empty();
         bool has_any_lex_receipt = false;
         bool has_any_richgate = false;
+        bool has_any_tree2_draft = false;
+        bool has_any_kv_rotation = !active_models.empty();
         for (const ActiveModelEntry& e : active_models) {
             if (!e.cplm_lex_receipt_sha256.empty()) {
                 has_any_lex_receipt = true;
@@ -1053,8 +1094,12 @@ struct RuntimeState {
             if (e.cplm_richgate_active || !e.cplm_richgate_sha256.empty()) {
                 has_any_richgate = true;
             }
+            if (e.cplm_tree2_draft_active || !e.cplm_tree2_draft_sha256.empty()) {
+                has_any_tree2_draft = true;
+            }
         }
-        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt || has_any_richgate) {
+        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt ||
+            has_any_richgate || has_any_tree2_draft || has_any_kv_rotation || last_prefix_checkpoint.present) {
             json::Object diag;
             if (configured_chat_template_override) {
                 json::Object tpl{{"overridden", true}};
@@ -1161,7 +1206,8 @@ struct RuntimeState {
                     {"total_touched_vocab", cplm.total_touched_vocab},
                     {"max_touched_vocab", cplm.max_touched_vocab},
                     {"last_touched_vocab", cplm.last_touched_vocab},
-                    {"richgate_active", false}};
+                    {"richgate_active", false},
+                    {"tree2_draft_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
                     if (!e.cplm_lex_receipt_sha256.empty()) {
                         cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
@@ -1175,6 +1221,16 @@ struct RuntimeState {
                     }
                     if (!e.cplm_richgate_sha256.empty()) {
                         cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
+                    }
+                    if (e.cplm_tree2_draft_active) {
+                        cplm_obj.set("tree2_draft_active", true);
+                        cplm_obj.set("tree2_draft_schema",
+                                     e.cplm_tree2_draft_schema.empty()
+                                         ? std::string("cplm_tree2_draft_gate_2x16_v1")
+                                         : e.cplm_tree2_draft_schema);
+                    }
+                    if (!e.cplm_tree2_draft_sha256.empty()) {
+                        cplm_obj.set("tree2_draft_sha256", e.cplm_tree2_draft_sha256);
                     }
                 }
                 diag.set("cplm", std::move(cplm_obj));
@@ -1183,8 +1239,8 @@ struct RuntimeState {
                         {"rollback_checks", swa_rollback.rollback_checks},
                         {"rollback_rejections", swa_rollback.rollback_rejections}});
                 }
-            } else if (has_any_lex_receipt || has_any_richgate) {
-                json::Object cplm_obj{{"richgate_active", false}};
+            } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft) {
+                json::Object cplm_obj{{"richgate_active", false}, {"tree2_draft_active", false}};
                 for (const ActiveModelEntry& e : active_models) {
                     if (!e.cplm_lex_receipt_sha256.empty()) {
                         cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
@@ -1199,8 +1255,35 @@ struct RuntimeState {
                     if (!e.cplm_richgate_sha256.empty()) {
                         cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
                     }
+                    if (e.cplm_tree2_draft_active) {
+                        cplm_obj.set("tree2_draft_active", true);
+                        cplm_obj.set("tree2_draft_schema",
+                                     e.cplm_tree2_draft_schema.empty()
+                                         ? std::string("cplm_tree2_draft_gate_2x16_v1")
+                                         : e.cplm_tree2_draft_schema);
+                    }
+                    if (!e.cplm_tree2_draft_sha256.empty()) {
+                        cplm_obj.set("tree2_draft_sha256", e.cplm_tree2_draft_sha256);
+                    }
                 }
                 diag.set("cplm", std::move(cplm_obj));
+            }
+            if (has_any_kv_rotation) {
+                const ActiveModelEntry& latest = active_models.back();
+                diag.set("kv_rotation", json::Object{
+                    {"support", latest.kv_rotation_support},
+                    {"reason", latest.kv_rotation_reason}});
+            }
+            if (last_prefix_checkpoint.present) {
+                json::Object cp_fields;
+                for (const auto& [k, v] : last_prefix_checkpoint.fields) {
+                    cp_fields.set(k, v);  // Full uint64_t JSON precision.
+                }
+                diag.set("last_prefix_checkpoint_event", json::Object{
+                    {"tokens", static_cast<std::int64_t>(last_prefix_checkpoint.tokens)},
+                    {"elapsed_ms", last_prefix_checkpoint.elapsed_ms},
+                    {"detail", last_prefix_checkpoint.detail},
+                    {"fields", std::move(cp_fields)}});
             }
             status.diagnostics = std::move(diag);
         }
@@ -1463,6 +1546,8 @@ public:
     }
 
     ~LlamaCppModel() override {
+        runtime_.Unload();
+        runtime_.SetTelemetrySink({});
         lc::UnbindBackendDeviceHealth(&runtime_);
         if (runtime_state_ && runtime_model_id_ != 0) {
             runtime_state_->UnregisterModel(runtime_model_id_);
@@ -3024,8 +3109,9 @@ public:
                 return dh;
             }
         }
+        lc::KvRotationProbeResult kv_rot_probe{};
         if (Status s = lc::CheckKvPolicyAtLoad(lo, options_.kv_cache_type_k, options_.kv_cache_type_v,
-                                               options_.kv_k_q4_allowed, enumerated_devices, path);
+                                               options_.kv_k_q4_allowed, enumerated_devices, path, &kv_rot_probe);
             !s.ok()) {
             return s;
         }
@@ -3034,7 +3120,8 @@ public:
         if (health && !active_gpu_devices.empty()) {
             lc::BindBackendDeviceHealth(&runtime, health, active_gpu_devices);
         }
-        double load_ms = 0.0;
+        auto load_ms_slot = std::make_shared<std::atomic<double>>(0.0);
+        auto model_id_slot = std::make_shared<std::atomic<std::uint64_t>>(0u);
         auto kv_telemetry = std::make_shared<lc::KvTelemetry>();
         const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle = kv_telemetry;
         runtime.SetKvTelemetry(kv_telemetry);
@@ -3046,10 +3133,15 @@ public:
                 });
         }
 #endif
-        runtime.SetTelemetrySink([&](const lc::TelemetryEvent& e) {
-            if (e.kind == lc::TelemetryKind::kModelLoaded) load_ms = e.elapsed_ms;
+        runtime.SetTelemetrySink([state = runtime_state_, load_ms_slot, model_id_slot](const lc::TelemetryEvent& e) {
+            if (e.kind == lc::TelemetryKind::kModelLoaded) {
+                load_ms_slot->store(e.elapsed_ms, std::memory_order_release);
+            } else if (e.kind == lc::TelemetryKind::kPrefixCheckpoint && state) {
+                state->RecordPrefixCheckpointEvent(model_id_slot->load(std::memory_order_acquire), e);
+            }
         });
         if (lc::Status s = runtime.Load(lo); !s.ok()) {
+            runtime.SetTelemetrySink({});
             if (health && !active_gpu_devices.empty()) {
                 if (Status dh = health->CheckDevicesStatus(active_gpu_devices); !dh.ok()) {
                     return dh;
@@ -3057,7 +3149,7 @@ public:
             }
             return ToStatus(s);
         }
-        runtime.SetTelemetrySink({});
+        const double load_ms = load_ms_slot->load(std::memory_order_acquire);
         if (matched_alias.has_value()) {
             if (lc::Status ls = lc::ApplyLoraAdapters(runtime, matched_alias->adapters, effective_lora_roots);
                 !ls.ok()) {
@@ -3185,10 +3277,17 @@ public:
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
         const bool moe_active_for_model =
             runtime.GetFusedQ4CpuMoeDiagnostics().effective || lo.moe_cache_mib > 0;
+        const std::string rot_support =
+            !kv_rot_probe.reason.empty() ? std::string(lc::ToString(kv_rot_probe.support)) : info.kv_rotation_support;
+        const std::string rot_reason =
+            !kv_rot_probe.reason.empty() ? kv_rot_probe.reason : info.kv_rotation_reason;
         const std::uint64_t model_id = runtime_state_->RegisterModel(
             info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim,
             moe_active_for_model, info.cplm_lex_receipt_sha256,
-            info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256);
+            info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256,
+            info.cplm_tree2_draft_active, info.cplm_tree2_draft_schema, info.cplm_tree2_draft_sha256,
+            rot_support, rot_reason);
+        model_id_slot->store(model_id, std::memory_order_release);
         runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {
             // Direct kv.sequence.usage emission from the decode thread: a bounded,

@@ -449,64 +449,70 @@ KvDeviceKind ResolveLoadKvDeviceKind(
     return CombineDeviceKinds(kinds);
 }
 
-KvRotationSupport DetectKvRotationSupport(const KvModelRotationFacts& facts) noexcept {
+namespace {
+
+KvRotationProbeResult DetectKvRotationSupportWithReason(const KvModelRotationFacts& facts) noexcept {
     if (!facts.model_attn_rot.has_value()) {
-        return KvRotationSupport::kUnknown;
+        return {KvRotationSupport::kUnknown, "model_attn_rot_unknown"};
     }
-    if (!*facts.model_attn_rot || facts.env_attn_rot_disable) {
-        return KvRotationSupport::kUnsupported;
+    if (facts.env_attn_rot_disable) {
+        return {KvRotationSupport::kUnsupported, "disabled_by_env:LLAMA_ATTN_ROT_DISABLE"};
+    }
+    if (!*facts.model_attn_rot) {
+        return {KvRotationSupport::kUnsupported, "model_attn_rot_disabled"};
     }
     if (facts.architecture.empty()) {
-        return KvRotationSupport::kUnknown;
+        return {KvRotationSupport::kUnknown, "missing_architecture"};
     }
 
     const std::string arch = LowerAsciiCopy(facts.architecture);
     if (IsNonAttentionKvArchitecture(arch)) {
-        return KvRotationSupport::kUnsupported;
+        return {KvRotationSupport::kUnsupported, "non_attention_kv_architecture"};
     }
 
-    // In llama.cpp v1.0.0 (src/llama-hparams.cpp:49-55, src/llama-model.cpp:1617-1641),
-    // hparams.n_head() returns n_head_arr[0] and gates both `n_embd / n_head()` and
-    // `LLM_KV_ATTENTION_KEY_LENGTH` behind `if (hparams.n_head() > 0)`, setting
-    // n_embd_head_k_full = 0 when n_head(0) == 0. Only plamo2 (src/models/plamo2.cpp:15)
-    // re-reads LLM_KV_ATTENTION_KEY_LENGTH in load_arch_hparams.
     const bool is_plamo2 = (arch == "plamo2");
     if (!is_plamo2) {
         if (facts.head_count_layer0_zero ||
             (facts.head_count.has_value() && *facts.head_count == 0u)) {
-            return KvRotationSupport::kUnsupported;
+            return {KvRotationSupport::kUnsupported, "zero_head_count"};
         }
         if (!facts.head_count.has_value() && !facts.head_count_heterogeneous) {
-            return KvRotationSupport::kUnknown;
+            return {KvRotationSupport::kUnknown, "head_metadata_inconclusive"};
         }
     }
 
     std::optional<std::uint32_t> head_k_full = facts.key_length;
     if (!head_k_full.has_value()) {
         if (facts.head_count_layer0_zero || facts.head_count_heterogeneous) {
-            return KvRotationSupport::kUnsupported;
+            return {KvRotationSupport::kUnsupported, "heterogeneous_head_count"};
         }
         if (facts.head_count.has_value() && *facts.head_count == 0u) {
-            return KvRotationSupport::kUnsupported;
+            return {KvRotationSupport::kUnsupported, "zero_head_count"};
         }
         if (!facts.embedding_length.has_value() || !facts.head_count.has_value()) {
-            return KvRotationSupport::kUnknown;
+            return {KvRotationSupport::kUnknown, "head_metadata_inconclusive"};
         }
         if (*facts.embedding_length == 0u || (*facts.embedding_length % *facts.head_count) != 0u) {
-            return KvRotationSupport::kUnsupported;
+            return {KvRotationSupport::kUnsupported, "invalid_embedding_head_ratio"};
         }
         head_k_full = *facts.embedding_length / *facts.head_count;
     }
 
     if (*head_k_full == 0u || (*head_k_full % 64u) != 0u) {
-        return KvRotationSupport::kUnsupported;
+        return {KvRotationSupport::kUnsupported, "head_dim_not_multiple_of_64"};
     }
     if (facts.key_length_swa.has_value()) {
         if (*facts.key_length_swa == 0u || (*facts.key_length_swa % 64u) != 0u) {
-            return KvRotationSupport::kUnsupported;
+            return {KvRotationSupport::kUnsupported, "swa_head_dim_not_multiple_of_64"};
         }
     }
-    return KvRotationSupport::kSupported;
+    return {KvRotationSupport::kSupported, "supported"};
+}
+
+}  // namespace
+
+KvRotationSupport DetectKvRotationSupport(const KvModelRotationFacts& facts) noexcept {
+    return DetectKvRotationSupportWithReason(facts).support;
 }
 
 bool ReadGgufHeadFacts(const std::string& model_path, KvModelRotationFacts& out_facts) {
@@ -559,17 +565,21 @@ bool ReadGgufHeadFacts(const std::string& model_path, KvModelRotationFacts& out_
     return true;
 }
 
-KvRotationSupport ProbeGgufKvRotationSupport(const std::string& model_path) {
+KvRotationProbeResult ProbeGgufKvRotationSupportWithReason(const std::string& model_path) {
     KvModelRotationFacts facts;
     if (!ReadGgufHeadFacts(model_path, facts)) {
-        return KvRotationSupport::kUnknown;
+        return {KvRotationSupport::kUnknown, "metadata_unavailable"};
     }
     const char* env_rot = std::getenv("LLAMA_ATTN_ROT_DISABLE");
     facts.env_attn_rot_disable = (env_rot != nullptr && std::atoi(env_rot) != 0);
     // llama.cpp v1.0.0 initializes llama_model::attn_rot = true (src/llama-model.h:783);
     // llama_model_set_attn_rot exists only in internal src/llama-ext.h:124 and is never called.
     facts.model_attn_rot = true;
-    return DetectKvRotationSupport(facts);
+    return DetectKvRotationSupportWithReason(facts);
+}
+
+KvRotationSupport ProbeGgufKvRotationSupport(const std::string& model_path) {
+    return ProbeGgufKvRotationSupportWithReason(model_path).support;
 }
 
 bool IsValidUtf8NoNul(std::string_view s) noexcept {
@@ -691,7 +701,8 @@ sonder::inference::Status CheckKvPolicyAtLoad(
     std::string_view configured_type_v,
     bool kv_k_q4_allowed,
     const std::vector<DeviceInfo>& pre_enumerated_devices,
-    const std::string& model_path) {
+    const std::string& model_path,
+    KvRotationProbeResult* out_rotation_probe) {
     KvModelRotationFacts cached_facts;
     bool attempted_facts = false;
     bool have_facts = false;
@@ -701,6 +712,19 @@ sonder::inference::Status CheckKvPolicyAtLoad(
             have_facts = ReadGgufHeadFacts(model_path, cached_facts);
         }
         return have_facts;
+    };
+    auto populate_probe = [&]() -> KvRotationProbeResult {
+        KvRotationProbeResult probe{KvRotationSupport::kUnknown, "metadata_unavailable"};
+        if (ensure_facts()) {
+            const char* env_rot = std::getenv("LLAMA_ATTN_ROT_DISABLE");
+            cached_facts.env_attn_rot_disable = (env_rot != nullptr && std::atoi(env_rot) != 0);
+            cached_facts.model_attn_rot = true;
+            probe = DetectKvRotationSupportWithReason(cached_facts);
+        }
+        if (out_rotation_probe != nullptr) {
+            *out_rotation_probe = probe;
+        }
+        return probe;
     };
 
     const bool auto_k = EqualsIgnoreCaseAscii(configured_type_k, "auto");
@@ -729,21 +753,21 @@ sonder::inference::Status CheckKvPolicyAtLoad(
         ResolveLoadKvDeviceKind(lo.n_gpu_layers, lo.devices, *devices_for_policy, model_block_count);
 
     if (lo.type_k != KvCacheType::kQ4_0) {
+        if (out_rotation_probe != nullptr) {
+            (void)populate_probe();
+        }
         return EvaluateKvCachePolicy(
             {lo.type_k, lo.type_v, kv_dev_kind, KvRotationSupport::kUnsupported, kv_k_q4_allowed});
     }
     if (!kv_k_q4_allowed || (lo.type_v == KvCacheType::kF8_E4M3 && kv_dev_kind != KvDeviceKind::kCuda)) {
+        if (out_rotation_probe != nullptr) {
+            (void)populate_probe();
+        }
         return EvaluateKvCachePolicy(
             {lo.type_k, lo.type_v, kv_dev_kind, KvRotationSupport::kSupported, kv_k_q4_allowed});
     }
-    KvRotationSupport rot = KvRotationSupport::kUnknown;
-    if (ensure_facts()) {
-        const char* env_rot = std::getenv("LLAMA_ATTN_ROT_DISABLE");
-        cached_facts.env_attn_rot_disable = (env_rot != nullptr && std::atoi(env_rot) != 0);
-        cached_facts.model_attn_rot = true;
-        rot = DetectKvRotationSupport(cached_facts);
-    }
-    return EvaluateKvCachePolicy({lo.type_k, lo.type_v, kv_dev_kind, rot, kv_k_q4_allowed});
+    const KvRotationProbeResult probe = populate_probe();
+    return EvaluateKvCachePolicy({lo.type_k, lo.type_v, kv_dev_kind, probe.support, kv_k_q4_allowed});
 }
 
 sonder::inference::Status ValidateKvPolicyOptions(

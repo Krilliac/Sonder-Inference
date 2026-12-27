@@ -47,6 +47,14 @@ inline constexpr std::size_t kCplmMknSkipRichLexGateFeatures = 21u;
 inline constexpr std::size_t kCplmMorphGateFeatures = 14u;
 inline constexpr std::size_t kCplmContextualRichgateFeatures = 5u;
 inline constexpr std::size_t kCplmContextualRichgateWeights = 6u;
+inline constexpr std::size_t kCplmContextualRichgate10FFeatures = 9u;
+inline constexpr std::size_t kCplmContextualRichgate10FWeights = 10u;
+inline constexpr std::size_t kCplmContextualRichgate10FBytes = 112u;
+inline constexpr std::string_view kCplmContextualRichgate10FSchema = "contextual_richgate_10f_noc3_v1";
+inline constexpr std::size_t kCplmTree2DraftGateHeads = 2u;
+inline constexpr std::size_t kCplmTree2DraftGateFeatures = 16u;
+inline constexpr std::size_t kCplmTree2DraftGateBytes = 128u;
+inline constexpr std::string_view kCplmTree2DraftGateSchema = "cplm_tree2_draft_gate_2x16_v1";
 inline constexpr float kCplmNovelLexPriorBias = -3.89182F;
 inline constexpr float kCplmMorphPriorShift = -3.5F;
 inline constexpr float kCplmLegacyRichgateCap = 0.70F;
@@ -84,6 +92,65 @@ struct ContextualRichgate6F {
 [[nodiscard]] bool ParseContextualRichgate6FFromReceiptJson(
     std::string_view json_text,
     ContextualRichgate6F& out_gate,
+    std::string& err_out);
+
+// Wave-21/22 (L6a_noC3) calibrated 10-feature contextual logistic lexical gate:
+//   x = [base_novel_entropy, log1p(lex_max_prob), has_bigram_hit, has_skip_hit,
+//        pointer_seen_mass, log1p_bigram_mass, log1p_skip_mass,
+//        bigram_skip_agreement, base_top1_prob]
+//   param_bytes = (10 + 9 + 9) * 4 = 112.
+struct ContextualRichgate10FNoc3 {
+    bool enabled = false;
+    std::array<float, kCplmContextualRichgate10FWeights> weights{};
+    std::array<float, kCplmContextualRichgate10FFeatures> feature_mean{};
+    std::array<float, kCplmContextualRichgate10FFeatures> feature_std{
+        1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F, 1.0F};
+    std::string richgate_sha256;  // optional normalized lowercase 64-hex digest from receipt JSON
+};
+
+[[nodiscard]] float EvaluateContextualRichgate10FNoc3(
+    const ContextualRichgate10FNoc3& gate,
+    float base_novel_entropy,
+    float lex_max_prob,
+    bool has_bigram_hit,
+    bool has_skip_hit,
+    float pointer_seen_mass,
+    float log1p_bigram_mass,
+    float log1p_skip_mass,
+    float bigram_skip_agreement,
+    float base_top1_prob) noexcept;
+
+[[nodiscard]] bool ParseContextualRichgate10FNoc3FromReceiptJson(
+    std::string_view json_text,
+    ContextualRichgate10FNoc3& out_gate,
+    std::string& err_out);
+
+// Wave-22 lane04 D2_routed 128-byte 2-head match-gated TREE2 draft gate.
+// Strictly separate from target richgate (`ContextualRichgate6F`).
+// Heads: [0] = "pointer", [1] = "lexical"; each row has 16 IEEE-754 float32 weights.
+struct Tree2DraftGate {
+    bool enabled = false;
+    std::array<std::array<float, kCplmTree2DraftGateFeatures>, kCplmTree2DraftGateHeads> weights{};
+    std::string sha256;  // optional normalized lowercase 64-hex digest from receipt JSON
+};
+
+// Allocation-free D2_routed proposal emitted from an immutable prefix snapshot.
+struct Tree2DraftProposal {
+    std::array<std::int32_t, 2> root_id{-1, -1};
+    std::array<double, 2> root_weight{0.0, 0.0};
+    std::array<std::int32_t, 2> child_id{-1, -1};
+    std::array<double, 2> confidence{0.0, 0.0};
+    bool routed_lexical_primary = false;
+};
+
+// Parses optional `"tree2_draft_gate"` object (`schema_version == "cplm_tree2_draft_gate_2x16_v1"`)
+// and optional paired `"tree2_draft_sha256"` (64-hex) from a lexical sidecar receipt JSON string.
+//   - Missing key (with no `"tree2_draft_sha256"`): sets `out_gate = {}` (`enabled = false`), returns true.
+//   - Orphan `"tree2_draft_sha256"` without `"tree2_draft_gate"`, malformed hex, wrong param_bytes,
+//     mismatched heads / canonical 16 feature_names, wrong shape, or non-finite weights fail closed.
+[[nodiscard]] bool ParseTree2DraftGateFromReceiptJson(
+    std::string_view json_text,
+    Tree2DraftGate& out_gate,
     std::string& err_out);
 
 // RAII test hook: forces baseline scalar execution across all CPLM sidecar kernels on the
@@ -302,6 +369,10 @@ struct CplmWeights {
     std::vector<float> lex_bi_cnts;           // [M_bi * K_lex]
     // Optional Wave-15H L4c 6-feature contextual logistic lexical gate (disabled by default).
     ContextualRichgate6F contextual_richgate_6f{};
+    // Optional Wave-21/22 L6a_noC3 10-feature contextual logistic lexical gate (mutually exclusive with 6f).
+    ContextualRichgate10FNoc3 contextual_richgate_10f_noc3{};
+    // Optional Wave-22 lane04 D2_routed 128-byte 2-head TREE2 draft gate (strictly separate from target gate).
+    Tree2DraftGate tree2_draft_gate{};
 };
 
 struct CplmScoreResult {
@@ -494,16 +565,43 @@ public:
     [[nodiscard]] const ContextualRichgate6F& contextual_richgate_6f() const noexcept {
         return w_.contextual_richgate_6f;
     }
+    [[nodiscard]] const ContextualRichgate10FNoc3& contextual_richgate_10f_noc3() const noexcept {
+        return w_.contextual_richgate_10f_noc3;
+    }
     [[nodiscard]] bool richgate_active() const noexcept {
-        return w_.contextual_richgate_6f.enabled;
+        return w_.contextual_richgate_6f.enabled || w_.contextual_richgate_10f_noc3.enabled;
     }
     [[nodiscard]] std::string_view richgate_schema() const noexcept {
+        if (w_.contextual_richgate_10f_noc3.enabled) {
+            return kCplmContextualRichgate10FSchema;
+        }
         return w_.contextual_richgate_6f.enabled ? std::string_view("contextual_richgate_6f_v1")
                                                  : std::string_view{};
     }
     [[nodiscard]] const std::string& richgate_sha256() const noexcept {
-        return w_.contextual_richgate_6f.richgate_sha256;
+        return w_.contextual_richgate_10f_noc3.enabled ? w_.contextual_richgate_10f_noc3.richgate_sha256
+                                                       : w_.contextual_richgate_6f.richgate_sha256;
     }
+    [[nodiscard]] const Tree2DraftGate& tree2_draft_gate() const noexcept {
+        return w_.tree2_draft_gate;
+    }
+    [[nodiscard]] bool tree2_draft_active() const noexcept {
+        return w_.tree2_draft_gate.enabled;
+    }
+    [[nodiscard]] std::string_view tree2_draft_schema() const noexcept {
+        return w_.tree2_draft_gate.enabled ? kCplmTree2DraftGateSchema : std::string_view{};
+    }
+    [[nodiscard]] const std::string& tree2_draft_sha256() const noexcept {
+        return w_.tree2_draft_gate.sha256;
+    }
+    // Allocation-free, immutable-snapshot D2_routed TREE2 draft proposer matching wave22/lane04 sidecar04.cpp.
+    // Never mutates live pointer or KV state. Returns false when disabled or when prefix is empty.
+    [[nodiscard]] bool ProposeTree2RoutedDraft(
+        std::span<const std::int32_t> prefix_tokens,
+        int max_children,
+        std::int32_t eos_token_id,
+        std::int32_t sep_token_id,
+        Tree2DraftProposal& out_proposal) const noexcept;
     // Wave-15I Orphan #2: opt-in owned CplmStatsWorker for Score / ScoreLast.
     void SetUseStatsWorker(bool enabled);
     void ResetStatsWorker() noexcept;

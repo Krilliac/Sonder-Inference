@@ -267,7 +267,8 @@ const char* finish_reason(const GenerationResult& result) noexcept;
 // when raw llama-server timing fields are present. Existing cached counts win.
 json::Object usage_json(const GenerationResult& result);
 // prompt_n (uncached evaluated prompt tokens: backend_timings->prompt_n when
-// reported, else prompt_tokens minus cached tokens), predicted_n, total_ms,
+// reported, else prompt_tokens minus cached tokens), prompt_total_n (prompt_n +
+// cache_n when checked addition does not overflow), predicted_n, total_ms,
 // plus only measured values: ttft_ms, prompt_ms, predicted_ms,
 // prompt_per_second (computed from prompt_n / prompt_ms, omitted when
 // prompt_n == 0), predicted_per_second, and the backend's cache_n

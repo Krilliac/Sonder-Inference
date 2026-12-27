@@ -1208,6 +1208,12 @@ Status verify_pq2_to_q2_gguf(const std::filesystem::path& pq2_path,
     const Status s1 = ParseGgufLayout(pq2_path, src);
     if (!s1.ok()) return s1;
 
+    const Pq2GgufInspection src_insp = SummarizeParsedGguf(src);
+    if (src_insp.pq2_tensor_count == 0) {
+        return Status(ErrorCode::invalid_argument,
+                      "GGUF contains no PQ2_0 (type 142) tensors to verify");
+    }
+
     ParsedGguf dst;
     const Status s2 = ParseGgufLayout(q2_path, dst);
     if (!s2.ok()) return s2;
