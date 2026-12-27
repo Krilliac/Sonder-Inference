@@ -1506,11 +1506,16 @@ TEST_CASE("cplm sidecar: Wave-10 CSR v1 inline self-contained parity and fail-cl
     };
 
     // 1. Self-contained inline parity: dense_v1 vs csr_v1 u16/u16 == exact 0.0F, plus u32 70000 fallback.
+    auto make_opts = [](auto fn) {
+        BuildOpts o{};
+        fn(o);
+        return o;
+    };
     std::string err;
     CplmHead h_dense, h_u16, h_u32;
-    const auto b_dense = build_sidecar({.dense = true});
-    const auto b_u16 = build_sidecar({});
-    const auto b_u32 = build_sidecar({.u32_uni_cnts = true});
+    const auto b_dense = build_sidecar(make_opts([](BuildOpts& o) { o.dense = true; }));
+    const auto b_u16 = build_sidecar(BuildOpts{});
+    const auto b_u32 = build_sidecar(make_opts([](BuildOpts& o) { o.u32_uni_cnts = true; }));
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_dense.data(), b_dense.size(), kD, kV, h_dense, err), err);
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_u16.data(), b_u16.size(), kD, kV, h_u16, err), err);
     REQUIRE_MESSAGE(CplmHead::LoadFromMemory(b_u32.data(), b_u32.size(), kD, kV, h_u32, err), err);
@@ -1567,15 +1572,15 @@ TEST_CASE("cplm sidecar: Wave-10 CSR v1 inline self-contained parity and fail-cl
 
     // 2. Inline fail-closed negative cases (always run on CI with zero external paths).
     const std::vector<BuildOpts> bad_cases = {
-        {.unsorted_keys = true},
-        {.bad_indptr = true},
-        {.empty_row = true},
-        {.non_canonical_order = true},
-        {.duplicate_id = true},
-        {.format = "csr_v9"},
-        {.vocab_meta = "63"},
-        {.shift_meta = "32"},
-        {.overlap_meta = "1"},
+        make_opts([](BuildOpts& o) { o.unsorted_keys = true; }),
+        make_opts([](BuildOpts& o) { o.bad_indptr = true; }),
+        make_opts([](BuildOpts& o) { o.empty_row = true; }),
+        make_opts([](BuildOpts& o) { o.non_canonical_order = true; }),
+        make_opts([](BuildOpts& o) { o.duplicate_id = true; }),
+        make_opts([](BuildOpts& o) { o.format = "csr_v9"; }),
+        make_opts([](BuildOpts& o) { o.vocab_meta = "63"; }),
+        make_opts([](BuildOpts& o) { o.shift_meta = "32"; }),
+        make_opts([](BuildOpts& o) { o.overlap_meta = "1"; }),
     };
     for (const auto& bc : bad_cases) {
         const auto bad_bytes = build_sidecar(bc);
