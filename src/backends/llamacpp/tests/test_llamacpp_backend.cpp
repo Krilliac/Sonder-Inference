@@ -1224,13 +1224,8 @@ TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix
 
     // 1. Two concurrent agents sharing a 12-token prefix coalesce via `llama_memory_seq_cp`
     //    and establish physical KV sharing lineage across slot 0 and slot 1.
-    const std::vector<Token> shared_p = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
-    std::vector<Token> p_a = shared_p;
-    p_a.push_back(13);
-    p_a.push_back(14);
-    std::vector<Token> p_b = shared_p;
-    p_b.push_back(15);
-    p_b.push_back(16);
+    const std::vector<Token> p_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    const std::vector<Token> p_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16};
 
     {
         // Deterministic admission barrier: holds the batch worker until BOTH requests are in
@@ -1273,8 +1268,7 @@ TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix
         REQUIRE(be.Generate(wipe_slot0, {}).status.ok());
 
         GenerateRequest refill_slot0;
-        refill_slot0.prompt = shared_p;
-        refill_slot0.prompt.push_back(13);
+        refill_slot0.prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
         refill_slot0.max_new_tokens = 1;
         refill_slot0.reset_context = false;
         refill_slot0.capture_at_tokens = 4;
@@ -1290,12 +1284,8 @@ TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix
     const std::uint64_t fused_before = be.GetSharedPrefixDecodeStats().fused_decode_steps;
     const std::uint64_t followers_before = be.GetPrefixCoalescerStats().coalesced_followers;
     {
-        std::vector<Token> p_c = shared_p;
-        p_c.push_back(13);
-        p_c.push_back(17);
-        std::vector<Token> p_d = shared_p;
-        p_d.push_back(15);
-        p_d.push_back(17);
+        const std::vector<Token> p_c = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17};
+        const std::vector<Token> p_d = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 17};
 
         std::mutex mu;
         std::condition_variable cv;
