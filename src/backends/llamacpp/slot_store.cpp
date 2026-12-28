@@ -671,6 +671,7 @@ std::string_view ToString(SlotStoreError code) noexcept {
         case SlotStoreError::kOk: return "ok";
         case SlotStoreError::kInvalidArgument: return "invalid_argument";
         case SlotStoreError::kInvalidPath: return "invalid_path";
+        case SlotStoreError::kNotFound: return "not_found";
         case SlotStoreError::kIoError: return "io_error";
         case SlotStoreError::kInvalidGguf: return "invalid_gguf";
         case SlotStoreError::kTruncatedFile: return "truncated_file";
@@ -709,6 +710,9 @@ Status SlotStoreStatus::ToBackendStatus() const {
         case SlotStoreError::kTokenCountMismatch:
         case SlotStoreError::kChecksumMismatch:
             return Status::Error(ErrorCode::kInvalidArgument,
+                                 std::string(ToString(code)) + ": " + message);
+        case SlotStoreError::kNotFound:
+            return Status::Error(ErrorCode::kFileNotFound,
                                  std::string(ToString(code)) + ": " + message);
         case SlotStoreError::kIoError:
         case SlotStoreError::kBackendError:
@@ -1368,8 +1372,12 @@ SlotStoreStatus RestoreSlotFile(const fs::path& path, std::int32_t dest_seq_id,
     }
 
     std::error_code ec;
-    if (!fs::exists(path, ec) || ec) {
-        return SlotStoreStatus::Error(SlotStoreError::kIoError, "slot file does not exist");
+    const bool exists = fs::exists(path, ec);
+    if (ec == std::errc::no_such_file_or_directory || (!ec && !exists)) {
+        return SlotStoreStatus::Error(SlotStoreError::kNotFound, "slot file does not exist");
+    }
+    if (ec) {
+        return SlotStoreStatus::Error(SlotStoreError::kIoError, "failed to stat slot file");
     }
     if (!fs::is_regular_file(path, ec) || ec) {
         return SlotStoreStatus::Error(SlotStoreError::kInvalidPath,

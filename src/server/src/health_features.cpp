@@ -217,8 +217,32 @@ json::Object effective_execution_diagnostics(const std::shared_ptr<Backend>& bac
         report.fallback_reason = std::string(kSpecReasonNotSupported);
         report.speculation_observed_active = CapabilityState::no;
     }
-    return json::Object{{"capability_status", capability_status_matrix(backend, options, runtime)},
+    json::Object out{{"capability_status", capability_status_matrix(backend, options, runtime)},
                         {"effective_execution", to_json(report)}};
+    if (runtime && runtime->diagnostics) {
+        if (const auto* moe_tel = runtime->diagnostics->find("moe_routing_telemetry")) {
+            out.set("moe_routing_telemetry", *moe_tel);
+        }
+        if (const auto* fused_moe = runtime->diagnostics->find("fused_q4_cpu_moe_swiglu")) {
+            out.set("fused_q4_cpu_moe_swiglu", *fused_moe);
+        }
+        if (const auto* pc = runtime->diagnostics->find("prefix_coalescer")) {
+            out.set("prefix_coalescer", *pc);
+        }
+        if (const auto* fq8 = runtime->diagnostics->find("fused_q8_lm_head")) {
+            out.set("fused_q8_lm_head", *fq8);
+        }
+        if (const auto* tdv = runtime->diagnostics->find("tree_draft_verify")) {
+            out.set("tree_draft_verify", *tdv);
+        }
+        if (const auto* rsl = runtime->diagnostics->find("radix_soft_leases")) {
+            out.set("radix_soft_leases", *rsl);
+        }
+        if (const auto* cscg = runtime->diagnostics->find("concurrent_spec_cost_gate")) {
+            out.set("concurrent_spec_cost_gate", *cscg);
+        }
+    }
+    return out;
 }
 
 json::Array gpu_inventory_json(const std::vector<GpuDeviceInfo>& gpus) {

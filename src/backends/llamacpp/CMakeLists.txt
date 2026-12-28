@@ -667,7 +667,114 @@ add_library(sonder_backend_llamacpp STATIC
     slot_store.cpp
     spec_controller.cpp
     request_guards.cpp
+    shared_prefix_gqa_decode.cpp
+    shared_prefix_gqa_decode_avx2.cpp
+    shared_prefix_gqa_q4_avx2.cpp
+    cplm_sidecar.cpp
+    cplm_sidecar_avx2.cpp
+    ocsr14_unpack.cpp
+    ocsr14_unpack_avx2.cpp
+    routed_moe_swiglu.cpp
+    gguf_q4_moe_load.cpp
+    gguf_q4_moe_pack.cpp
+    routed_moe_swiglu_avx2.cpp
+    routed_predispatch.cpp
+    routed_predispatch_avx2.cpp
+    routed_cpu_moe.cpp
+    live_cpu_moe.cpp
+    vcache_topology.cpp
 )
+if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
+   AND NOT CMAKE_SYSTEM_PROCESSOR MATCHES "ARM64|aarch64|arm64"
+   AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID MATCHES "ARM64|aarch64|arm64")
+    option(SONDER_WAVE15I "CPU fused Gumbel head and batched B=2..4 Had32/Q4_0 micro-GEMM" ON)
+    if(SONDER_WAVE15I)
+        target_sources(sonder_backend_llamacpp PRIVATE wave21_vcache_gumbel.cpp constants21.cpp wave15i_head.hpp)
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15I=1)
+        target_include_directories(sonder_backend_llamacpp PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+        set_source_files_properties(wave21_vcache_gumbel.cpp PROPERTIES
+            COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
+    endif()
+    option(SONDER_WAVE15J "Group shared and routed experts across winner ranks for 2-4 tokens on MSVC x64" ON)
+    option(SONDER_WAVE15M "Build Wave-15M hybrid Q4_0+PQ2_0 post-routing C API for B=1..4" ON)
+    if(SONDER_WAVE15J OR SONDER_WAVE15M)
+        target_sources(sonder_backend_llamacpp PRIVATE routed_moe_batch_avx2.c)
+        set_source_files_properties(routed_moe_batch_avx2.c PROPERTIES
+            COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
+    if(SONDER_WAVE15J)
+        set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_DEFINITIONS SONDER_WAVE15J=1)
+        set_property(SOURCE routed_cpu_moe.cpp APPEND PROPERTY COMPILE_OPTIONS /fp:precise)
+    endif()
+    option(SONDER_WAVE15K "Enable Wave-15K fused B=1..4 Q8 lm_head & PQ2 AVX2 kernels" ON)
+    if(SONDER_WAVE15K)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_q8_lm_head_fused_epilogue_avx2.c
+            wave15k_constants.c
+            pq2_avx2.c
+            sonder_w2_repack_avx2.c
+            sonder_w2_repack_avx2.h
+            wave15k_head.hpp
+            wave15n_lazy_tree2.hpp
+            pq2_dispatch.hpp)
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15K=1)
+        target_include_directories(sonder_backend_llamacpp PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+        set_source_files_properties(
+            sonder_q8_lm_head_fused_epilogue_avx2.c
+            wave15k_constants.c
+            pq2_avx2.c
+            sonder_w2_repack_avx2.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
+    option(SONDER_WAVE15L "Build opt-in post-routing PQ2_0 x Q8_0 expert API for 1-4 tokens" ON)
+    if(SONDER_WAVE15L OR SONDER_WAVE15M)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_pq2_routed_moe_avx2.c
+            sonder_pq2_routed_moe.h
+            sonder_pq2_fp32.h
+            routed_moe_epilogue.h)
+        set_source_files_properties(
+            sonder_pq2_routed_moe_avx2.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+    endif()
+    if(SONDER_WAVE15L)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_pq2_routed_group.c
+            sonder_pq2_routed_group.h)
+        set_source_files_properties(
+            sonder_pq2_routed_group.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/GF-;/Zc:inline;/W4;/WX")
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15L=1)
+    endif()
+    if(SONDER_WAVE15M)
+        target_sources(sonder_backend_llamacpp PRIVATE
+            sonder_hybrid_routed_group.c
+            sonder_hybrid_routed_group.h
+            si_hint_wire.hpp
+            si_kv_prefix_receiver.hpp)
+        set_source_files_properties(
+            sonder_hybrid_routed_group.c
+            PROPERTIES COMPILE_OPTIONS "/TC;/std:c17;$<$<NOT:$<CONFIG:Debug>>:/O2>;/arch:AVX2;/fp:precise;/Gy-;/Gw-;/GF-;/Zc:inline;/W4;/WX")
+        target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_WAVE15M=1)
+    endif()
+    set_source_files_properties(
+        shared_prefix_gqa_decode_avx2.cpp
+        shared_prefix_gqa_q4_avx2.cpp
+        cplm_sidecar_avx2.cpp
+        ocsr14_unpack_avx2.cpp
+        routed_moe_swiglu_avx2.cpp
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline")
+    set_source_files_properties(
+        routed_predispatch_avx2.cpp
+        PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
+endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Prevent GCC's default -ffp-contract=fast from auto-fusing separate _mm256_mul_ps + _mm256_add_ps
+    # intrinsics inside target("avx2,fma,f16c") functions while baseline SSE2 scalar stays 2-rounding
+    # (explicit _mm256_fmadd_ps / std::fmaf still emit hardware FMA).
+    set_property(SOURCE routed_moe_swiglu.cpp routed_moe_swiglu_avx2.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 add_library(sonder::backend_llamacpp ALIAS sonder_backend_llamacpp)
 target_include_directories(sonder_backend_llamacpp
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"
@@ -676,7 +783,7 @@ target_include_directories(sonder_backend_llamacpp
 )
 target_compile_features(sonder_backend_llamacpp PUBLIC cxx_std_20)
 # llama.h stays private: nothing outside this directory sees llama.cpp types.
-target_link_libraries(sonder_backend_llamacpp PRIVATE llama ggml ${SONDER_LLAMACPP_EXTRA_LIBS} sonder_cuda_prio_state ${SONDER_LLGUIDANCE_LINK_LIBS})
+target_link_libraries(sonder_backend_llamacpp PRIVATE llama ggml ${SONDER_LLAMACPP_EXTRA_LIBS} sonder_cuda_prio_state ${SONDER_LLGUIDANCE_LINK_LIBS} $<$<PLATFORM_ID:Windows>:bcrypt>)
 if(SONDER_WITH_LLGUIDANCE)
     add_dependencies(sonder_backend_llamacpp sonder_llguidance_ext)
 endif()
@@ -698,6 +805,9 @@ target_compile_definitions(sonder_backend_llamacpp
     PUBLIC  ${SONDER_LLAMACPP_FEATURE_DEFS}
     PRIVATE SONDER_LLAMACPP_TAG_STRING="${SONDER_LLAMACPP_RESOLVED_TAG}"
 )
+if("SONDER_LLAMACPP_HAS_KV_UNIFIED=1" IN_LIST SONDER_LLAMACPP_FEATURE_DEFS)
+    target_compile_definitions(sonder_backend_llamacpp PRIVATE SONDER_CPLM_TREE2_PROTOTYPE=1)
+endif()
 if(_sonder_llamacpp_cuda_prio_hook)
     target_compile_definitions(sonder_backend_llamacpp PUBLIC SONDER_LLAMACPP_CUDA_PRIO_HOOK=1)
 endif()
@@ -725,6 +835,12 @@ sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/json_schema_normalize.cpp)
 sonder_module_include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 sonder_module_define(SONDER_HAS_LLAMACPP_BACKEND)
 target_link_libraries(sonder_inference PRIVATE sonder_backend_llamacpp)
+if(NOT BUILD_SHARED_LIBS)
+    # Static archives have a mutual call edge (sonder_backend_llamacpp's pq2_reblock.cpp ->
+    # sonder_inference's src/common/pq2_reblock.cpp); declaring the cycle on static builds makes
+    # CMake repeat libsonder_inference.a after libsonder_backend_llamacpp.a for single-pass GNU ld.
+    target_link_libraries(sonder_backend_llamacpp PRIVATE sonder_inference)
+endif()
 target_include_directories(sonder_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # llama.cpp's bundled vocab-only GGUF fixtures (tokenizer metadata, no

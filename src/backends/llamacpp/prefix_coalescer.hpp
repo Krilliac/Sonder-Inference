@@ -25,6 +25,8 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -78,7 +80,7 @@ class PrefixCoalescer {
 public:
     explicit PrefixCoalescer(PrefixCoalescerConfig config = {}) noexcept : config_(config) {}
 
-    void Configure(PrefixCoalescerConfig config) {
+    void Configure(PrefixCoalescerConfig config) noexcept {
         config_ = config;
         slots_.clear();
         stats_ = {};
@@ -111,11 +113,13 @@ public:
     }
 
     // Registers a newly admitted prefilling slot. Either attaches it as a
-    // bounded held follower of an existing active prefiller sharing
-    // >= `min_coalesce_prefix_tokens` uncomputed tokens, or registers it as
-    // an active independent prefiller that subsequent siblings may follow.
+    // bounded held follower of an existing active prefiller in the same trusted
+    // `cache_scope` sharing >= `min_coalesce_prefix_tokens` uncomputed tokens,
+    // or registers it as an active independent prefiller that subsequent
+    // same-scope siblings may follow.
     [[nodiscard]] CoalesceAdmitResult OnAdmit(std::size_t slot_index, std::span<const Token> prompt,
-                                              std::size_t prefill_offset, std::uint64_t now_ms) {
+                                              std::size_t prefill_offset, std::uint64_t now_ms,
+                                              std::string_view cache_scope = {}) {
         if (!IsEnabled()) {
             return {};
         }
@@ -134,6 +138,7 @@ public:
 
         for (const auto& [cand_idx, cand] : slots_) {
             if (cand_idx == slot_index) continue;
+            if (cand.cache_scope != cache_scope) continue;
             if (cand.role == CoalesceRole::kHeldFollower) continue;
             if (cand.prefill_offset >= cand.prompt.size()) continue;
             if (cand.followers.size() >= config_.max_followers_per_producer) continue;
@@ -162,6 +167,7 @@ public:
         SlotEntry entry;
         entry.slot_index = slot_index;
         entry.prompt.assign(prompt.begin(), prompt.end());
+        entry.cache_scope.assign(cache_scope);
         entry.prefill_offset = prefill_offset;
 
         if (best_producer.has_value()) {
@@ -209,9 +215,10 @@ public:
         }
 
         if (!prod.followers.empty()) {
+            const std::vector<std::size_t> followers = FollowersOf(producer_slot);
             std::vector<std::size_t> remaining;
-            remaining.reserve(prod.followers.size());
-            for (const std::size_t follower_idx : prod.followers) {
+            remaining.reserve(followers.size());
+            for (const std::size_t follower_idx : followers) {
                 auto fit = slots_.find(follower_idx);
                 if (fit == slots_.end()) continue;
                 SlotEntry& fol = fit->second;
@@ -512,9 +519,9 @@ public:
         }
         std::optional<std::size_t> earliest;
         for (const std::size_t f_idx : it->second.followers) {
-            const auto fit = slots_.find(f_idx);
-            if (fit == slots_.end()) continue;
-            const std::size_t t = fit->second.target_shared_len;
+            if (ProducerOf(f_idx) != producer_slot) continue;
+            const std::size_t t = TargetSharedLen(f_idx);
+            if (t == 0u) continue;
             if (!earliest.has_value() || t < *earliest) {
                 earliest = t;
             }
@@ -541,11 +548,20 @@ public:
         return count;
     }
 
+    [[nodiscard]] std::size_t ProducerSlotCount() const noexcept {
+        std::size_t count = 0;
+        for (const auto& [idx, entry] : slots_) {
+            (void)entry;
+            if (RoleOf(idx) == CoalesceRole::kProducer) ++count;
+        }
+        return count;
+    }
+
     [[nodiscard]] std::size_t HeldFollowerCount() const noexcept {
         std::size_t count = 0;
         for (const auto& [idx, entry] : slots_) {
-            (void)idx;
-            if (entry.role == CoalesceRole::kHeldFollower) ++count;
+            (void)entry;
+            if (RoleOf(idx) == CoalesceRole::kHeldFollower) ++count;
         }
         return count;
     }
@@ -567,6 +583,7 @@ public:
                 if (pit == slots_.end()) return false;
                 const SlotEntry& prod = pit->second;
                 if (prod.role != CoalesceRole::kProducer) return false;
+                if (prod.cache_scope != entry.cache_scope) return false;
                 if (std::find(prod.followers.begin(), prod.followers.end(), slot_idx) == prod.followers.end()) {
                     return false;
                 }
@@ -603,6 +620,7 @@ private:
     struct SlotEntry {
         std::size_t slot_index = 0;
         std::vector<Token> prompt;
+        std::string cache_scope;
         std::size_t prefill_offset = 0;
         CoalesceRole role = CoalesceRole::kIndependent;
         std::optional<std::size_t> producer_slot;

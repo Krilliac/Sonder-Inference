@@ -929,6 +929,95 @@ TEST_CASE("cost_aware_preemption_chooses_recompute_vs_spill_and_respects_budget"
     CHECK_EQ(sched2.requeue_count(2), 1u);
 }
 
+TEST_CASE("wave15e_preemption_cost_model_validation_age_counters_and_crossover_flips") {
+    SchedulerConfig cfg;
+    cfg.enable_swap = true;
+    cfg.swap_min_tokens = 256;
+    cfg.preemption_cost.kv_bytes_per_token = 4096;
+    cfg.preemption_cost.prefill_tokens_per_sec = 1.0e6;
+    cfg.preemption_cost.spill_bandwidth_bytes_per_sec = 16.0e9;
+    cfg.preemption_cost.restore_bandwidth_bytes_per_sec = 16.0e9;
+    cfg.preemption_cost.fixed_spill_overhead_us = 250.0;
+    cfg.preemption_cost.fixed_recompute_overhead_us = 50.0;
+    cfg.preemption_cost.spill_cost_margin = 1.05;
+    cfg.preemption_cost.spill_budget_free_bytes = 64ULL * 1024ULL * 1024ULL;
+
+    SimClock clock;
+    FixedKvCapacity kv(4, 16);
+    Scheduler sched(cfg, clock, kv);
+
+    // Before first accepted update: age_us == -1, counts == 0.
+    const auto d0 = sched.preemption_cost_diagnostics();
+    CHECK_EQ(d0.age_us, -1);
+    CHECK_EQ(d0.updates, 0u);
+    CHECK_EQ(d0.rejected_updates, 0u);
+
+    // Reject invalid bounds/NaN/Inf/zero without disturbing model or age.
+    PreemptionCostModel bad = cfg.preemption_cost;
+    bad.prefill_tokens_per_sec = 0.0;
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    bad = cfg.preemption_cost;
+    bad.prefill_tokens_per_sec = 2.0e9;
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    bad = cfg.preemption_cost;
+    bad.spill_bandwidth_bytes_per_sec = std::numeric_limits<double>::quiet_NaN();
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    bad = cfg.preemption_cost;
+    bad.restore_bandwidth_bytes_per_sec = 2.0e13;
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    bad = cfg.preemption_cost;
+    bad.kv_bytes_per_token = 0;
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    bad = cfg.preemption_cost;
+    bad.spill_cost_margin = 0.5;
+    CHECK_FALSE(sched.update_preemption_cost_model(bad));
+    const auto d_rej = sched.preemption_cost_diagnostics();
+    CHECK_EQ(d_rej.age_us, -1);
+    CHECK_EQ(d_rej.updates, 0u);
+    CHECK_EQ(d_rej.rejected_updates, 6u);
+
+    // Six deterministic swap-vs-recompute crossover flips at n=1024 tokens.
+    CHECK(sched.update_preemption_cost_model(cfg.preemption_cost));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::SpillToCheckpoint);
+    clock.advance(1234);
+    CHECK_EQ(sched.preemption_cost_diagnostics().age_us, 1234);
+
+    PreemptionCostModel m = cfg.preemption_cost;
+    m.prefill_tokens_per_sec = 2.0e6;  // 1: fast prefill -> Recompute
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::Recompute);
+
+    m.prefill_tokens_per_sec = 1.0e6;  // 2: baseline prefill -> SpillToCheckpoint
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::SpillToCheckpoint);
+
+    m.spill_bandwidth_bytes_per_sec = 4.0e9;  // 3: slow spill -> Recompute
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::Recompute);
+
+    m.spill_bandwidth_bytes_per_sec = 16.0e9;  // 4: fast spill -> SpillToCheckpoint
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::SpillToCheckpoint);
+
+    m.restore_bandwidth_bytes_per_sec = 4.0e9;  // 5: slow restore -> Recompute
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::Recompute);
+
+    m.restore_bandwidth_bytes_per_sec = 16.0e9;  // 6: fast restore -> SpillToCheckpoint
+    CHECK(sched.update_preemption_cost_model(m));
+    CHECK(sched.evaluate_preemption(1024).mode == PreemptionMode::SpillToCheckpoint);
+
+    // Budget fallback still overrides cost model.
+    const auto over = sched.evaluate_preemption(1024, /*spill_budget_free_bytes=*/4096);
+    CHECK(over.mode == PreemptionMode::Recompute);
+    CHECK(over.budget_exceeded);
+
+    const auto d_final = sched.preemption_cost_diagnostics();
+    CHECK_EQ(d_final.updates, 7u);
+    CHECK_EQ(d_final.rejected_updates, 6u);
+    CHECK_EQ(d_final.age_us, 0);
+}
+
 TEST_CASE("anti_starvation_preemption_cap_shields_requeued_victim_from_starvation") {
     SchedulerConfig cfg;
     cfg.admission_watermark_blocks = 0;

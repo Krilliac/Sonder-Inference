@@ -218,6 +218,7 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
     ro.request_id = make_id("req");
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.local_only = corr.local_only;
     ro.session_key = chat_session_key(job, corr);
     ro.thinking = job.thinking;
@@ -803,6 +804,7 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
     ro.request_id = make_id("req");
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.local_only = corr.local_only;
     if (job.session_key) {
         ro.session_key = *job.session_key;
@@ -1064,6 +1066,9 @@ void execute_completion(ChatExchange& ex, const CompletionJob& job, const Correl
         {"api_version", kApiVersion},  {"request_id", r.request_id},
         {"session_id", session->id()}, {"backend", backend},
         {"synthetic", ex.synthetic},   {"token_counts_from_backend", r.stats.token_counts_from_backend}};
+    if (!job.infill && !job.fim.has_value() && has_raw_fim_tags_in_completion_prompt(job.prompt)) {
+        meta.set("warnings", json::Array{std::string(kRawFimPromptWarningCode)});
+    }
     session->close();
     if (job.infill) {
         if (!job.stream) {
@@ -1125,6 +1130,7 @@ void execute_embeddings(ChatExchange& ex, const EmbedJob& job, const Correlation
     ro.request_id = make_id("req");
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.priority_class = priority;
     ro.preserve_numeric_priority = corr.numeric_priority;
     if (deadline_ms) ro.deadline = deadline;
@@ -1286,6 +1292,7 @@ void execute_rerank(ChatExchange& ex, const RerankJob& job, const Correlation& c
     ro.request_id = make_id("req");
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.priority_class = priority;
     ro.preserve_numeric_priority = corr.numeric_priority;
     if (deadline_ms) ro.deadline = deadline;
@@ -1462,6 +1469,7 @@ void execute_score(ChatExchange& ex, const ScoreJob& job, const Correlation& cor
     ro.request_id = make_id("req");
     ro.parent_request_id = corr.parent_request_id;
     ro.no_text_capture = corr.no_text_capture;
+    ro.cache_scope = corr.cache_scope;
     ro.priority_class = priority;
     ro.preserve_numeric_priority = corr.numeric_priority;
     if (deadline_ms) ro.deadline = deadline;

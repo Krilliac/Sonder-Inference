@@ -62,6 +62,39 @@ sonder_add_module_tests(llamacpp
     test_chat_token_track.cpp
     test_fim_prompt.cpp
     test_ggml_rdna4_ops.cpp
+    test_shared_prefix_gqa_decode.cpp
+    test_cplm_sidecar.cpp
+    test_cplm_tree_spec.cpp
+    test_routed_moe_swiglu.cpp
+    test_ocsr14_unpack.cpp
+    test_wave14_seams.cpp
+    test_wave14b_kernels_and_contracts.cpp
+    test_wave15b_integration.cpp
+    test_wave15c_tree2_and_routed_cpu_moe.cpp
+    test_wave15d_integration.cpp
+    test_wave15e_integration.cpp
+    test_wave15f_integration.cpp
+    test_wave15g_integration.cpp
+    test_wave15i_daybreak_vcache_gumbel_and_seams.cpp
+    test_wave15j_daybreak_moe_pair_tree2_and_orphans.cpp
+    test_wave15k.cpp
+    test_wave15l.cpp
+    test_wave15m.cpp
+    test_wave15n_si.cpp
+    test_wave15o_si.cpp
+    test_wave15p_si.cpp
+    test_wave15q_si.cpp
+    test_wave15r_si.cpp
+    test_wave15s_si.cpp
+    test_wave15t_si.cpp
+    test_wave15u_si.cpp
+    test_wave15v_si.cpp
+    test_wave15w_si.cpp
+    test_wave15x_si.cpp
+    test_wave15y_si.cpp
+    test_wave15z_si.cpp
+    test_wave16a_si.cpp
+    test_wave16b_si.cpp
     test_llamacpp_backend.cpp
 )
 if(TARGET sonder_llamacpp_tests)
@@ -70,11 +103,34 @@ if(TARGET sonder_llamacpp_tests)
     # after the backend so single-pass GNU ld sees it after the archive that needs it.
     target_link_libraries(sonder_llamacpp_tests PRIVATE sonder_backend_llamacpp sonder::inference)
     target_link_libraries(sonder_llamacpp_tests PRIVATE llama ggml)
+    if(WIN32)
+        target_link_libraries(sonder_llamacpp_tests PRIVATE ws2_32)
+    endif()
     target_include_directories(sonder_llamacpp_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
+    if(SONDER_WAVE15I)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15I=1)
+        target_include_directories(sonder_llamacpp_tests PRIVATE "${PROJECT_SOURCE_DIR}/src/sampling/include")
+    endif()
+    if(SONDER_WAVE15J)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15J=1)
+    endif()
+    if(SONDER_WAVE15K)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15K=1)
+    endif()
+    if(SONDER_WAVE15L)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15L=1)
+    endif()
+    if(SONDER_WAVE15M)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_WAVE15M=1)
+    endif()
+    if("SONDER_LLAMACPP_HAS_KV_UNIFIED=1" IN_LIST SONDER_LLAMACPP_FEATURE_DEFS)
+        target_compile_definitions(sonder_llamacpp_tests PRIVATE SONDER_CPLM_TREE2_PROTOTYPE=1)
+    endif()
     target_compile_definitions(sonder_llamacpp_tests PRIVATE
         SONDER_LLAMACPP_VOCAB_DIR="${SONDER_LLAMACPP_VOCAB_DIR}"
         SONDER_LLAMACPP_TEMPLATES_DIR="${llamacpp_SOURCE_DIR}/models/templates"
         SONDER_CHAT_FORMAT_GOLDEN_DIR="${CMAKE_CURRENT_SOURCE_DIR}/golden/chat_format"
+        SONDER_CPLM_GOLDEN_DIR="${CMAKE_BINARY_DIR}/cplm_goldens"
         SONDER_EXPECTED_LLAMACPP_TAG="${SONDER_LLAMACPP_RESOLVED_TAG}")
     # The tests of SI's upstream patches call common/ code compiled into sonder_llama_chat directly
     # (it reaches the test through sonder_backend_llamacpp's static link closure) and include its
@@ -94,7 +150,7 @@ endif()
 
 add_executable(sonder_llamacpp_integration test_llamacpp_integration.cpp)
 target_link_libraries(sonder_llamacpp_integration PRIVATE
-    sonder::inference sonder_backend_llamacpp sonder_doctest)
+    sonder_backend_llamacpp sonder::inference sonder_doctest)
 target_include_directories(sonder_llamacpp_integration PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 sonder_set_warnings(sonder_llamacpp_integration)
 add_test(NAME sonder.llamacpp.integration COMMAND sonder_llamacpp_integration)

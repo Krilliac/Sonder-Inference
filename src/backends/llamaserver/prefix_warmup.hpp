@@ -33,6 +33,7 @@ class PrefixWarmup {
     LlamaServerWarmupOptions options_;
     bool native_;
     net::HttpRequest request_;
+    net::TlsOptions tls_;
     std::chrono::milliseconds startup_timeout_;
     std::chrono::milliseconds poll_interval_;
     std::mutex control_mutex_;

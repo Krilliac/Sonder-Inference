@@ -399,7 +399,11 @@ summary and writes it next to `--out`. `--quiet` suppresses progress lines.
   offloaded layers (default -1 = all with a compiled GPU backend; 0 = CPU).
   For example: `sonder-bench --model models/test.gguf --ctx-size 4096 --threads 4 --gpu-layers 0`.
   Builds without native support exit 2 with a configuration hint.
-  `--backend ollama` and `--backend llamaserver` remain compatibility options;
+  `--backend ollama` and `--backend llamaserver` remain compatibility options
+  (when `--backend llamaserver --llamaserver-url URL` points at a `sonder-infer serve`
+  instance rather than raw upstream `llama-server`, attach mode automatically
+  detects the `sonder-infer serve` envelope on `/v1/models` and routes completions
+  through OpenAI-compatible `/v1/completions` without polling `/slots` or `/props`);
   `--require-idle` is only valid with explicit `--backend ollama`.
 - `--concurrency N` (1 to 64, default 1) runs `N` parallel barrier-synchronized
   worker sessions per measured iteration on non-fanout prompts, recording

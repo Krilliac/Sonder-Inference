@@ -861,6 +861,92 @@ ScopedLoraApplication::~ScopedLoraApplication() {
     }
 }
 
+SingleSlotLoraOverrideOutcome ExecuteSingleSlotLoraOverride(
+    LoraAdapterManager& manager,
+    std::int32_t n_slots,
+    bool batch_worker_running,
+    const std::vector<LoraAdapterSpec>& override_adapters,
+    const std::function<bool()>& try_acquire_single_slot_ticket,
+    const std::function<void()>& release_single_slot_ticket,
+    const std::function<Status()>& generate_fn,
+    const std::function<void(const Status& restore_status)>& on_restore_failed) {
+    SingleSlotLoraOverrideOutcome outcome{};
+    outcome.requested_adapter_count = override_adapters.size();
+    if (n_slots != 1) {
+        outcome.status = Status::Error(ErrorCode::kInvalidArgument,
+                                       "scoped LoRA override requires single-slot backend (n_slots == 1)");
+        return outcome;
+    }
+    if (batch_worker_running) {
+        outcome.status = Status::Error(ErrorCode::kInvalidArgument,
+                                       "scoped LoRA override forbidden while batch worker is running");
+        return outcome;
+    }
+    if (!try_acquire_single_slot_ticket || !release_single_slot_ticket || !generate_fn) {
+        outcome.status = Status::Error(ErrorCode::kInvalidArgument,
+                                       "scoped LoRA override callbacks must be non-empty");
+        return outcome;
+    }
+    if (!try_acquire_single_slot_ticket()) {
+        outcome.status = Status::Error(ErrorCode::kDecodeFailed,
+                                       "single-slot admission ticket unavailable for scoped LoRA override");
+        return outcome;
+    }
+    struct TicketGuard {
+        const std::function<void()>& release;
+        ~TicketGuard() noexcept {
+            try {
+                release();
+            } catch (...) {
+            }
+        }
+    } ticket_guard{release_single_slot_ticket};
+
+    Status apply_status = Status::Ok();
+    {
+        ScopedLoraApplication scoped(manager, override_adapters, apply_status);
+        outcome.restored_adapter_count = scoped.previous_adapters().size();
+        if (!scoped.applied()) {
+            outcome.status = apply_status;
+            return outcome;
+        }
+        outcome.override_applied = true;
+        try {
+            outcome.status = generate_fn();
+        } catch (...) {
+            outcome.status = Status::Error(ErrorCode::kDecodeFailed, "scoped LoRA generate threw exception");
+        }
+
+        // Prevent destructor double-restore; perform explicit status-checked
+        // restoration on BOTH normal and exception exit paths BEFORE ticket_guard releases.
+        scoped.dismiss();
+        Status restore_status = Status::Ok();
+        try {
+            restore_status = manager.ApplyAdapters(scoped.previous_adapters());
+        } catch (...) {
+            restore_status = Status::Error(ErrorCode::kDecodeFailed, "scoped LoRA restore threw exception");
+        }
+        if (!restore_status.ok()) {
+            outcome.restored = false;
+            outcome.backend_latched_unhealthy = true;
+            if (on_restore_failed) {
+                try {
+                    on_restore_failed(restore_status);
+                } catch (...) {
+                }
+            }
+            if (outcome.status.ok()) {
+                outcome.status = Status::Error(
+                    ErrorCode::kDecodeFailed,
+                    "scoped LoRA restore failed; backend latched unhealthy");
+            }
+            return outcome;
+        }
+        outcome.restored = true;
+    }
+    return outcome;
+}
+
 // ---- Concrete llama.cpp v1.0.0 LoRA runtime implementation ----
 
 namespace {

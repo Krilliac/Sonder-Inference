@@ -133,6 +133,18 @@ Backend:
   --mlock                 llama.cpp: lock model weights in RAM
   --no-prefix-coalesce    llama.cpp: do not coalesce simultaneous cold shared-prefix
                           prefills (--slots > 1)
+  --enable-shared-prefix-gqa-cpu-hook
+                          llama.cpp: enable live CPU BF16 shared-prefix GQA hook
+                          (Patch 0009, opt-in, default off)
+  --enable-fused-q4-cpu-moe-swiglu
+                          llama.cpp: enable Wave-14 B3 coupled-scale INT4 fused AVX2
+                          routed MoE SwiGLU CPU microkernel (opt-in, default off)
+  --max-pending-requests N
+                          llama.cpp: max requests waiting in pending_queue (0..1024,
+                          0 = auto)
+  --max-pending-prompt-bytes N
+                          llama.cpp: max aggregate queued prompt/state/media bytes
+                          (0..1073741824, 0 = default 64 MiB)
   --checkpoint-spacing-tokens N  llama.cpp: context checkpoint spacing (64..1048576,
                           default 2048)
   --checkpoint-dense-spacing-tokens N  same for hybrid/recurrent models (64..1048576,
@@ -272,6 +284,9 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"native-token-probabilities", Kind::flag}, {"token-candidates-stride", Kind::value},
         {"token-candidates-max-events", Kind::value},
         {"mlock", Kind::flag},                   {"no-prefix-coalesce", Kind::flag},
+        {"enable-shared-prefix-gqa-cpu-hook", Kind::flag},
+        {"enable-fused-q4-cpu-moe-swiglu", Kind::flag},
+        {"max-pending-requests", Kind::value},   {"max-pending-prompt-bytes", Kind::value},
         {"checkpoint-spacing-tokens", Kind::value}, {"checkpoint-dense-spacing-tokens", Kind::value},
         {"checkpoint-max-per-slot", Kind::value}, {"spec-route-rule", Kind::repeat},
         {"spec-batch", Kind::flag},              {"spec-batch-max-slots", Kind::value},
@@ -760,7 +775,8 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                                  "spec-route-rule", "spec-batch-max-slots", "spec-batch-max-aggregate-draft-tokens",
                                  "embed-batch-tokens", "embed-max-sequences", "lora-root", "lora-alias",
                                  "graph-telemetry-sample-every", "chat-template-engine", "chat-template-file",
-                                 "tool-call-format", "tool-grammar"}) {
+                                 "tool-call-format", "tool-grammar",
+                                 "max-pending-requests", "max-pending-prompt-bytes"}) {
             if (a.get(flag)) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -768,7 +784,9 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
         }
         for (const char* flag :
              {"no-mmap", "no-kv-unified", "no-prefix-cache", "startup-smoke-test", "allow-q4-k-cache", "mlock",
-              "no-prefix-coalesce", "spec-batch", "no-graph-telemetry-timings", "native-tools"}) {
+              "no-prefix-coalesce", "enable-shared-prefix-gqa-cpu-hook",
+              "enable-fused-q4-cpu-moe-swiglu",
+              "spec-batch", "no-graph-telemetry-timings", "native-tools"}) {
             if (a.flags.count(flag) != 0) {
                 return usage_error(std::string("option --") + flag +
                                    " applies only to --backend llamacpp; for llamaserver set it in the JSON args");
@@ -847,6 +865,24 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     }
     if (a.flags.count("mlock") != 0) o.backend.llamacpp_use_mlock = true;
     if (a.flags.count("no-prefix-coalesce") != 0) o.backend.llamacpp_prefix_coalesce = false;
+    if (a.flags.count("enable-shared-prefix-gqa-cpu-hook") != 0) {
+        o.backend.llamacpp_enable_shared_prefix_gqa_cpu_hook = true;
+    }
+    if (a.flags.count("enable-fused-q4-cpu-moe-swiglu") != 0) {
+        o.backend.llamacpp_enable_fused_q4_cpu_moe_swiglu = true;
+    }
+    if (auto v = a.get("max-pending-requests")) {
+        if (!parse_uint(*v, 1024, n)) {
+            return usage_error("--max-pending-requests must be an integer from 0 to 1024");
+        }
+        o.backend.llamacpp_max_pending_requests = static_cast<std::size_t>(n);
+    }
+    if (auto v = a.get("max-pending-prompt-bytes")) {
+        if (!parse_uint(*v, std::uint64_t{1024} << 20, n)) {
+            return usage_error("--max-pending-prompt-bytes must be an integer from 0 to 1073741824");
+        }
+        o.backend.llamacpp_max_pending_prompt_bytes = static_cast<std::size_t>(n);
+    }
     for (const auto& [flag, dst] :
          {std::pair<const char*, std::optional<std::uint32_t>*>{"checkpoint-spacing-tokens",
                                                                 &o.backend.llamacpp_checkpoint_spacing_tokens},

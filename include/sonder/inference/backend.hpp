@@ -291,6 +291,8 @@ struct GenerateRequest {
     // Backends with shared KV prefix caches or global speculative token tables
     // must not retain this request's prompt/output tokens after completion.
     bool no_cache_retain = false;
+    // Trusted tenant/credential cache-partition key (empty = local single-tenant default).
+    std::string cache_scope{};
     // Optional fill-in-the-middle prompt (see FimPrompt). Requires Capability::fim and a model
     // whose vocabulary has FIM tokens; `prompt` then carries the prefix for accounting only.
     std::optional<FimPrompt> fim = std::nullopt;
@@ -466,6 +468,19 @@ struct TokenChunk {
     // logprobs) and the backend reported token ids. Valid only during the
     // callback; copies of the chunk must not keep it past that.
     const SampledTokenProbability* sampled_probability = nullptr;
+    // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) emitted on
+    // `inference.token.generated` as `cplm_copy_gate` when a `.cplm.safetensors` sidecar is active.
+    std::optional<float> cplm_copy_gate = std::nullopt;
+    // Aggregate Wave-14 lane08 Rank 19 CPLM sidecar telemetry (no token IDs or prompt text).
+    struct CplmAggregateTelemetry {
+        std::string lex_format;
+        std::uint64_t lex_resident_bytes = 0;
+        std::optional<float> novel_lex_alpha = std::nullopt;
+        std::optional<float> support_tilt = std::nullopt;
+        std::optional<float> dirichlet_lam_bi = std::nullopt;
+    };
+    // Borrowed pointer valid only during the synchronous `on_chunk` callback; do not retain past return.
+    const CplmAggregateTelemetry* cplm_telemetry = nullptr;
 };
 
 // Per-request timing observations reported by llama-server. Each member is
@@ -479,6 +494,11 @@ struct BackendTimings {
     std::optional<double> predicted_ms = std::nullopt;
     std::optional<std::uint64_t> draft_n = std::nullopt;
     std::optional<std::uint64_t> draft_n_accepted = std::nullopt;
+    // Direct backend physical state transfers. Zero denotes no measurement.
+    std::uint64_t spill_bytes = 0;
+    std::uint64_t spill_ns = 0;
+    std::uint64_t restore_bytes = 0;
+    std::uint64_t restore_ns = 0;
 };
 
 enum class StopReason { none, max_tokens, stop_sequence, end_of_sequence, cancelled, callback, error, tool_calls, suspended };
@@ -643,6 +663,8 @@ struct ChatRequest {
     bool telemetry_capture_text = false;
     // Same meaning as GenerateRequest::no_cache_retain.
     bool no_cache_retain = false;
+    // Same meaning as GenerateRequest::cache_scope.
+    std::string cache_scope{};
     // Same meaning as GenerateRequest::priority_rank / allow_preempt_spill:
     // higher rank = less urgent = preferred physical-preemption victim.
     int priority_rank = 0;
@@ -719,6 +741,15 @@ Status tokenize_chat_segments(
 enum class OffloadSource {
     requested,  // computed from the load options
     observed,   // read back from the backend after the load
+};
+
+struct BackendModelFootprint {
+    std::uint64_t vram_weights_bytes = 0;
+    std::uint64_t vram_kv_cache_bytes = 0;
+    std::uint64_t vram_workspace_bytes = 0;
+    std::uint64_t ram_weights_bytes = 0;
+    std::uint64_t ram_kv_cache_bytes = 0;
+    std::uint64_t ram_workspace_bytes = 0;
 };
 
 struct ModelOffloadSummary {
@@ -865,6 +896,23 @@ public:
     [[nodiscard]] virtual std::size_t active_physical_slots() const { return 0; }
     [[nodiscard]] virtual std::uint64_t reclaimed_physical_slots() const { return 0; }
 
+    // Optional slot persistence confined inside `root_dir` (Wave-15G).
+    virtual Status save_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+        (void)slot_id;
+        (void)root_dir;
+        (void)slot_filename;
+        return Status(ErrorCode::unsupported, "backend does not expose slot persistence");
+    }
+    virtual Status restore_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) {
+        (void)slot_id;
+        (void)root_dir;
+        (void)slot_filename;
+        return Status(ErrorCode::unsupported, "backend does not expose slot persistence");
+    }
+
+    // Optional observed per-model memory footprint (weights + KV pool + workspace/MoE buffers).
+    [[nodiscard]] virtual std::optional<BackendModelFootprint> observed_footprint() const { return std::nullopt; }
+
     // Optional GPU placement of this loaded model. Cheap, non-blocking, safe
     // from any thread. nullopt (the default) means the backend cannot know
     // (remote backends, a child process before it reports); the engine then
@@ -894,6 +942,24 @@ public:
     // Cheap, thread-safe snapshot of simultaneous generation slots. Zero means
     // unknown; HTTP hosts use this to keep waiting work out of upstream queues.
     [[nodiscard]] virtual std::size_t max_concurrent_requests() const { return 0; }
+    // Optional canonical `sonder.runtime.kv_prefix_revoke/1` wire handler used by
+    // POST /v1/sonder/kv-prefix/revoke without coupling the HTTP server to a backend.
+    virtual Result<bool> revoke_kv_prefix_hint_json(std::string_view canonical_revoke_json) {
+        (void)canonical_revoke_json;
+        return Status(ErrorCode::unsupported, "kv_prefix_revoke unsupported");
+    }
+    // Optional `sonder.runtime.kv_prefix_inspect/1` wire handler used by
+    // POST /v1/sonder/kv-prefix/inspect without coupling the HTTP server to a backend.
+    virtual Result<std::string> inspect_kv_prefix_hint_json(std::string_view request_json) const {
+        (void)request_json;
+        return Status(ErrorCode::unsupported, "kv_prefix_inspect unsupported");
+    }
+    // Optional `sonder.runtime.w2_repack_plan_request/1` wire handler used by
+    // POST /v1/sonder/w2-repack/plan without coupling the HTTP server to a backend.
+    virtual Result<std::string> plan_w2_repack_tier_json(std::string_view request_json) const {
+        (void)request_json;
+        return Status(ErrorCode::unsupported, "w2_repack_plan unsupported");
+    }
 };
 
 }  // namespace sonder::inference

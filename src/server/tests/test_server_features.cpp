@@ -3791,3 +3791,39 @@ TEST_CASE("responses API streaming: output_index is allocated once and matches f
         CHECK(final_output[static_cast<std::size_t>(*text_idx)].find("id")->as_string() == text_item_id);
     }
 }
+
+TEST_CASE("wave15p: POST /v1/sonder/kv-prefix/revoke enforces auth, canonical JSON, and returns 200") {
+    const std::string p_hex(64u, 'a');
+    const std::string s_hex(64u, 'b');
+    const std::string canonical =
+        "{\"minimum_generation\":2,\"principal_sha256\":\"" + p_hex +
+        "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
+    const std::string whitespace =
+        "{\"minimum_generation\": 2,\"principal_sha256\":\"" + p_hex +
+        "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
+
+    // With server token configured: 401 without Bearer, 400 on whitespace/malformed, 200 on canonical.
+    srv::ServerOptions opts = Fixture::defaults();
+    opts.token = "w15p-test-secret";
+    Fixture f(opts);
+    {
+        const Reply unauth = post(f.port, "/v1/sonder/kv-prefix/revoke", canonical);
+        CHECK(unauth.status == 401);
+    }
+    const std::vector<std::pair<std::string, std::string>> auth_hdrs = {
+        {"Authorization", "Bearer w15p-test-secret"}};
+    {
+        const Reply bad = post(f.port, "/v1/sonder/kv-prefix/revoke", whitespace, auth_hdrs);
+        CHECK(bad.status == 400);
+        const Reply mal = post(f.port, "/v1/sonder/kv-prefix/revoke", "{bad", auth_hdrs);
+        CHECK(mal.status == 400);
+    }
+    {
+        const Reply ok = post(f.port, "/v1/sonder/kv-prefix/revoke", canonical, auth_hdrs);
+        REQUIRE_MESSAGE(ok.status == 200, ok.body);
+        const auto obj = ok.json().as_object();
+        REQUIRE(obj.find("ok") != nullptr);
+        CHECK(obj.find("ok")->as_bool());
+        REQUIRE(obj.find("revoked") != nullptr);
+    }
+}

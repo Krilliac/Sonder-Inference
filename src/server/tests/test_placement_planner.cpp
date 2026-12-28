@@ -1676,3 +1676,205 @@ TEST_CASE("placement planner: insufficient combined discrete+UMA VRAM or host RA
         CHECK(any_contains(plan.reasons, "could not fit model with zero CPU spill"));
     }
 }
+
+TEST_CASE("wave15h: DeviceSelectionPolicy kIntegratedGpuOnly strictly filters discrete GPUs (0.0 MiB dGPU VRAM)") {
+    // Parse / to_string round-trip and invalid rejection.
+    CHECK(si::to_string(si::DeviceSelectionPolicy::kAuto) == "auto");
+    CHECK(si::to_string(si::DeviceSelectionPolicy::kDiscreteGpuPreferred) == "dgpu-preferred");
+    CHECK(si::to_string(si::DeviceSelectionPolicy::kIntegratedGpuOnly) == "igpu-only");
+    CHECK(si::to_string(si::DeviceSelectionPolicy::kCpuOnly) == "cpu-only");
+    CHECK(si::parse_device_selection_policy("auto") == si::DeviceSelectionPolicy::kAuto);
+    CHECK(si::parse_device_selection_policy("IGPU-ONLY") == si::DeviceSelectionPolicy::kIntegratedGpuOnly);
+    CHECK(si::parse_device_selection_policy("dgpu-preferred") == si::DeviceSelectionPolicy::kDiscreteGpuPreferred);
+    CHECK(si::parse_device_selection_policy("cpu-only") == si::DeviceSelectionPolicy::kCpuOnly);
+    CHECK_FALSE(si::parse_device_selection_policy("bogus-policy").has_value());
+
+    // Synthetic Main workstation inventory: RTX 5070 Ti discrete + Ryzen 9900X3D RDNA 2 UMA iGPU.
+    si::GpuDeviceInfo rtx;
+    rtx.id = "gpu:0";
+    rtx.name = "NVIDIA GeForce RTX 5070 Ti";
+    rtx.vendor = si::GpuVendor::nvidia;
+    rtx.vendor_id = 0x10DE;
+    rtx.device_id = 0x2C05;
+    rtx.backend_hint = "cuda";
+    rtx.is_integrated_uma = false;
+    rtx.dedicated_total = si::MemoryReading::known(16u * kGiB);
+    rtx.dedicated_free = si::MemoryReading::known(15u * kGiB);
+
+    si::GpuDeviceInfo radeon_9900x3d;
+    radeon_9900x3d.id = "gpu:1";
+    radeon_9900x3d.name = "AMD Radeon(TM) Graphics";
+    radeon_9900x3d.vendor = si::GpuVendor::amd;
+    radeon_9900x3d.vendor_id = 0x1002;
+    radeon_9900x3d.device_id = 0x13C0;
+    radeon_9900x3d.backend_hint = "vulkan";
+    radeon_9900x3d.is_integrated_uma = true;
+    radeon_9900x3d.dedicated_total = si::MemoryReading::known(512u * kMiB);
+    radeon_9900x3d.shared_total = si::MemoryReading::known(15u * kGiB);
+
+    const std::vector<si::GpuDeviceInfo> main_gpus{rtx, radeon_9900x3d};
+    const auto filtered_main = si::filter_devices_by_policy(main_gpus, si::DeviceSelectionPolicy::kIntegratedGpuOnly);
+    REQUIRE(filtered_main.size() == 1u);
+    CHECK(filtered_main[0].is_integrated_uma);
+    CHECK(filtered_main[0].device_id == 0x13C0u);
+    CHECK(si::filter_devices_by_policy(main_gpus, si::DeviceSelectionPolicy::kCpuOnly).empty());
+
+    // Synthetic Node1 inventory: RX 9060 XT discrete + Radeon 780M gfx1103 UMA iGPU.
+    si::GpuDeviceInfo rx9060;
+    rx9060.id = "gpu:0";
+    rx9060.name = "AMD Radeon RX 9060 XT";
+    rx9060.vendor = si::GpuVendor::amd;
+    rx9060.vendor_id = 0x1002;
+    rx9060.device_id = 0x7590;
+    rx9060.backend_hint = "rocm";
+    rx9060.is_integrated_uma = false;
+    rx9060.dedicated_total = si::MemoryReading::known(16u * kGiB);
+    rx9060.dedicated_free = si::MemoryReading::known(15u * kGiB);
+
+    si::GpuDeviceInfo r780m;
+    r780m.id = "gpu:1";
+    r780m.name = "AMD Radeon 780M Graphics (gfx1103)";
+    r780m.vendor = si::GpuVendor::amd;
+    r780m.vendor_id = 0x1002;
+    r780m.device_id = 0x15BF;
+    r780m.backend_hint = "vulkan";
+    r780m.is_integrated_uma = true;
+    r780m.dedicated_total = si::MemoryReading::known(1024u * kMiB);
+    r780m.shared_total = si::MemoryReading::known(24u * kGiB);
+
+    const std::vector<si::GpuDeviceInfo> node1_gpus{rx9060, r780m};
+    const auto filtered_node1 = si::filter_devices_by_policy(node1_gpus, si::DeviceSelectionPolicy::kIntegratedGpuOnly);
+    REQUIRE(filtered_node1.size() == 1u);
+    CHECK(filtered_node1[0].device_id == 0x15BFu);
+
+    si::GgufModelInfo small_model;
+    small_model.architecture = "llama";
+    small_model.kind = si::ModelArchitecture::attention_only;
+    small_model.block_count = 16;
+    small_model.embedding_length = 2048;
+    small_model.vocab_size = 32000;
+    small_model.key_length = 128;
+    small_model.value_length = 128;
+    small_model.kv_heads.assign(16, 4);
+    small_model.block_bytes.assign(16, 128u * kMiB);
+    small_model.output_bytes = 64u * kMiB;
+    small_model.embedding_bytes = 64u * kMiB;
+    small_model.metadata = {{"general.architecture", "llama"}, {"llama.context_length", "16384"}};
+
+    // 1a. Under kIntegratedGpuOnly on Main with empty hint, binds ONLY to the UMA iGPU at its ORIGINAL ordinal (Vulkan1, NEVER shifted Vulkan0!).
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-igpu-main";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kIntegratedGpuOnly;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, main_gpus, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.device_policy == si::DeviceSelectionPolicy::kIntegratedGpuOnly);
+        CHECK(plan.uma_mode);
+        CHECK(plan.selected_vendor == si::GpuVendor::amd);
+        CHECK(plan.recommended_backend_hint == "vulkan");
+        CHECK(plan.profile.device == std::optional<std::string>("Vulkan1"));
+        CHECK(plan.recommended_devices == std::vector<std::string>{"Vulkan1"});
+        CHECK_FALSE(plan.multi_gpu_spread.active);
+        CHECK(plan.combined_gpu_vram_mib < 16u * 1024u);  // RTX 5070 Ti 16 GiB NOT counted
+        CHECK(any_contains(plan.reasons, "igpu-only"));
+        const json::Object doc = si::placement_plan_to_json(plan);
+        CHECK(doc.find("device_policy")->as_string() == "igpu-only");
+    }
+
+    // 1b. Under kIntegratedGpuOnly on Main with discrete device_hint ("CUDA0", "Vulkan0", "gpu:0"), fails closed to CPU-only.
+    for (const char* disc_hint : {"CUDA0", "Vulkan0", "gpu:0"}) {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-igpu-refuse-disc";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kIntegratedGpuOnly;
+        req.device_hint = disc_hint;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, main_gpus, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.device_policy == si::DeviceSelectionPolicy::kIntegratedGpuOnly);
+        CHECK(plan.recommended_backend_hint == "cpu");
+        CHECK_FALSE(plan.uma_mode);
+        REQUIRE(plan.profile.n_gpu_layers.has_value());
+        CHECK(*plan.profile.n_gpu_layers == 0);
+        CHECK(any_contains(plan.warnings, "igpu-only"));
+    }
+
+    // 1c. Explicit integrated hint "Vulkan1" succeeds and preserves original ordinal "Vulkan1".
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-igpu-explicit-v1";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kIntegratedGpuOnly;
+        req.device_hint = "Vulkan1";
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, main_gpus, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.uma_mode);
+        CHECK(plan.recommended_backend_hint == "vulkan");
+        CHECK(plan.profile.device == std::optional<std::string>("Vulkan1"));
+    }
+
+    // 2. Under kIntegratedGpuOnly on Node1 with empty hint, binds ONLY to Radeon 780M UMA iGPU at original ordinal Vulkan1.
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-igpu-node1";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kIntegratedGpuOnly;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, node1_gpus, host_ram(48, 32), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.uma_mode);
+        CHECK(plan.recommended_backend_hint == "vulkan");
+        CHECK(plan.profile.device == std::optional<std::string>("Vulkan1"));
+        CHECK(plan.recommended_devices == std::vector<std::string>{"Vulkan1"});
+        CHECK_FALSE(plan.multi_gpu_spread.active);
+        CHECK(any_contains(plan.reasons, "driver isolation unverified"));
+    }
+
+    // 2b. Under kDiscreteGpuPreferred, picks discrete RTX 5070 Ti over UMA iGPU.
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "dgpu-pref-main";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kDiscreteGpuPreferred;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, main_gpus, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK_FALSE(plan.uma_mode);
+        CHECK(plan.selected_vendor == si::GpuVendor::nvidia);
+        CHECK(plan.recommended_backend_hint == "cuda");
+    }
+
+    // 3. Discrete-only host under kIntegratedGpuOnly falls back cleanly to CPU (0.0 MiB discrete GPU VRAM).
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-igpu-fallback-cpu";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kIntegratedGpuOnly;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, {rtx}, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.recommended_backend_hint == "cpu");
+        CHECK_FALSE(plan.uma_mode);
+        REQUIRE(plan.profile.n_gpu_layers.has_value());
+        CHECK(*plan.profile.n_gpu_layers == 0);
+        CHECK(plan.combined_gpu_vram_mib == 0u);
+        CHECK(any_contains(plan.warnings, "no integrated UMA GPU"));
+    }
+
+    // 4. kCpuOnly forces CPU even when discrete + iGPU exist.
+    {
+        si::PlacementPlanRequest req;
+        req.profile_name = "sidecar-cpu-only";
+        req.model_path = "embed.gguf";
+        req.device_policy = si::DeviceSelectionPolicy::kCpuOnly;
+        req.target_ctx_size = 8192;
+        const auto plan = si::plan_model_placement(small_model, main_gpus, host_ram(32, 20), req);
+        verify_plan_contracts(plan);
+        CHECK(plan.recommended_backend_hint == "cpu");
+        CHECK(plan.combined_gpu_vram_mib == 0u);
+        CHECK(*plan.profile.n_gpu_layers == 0);
+    }
+}

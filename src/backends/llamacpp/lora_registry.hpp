@@ -238,12 +238,39 @@ public:
     ScopedLoraApplication& operator=(const ScopedLoraApplication&) = delete;
 
     [[nodiscard]] bool applied() const noexcept { return applied_; }
+    [[nodiscard]] const std::vector<LoraAdapterSpec>& previous_adapters() const noexcept { return previous_; }
+    void dismiss() noexcept { applied_ = false; }
 
 private:
     LoraAdapterManager* manager_ = nullptr;
     std::vector<LoraAdapterSpec> previous_;
     bool applied_ = false;
 };
+
+// Wave-15K Rank #2: Opt-in single-slot exclusive LoRA override execution helper.
+// Requires `n_slots == 1` and `batch_worker_running == false`. Holds the caller's
+// single-slot admission ticket across ScopedLoraApplication -> generate_fn ->
+// explicit status-checked ApplyAdapters(previous) restoration. If restoration
+// fails, calls `on_restore_failed` (latch unhealthy + clear KV) BEFORE releasing
+// the admission ticket so no subsequent request observes a poisoned context.
+struct SingleSlotLoraOverrideOutcome {
+    Status status = Status::Ok();
+    bool override_applied = false;
+    bool restored = false;
+    bool backend_latched_unhealthy = false;
+    std::size_t requested_adapter_count = 0;
+    std::size_t restored_adapter_count = 0;
+};
+
+[[nodiscard]] SingleSlotLoraOverrideOutcome ExecuteSingleSlotLoraOverride(
+    LoraAdapterManager& manager,
+    std::int32_t n_slots,
+    bool batch_worker_running,
+    const std::vector<LoraAdapterSpec>& override_adapters,
+    const std::function<bool()>& try_acquire_single_slot_ticket,
+    const std::function<void()>& release_single_slot_ticket,
+    const std::function<Status()>& generate_fn,
+    const std::function<void(const Status& restore_status)>& on_restore_failed);
 
 // ---- Hooks bridging LlamaCppBackend (implemented in lora_registry.cpp / llamacpp_backend.cpp) ----
 

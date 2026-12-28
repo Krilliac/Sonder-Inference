@@ -481,6 +481,7 @@ Result<GenerateStats> BackendModel::chat(const ChatRequest& request, const Cance
     g.allow_preempt_spill = request.allow_preempt_spill;
     g.requeue_count = request.requeue_count;
     g.no_cache_retain = request.no_cache_retain;
+    g.cache_scope = request.cache_scope;
     return generate(g, cancel, on_chunk);
 }
 

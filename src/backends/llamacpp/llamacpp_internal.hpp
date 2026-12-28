@@ -800,9 +800,11 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
 
     ChatMediaSentinels media;
     bool has_tool_messages = false;
+    bool has_media = false;
     bool needs_normalized = false;
     for (const auto& m : request.messages) {
         if (m.role == "tool") has_tool_messages = true;
+        if (count_message_images(m) > 0 || !m.parts.empty()) has_media = true;
         if (count_message_images(m) > 0 || !m.parts.empty() || !m.tool_calls.empty() ||
             (m.role == "tool" &&
              ((m.tool_call_id && !m.tool_call_id->empty()) || (m.name && !m.name->empty())))) {
@@ -815,6 +817,10 @@ inline DirectChatPromptPlan BuildDirectChatPromptPlan(
         media = ChatMediaSentinels{};
         if (!needs_normalized && !coerce_tool_role_to_user) {
             return &request.messages;
+        }
+        if (!has_media) {
+            normalized_out = NormalizeChatMessagesForLlamaCpp(request.messages, coerce_tool_role_to_user);
+            return &normalized_out;
         }
         normalized_out = request.messages;
         const std::string sentinel_prefix = ChooseChatMediaSentinelPrefix(

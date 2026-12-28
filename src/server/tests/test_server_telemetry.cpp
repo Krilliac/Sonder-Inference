@@ -741,6 +741,40 @@ TEST_CASE("timings_json computes prompt_per_second from uncached tokens and omit
         CHECK(unmeasured.find("prompt_ms") == nullptr);
         CHECK(unmeasured.find("prompt_per_second") == nullptr);
     }
+
+    // 7. Seam 6: timing-only SSE consumers see prompt_total_n = prompt_n + cache_n (overflow-checked).
+    {
+        si::GenerationResult r;
+        r.stats.prompt_tokens = 8;
+        r.stats.cached_tokens = 3;
+        const auto timings = json::Value(det::timings_json(r));
+        CHECK(timings.find("prompt_n")->as_uint() == 5u);
+        CHECK(timings.find("cache_n")->as_uint() == 3u);
+        REQUIRE(timings.find("prompt_total_n") != nullptr);
+        CHECK(timings.find("prompt_total_n")->as_uint() == 8u);
+
+        // Overflow guard omits prompt_total_n instead of wrapping.
+        si::GenerationResult ovf;
+        si::BackendTimings ovf_bt;
+        ovf_bt.prompt_n = std::numeric_limits<std::uint64_t>::max();
+        ovf_bt.cache_n = 1u;
+        ovf.stats.backend_timings = ovf_bt;
+        const auto ovf_timings = json::Value(det::timings_json(ovf));
+        CHECK(ovf_timings.find("prompt_total_n") == nullptr);
+
+        // When !has_cached_tokens and backend_timings->prompt_n < stats.prompt_tokens,
+        // prompt_total_n never under-reports stats.prompt_tokens.
+        si::GenerationResult nc;
+        nc.stats.prompt_tokens = 12u;
+        si::BackendTimings nc_bt;
+        nc_bt.prompt_n = 7u;
+        nc.stats.backend_timings = nc_bt;
+        const auto nc_timings = json::Value(det::timings_json(nc));
+        CHECK(nc_timings.find("cache_n") == nullptr);
+        CHECK(nc_timings.find("prompt_n")->as_uint() == 7u);
+        REQUIRE(nc_timings.find("prompt_total_n") != nullptr);
+        CHECK(nc_timings.find("prompt_total_n")->as_uint() == 12u);
+    }
 }
 
 TEST_CASE("embeddings: HTTP correlation headers emit request.queued, request.started and terminal telemetry") {
@@ -1974,4 +2008,8 @@ TEST_CASE("metrics: build_metrics_body renders HealthSnapshot counters, gauges, 
     CHECK(m.samples.at("sonder_inference_grammar_cache_misses_total") == doctest::Approx(10.0));
     CHECK(m.samples.at("sonder_inference_grammar_cache_evictions_total") == doctest::Approx(1.0));
     CHECK(m.samples.at("sonder_inference_grammar_cache_compile_failures_total") == doctest::Approx(3.0));
+    CHECK(m.samples.count("sonder_inference_scheduler_recomputed_tokens_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_swapped_tokens_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_spill_budget_fallbacks_total") == 1u);
+    CHECK(m.samples.count("sonder_inference_scheduler_anti_starvation_protections_total") == 1u);
 }

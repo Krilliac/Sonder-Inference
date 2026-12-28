@@ -171,6 +171,8 @@ inline const CommandSpec& plan_command() {
            {"parallel", OptionKind::value, "N", "parallel request slots (default 1)"},
            {"headroom-mib", OptionKind::value, "N", "VRAM reserve in MiB per discrete GPU (default 1536)"},
            {"device", OptionKind::value, "HINT", "device hint: CUDA0, ROCm0, Vulkan0, gpu:0, uma, multi, cpu"},
+           {"device-policy", OptionKind::value, "POLICY",
+            "device selection policy: auto (default), dgpu-preferred, igpu-only, cpu-only"},
            {"total-vram", OptionKind::flag, "", "size against total VRAM instead of live free VRAM"},
            {"no-quantized-kv", OptionKind::flag, "", "keep f16 KV cache instead of q8_0/q4_0"},
            {"no-speculative", OptionKind::flag, "", "disable automatic MTP / ngram-mod speculative decoding"},
@@ -374,11 +376,13 @@ inline const CommandSpec& reblock_pq2_command() {
         "reblock-pq2",
         "losslessly re-block a PQ2_0 (group 128) GGUF to stock Q2_0 (group 64) and verify parity",
         {"reblock-pq2 --input GGUF --output GGUF [--json]",
-         "reblock-pq2 --input GGUF --inspect [--json]"},
+         "reblock-pq2 --input GGUF --inspect [--json]",
+         "reblock-pq2 --input PQ2_GGUF --verify Q2_GGUF [--json]"},
         {{"Re-block",
           {{"input", OptionKind::value, "GGUF", "source GGUF path containing PQ2_0 (type 142) tensors (required)"},
-           {"output", OptionKind::value, "GGUF", "destination stock Q2_0 (type 42) GGUF path (required unless --inspect)"},
-           {"inspect", OptionKind::flag, "", "inspect GGUF tensor counts and byte sizes only (writes no output)"}}},
+           {"output", OptionKind::value, "GGUF", "destination stock Q2_0 (type 42) GGUF path (required unless --inspect or --verify)"},
+           {"inspect", OptionKind::flag, "", "inspect GGUF tensor counts and byte sizes only (writes no output)"},
+           {"verify", OptionKind::value, "Q2_GGUF", "verify bit-exact parity of an existing stock Q2_0 GGUF against --input"}}},
          output_json()},
         {"Splits each 34-byte PQ2_0 block (group 128) into two 18-byte stock Q2_0 blocks\n"
          "(group 64), preserves prism.hadamard.* metadata and non-PQ2_0 tensors, writes via an\n"
@@ -386,7 +390,8 @@ inline const CommandSpec& reblock_pq2_command() {
          "dequantized parity verification before exiting 0.",
          kExitNote},
         {"reblock-pq2 --input Bonsai-2-9B-PQ2_0.gguf --output Bonsai-2-9B-Q2_0.gguf",
-         "reblock-pq2 --input Bonsai-2-9B-PQ2_0.gguf --inspect --json"}};
+         "reblock-pq2 --input Bonsai-2-9B-PQ2_0.gguf --inspect --json",
+         "reblock-pq2 --input Bonsai-2-9B-PQ2_0.gguf --verify Bonsai-2-9B-Q2_0.gguf --json"}};
     return spec;
 }
 

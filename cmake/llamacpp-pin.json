@@ -57,6 +57,12 @@
           "sha256": "023615fc36bdcd69c888f26df7fa61c4a5d09beb9697fa4d43adf7b8d391027f",
           "summary": "Mirror optional ResFormer value residual support from patch 0004 onto the glm4moe architecture (v = lam*v + (1-lam)*v_first, v_first being layer 0's V) so SI can load and quantize Orrery FlexOlmo MoE value-residual GGUFs: glm4moe.attention.value_residual plus F32 rank-1 blk.<i>.attn_v_residual.weight [1] for i = 1..L-1 in src/models/glm4-moe.cpp, finiteness check in src/llama-model.cpp, and arch-generalized override/pruning protection in src/llama-quant.cpp (refuses V/QKV biases, fewer than 2 layers, nextn_predict_layers > 0, wrong rank/dtype/shape, non-finite values, layer pruning, and conflicting overrides). Models without the flag load and run unchanged.",
           "upstream": "sonder-owned"
+        },
+        {
+          "file": "0009-shared-prefix-gqa-decode-hook.patch",
+          "sha256": "1764d9bd6e7c46ec13e535fb03460335c91b1e0ec1c3de97a750e2312178c58a",
+          "summary": "Optional CPU shared-prefix FlashAttention hook (llama_sonder_set_shared_prefix_fa_hook) in include/llama.h, src/llama-cparams.h, src/llama-context.{h,cpp}, and src/llama-graph.cpp (build_attn_mha). When installed by a caller for eligible single-stream or unified-KV multi-slice non-transposed BF16, Q8_0 or Q4_0 KV attention (n_stream==1 or (kv_rows!=NULL && k->ne[3]==1 && v->ne[3]==1), !v_trans, !bias, !sinks, !v_mla, !k_scale, !v_scale, n_kv_max==0, no ALiBi/softcap, q F32 with n_tokens>=2, k/v matching BF16, Q8_0 or Q4_0, matching head_dim and divisible GQA heads, F16/F32 kq_mask), build_attn_mha invokes the hook and skips upstream ggml_flash_attn_ext / ggml_flash_attn_ext_rows (plus graph reuse while active); returning NULL or leaving the hook unset preserves the exact upstream path unchanged. Also exposes opt-in CPU GLM4MoE FFN substitution for normalized top-2 softmax routing with one shared expert.",
+          "upstream": "sonder-owned"
         }
       ],
       "expected_features": [

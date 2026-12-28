@@ -407,7 +407,7 @@ void CheckpointHostTier::Clear() noexcept {
 }
 
 bool CheckpointHostTier::Put(std::span<const Token> prefix, std::vector<std::uint8_t> state,
-                             std::vector<float> pending_h) {
+                             std::vector<float> pending_h, std::string_view cache_scope) {
     if (!enabled() || prefix.empty() || state.empty()) {
         ++rejected_;
         return false;
@@ -418,10 +418,11 @@ bool CheckpointHostTier::Put(std::span<const Token> prefix, std::vector<std::uin
         return false;
     }
 
-    // Replacing an identical prefix frees its bytes first, only once we know
+    // Replacing an identical `(cache_scope, prefix)` frees its bytes first, only once we know
     // the new entry fits (`charged <= max_bytes_`).
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
-        if (it->tokens.size() == prefix.size() && std::equal(prefix.begin(), prefix.end(), it->tokens.begin())) {
+        if (it->cache_scope == cache_scope && it->tokens.size() == prefix.size() &&
+            std::equal(prefix.begin(), prefix.end(), it->tokens.begin())) {
             bytes_ = bytes_ >= it->charged ? bytes_ - it->charged : 0;
             entries_.erase(it);
             break;
@@ -432,6 +433,7 @@ bool CheckpointHostTier::Put(std::span<const Token> prefix, std::vector<std::uin
     while (!entries_.empty() && (entries_.size() >= max_entries_ || bytes_ > max_bytes_ - charged)) EvictBack();
 
     Entry e;
+    e.cache_scope.assign(cache_scope);
     e.tokens.assign(prefix.begin(), prefix.end());
     e.state = std::move(state);
     e.pending_h = std::move(pending_h);
@@ -443,10 +445,12 @@ bool CheckpointHostTier::Put(std::span<const Token> prefix, std::vector<std::uin
 }
 
 std::optional<CheckpointHostTier::Hit> CheckpointHostTier::Lookup(std::span<const Token> prompt,
-                                                                  std::size_t max_match_tokens) {
+                                                                  std::size_t max_match_tokens,
+                                                                  std::string_view cache_scope) {
     if (!enabled() || prompt.empty() || max_match_tokens == 0) return std::nullopt;
     auto best = entries_.end();
     for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+        if (it->cache_scope != cache_scope) continue;
         const std::size_t n = it->tokens.size();
         if (n > max_match_tokens || n > prompt.size()) continue;
         if (best != entries_.end() && n <= best->tokens.size()) continue;
@@ -458,10 +462,11 @@ std::optional<CheckpointHostTier::Hit> CheckpointHostTier::Lookup(std::span<cons
     return Hit{front.tokens.size(), &front.state, &front.pending_h};
 }
 
-std::size_t CheckpointHostTier::EraseNotPrefixOf(std::span<const Token> keep) noexcept {
+std::size_t CheckpointHostTier::EraseNotPrefixOf(std::span<const Token> keep,
+                                                 std::string_view cache_scope) noexcept {
     std::size_t dropped = 0;
     for (auto it = entries_.begin(); it != entries_.end();) {
-        if (IsPrefix(it->tokens, keep)) {
+        if (it->cache_scope != cache_scope || IsPrefix(it->tokens, keep)) {
             ++it;
             continue;
         }

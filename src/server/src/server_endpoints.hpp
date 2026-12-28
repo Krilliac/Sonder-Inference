@@ -49,7 +49,18 @@ json::Object profile_with_runtime_context(json::Object profile, const std::optio
 ApiError load_failure_error(const std::string& id, const Status& st);
 
 json::Array build_health_models(const ModelResidency& residency);
-json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency);
+struct DynamicKvCapacitySnapshot {
+    bool configured = false;
+    std::uint64_t budget_bytes = 0;
+    std::uint64_t block_size_tokens = 0;
+    std::uint64_t total_blocks = 0;
+    std::uint64_t used_blocks = 0;
+    std::uint64_t free_blocks = 0;
+    std::uint64_t over_budget_blocks = 0;
+    std::uint64_t resize_count = 0;
+};
+json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency,
+                                     const DynamicKvCapacitySnapshot& kv_cap = {});
 
 // Logical KV pool and scheduler counters for /v1/sonder/health. `kv` and
 // `counters` are empty when the engine has no scheduler (mode off, or
@@ -89,6 +100,7 @@ struct HealthSnapshot {
     CompiledGrammarCacheStats grammar_cache{};
     SchedulerHealth scheduler{};
     HttpMetricsSnapshot http{};
+    DynamicKvCapacitySnapshot dynamic_kv_capacity{};
 };
 
 // This process id (health `process.pid`).

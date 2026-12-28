@@ -2052,6 +2052,13 @@ TEST_CASE("models: launch profile metadata is additive and sampling defaults rea
     CHECK(ext->find("backend")->as_string() == "mock");
     CHECK(ext->find("default")->as_bool());
     CHECK(ext->find("synthetic")->as_bool());
+    // S7: per-model residency and context length are advertised for attach-mode consumers.
+    REQUIRE(ext->find("resident") != nullptr);
+    CHECK(ext->find("resident")->as_bool());
+    REQUIRE(ext->find("context_length") != nullptr);
+    CHECK(ext->find("context_length")->as_int() > 0);
+    REQUIRE(data[1].find("sonder")->find("resident") != nullptr);
+    CHECK(data[1].find("sonder")->find("resident")->as_bool());
     const json::Value* prof = ext->find("profile");
     REQUIRE(prof != nullptr);
     CHECK(prof->find("name")->as_string() == "qwen-profile");
@@ -2305,8 +2312,10 @@ TEST_CASE("models: without launch profiles the response has no profile fields") 
     REQUIRE(r.status == 200);
     const json::Value doc = r.json();
     const auto& ext = doc.find("data")->as_array().at(0).find("sonder")->as_object();
-    CHECK(ext.size() == 3u);  // backend, default, synthetic
+    CHECK(ext.size() == 5u);  // backend, default, synthetic, resident, context_length (S7)
     CHECK(ext.find("profile") == nullptr);
+    CHECK(ext.find("resident") != nullptr);
+    CHECK(ext.find("context_length") != nullptr);
     const auto& meta = doc.find("sonder")->as_object();
     CHECK(meta.size() == 3u);  // api_version, and the backend's features and pins (health_features)
     CHECK(meta.find("api_version") != nullptr);

@@ -1,13 +1,19 @@
 // Unit tests for LlamaCppBackend mid-smoke-decode fault injection, pending-queue
 // admission bounds, and pre-admission cancellation pruning.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <memory>
 #include <mutex>
+#include <sstream>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -1194,4 +1200,1140 @@ TEST_CASE("llamacpp backend: fatal decode device faults clear checkpoint_host_ti
         be.Unload();
         UnbindBackendDeviceHealth(&be);
     }
+}
+
+TEST_CASE("llamacpp exclusive single-slot task clears stale seq_cp shared-prefix decode lineage") {
+    const std::string gguf_path = WriteTinyVariedLlamaGguf("exclusive_lineage_reset.gguf");
+    ScopedFileRemove cleanup{gguf_path};
+
+    LoadOptions opts;
+    opts.model_path = gguf_path;
+    opts.n_gpu_layers = 0;
+    opts.n_ctx = 128;
+    opts.n_batch = 64;
+    opts.n_threads = 1;
+    opts.n_slots = 2;
+    opts.kv_unified = true;
+    opts.prefix_cache = true;
+    opts.prefix_coalesce = true;
+    opts.min_coalesce_prefix_tokens = 8;
+    opts.max_coalesce_wait_ms = 200;
+
+    LlamaCppBackend be;
+    REQUIRE(be.Load(opts).ok());
+
+    // 1. Two concurrent agents sharing a 12-token prefix coalesce via `llama_memory_seq_cp`
+    //    and establish physical KV sharing lineage across slot 0 and slot 1.
+    const std::vector<Token> p_a = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14};
+    const std::vector<Token> p_b = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 16};
+
+    {
+        // Deterministic admission barrier: holds the batch worker until BOTH requests are in
+        // `pending_queue` so OS thread scheduling under `ctest -j8` cannot let `fa` finish
+        // prefilling before `fb` arrives (fixes flake #570).
+        detail::ScopedWaitForPendingBeforeFirstAdmitForTest admit_barrier(2u, 5000u);
+
+        auto fa = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_a;
+            req.session_key = "lin-a";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, {});
+        });
+        auto fb = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_b;
+            req.session_key = "lin-b";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, {});
+        });
+        REQUIRE(fa.get().status.ok());
+        REQUIRE(fb.get().status.ok());
+    }
+    REQUIRE(be.GetPrefixCoalescerStats().coalesced_followers >= 1u);
+    REQUIRE(be.GetSharedPrefixDecodeStats().fused_decode_steps >= 1u);
+
+    // 2. Evict ONLY slot 0 via an exclusive single-slot `no_cache_retain` + `!reset_context` request,
+    //    then repopulate slot 0 with `shared_p` into FRESH disjoint KV cells via a `capture_at_tokens`
+    //    + `!reset_context` exclusive task (leaving slot 1 untouched in unified KV memory!).
+    {
+        GenerateRequest wipe_slot0;
+        wipe_slot0.prompt = {1, 2};
+        wipe_slot0.max_new_tokens = 1;
+        wipe_slot0.reset_context = false;
+        wipe_slot0.no_cache_retain = true;
+        wipe_slot0.sampling.temperature = 0.0f;
+        REQUIRE(be.Generate(wipe_slot0, {}).status.ok());
+
+        GenerateRequest refill_slot0;
+        refill_slot0.prompt = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13};
+        refill_slot0.max_new_tokens = 1;
+        refill_slot0.reset_context = false;
+        refill_slot0.capture_at_tokens = 4;
+        refill_slot0.sampling.temperature = 0.0f;
+        const auto cap_res = be.Generate(refill_slot0, {});
+        REQUIRE(cap_res.status.ok());
+        CHECK(cap_res.state_captured);
+    }
+
+    // 3. Now slot 0 and slot 1 both hold cached `shared_p` tokens (`>= 12`), but on DISJOINT physical KV cells!
+    //    Concurrent decode on slot 0 + slot 1 (< 32 prompt tokens so cross-slot re-clone does not fire)
+    //    MUST NOT report false `fused_decode_steps` from stale pre-exclusive `seq_cp` lineage.
+    const std::uint64_t fused_before = be.GetSharedPrefixDecodeStats().fused_decode_steps;
+    const std::uint64_t followers_before = be.GetPrefixCoalescerStats().coalesced_followers;
+    {
+        const std::vector<Token> p_c = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 17};
+        const std::vector<Token> p_d = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 15, 17};
+
+        std::mutex mu;
+        std::condition_variable cv;
+        int at_tok0 = 0;
+        auto sync_tok0 = [&](const TokenEvent& ev) {
+            if (ev.index == 0) {
+                std::unique_lock<std::mutex> lk(mu);
+                ++at_tok0;
+                cv.notify_all();
+                cv.wait_for(lk, std::chrono::seconds(2), [&] { return at_tok0 >= 2; });
+            }
+            return true;
+        };
+
+        auto fc = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_c;
+            req.session_key = "lin-c";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        auto fd = std::async(std::launch::async, [&] {
+            GenerateRequest req;
+            req.prompt = p_d;
+            req.session_key = "lin-d";
+            req.max_new_tokens = 4;
+            req.sampling.temperature = 0.0f;
+            return be.Generate(req, sync_tok0);
+        });
+        const auto rc = fc.get();
+        const auto rd = fd.get();
+        REQUIRE(rc.status.ok());
+        REQUIRE(rd.status.ok());
+        CHECK(rc.cached_tokens >= 12);
+        CHECK(rd.cached_tokens >= 12);
+    }
+    CHECK(be.GetPrefixCoalescerStats().coalesced_followers == followers_before);
+    CHECK(be.GetSharedPrefixDecodeStats().fused_decode_steps == fused_before);
+
+    be.Unload();
+}
+
+TEST_CASE("S3: spilled execution state is preserved on first-token and partial-prefill resume") {
+    const std::string path = WriteTinyVariedLlamaGguf("s3_resume.gguf");
+    struct FileCleanup {
+        std::string p;
+        ~FileCleanup() {
+            std::error_code ec;
+            std::filesystem::remove(p, ec);
+        }
+    } cleanup{path};
+
+    LoadOptions opts;
+    opts.model_path = path;
+    opts.n_ctx = 64;
+    opts.n_batch = 4;
+    opts.n_ubatch = 4;
+    opts.n_gpu_layers = 0;
+    opts.n_slots = 1;
+    opts.prefix_cache = false;
+
+    LlamaCppBackend be;
+    REQUIRE_MESSAGE(be.Load(opts).ok(), "S3 fixture load failed");
+
+    const std::vector<Token> prompt = {1, 2, 3, 4, 5, 6, 1, 2, 3, 4};
+
+    // Un-suspended reference continuation (4 generated tokens).
+    std::vector<Token> ref_toks;
+    {
+        GenerateRequest req;
+        req.prompt = prompt;
+        req.max_new_tokens = 4;
+        req.sampling.temperature = 0.0F;
+        const GenerateResult r = be.Generate(req, [&](const TokenEvent& ev) {
+            ref_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r.status.ok(), r.status.message);
+        REQUIRE(ref_toks.size() == 4u);
+    }
+
+    // Case A: suspend immediately after the first sampled token (pending_tok not yet in KV).
+    {
+        std::vector<Token> out_toks;
+        GenerateRequest req1;
+        req1.prompt = prompt;
+        req1.max_new_tokens = 4;
+        req1.sampling.temperature = 0.0F;
+        bool did_suspend = false;
+        req1.on_safe_point = [&](const SafePointInfo& info) -> SafePointDecision {
+            if (!did_suspend && !info.in_prefill && info.generated_tokens == 1) {
+                did_suspend = true;
+                return SafePointDecision{SuspendAction::kYieldSpill, 16u << 20};
+            }
+            return SafePointDecision{SuspendAction::kContinue, 0u};
+        };
+        const GenerateResult r1 = be.Generate(req1, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE(r1.status.ok());
+        REQUIRE(r1.stop_reason == StopReason::kSuspended);
+        REQUIRE(!r1.suspended_state_blob.empty());
+        // S3 invariant: suspended_tokens includes pending tok (P+1), while suspended_token_position is KV rows (P).
+        CHECK(r1.suspended_tokens.size() == prompt.size() + 1u);
+        CHECK(r1.suspended_token_position == prompt.size());
+        CHECK(r1.suspended_token_position < r1.suspended_tokens.size());
+
+        GenerateRequest req2;
+        req2.prompt = r1.suspended_tokens;
+        req2.restore_state = r1.suspended_state_blob;
+        req2.restore_tokens = r1.suspended_token_position;
+        req2.max_new_tokens = 3;
+        req2.sampling.temperature = 0.0F;
+        const GenerateResult r2 = be.Generate(req2, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r2.status.ok(), r2.status.message);
+        CHECK(r2.state_restored);
+        CHECK(out_toks == ref_toks);
+    }
+
+    // Case B: suspend mid-prefill (`in_prefill == true`) and resume with no generated tokens yet.
+    {
+        std::vector<Token> out_toks;
+        GenerateRequest req1;
+        req1.prompt = prompt;
+        req1.max_new_tokens = 4;
+        req1.sampling.temperature = 0.0F;
+        bool did_suspend = false;
+        req1.on_safe_point = [&](const SafePointInfo& info) -> SafePointDecision {
+            if (!did_suspend && info.in_prefill && info.prefill_completed_tokens >= 4u) {
+                did_suspend = true;
+                return SafePointDecision{SuspendAction::kYieldSpill, 16u << 20};
+            }
+            return SafePointDecision{SuspendAction::kContinue, 0u};
+        };
+        const GenerateResult r1 = be.Generate(req1, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE(r1.status.ok());
+        REQUIRE(r1.stop_reason == StopReason::kSuspended);
+        REQUIRE(!r1.suspended_state_blob.empty());
+        CHECK(out_toks.empty());
+        CHECK(r1.suspended_token_position == 4u);
+        CHECK(r1.suspended_token_position < prompt.size());
+
+        GenerateRequest req2;
+        req2.prompt = prompt;
+        req2.restore_state = r1.suspended_state_blob;
+        req2.restore_tokens = r1.suspended_token_position;
+        req2.max_new_tokens = 4;
+        req2.sampling.temperature = 0.0F;
+        const GenerateResult r2 = be.Generate(req2, [&](const TokenEvent& ev) {
+            out_toks.push_back(ev.token);
+            return true;
+        });
+        REQUIRE_MESSAGE(r2.status.ok(), r2.status.message);
+        CHECK(r2.state_restored);
+        CHECK(out_toks == ref_toks);
+    }
+
+    be.Unload();
+}
+
+namespace {
+
+std::string WriteTinyGqaLlamaGguf(const std::string& suffix,
+                                  std::int64_t n_layers,
+                                  std::int64_t n_head,
+                                  std::int64_t n_head_kv,
+                                  std::int64_t head_dim,
+                                  std::uint32_t n_ctx) {
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    struct GgmlDeleter {
+        void operator()(ggml_context* p) const noexcept {
+            if (p != nullptr) ggml_free(p);
+        }
+    };
+
+    const std::int64_t n_embd = n_head * head_dim;
+    const std::int64_t n_embd_kv = n_head_kv * head_dim;
+    const std::int64_t n_ff = n_embd;
+    constexpr std::int64_t kVocab = 32;
+
+    std::unique_ptr<gguf_context, GgufDeleter> ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    gguf_set_val_str(ctx.get(), "general.architecture", "llama");
+    gguf_set_val_str(ctx.get(), "general.name", "live-gqa-bf16-bench");
+    gguf_set_val_u32(ctx.get(), "llama.context_length", n_ctx);
+    gguf_set_val_u32(ctx.get(), "llama.embedding_length", static_cast<std::uint32_t>(n_embd));
+    gguf_set_val_u32(ctx.get(), "llama.block_count", static_cast<std::uint32_t>(n_layers));
+    gguf_set_val_u32(ctx.get(), "llama.feed_forward_length", static_cast<std::uint32_t>(n_ff));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count", static_cast<std::uint32_t>(n_head));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count_kv", static_cast<std::uint32_t>(n_head_kv));
+    gguf_set_val_f32(ctx.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "gpt2");
+    std::vector<const char*> tokens = {
+        "<|endoftext|>", "a", "b", "c", "d", "e", "f", "g",
+        "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w",
+        "x", "y", "z", "0", "1", "2", "3", "4",
+    };
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens.data(), static_cast<std::size_t>(kVocab));
+    std::int32_t token_types[kVocab];
+    token_types[0] = 3;
+    for (std::int64_t i = 1; i < kVocab; ++i) token_types[i] = 1;
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types, kVocab);
+    const char* merges[1] = {"a b"};
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.merges", merges, 1);
+    gguf_set_val_u32(ctx.get(), "tokenizer.ggml.eos_token_id", 0u);
+
+    const std::size_t w_elems =
+        static_cast<std::size_t>(n_embd) * static_cast<std::size_t>(kVocab) * 2u +
+        static_cast<std::size_t>(n_embd) +
+        static_cast<std::size_t>(n_layers) *
+            (static_cast<std::size_t>(n_embd) * 2u +
+             static_cast<std::size_t>(n_embd) * static_cast<std::size_t>(n_embd) * 2u +
+             static_cast<std::size_t>(n_embd) * static_cast<std::size_t>(n_embd_kv) * 2u +
+             static_cast<std::size_t>(n_embd) * static_cast<std::size_t>(n_ff) * 3u);
+    const std::size_t arena_bytes = std::max<std::size_t>(static_cast<std::size_t>(64) << 20,
+                                                          w_elems * sizeof(float) + (static_cast<std::size_t>(8) << 20));
+    ggml_init_params gparams{arena_bytes, nullptr, /*no_alloc=*/false};
+    std::unique_ptr<ggml_context, GgmlDeleter> gctx(ggml_init(gparams));
+    REQUIRE(gctx != nullptr);
+
+    std::uint32_t rng_state = 20261226u;
+    auto next_f = [&](float scale) -> float {
+        rng_state = rng_state * 1664525u + 1013904223u;
+        const float u = static_cast<float>(rng_state & 0x00FFFFFFu) / static_cast<float>(0x00800000u) - 1.0F;
+        return u * scale;
+    };
+    auto fill_rand = [&](ggml_tensor* t, float scale) {
+        auto* p = static_cast<float*>(t->data);
+        const std::int64_t n = ggml_nelements(t);
+        for (std::int64_t i = 0; i < n; ++i) p[i] = next_f(scale);
+    };
+    auto add_1d = [&](const char* tname, std::int64_t n0, float val) -> ggml_tensor* {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n0);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        auto* p = static_cast<float*>(t->data);
+        for (std::int64_t i = 0; i < n0; ++i) p[i] = val;
+        gguf_add_tensor(ctx.get(), t);
+        return t;
+    };
+    auto add_2d = [&](const char* tname, std::int64_t n0, std::int64_t n1, float scale) -> ggml_tensor* {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_F32, n0, n1);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        fill_rand(t, scale);
+        gguf_add_tensor(ctx.get(), t);
+        return t;
+    };
+
+    const float wscale = 0.08F;
+    add_2d("token_embd.weight", n_embd, kVocab, 0.25F);
+    add_1d("output_norm.weight", n_embd, 1.0F);
+    add_2d("output.weight", n_embd, kVocab, 0.25F);
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(n_layers) * 9u);
+    auto keep_name = [&](const std::string& s) -> const char* {
+        names.push_back(s);
+        return names.back().c_str();
+    };
+    for (std::int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_1d(keep_name(p + "attn_norm.weight"), n_embd, 1.0F);
+        add_2d(keep_name(p + "attn_q.weight"), n_embd, n_embd, wscale);
+        add_2d(keep_name(p + "attn_k.weight"), n_embd, n_embd_kv, wscale);
+        add_2d(keep_name(p + "attn_v.weight"), n_embd, n_embd_kv, wscale);
+        add_2d(keep_name(p + "attn_output.weight"), n_embd, n_embd, wscale);
+        add_1d(keep_name(p + "ffn_norm.weight"), n_embd, 1.0F);
+        add_2d(keep_name(p + "ffn_gate.weight"), n_embd, n_ff, wscale);
+        add_2d(keep_name(p + "ffn_down.weight"), n_ff, n_embd, wscale);
+        add_2d(keep_name(p + "ffn_up.weight"), n_embd, n_ff, wscale);
+    }
+
+    const std::string path = MakeTempTinyGgufPath(suffix);
+    REQUIRE(gguf_write_to_file(ctx.get(), path.c_str(), /*only_meta=*/false));
+    return path;
+}
+
+double LogprobCosineSimilarity(const std::vector<float>& a, const std::vector<float>& b) {
+    if (a.size() != b.size() || a.empty()) return 0.0;
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    if (na <= 0.0 || nb <= 0.0) return 0.0;
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+}  // namespace
+
+TEST_CASE("llamacpp patch 0009: live llama_decode BF16 shared-prefix GQA hook executed_saved_kv_bytes parity and fallback") {
+    constexpr std::int64_t kLayers = 2;
+    constexpr std::int64_t kHead = 8;
+    constexpr std::int64_t kHeadKv = 2;
+    constexpr std::int64_t kHeadDim = 64;
+    constexpr std::size_t kAgents = 4;
+    constexpr std::size_t kSharedPrefix = 192;
+    constexpr std::int32_t kGenTokens = 8;
+
+    const std::string gguf_path = WriteTinyGqaLlamaGguf("live_gqa_bf16_hook.gguf", kLayers, kHead, kHeadKv, kHeadDim, 1024u);
+    const ScopedFileRemove cleanup{gguf_path};
+
+    std::vector<Token> shared_p(kSharedPrefix);
+    for (std::size_t i = 0; i < kSharedPrefix; ++i) {
+        shared_p[i] = static_cast<Token>((i % 30u) + 1u);
+    }
+    std::vector<std::vector<Token>> prompts(kAgents);
+    for (std::size_t a = 0; a < kAgents; ++a) {
+        prompts[a] = shared_p;
+        for (std::size_t j = 0; j < 4u; ++j) {
+            prompts[a].push_back(static_cast<Token>(((a * 7u + j * 3u) % 30u) + 1u));
+        }
+    }
+
+    struct RunResult {
+        std::vector<std::vector<Token>> tokens;
+        std::vector<std::vector<float>> step0_lps;
+        std::vector<std::vector<std::vector<float>>> all_lps;
+        SharedPrefixDecodeStats stats{};
+        PrefixCoalescerStats coal_stats{};
+        double decode_ms = 0.0;
+    };
+
+    auto run_config = [&](KvCacheType kv_type, bool coalesce, bool enable_cpu_hook,
+                          std::int32_t n_threads = 1) -> RunResult {
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_gpu_layers = 0;
+        opts.n_ctx = 1024;
+        opts.n_batch = 512;
+        opts.n_ubatch = 512;
+        opts.n_threads = n_threads;
+        opts.n_slots = static_cast<std::int32_t>(kAgents);
+        opts.kv_unified = true;
+        opts.type_k = kv_type;
+        opts.type_v = kv_type;
+        opts.flash_attn = FlashAttention::kEnabled;
+        opts.prefix_cache = true;
+        opts.prefix_coalesce = coalesce;
+        opts.enable_shared_prefix_gqa_cpu_hook = enable_cpu_hook;
+        opts.min_coalesce_prefix_tokens = 32;
+        opts.max_coalesce_wait_ms = 1000;
+
+        LlamaCppBackend be;
+        const Status ls = be.Load(opts);
+        REQUIRE_MESSAGE(ls.ok(), ls.message);
+
+        RunResult out;
+        out.tokens.resize(kAgents);
+        out.step0_lps.resize(kAgents);
+        out.all_lps.resize(kAgents, std::vector<std::vector<float>>(kGenTokens));
+
+        detail::ScopedWaitForPendingBeforeFirstAdmitForTest admit_barrier(kAgents, 5000u);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<GenerateResult>> futs;
+        futs.reserve(kAgents);
+        for (std::size_t a = 0; a < kAgents; ++a) {
+            futs.push_back(std::async(std::launch::async, [&, a] {
+                GenerateRequest req;
+                req.prompt = prompts[a];
+                req.session_key = "gqa-agent-" + std::to_string(a);
+                req.max_new_tokens = kGenTokens;
+                req.sampling.temperature = 0.0F;
+                req.sampling.compute_logprobs = true;
+                req.sampling.top_logprobs = 20;
+                return be.Generate(req, [&, a](const TokenEvent& ev) {
+                    out.tokens[a].push_back(ev.token);
+                    if (!ev.top_logprobs.empty()) {
+                        std::vector<float> lp(32, -30.0F);
+                        for (const auto& c : ev.top_logprobs) {
+                            if (c.first >= 0 && c.first < 32) {
+                                lp[static_cast<std::size_t>(c.first)] = c.second;
+                            }
+                        }
+                        if (ev.index == 0) {
+                            out.step0_lps[a] = lp;
+                        }
+                        if (ev.index >= 0 && static_cast<std::size_t>(ev.index) < static_cast<std::size_t>(kGenTokens)) {
+                            out.all_lps[a][static_cast<std::size_t>(ev.index)] = std::move(lp);
+                        }
+                    }
+                    return true;
+                });
+            }));
+        }
+        for (std::size_t a = 0; a < kAgents; ++a) {
+            const auto gr = futs[a].get();
+            REQUIRE_MESSAGE(gr.status.ok(), gr.status.message);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        out.decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.stats = be.GetSharedPrefixDecodeStats();
+        out.coal_stats = be.GetPrefixCoalescerStats();
+        be.Unload();
+        return out;
+    };
+
+    const RunResult upstream_bf16 = run_config(KvCacheType::kBF16, /*coalesce=*/false, /*enable_cpu_hook=*/false);
+    const RunResult optout_bf16 = run_config(KvCacheType::kBF16, /*coalesce=*/true, /*enable_cpu_hook=*/false);
+    const RunResult hooked_bf16 = run_config(KvCacheType::kBF16, /*coalesce=*/true, /*enable_cpu_hook=*/true);
+    const RunResult hooked_bf16_t2 = run_config(KvCacheType::kBF16, /*coalesce=*/true, /*enable_cpu_hook=*/true, 2);
+    const RunResult fallback_f16 = run_config(KvCacheType::kF16, /*coalesce=*/true, /*enable_cpu_hook=*/true);
+
+    // 1. Default opt-out (`enable_shared_prefix_gqa_cpu_hook=false`) MUST NOT install Patch 0009 hook.
+    CHECK(optout_bf16.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(optout_bf16.stats.planned_saved_kv_bytes > 0u);
+    CHECK(optout_bf16.stats.executed_saved_kv_bytes == 0u);
+    CHECK(optout_bf16.stats.executed_kv_token_reads_saved == 0u);
+
+    // 2. Opt-in live `llama_decode` hook MUST actually execute and match planned unit on reads!
+    CHECK(hooked_bf16.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(hooked_bf16.stats.fused_decode_steps >= 1u);
+    CHECK(hooked_bf16.stats.executed_kv_token_reads_saved > 0u);
+    CHECK(hooked_bf16.stats.executed_kv_token_reads_saved <= hooked_bf16.stats.kv_token_reads_saved);
+    CHECK(hooked_bf16.stats.executed_saved_kv_bytes > 0u);
+    CHECK(hooked_bf16.stats.executed_saved_kv_bytes <= hooked_bf16.stats.planned_saved_kv_bytes);
+
+    // 2b. Persistent `GqaDecodeThreadPool` (`n_threads=2`) executes cleanly with identical tokens.
+    CHECK(hooked_bf16_t2.stats.executed_saved_kv_bytes > 0u);
+    CHECK(hooked_bf16_t2.stats.executed_kv_token_reads_saved <= hooked_bf16_t2.stats.kv_token_reads_saved);
+    CHECK(hooked_bf16_t2.tokens == hooked_bf16.tokens);
+
+    // 3. Unhooked upstream BF16 MUST report zero executed savings.
+    CHECK(upstream_bf16.stats.executed_saved_kv_bytes == 0u);
+    CHECK(upstream_bf16.stats.executed_kv_token_reads_saved == 0u);
+
+    // 4. Non-BF16 (F16) MUST fall back cleanly to upstream `ggml_flash_attn_ext` (`executed == 0`).
+    CHECK(fallback_f16.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(fallback_f16.stats.planned_saved_kv_bytes > 0u);
+    CHECK(fallback_f16.stats.executed_saved_kv_bytes == 0u);
+    CHECK(fallback_f16.stats.executed_kv_token_reads_saved == 0u);
+
+    // 4. Numerical parity: exact greedy tokens and `cos_sim >= 0.99999` vs upstream `ggml_flash_attn_ext`.
+    double min_cos = 1.0;
+    for (std::size_t a = 0; a < kAgents; ++a) {
+        CHECK(hooked_bf16.tokens[a] == upstream_bf16.tokens[a]);
+        if (!hooked_bf16.step0_lps[a].empty() && !upstream_bf16.step0_lps[a].empty()) {
+            const double cos = LogprobCosineSimilarity(hooked_bf16.step0_lps[a], upstream_bf16.step0_lps[a]);
+            min_cos = std::min(min_cos, cos);
+            CHECK(cos >= 0.99999);
+        }
+    }
+
+    const double total_gen = static_cast<double>(kAgents) * static_cast<double>(kGenTokens);
+    const double up_ms_tok = upstream_bf16.decode_ms / total_gen;
+    const double hk_ms_tok = hooked_bf16.decode_ms / total_gen;
+    const double speedup = (hk_ms_tok > 0.0) ? (up_ms_tok / hk_ms_tok) : 0.0;
+    std::printf(
+        "[LIVE-LLAMA-DECODE-BENCH] layers=%lld Hq=%lld Hkv=%lld D=%lld N=%zu S=%zu gen=%d | "
+        "executed_saved_kv_bytes=%llu executed_saved_reads=%llu | "
+        "upstream_ms=%.2f (%.3f ms/tok) hooked_ms=%.2f (%.3f ms/tok) speedup=%.2fx min_cos=%.7f\n",
+        static_cast<long long>(kLayers), static_cast<long long>(kHead), static_cast<long long>(kHeadKv),
+        static_cast<long long>(kHeadDim), kAgents, kSharedPrefix, kGenTokens,
+        static_cast<unsigned long long>(hooked_bf16.stats.executed_saved_kv_bytes),
+        static_cast<unsigned long long>(hooked_bf16.stats.executed_kv_token_reads_saved),
+        upstream_bf16.decode_ms, up_ms_tok, hooked_bf16.decode_ms, hk_ms_tok, speedup, min_cos);
+}
+
+TEST_CASE("llamacpp patch 0009: live llama_decode Q8_0 shared-prefix GQA hook executed_saved_kv_bytes parity and fallback") {
+    constexpr std::int64_t kLayers = 2;
+    constexpr std::int64_t kHead = 16;
+    constexpr std::int64_t kHeadKv = 4;
+    constexpr std::int64_t kHeadDim = 128;
+    constexpr std::size_t kAgents = 4;
+    constexpr std::size_t kSharedPrefix = 192;
+    constexpr std::int32_t kGenTokens = 8;
+
+    const std::string gguf_path = WriteTinyGqaLlamaGguf("live_gqa_q8_hook.gguf", kLayers, kHead, kHeadKv, kHeadDim, 1024u);
+    const ScopedFileRemove cleanup{gguf_path};
+
+    std::vector<Token> shared_p(kSharedPrefix);
+    for (std::size_t i = 0; i < kSharedPrefix; ++i) {
+        shared_p[i] = static_cast<Token>((i % 30u) + 1u);
+    }
+    std::vector<std::vector<Token>> prompts(kAgents);
+    for (std::size_t a = 0; a < kAgents; ++a) {
+        prompts[a] = shared_p;
+        for (std::size_t j = 0; j < 4u; ++j) {
+            prompts[a].push_back(static_cast<Token>(((a * 7u + j * 3u) % 30u) + 1u));
+        }
+    }
+
+    struct RunResult {
+        std::vector<std::vector<Token>> tokens;
+        std::vector<std::vector<float>> step0_lps;
+        std::vector<std::vector<std::vector<float>>> all_lps;
+        SharedPrefixDecodeStats stats{};
+        PrefixCoalescerStats coal_stats{};
+        double decode_ms = 0.0;
+    };
+
+    auto run_config = [&](KvCacheType type_k, KvCacheType type_v, bool coalesce, bool enable_cpu_hook,
+                          std::int32_t n_threads = 1) -> RunResult {
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_gpu_layers = 0;
+        opts.n_ctx = 1024;
+        opts.n_batch = 512;
+        opts.n_ubatch = 512;
+        opts.n_threads = n_threads;
+        opts.n_slots = static_cast<std::int32_t>(kAgents);
+        opts.kv_unified = true;
+        opts.type_k = type_k;
+        opts.type_v = type_v;
+        opts.flash_attn = FlashAttention::kEnabled;
+        opts.prefix_cache = true;
+        opts.prefix_coalesce = coalesce;
+        opts.enable_shared_prefix_gqa_cpu_hook = enable_cpu_hook;
+        opts.min_coalesce_prefix_tokens = 32;
+        opts.max_coalesce_wait_ms = 1000;
+
+        LlamaCppBackend be;
+        const Status ls = be.Load(opts);
+        REQUIRE_MESSAGE(ls.ok(), ls.message);
+
+        RunResult out;
+        out.tokens.resize(kAgents);
+        out.step0_lps.resize(kAgents);
+        out.all_lps.resize(kAgents, std::vector<std::vector<float>>(kGenTokens));
+
+        detail::ScopedWaitForPendingBeforeFirstAdmitForTest admit_barrier(kAgents, 5000u);
+
+        const auto t0 = std::chrono::steady_clock::now();
+        std::vector<std::future<GenerateResult>> futs;
+        futs.reserve(kAgents);
+        for (std::size_t a = 0; a < kAgents; ++a) {
+            futs.push_back(std::async(std::launch::async, [&, a] {
+                GenerateRequest req;
+                req.prompt = prompts[a];
+                req.session_key = "gqa-q8-agent-" + std::to_string(a);
+                req.max_new_tokens = kGenTokens;
+                req.sampling.temperature = 0.0F;
+                req.sampling.compute_logprobs = true;
+                req.sampling.top_logprobs = 20;
+                return be.Generate(req, [&, a](const TokenEvent& ev) {
+                    out.tokens[a].push_back(ev.token);
+                    if (!ev.top_logprobs.empty()) {
+                        std::vector<float> lp(32, -30.0F);
+                        for (const auto& c : ev.top_logprobs) {
+                            if (c.first >= 0 && c.first < 32) {
+                                lp[static_cast<std::size_t>(c.first)] = c.second;
+                            }
+                        }
+                        if (ev.index == 0) {
+                            out.step0_lps[a] = lp;
+                        }
+                        if (ev.index >= 0 && static_cast<std::size_t>(ev.index) < static_cast<std::size_t>(kGenTokens)) {
+                            out.all_lps[a][static_cast<std::size_t>(ev.index)] = std::move(lp);
+                        }
+                    }
+                    return true;
+                });
+            }));
+        }
+        for (std::size_t a = 0; a < kAgents; ++a) {
+            const auto gr = futs[a].get();
+            REQUIRE_MESSAGE(gr.status.ok(), gr.status.message);
+        }
+        const auto t1 = std::chrono::steady_clock::now();
+        out.decode_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        out.stats = be.GetSharedPrefixDecodeStats();
+        out.coal_stats = be.GetPrefixCoalescerStats();
+        be.Unload();
+        return out;
+    };
+
+    const RunResult upstream_q8 = run_config(KvCacheType::kQ8_0, KvCacheType::kQ8_0, false, false);
+    const RunResult optout_q8 = run_config(KvCacheType::kQ8_0, KvCacheType::kQ8_0, true, false);
+    const RunResult hooked_q8 = run_config(KvCacheType::kQ8_0, KvCacheType::kQ8_0, true, true);
+    const RunResult hooked_q8_t2 = run_config(KvCacheType::kQ8_0, KvCacheType::kQ8_0, true, true, 2);
+    const RunResult fallback_mixed = run_config(KvCacheType::kQ8_0, KvCacheType::kF16, true, true);
+    const RunResult fallback_q8_bf16 = run_config(KvCacheType::kQ8_0, KvCacheType::kBF16, true, true);
+
+    CHECK(optout_q8.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(optout_q8.stats.executed_saved_kv_bytes == 0u);
+    CHECK(optout_q8.stats.executed_kv_token_reads_saved == 0u);
+
+    CHECK(hooked_q8.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(hooked_q8.stats.fused_decode_steps >= 1u);
+    CHECK(hooked_q8.stats.executed_kv_token_reads_saved > 0u);
+    CHECK(hooked_q8.stats.executed_kv_token_reads_saved <= hooked_q8.stats.kv_token_reads_saved);
+    CHECK(hooked_q8.stats.executed_saved_kv_bytes > 0u);
+    CHECK(hooked_q8.stats.executed_saved_kv_bytes <= hooked_q8.stats.planned_saved_kv_bytes);
+
+    CHECK(hooked_q8_t2.stats.executed_saved_kv_bytes > 0u);
+    CHECK(hooked_q8_t2.tokens == hooked_q8.tokens);
+
+    CHECK(upstream_q8.stats.executed_saved_kv_bytes == 0u);
+    CHECK(fallback_mixed.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(fallback_mixed.stats.executed_saved_kv_bytes == 0u);
+    CHECK(fallback_mixed.stats.executed_kv_token_reads_saved == 0u);
+    CHECK(fallback_q8_bf16.coal_stats.coalesced_followers >= kAgents - 1u);
+    CHECK(fallback_q8_bf16.stats.executed_saved_kv_bytes == 0u);
+    CHECK(fallback_q8_bf16.stats.executed_kv_token_reads_saved == 0u);
+
+    double min_cos = 1.0;
+    for (std::size_t a = 0; a < kAgents; ++a) {
+        REQUIRE_FALSE(hooked_q8.step0_lps[a].empty());
+        REQUIRE_FALSE(upstream_q8.step0_lps[a].empty());
+        const double cos = LogprobCosineSimilarity(hooked_q8.step0_lps[a], upstream_q8.step0_lps[a]);
+        min_cos = std::min(min_cos, cos);
+        CHECK(cos >= 0.99998);
+        const std::size_t n_tok = std::min(hooked_q8.tokens[a].size(), upstream_q8.tokens[a].size());
+        CHECK(hooked_q8.tokens[a].size() == upstream_q8.tokens[a].size());
+        for (std::size_t t = 0; t < n_tok; ++t) {
+            if (hooked_q8.tokens[a][t] != upstream_q8.tokens[a][t]) {
+                const auto& u_lp = upstream_q8.all_lps[a][t];
+                const auto& h_lp = hooked_q8.all_lps[a][t];
+                const Token ut = upstream_q8.tokens[a][t];
+                const Token ht = hooked_q8.tokens[a][t];
+                REQUIRE(u_lp.size() == 32u);
+                REQUIRE(h_lp.size() == 32u);
+                REQUIRE(ut >= 0);
+                REQUIRE(ut < 32);
+                REQUIRE(ht >= 0);
+                REQUIRE(ht < 32);
+                float u_gap = std::numeric_limits<float>::infinity();
+                float h_gap = std::numeric_limits<float>::infinity();
+                u_gap = u_lp[static_cast<std::size_t>(ut)] - u_lp[static_cast<std::size_t>(ht)];
+                h_gap = h_lp[static_cast<std::size_t>(ht)] - h_lp[static_cast<std::size_t>(ut)];
+                const double t_cos = LogprobCosineSimilarity(h_lp, u_lp);
+                std::printf(
+                    "[Q8-DIAG] agent=%zu step=%zu upstream_tok=%d hooked_tok=%d cos=%.7f u_gap=%.6f h_gap=%.6f\n",
+                    a, t, ut, ht, t_cos, static_cast<double>(u_gap), static_cast<double>(h_gap));
+                CHECK(t_cos >= 0.99998);
+                CHECK(u_gap >= 0.0F);
+                CHECK(u_gap < 0.02F);
+                CHECK(h_gap >= 0.0F);
+                CHECK(h_gap < 0.02F);
+                break;
+            }
+        }
+    }
+
+    const double total_gen = static_cast<double>(kAgents) * static_cast<double>(kGenTokens);
+    const double up_ms_tok = upstream_q8.decode_ms / total_gen;
+    const double hk_ms_tok = hooked_q8.decode_ms / total_gen;
+    const double speedup = (hk_ms_tok > 0.0) ? (up_ms_tok / hk_ms_tok) : 0.0;
+    std::printf(
+        "[LIVE-LLAMA-DECODE-Q8-BENCH] layers=%lld Hq=%lld Hkv=%lld D=%lld N=%zu S=%zu gen=%d | "
+        "executed_saved_kv_bytes=%llu executed_saved_reads=%llu | "
+        "upstream_ms=%.2f (%.3f ms/tok) hooked_ms=%.2f (%.3f ms/tok) speedup=%.2fx min_cos=%.7f\n",
+        static_cast<long long>(kLayers), static_cast<long long>(kHead), static_cast<long long>(kHeadKv),
+        static_cast<long long>(kHeadDim), kAgents, kSharedPrefix, kGenTokens,
+        static_cast<unsigned long long>(hooked_q8.stats.executed_saved_kv_bytes),
+        static_cast<unsigned long long>(hooked_q8.stats.executed_kv_token_reads_saved),
+        upstream_q8.decode_ms, up_ms_tok, hooked_q8.decode_ms, hk_ms_tok, speedup, min_cos);
+}
+
+namespace {
+
+std::string WriteOrrery3x1Q4Gguf(const std::string& suffix,
+                                 std::int64_t n_layers,
+                                 std::int64_t n_head,
+                                 std::int64_t n_head_kv,
+                                 std::int64_t head_dim,
+                                 std::int64_t n_ff,
+                                 std::uint32_t n_ctx) {
+    struct GgufDeleter {
+        void operator()(gguf_context* p) const noexcept {
+            if (p != nullptr) gguf_free(p);
+        }
+    };
+    struct GgmlDeleter {
+        void operator()(ggml_context* p) const noexcept {
+            if (p != nullptr) ggml_free(p);
+        }
+    };
+    struct Q4_0Block {
+        ggml_fp16_t d;
+        std::uint8_t qs[16];
+    };
+    static_assert(sizeof(Q4_0Block) == 18u);
+    REQUIRE(ggml_type_size(GGML_TYPE_Q4_0) == 18u);
+    REQUIRE(ggml_blck_size(GGML_TYPE_Q4_0) == 32);
+
+    const std::int64_t n_embd = n_head * head_dim;
+    const std::int64_t n_embd_kv = n_head_kv * head_dim;
+    constexpr std::int64_t kVocab = 32;
+    REQUIRE((n_embd % 32) == 0);
+    REQUIRE((n_embd_kv % 32) == 0);
+    REQUIRE((n_ff % 32) == 0);
+
+    std::unique_ptr<gguf_context, GgufDeleter> ctx(gguf_init_empty());
+    REQUIRE(ctx != nullptr);
+    gguf_set_val_str(ctx.get(), "general.architecture", "llama");
+    gguf_set_val_str(ctx.get(), "general.name", "orrery-3x1-gqa-mt-bench");
+    gguf_set_val_u32(ctx.get(), "llama.context_length", n_ctx);
+    gguf_set_val_u32(ctx.get(), "llama.embedding_length", static_cast<std::uint32_t>(n_embd));
+    gguf_set_val_u32(ctx.get(), "llama.block_count", static_cast<std::uint32_t>(n_layers));
+    gguf_set_val_u32(ctx.get(), "llama.feed_forward_length", static_cast<std::uint32_t>(n_ff));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count", static_cast<std::uint32_t>(n_head));
+    gguf_set_val_u32(ctx.get(), "llama.attention.head_count_kv", static_cast<std::uint32_t>(n_head_kv));
+    gguf_set_val_f32(ctx.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+
+    gguf_set_val_str(ctx.get(), "tokenizer.ggml.model", "gpt2");
+    std::vector<const char*> tokens = {
+        "<|endoftext|>", "a", "b", "c", "d", "e", "f", "g",
+        "h", "i", "j", "k", "l", "m", "n", "o",
+        "p", "q", "r", "s", "t", "u", "v", "w",
+        "x", "y", "z", "0", "1", "2", "3", "4",
+    };
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.tokens", tokens.data(), static_cast<std::size_t>(kVocab));
+    std::int32_t token_types[kVocab];
+    token_types[0] = 3;
+    for (std::int64_t i = 1; i < kVocab; ++i) token_types[i] = 1;
+    gguf_set_arr_data(ctx.get(), "tokenizer.ggml.token_type", GGUF_TYPE_INT32, token_types, kVocab);
+    const char* merges[1] = {"a b"};
+    gguf_set_arr_str(ctx.get(), "tokenizer.ggml.merges", merges, 1);
+    gguf_set_val_u32(ctx.get(), "tokenizer.ggml.eos_token_id", 0u);
+
+    const std::size_t arena_bytes = static_cast<std::size_t>(160) << 20;
+    ggml_init_params gparams{arena_bytes, nullptr, /*no_alloc=*/false};
+    std::unique_ptr<ggml_context, GgmlDeleter> gctx(ggml_init(gparams));
+    REQUIRE(gctx != nullptr);
+
+    std::uint32_t rng_state = 20261227u;
+    auto next_u32 = [&]() -> std::uint32_t {
+        rng_state = rng_state * 1664525u + 1013904223u;
+        return rng_state;
+    };
+    auto add_1d = [&](const char* tname, std::int64_t n0, float val) {
+        ggml_tensor* t = ggml_new_tensor_1d(gctx.get(), GGML_TYPE_F32, n0);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        auto* p = static_cast<float*>(t->data);
+        for (std::int64_t i = 0; i < n0; ++i) p[i] = val;
+        gguf_add_tensor(ctx.get(), t);
+    };
+    auto add_2d_q4 = [&](const char* tname, std::int64_t n0, std::int64_t n1, float scale) {
+        ggml_tensor* t = ggml_new_tensor_2d(gctx.get(), GGML_TYPE_Q4_0, n0, n1);
+        REQUIRE(t != nullptr);
+        ggml_set_name(t, tname);
+        const std::size_t n_blocks = static_cast<std::size_t>((n0 * n1) / 32);
+        const ggml_fp16_t d_val = ggml_fp32_to_fp16(scale);
+        auto* blk = static_cast<Q4_0Block*>(t->data);
+        for (std::size_t b = 0; b < n_blocks; ++b) {
+            blk[b].d = d_val;
+            for (int k = 0; k < 16; k += 4) {
+                const std::uint32_t r = next_u32();
+                std::memcpy(&blk[b].qs[k], &r, 4u);
+            }
+        }
+        gguf_add_tensor(ctx.get(), t);
+    };
+
+    add_2d_q4("token_embd.weight", n_embd, kVocab, 0.03F);
+    add_1d("output_norm.weight", n_embd, 1.0F);
+    add_2d_q4("output.weight", n_embd, kVocab, 0.03F);
+
+    std::vector<std::string> names;
+    names.reserve(static_cast<std::size_t>(n_layers) * 9u);
+    auto keep_name = [&](const std::string& s) -> const char* {
+        names.push_back(s);
+        return names.back().c_str();
+    };
+    constexpr float kWScale = 0.004F;
+    for (std::int64_t il = 0; il < n_layers; ++il) {
+        const std::string p = "blk." + std::to_string(il) + ".";
+        add_1d(keep_name(p + "attn_norm.weight"), n_embd, 1.0F);
+        add_2d_q4(keep_name(p + "attn_q.weight"), n_embd, n_embd, kWScale);
+        add_2d_q4(keep_name(p + "attn_k.weight"), n_embd, n_embd_kv, kWScale);
+        add_2d_q4(keep_name(p + "attn_v.weight"), n_embd, n_embd_kv, kWScale);
+        add_2d_q4(keep_name(p + "attn_output.weight"), n_embd, n_embd, kWScale);
+        add_1d(keep_name(p + "ffn_norm.weight"), n_embd, 1.0F);
+        add_2d_q4(keep_name(p + "ffn_gate.weight"), n_embd, n_ff, kWScale);
+        add_2d_q4(keep_name(p + "ffn_down.weight"), n_ff, n_embd, kWScale);
+        add_2d_q4(keep_name(p + "ffn_up.weight"), n_embd, n_ff, kWScale);
+    }
+
+    const std::string path = MakeTempTinyGgufPath(suffix);
+    REQUIRE(gguf_write_to_file(ctx.get(), path.c_str(), /*only_meta=*/false));
+    return path;
+}
+
+double MedianOf(std::vector<double> vals) {
+    if (vals.empty()) return 0.0;
+    std::sort(vals.begin(), vals.end());
+    const std::size_t n = vals.size();
+    if ((n & 1u) == 1u) return vals[n / 2u];
+    return 0.5 * (vals[n / 2u - 1u] + vals[n / 2u]);
+}
+
+}  // namespace
+
+TEST_CASE("llamacpp patch 0009: 20-layer Orrery 3x1 multi-thread scaling benchmark") {
+    const char* out_path_env = std::getenv("SONDER_PATCH0009_MT_BENCH_OUT");
+    if (out_path_env == nullptr || out_path_env[0] == '\0') {
+        return;
+    }
+
+    constexpr std::int64_t kLayers = 20;
+    constexpr std::int64_t kHead = 16;
+    constexpr std::int64_t kHeadKv = 4;
+    constexpr std::int64_t kHeadDim = 128;
+    constexpr std::int64_t kFf = 64;
+    constexpr std::uint32_t kNCtx = 2560;
+    constexpr std::size_t kSharedPrefix = 2048;
+    constexpr std::size_t kSuffixTokens = 4;
+    constexpr std::int32_t kGenTokens = 9;  // 8 pure concurrent decode steps after step 0
+    constexpr std::size_t kWarmupIters = 1;
+    constexpr std::size_t kMeasureIters = 7;
+
+    const std::string gguf_path =
+        WriteOrrery3x1Q4Gguf("orrery_3x1_20l_mt.gguf", kLayers, kHead, kHeadKv, kHeadDim, kFf, kNCtx);
+    const ScopedFileRemove cleanup{gguf_path};
+    const std::uint64_t model_file_bytes = static_cast<std::uint64_t>(std::filesystem::file_size(gguf_path));
+
+    std::vector<Token> shared_p(kSharedPrefix);
+    for (std::size_t i = 0; i < kSharedPrefix; ++i) {
+        shared_p[i] = static_cast<Token>((i % 30u) + 1u);
+    }
+
+    struct ModeStats {
+        double median_decode_ms = 0.0;
+        double median_e2e_ms = 0.0;
+        std::vector<double> decode_ms_samples;
+        std::vector<double> e2e_ms_samples;
+        std::uint64_t saved_kv_bytes_per_iter = 0;
+        std::uint64_t saved_kv_reads_per_iter = 0;
+        std::uint64_t fused_steps_per_iter = 0;
+        std::vector<std::vector<Token>> tokens;
+        std::vector<std::vector<float>> step0_lps;
+    };
+
+    auto run_mode = [&](std::size_t n_agents, std::int32_t n_threads, bool coalesce, bool hook_on) -> ModeStats {
+        std::vector<std::vector<Token>> prompts(n_agents);
+        for (std::size_t a = 0; a < n_agents; ++a) {
+            prompts[a] = shared_p;
+            for (std::size_t j = 0; j < kSuffixTokens; ++j) {
+                prompts[a].push_back(static_cast<Token>(((a * 7u + j * 3u) % 30u) + 1u));
+            }
+        }
+
+        LoadOptions opts;
+        opts.model_path = gguf_path;
+        opts.n_gpu_layers = 0;
+        opts.n_ctx = static_cast<std::int32_t>(kNCtx);
+        opts.n_batch = 512;
+        opts.n_ubatch = 512;
+        opts.n_threads = n_threads;
+        opts.n_slots = static_cast<std::int32_t>(n_agents);
+        opts.kv_unified = true;
+        opts.type_k = KvCacheType::kBF16;
+        opts.type_v = KvCacheType::kBF16;
+        opts.flash_attn = FlashAttention::kEnabled;
+        opts.prefix_cache = true;
+        opts.prefix_coalesce = coalesce;
+        opts.enable_shared_prefix_gqa_cpu_hook = hook_on;
+        opts.min_coalesce_prefix_tokens = 32;
+        opts.max_coalesce_wait_ms = 60000;
+
+        LlamaCppBackend be;
+        const Status ls = be.Load(opts);
+        REQUIRE_MESSAGE(ls.ok(), ls.message);
+
+        ModeStats out;
+        for (std::size_t iter = 0; iter < kWarmupIters + kMeasureIters; ++iter) {
+            const auto stats_before = be.GetSharedPrefixDecodeStats();
+            std::vector<std::vector<Token>> iter_tokens(n_agents);
+            std::vector<std::vector<float>> iter_lps(n_agents);
+            std::vector<std::chrono::steady_clock::time_point> t_first(n_agents);
+            std::vector<std::chrono::steady_clock::time_point> t_last(n_agents);
+
+            detail::ScopedWaitForPendingBeforeFirstAdmitForTest admit_barrier(n_agents, 60000u);
+            const auto t0 = std::chrono::steady_clock::now();
+            std::vector<std::future<GenerateResult>> futs;
+            futs.reserve(n_agents);
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                futs.push_back(std::async(std::launch::async, [&, a, iter] {
+                    GenerateRequest req;
+                    req.prompt = prompts[a];
+                    req.session_key = "mt-i" + std::to_string(iter) + "-a" + std::to_string(a);
+                    req.reset_context = true;
+                    req.max_new_tokens = kGenTokens;
+                    req.sampling.temperature = 0.0F;
+                    req.sampling.compute_logprobs = true;
+                    req.sampling.top_logprobs = 20;
+                    return be.Generate(req, [&, a](const TokenEvent& ev) {
+                        const auto now = std::chrono::steady_clock::now();
+                        if (ev.index == 0) {
+                            t_first[a] = now;
+                            if (!ev.top_logprobs.empty()) {
+                                std::vector<float> lp(32, -30.0F);
+                                for (const auto& c : ev.top_logprobs) {
+                                    if (c.first >= 0 && c.first < 32) {
+                                        lp[static_cast<std::size_t>(c.first)] = c.second;
+                                    }
+                                }
+                                iter_lps[a] = std::move(lp);
+                            }
+                        }
+                        if (ev.index == kGenTokens - 1) {
+                            t_last[a] = now;
+                        }
+                        iter_tokens[a].push_back(ev.token);
+                        return true;
+                    });
+                }));
+            }
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                const auto gr = futs[a].get();
+                REQUIRE_MESSAGE(gr.status.ok(), gr.status.message);
+                REQUIRE_MESSAGE(iter_tokens[a].size() == static_cast<std::size_t>(kGenTokens),
+                                "iter=" << iter << " agent=" << a << " stop=" << ToString(gr.stop_reason)
+                                        << " got=" << iter_tokens[a].size());
+            }
+            const auto t1 = std::chrono::steady_clock::now();
+            const auto stats_after = be.GetSharedPrefixDecodeStats();
+            const std::uint64_t saved_bytes =
+                stats_after.executed_saved_kv_bytes - stats_before.executed_saved_kv_bytes;
+            const std::uint64_t saved_reads =
+                stats_after.executed_kv_token_reads_saved - stats_before.executed_kv_token_reads_saved;
+            const std::uint64_t fused_steps =
+                stats_after.fused_decode_steps - stats_before.fused_decode_steps;
+
+            if (hook_on) {
+                REQUIRE(saved_bytes > 0u);
+            } else {
+                REQUIRE(saved_bytes == 0u);
+            }
+
+            if (iter >= kWarmupIters) {
+                auto first_min = t_first[0];
+                auto last_max = t_last[0];
+                for (std::size_t a = 1; a < n_agents; ++a) {
+                    if (t_first[a] < first_min) first_min = t_first[a];
+                    if (t_last[a] > last_max) last_max = t_last[a];
+                }
+                const double decode_total_ms =
+                    std::chrono::duration<double, std::milli>(last_max - first_min).count();
+                const double ms_per_decode =
+                    decode_total_ms / static_cast<double>(kGenTokens - 1);
+                const double e2e_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+                out.decode_ms_samples.push_back(ms_per_decode);
+                out.e2e_ms_samples.push_back(e2e_ms);
+                out.saved_kv_bytes_per_iter = saved_bytes;
+                out.saved_kv_reads_per_iter = saved_reads;
+                out.fused_steps_per_iter = fused_steps;
+                if (out.tokens.empty()) {
+                    out.tokens = std::move(iter_tokens);
+                    out.step0_lps = std::move(iter_lps);
+                }
+            }
+        }
+        out.median_decode_ms = MedianOf(out.decode_ms_samples);
+        out.median_e2e_ms = MedianOf(out.e2e_ms_samples);
+        be.Unload();
+        return out;
+    };
+
+    const std::vector<std::size_t> agent_counts{4u, 8u};
+    const std::vector<std::int32_t> thread_counts{1, 2, 4, 8, 12};
+
+    std::ostringstream js;
+    js << "{\n";
+    js << "  \"model\": {\n";
+    js << "    \"layers\": " << kLayers << ", \"n_head\": " << kHead << ", \"n_head_kv\": " << kHeadKv
+       << ", \"head_dim\": " << kHeadDim << ", \"n_ff\": " << kFf << ", \"quant\": \"Q4_0\""
+       << ", \"file_bytes\": " << model_file_bytes << ", \"n_ctx\": " << kNCtx
+       << ", \"shared_prefix\": " << kSharedPrefix << ", \"suffix_tokens\": " << kSuffixTokens
+       << ", \"gen_tokens\": " << kGenTokens << ", \"decode_steps_measured\": " << (kGenTokens - 1)
+       << ", \"warmup_iters\": " << kWarmupIters << ", \"measure_iters\": " << kMeasureIters
+       << ", \"n_gpu_layers\": 0\n";
+    js << "  },\n";
+    js << "  \"results\": [\n";
+
+    bool first_row = true;
+    for (std::size_t n_agents : agent_counts) {
+        double base_off_1t = 0.0;
+        double base_on_1t = 0.0;
+        for (std::int32_t n_threads : thread_counts) {
+            // Both modes use identical shared KV cells (`coalesce=true`) to isolate
+            // upstream `ggml_flash_attn_ext` (hook OFF) vs Patch 0009 `shared_prefix_gqa` (hook ON).
+            const ModeStats off = run_mode(n_agents, n_threads, /*coalesce=*/true, /*hook_on=*/false);
+            const ModeStats on = run_mode(n_agents, n_threads, /*coalesce=*/true, /*hook_on=*/true);
+            if (n_threads == 1) {
+                base_off_1t = off.median_decode_ms;
+                base_on_1t = on.median_decode_ms;
+            }
+            const double speedup = (on.median_decode_ms > 0.0) ? (off.median_decode_ms / on.median_decode_ms) : 0.0;
+            const double off_scale = (off.median_decode_ms > 0.0) ? (base_off_1t / off.median_decode_ms) : 0.0;
+            const double on_scale = (on.median_decode_ms > 0.0) ? (base_on_1t / on.median_decode_ms) : 0.0;
+
+            double min_cos = 1.0;
+            std::size_t tok_match = 0u;
+            std::size_t tok_total = 0u;
+            for (std::size_t a = 0; a < n_agents; ++a) {
+                for (std::size_t k = 0; k < off.tokens[a].size() && k < on.tokens[a].size(); ++k) {
+                    ++tok_total;
+                    if (off.tokens[a][k] == on.tokens[a][k]) ++tok_match;
+                }
+                CHECK(!off.step0_lps[a].empty());
+                CHECK(!on.step0_lps[a].empty());
+                if (!off.step0_lps[a].empty() && !on.step0_lps[a].empty()) {
+                    const double c = LogprobCosineSimilarity(off.step0_lps[a], on.step0_lps[a]);
+                    min_cos = std::min(min_cos, c);
+                }
+            }
+            CHECK(tok_match == tok_total);
+            CHECK(min_cos >= 0.999999);
+
+            std::printf(
+                "[PATCH0009-MT] N=%zu T=%d | off=%.3f ms/dec (%.2fx vs 1T) | on=%.3f ms/dec (%.2fx vs 1T) | "
+                "speedup=%.2fx | saved_bytes=%llu saved_reads=%llu | min_cos=%.7f tok=%zu/%zu\n",
+                n_agents, n_threads, off.median_decode_ms, off_scale, on.median_decode_ms, on_scale,
+                speedup, static_cast<unsigned long long>(on.saved_kv_bytes_per_iter),
+                static_cast<unsigned long long>(on.saved_kv_reads_per_iter),
+                min_cos, tok_match, tok_total);
+            std::fflush(stdout);
+
+            if (!first_row) js << ",\n";
+            first_row = false;
+            js << "    {\"N\": " << n_agents << ", \"n_threads\": " << n_threads
+               << ", \"off_median_ms_decode\": " << off.median_decode_ms
+               << ", \"on_median_ms_decode\": " << on.median_decode_ms
+               << ", \"off_median_e2e_ms\": " << off.median_e2e_ms
+               << ", \"on_median_e2e_ms\": " << on.median_e2e_ms
+               << ", \"speedup_off_over_on\": " << speedup
+               << ", \"off_scaling_vs_1t\": " << off_scale
+               << ", \"on_scaling_vs_1t\": " << on_scale
+               << ", \"executed_saved_kv_bytes\": " << on.saved_kv_bytes_per_iter
+               << ", \"executed_saved_kv_reads\": " << on.saved_kv_reads_per_iter
+               << ", \"fused_decode_steps\": " << on.fused_steps_per_iter
+               << ", \"min_cos\": " << min_cos
+               << ", \"token_match\": \"" << tok_match << "/" << tok_total << "\"}";
+        }
+    }
+    js << "\n  ]\n}\n";
+
+    std::ofstream ofs(out_path_env, std::ios::binary | std::ios::trunc);
+    REQUIRE(ofs.is_open());
+    ofs << js.str();
 }

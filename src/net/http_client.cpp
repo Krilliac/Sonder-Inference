@@ -625,6 +625,9 @@ Status validate_http_request(const HttpRequest& request) {
             return Status(ErrorCode::invalid_argument, "http Content-Type contains a control or non-ASCII character");
         }
     }
+    if (!request.use_tls && request.tls.has_pin()) {
+        return Status(ErrorCode::invalid_argument, "TLS certificate pin requires HTTPS (use_tls=true)");
+    }
     return validate_request_headers(request.headers);
 }
 

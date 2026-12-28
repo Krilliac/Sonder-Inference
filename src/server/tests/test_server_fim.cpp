@@ -457,3 +457,87 @@ TEST_CASE("fim capability: not advertised for a model without FIM tokens or a ba
         CHECK_FALSE(get(f.port, "/v1/sonder/identity").json().find("capabilities")->find("fim")->as_bool());
     }
 }
+
+TEST_CASE("fim diagnostic: raw FIM tags in /v1/completions prompt emit X-Sonder-Warning and sonder.warnings") {
+    using sonder::inference::server::detail::has_raw_fim_tags_in_completion_prompt;
+
+    // Pure detector unit checks.
+    CHECK(has_raw_fim_tags_in_completion_prompt("<|fim_prefix|>def add(a, b):\n<|fim_suffix|>    return out\n<|fim_middle|>"));
+    CHECK(has_raw_fim_tags_in_completion_prompt("<|fim_prefix|>prefix only<|fim_middle|>"));
+    CHECK(has_raw_fim_tags_in_completion_prompt("<fim_prefix>def f():<fim_suffix>pass<fim_middle>"));
+    CHECK(has_raw_fim_tags_in_completion_prompt("<|file_sep|>src/a.py\ndef a(): pass\n<|file_sep|>src/b.py\n"));
+    CHECK_FALSE(has_raw_fim_tags_in_completion_prompt("plain completion prompt without FIM tags"));
+    CHECK_FALSE(has_raw_fim_tags_in_completion_prompt("single marker mention <|fim_prefix|> in docs"));
+
+    auto be = std::make_shared<FimBackend>(true, true);
+    Fixture f(fim_options(be));
+
+    // 1. Non-streaming /v1/completions with raw <|fim_prefix|>...<|fim_middle|> and NO `suffix`
+    //    preserves 100% OpenAI text_completion JSON compatibility while setting X-Sonder-Warning
+    //    and sonder.warnings pointing to POST /v1/infill.
+    const Reply raw_nonstream = post(
+        f.port, "/v1/completions",
+        R"({"prompt":"<|fim_prefix|>def f(x):\n<|fim_suffix|>    return y\n<|fim_middle|>","max_tokens":4})");
+    REQUIRE_MESSAGE(raw_nonstream.status == 200, raw_nonstream.body);
+    CHECK(raw_nonstream.has_header("x-sonder-warning"));
+    CHECK(raw_nonstream.header("x-sonder-warning").find("/v1/infill") != std::string::npos);
+    CHECK(raw_nonstream.header("x-sonder-warning").find("parse_special=false") != std::string::npos);
+    const json::Value doc = raw_nonstream.json();
+    CHECK(doc.find("object")->as_string() == "text_completion");
+    REQUIRE(doc.find("choices") != nullptr);
+    CHECK(doc.find("choices")->as_array()[0].find("text")->as_string() == "mid");
+    REQUIRE(doc.find("usage") != nullptr);
+    const json::Value* warnings = doc.find("sonder")->find("warnings");
+    REQUIRE(warnings != nullptr);
+    REQUIRE(warnings->is_array());
+    REQUIRE(warnings->as_array().size() == 1u);
+    CHECK(warnings->as_array()[0].as_string().find("/v1/infill") != std::string::npos);
+
+    // 1b. Repo-context <|file_sep|>-only prompt sent to /v1/completions without `suffix` also
+    //     emits X-Sonder-Warning and sonder.warnings.
+    const Reply raw_filesep = post(
+        f.port, "/v1/completions",
+        R"({"prompt":"<|file_sep|>a.py\ndef a(): return 1\n<|file_sep|>b.py\ndef b(): ","max_tokens":4})");
+    REQUIRE_MESSAGE(raw_filesep.status == 200, raw_filesep.body);
+    CHECK(raw_filesep.has_header("x-sonder-warning"));
+    CHECK(raw_filesep.header("x-sonder-warning").find("/v1/infill") != std::string::npos);
+    REQUIRE(raw_filesep.json().find("sonder")->find("warnings") != nullptr);
+    CHECK(raw_filesep.json().find("sonder")->find("warnings")->as_array()[0].as_string().find("/v1/infill") !=
+          std::string::npos);
+
+    // 2. Streaming /v1/completions with raw FIM tags also carries X-Sonder-Warning in HTTP headers
+    //    and sonder.warnings on the terminal SSE chunk before [DONE].
+    const Reply raw_stream = post(
+        f.port, "/v1/completions",
+        R"({"prompt":"<|fim_prefix|>def f(x):\n<|fim_middle|>","max_tokens":4,"stream":true})");
+    REQUIRE_MESSAGE(raw_stream.status == 200, raw_stream.body);
+    CHECK(raw_stream.has_header("x-sonder-warning"));
+    CHECK(raw_stream.header("x-sonder-warning").find("/v1/infill") != std::string::npos);
+    const auto events = sse_events(raw_stream.body);
+    REQUIRE(events.size() >= 2u);
+    const json::Value* stream_warnings = events.back().find("sonder")->find("warnings");
+    REQUIRE(stream_warnings != nullptr);
+    REQUIRE(stream_warnings->is_array());
+    CHECK(stream_warnings->as_array()[0].as_string().find("/v1/infill") != std::string::npos);
+
+    // 3. Proper FIM requests (`suffix` on /v1/completions, or POST /v1/infill) and ordinary prompts
+    //    do NOT emit X-Sonder-Warning or sonder.warnings, even if user text mentionsFIM tags.
+    const Reply proper_suffix = post(
+        f.port, "/v1/completions",
+        R"({"prompt":"<|fim_prefix|>","suffix":"<|fim_middle|>","max_tokens":4})");
+    REQUIRE_MESSAGE(proper_suffix.status == 200, proper_suffix.body);
+    CHECK_FALSE(proper_suffix.has_header("x-sonder-warning"));
+    CHECK(proper_suffix.json().find("sonder")->find("warnings") == nullptr);
+
+    const Reply proper_infill = post(
+        f.port, "/v1/infill",
+        R"({"input_prefix":"def f(x):\n","input_suffix":"    return y\n","n_predict":4})");
+    REQUIRE_MESSAGE(proper_infill.status == 200, proper_infill.body);
+    CHECK_FALSE(proper_infill.has_header("x-sonder-warning"));
+    CHECK(proper_infill.json().find("sonder")->find("warnings") == nullptr);
+
+    const Reply plain = post(f.port, "/v1/completions", R"({"prompt":"def f(x):","max_tokens":4})");
+    REQUIRE_MESSAGE(plain.status == 200, plain.body);
+    CHECK_FALSE(plain.has_header("x-sonder-warning"));
+    CHECK(plain.json().find("sonder")->find("warnings") == nullptr);
+}

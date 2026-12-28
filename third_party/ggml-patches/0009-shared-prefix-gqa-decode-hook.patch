@@ -1,0 +1,282 @@
+diff --git a/include/llama.h b/include/llama.h
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1137,6 +1137,48 @@
+     // Set abort callback
+     LLAMA_API void llama_set_abort_callback(struct llama_context * ctx, ggml_abort_callback abort_callback, void * abort_callback_data);
+ 
++    // Optional Sonder CPU shared-prefix FlashAttention hook (returns a GGML_TYPE_F32
++    // tensor of shape [head_dim, n_head, n_tokens, 1] or NULL to fall back to upstream
++    // ggml_flash_attn_ext / ggml_flash_attn_ext_rows).
++    typedef struct ggml_tensor * (*llama_sonder_shared_prefix_fa_hook_fn)(
++            struct ggml_context * ctx,
++            struct ggml_tensor  * q,
++            struct ggml_tensor  * k,
++            struct ggml_tensor  * v,
++            struct ggml_tensor  * kq_mask,
++            struct ggml_tensor  * kv_rows,
++            float                 kq_scale,
++            int                   il,
++            void                * user_data);
++
++    LLAMA_API void llama_sonder_set_shared_prefix_fa_hook(
++            struct llama_context                 * ctx,
++            llama_sonder_shared_prefix_fa_hook_fn  hook,
++            void                                 * user_data);
++
++    // Borrowed native tensors. Valid only for the lifetime of the loaded model.
++    struct llama_sonder_moe_layer {
++        const struct ggml_tensor * gamma;
++        const struct ggml_tensor * router;
++        const struct ggml_tensor * bias;
++        const struct ggml_tensor * gate;
++        const struct ggml_tensor * up;
++        const struct ggml_tensor * down;
++        const struct ggml_tensor * shared_gate;
++        const struct ggml_tensor * shared_up;
++        const struct ggml_tensor * shared_down;
++        float eps;
++    };
++    // Returns 1 for eligible routing semantics, 0 for a dense lead, -1 otherwise.
++    LLAMA_API int llama_sonder_get_moe_layer(const struct llama_context * ctx, int il,
++                                             struct llama_sonder_moe_layer * out);
++    // Return a delta for raw post-attention input, or NULL for the stock FFN.
++    typedef struct ggml_tensor * (*llama_sonder_moe_fn)(
++            struct ggml_context *, struct ggml_tensor *, int il, void * user_data);
++    typedef bool (*llama_sonder_moe_failed_fn)(void * user_data);
++    LLAMA_API void llama_sonder_set_moe_hook(struct llama_context * ctx, llama_sonder_moe_fn fn,
++                                             llama_sonder_moe_failed_fn failed, void * user_data);
++
+     // Wait until all computations are finished
+     // This is automatically done when using one of the functions below to obtain the computation results
+     // and is not necessary to call it explicitly in most cases
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -6,6 +6,16 @@
+ #include <vector>
+ 
+ #define LLAMA_MAX_SEQ 256
++
++struct llama_sonder_fa_hook {
++    llama_sonder_shared_prefix_fa_hook_fn fn;
++    void * ud;
++};
++struct llama_sonder_moe_hook {
++    llama_sonder_moe_fn fn;
++    llama_sonder_moe_failed_fn failed;
++    void * ud;
++};
+ 
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
+@@ -70,6 +80,9 @@
+     ggml_backend_sched_eval_callback cb_eval;
+     void * cb_eval_user_data;
+ 
++    const llama_sonder_fa_hook  * sonder_fa_hook  = nullptr;
++    const llama_sonder_moe_hook * sonder_moe_hook = nullptr;
++
+     llama_context * ctx_other;
+ 
+     // context whose h_nextn device buffer holds the state rows of a batch, see llama_set_ctx_state_src()
+diff --git a/src/llama-context.h b/src/llama-context.h
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -120,6 +120,8 @@
+     void set_n_threads(int32_t n_threads, int32_t n_threads_batch);
+ 
+     void set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data);
++    void set_sonder_moe_hook(llama_sonder_moe_fn fn, llama_sonder_moe_failed_fn failed, void * user_data);
++    void set_sonder_fa_hook(llama_sonder_shared_prefix_fa_hook_fn hook, void * user_data);
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
+@@ -517,4 +519,8 @@
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++
++    // Stable until the next setter call. Setters invalidate cached graphs.
++    llama_sonder_fa_hook  sonder_fa{};
++    llama_sonder_moe_hook sonder_moe{};
+ };
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -1390,6 +1390,18 @@
+     cparams.n_threads_batch = n_threads_batch;
+ }
+ 
++void llama_context::set_sonder_fa_hook(llama_sonder_shared_prefix_fa_hook_fn hook, void * user_data) {
++    sonder_fa = {hook, user_data};
++    cparams.sonder_fa_hook = hook ? &sonder_fa : nullptr;
++    gf_res_prev_active = nullptr;
++}
++
++void llama_context::set_sonder_moe_hook(llama_sonder_moe_fn fn, llama_sonder_moe_failed_fn failed, void * user_data) {
++    sonder_moe = {fn, failed, user_data};
++    cparams.sonder_moe_hook = fn && failed ? &sonder_moe : nullptr;
++    gf_res_prev_active        = nullptr;
++}
++
+ void llama_context::set_abort_callback(bool (*abort_callback)(void * data), void * abort_callback_data) {
+     LLAMA_LOG_DEBUG("%s: call\n", __func__);
+ 
+@@ -1833,7 +1845,7 @@
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams)) {
++    if (!graph_reuse_disable && !cparams.sonder_fa_hook && gf_res_prev_active == res && res->can_reuse(gparams)) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -1876,6 +1888,14 @@
+     }
+ 
+     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
++    if (const auto * hook = cparams.sonder_moe_hook) {
++        // The opt-in path is synchronous CPU only. Never expose partial logits.
++        if (hook->failed(hook->ud)) {
++            gf_res_prev_active = nullptr;
++            ret = GGML_STATUS_FAILED;
++            return nullptr;
++        }
++    }
+     if (status != GGML_STATUS_SUCCESS) {
+         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
+         ret = status;
+@@ -4699,6 +4719,52 @@
+     ctx->set_abort_callback(abort_callback, abort_callback_data);
+ }
+ 
++void llama_sonder_set_moe_hook(llama_context * ctx, llama_sonder_moe_fn fn,
++                                llama_sonder_moe_failed_fn failed, void * user_data) {
++    if (ctx) {
++        ctx->set_sonder_moe_hook(fn, failed, user_data);
++    }
++}
++
++int llama_sonder_get_moe_layer(const llama_context * ctx, int il, llama_sonder_moe_layer * out) {
++    if (!ctx || !out || il < 0) {
++        return -1;
++    }
++    const auto & m = ctx->get_model();
++    const auto & h = m.hparams;
++    const auto & cp = ctx->get_cparams();
++    const auto i = static_cast<uint32_t>(il);
++    if (m.arch != LLM_ARCH_GLM4_MOE || i >= h.n_layer() || i >= m.layers.size() ||
++        h.n_layer_nextn || h.n_embd != 2048 || h.n_expert < 3 || h.n_expert > 16 ||
++        h.n_expert_used() != 2 || h.n_expert_used(i) != 2 || h.n_expert_shared != 1 ||
++        h.swiglu_clamp_exp[i] > 1e-6f || h.swiglu_clamp_shexp[i] > 1e-6f ||
++        h.n_expert_groups > 1 || h.expert_gating_func != LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX ||
++        !h.expert_weights_norm || h.expert_weights_norm_eps != 0.0f ||
++        (h.expert_weights_scale != 0.0f && h.expert_weights_scale != 1.0f) ||
++        cp.training || cp.moe_random_routing || cp.moe_cache_size ||
++        !m.hdmd.rot.empty() || !m.w_scales.scale.empty() || !m.w_scales.input_scale.empty()) {
++        return -1;
++    }
++    if (i < h.n_layer_dense_lead) {
++        return 0;
++    }
++    const auto & l = m.layers[i];
++    *out = { l.attn_post_norm, l.ffn_gate_inp, l.ffn_exp_probs_b,
++             l.ffn_gate_exps, l.ffn_up_exps, l.ffn_down_exps,
++             l.ffn_gate_shexp, l.ffn_up_shexp, l.ffn_down_shexp, h.f_norm_rms_eps };
++    return 1;
++}
++
++void llama_sonder_set_shared_prefix_fa_hook(
++        llama_context * ctx,
++        llama_sonder_shared_prefix_fa_hook_fn hook,
++        void * user_data) {
++    if (ctx == nullptr) {
++        return;
++    }
++    ctx->set_sonder_fa_hook(hook, user_data);
++}
++
+ void llama_set_embeddings(llama_context * ctx, bool embeddings) {
+     ctx->set_embeddings(embeddings);
+ }
+diff --git a/src/llama-graph.cpp b/src/llama-graph.cpp
+--- a/src/llama-graph.cpp
++++ b/src/llama-graph.cpp
+@@ -3247,20 +3247,37 @@
+             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
+         }
+ 
+-        if (kv_rows) {
+-            cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
+-                                           hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+-        } else {
+-            cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
+-                                      hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
+-        }
+-        res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
+-
+-        ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
+-        ggml_flash_attn_ext_set_sinks(cur, sinks);
+-        GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
+-        ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
+-        ggml_prec_set_acc(cur, GGML_PREC_F32);
++        cur = nullptr;
++        if (cparams.sonder_fa_hook &&
++            (n_stream == 1 || (kv_rows != nullptr && k->ne[3] == 1 && v->ne[3] == 1)) &&
++            !v_trans && !bias && !sinks && !v_mla &&
++            !k_scale && !v_scale && n_kv_max == 0 && hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap &&
++            q->type == GGML_TYPE_F32 &&
++            ((k->type == GGML_TYPE_BF16 && v->type == GGML_TYPE_BF16) ||
++             (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0) ||
++             (k->type == GGML_TYPE_Q4_0 && v->type == GGML_TYPE_Q4_0)) &&
++            q->ne[1] * q->ne[3] >= 2 && k->ne[0] == v->ne[0] && q->ne[0] == k->ne[0] &&
++            k->ne[2] > 0 && (q->ne[2] % k->ne[2]) == 0 &&
++            kq_mask != nullptr && kq_mask->ne[1] == q->ne[1] && kq_mask->ne[3] == q->ne[3] &&
++            (kq_mask->type == GGML_TYPE_F16 || kq_mask->type == GGML_TYPE_F32)) {
++            cur = cparams.sonder_fa_hook->fn(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, il, cparams.sonder_fa_hook->ud);
++        }
++        if (cur == nullptr) {
++            if (kv_rows) {
++                cur = ggml_flash_attn_ext_rows(ctx0, q, k, v, kq_mask, kv_rows, kq_scale, hparams.f_max_alibi_bias,
++                                               hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++            } else {
++                cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
++                                          hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
++            }
++            res->add_fused_node({kv_rows ? LLM_FUSED_OP_FLASH_ATTN_KV_ROWS : LLM_FUSED_OP_FLASH_ATTN, cur, il});
++
++            ggml_flash_attn_ext_set_bias(cur, bias, bias_idxs);
++            ggml_flash_attn_ext_set_sinks(cur, sinks);
++            GGML_ASSERT(n_kv_max >= 0 && n_kv_max <= INT32_MAX);
++            ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
++            ggml_prec_set_acc(cur, GGML_PREC_F32);
++        }
+ 
+         if (v_mla) {
+ #if 0
+diff --git a/src/models/glm4-moe.cpp b/src/models/glm4-moe.cpp
+--- a/src/models/glm4-moe.cpp
++++ b/src/models/glm4-moe.cpp
+@@ -382,6 +382,21 @@
+         }
+         ggml_tensor * ffn_inp = ggml_add(ctx0, cur, inpSA);
+         cb(ffn_inp, "ffn_inp", il);
++
++        // K1 consumes pre-norm activations. Preserve upstream adapters, residual and cvec.
++        cur = nullptr;
++        if (cparams.sonder_moe_hook && !cparams.training && !cparams.moe_random_routing &&
++                loras && loras->empty() && static_cast<uint32_t>(il) >= hparams.n_layer_dense_lead) {
++            const auto & hook = *cparams.sonder_moe_hook;
++            cur = hook.fn(ctx0, ffn_inp, il, hook.ud);
++        }
++        if (cur) {
++            cb(cur, "ffn_out", il);
++            cur = ggml_add(ctx0, cur, ffn_inp);
++            inpL = build_cvec(cur, il);
++            cb(inpL, "l_out", il);
++            continue;
++        }
+ 
+         // Post-attention norm
+         cur = build_norm(ffn_inp, model.layers[il].attn_post_norm, NULL, LLM_NORM_RMS, il);

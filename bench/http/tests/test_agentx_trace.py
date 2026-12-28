@@ -746,3 +746,94 @@ def test_hostile_metrics_and_cli_trace_inputs(tmp_path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_wave15n_skip_oversized_policy_and_cli_flag(tmp_path):
+    from httpbench.agentx import load_and_fit_weka_traces, TRACE_FIT_MODES
+
+    assert "skip_oversized" in TRACE_FIT_MODES
+    trace_file = tmp_path / "boundary.jsonl"
+    rows = [
+        {"id": "t_under", "requests": [{"t": 0.0, "in": 99, "out": 1, "hash_ids": [1]}]},   # peak=100 (limit-1 at 101)
+        {"id": "t_exact", "requests": [{"t": 0.0, "in": 100, "out": 1, "hash_ids": [2]}]},  # peak=101 (exact limit)
+        {"id": "t_over", "requests": [{"t": 0.0, "in": 101, "out": 1, "hash_ids": [3]}]},   # peak=102 (limit+1)
+        {"id": "t_multi_peak", "requests": [
+            {"t": 0.0, "in": 10, "out": 1, "hash_ids": [4]},
+            {"t": 1.0, "in": 90, "out": 20, "hash_ids": [5]},  # peak=110 > 101
+        ]},
+        {"id": "t_keep_last", "requests": [{"t": 0.0, "in": 50, "out": 10, "hash_ids": [6]}]},
+    ]
+    trace_file.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    batch = load_and_fit_weka_traces(trace_file, max_context_length=101, trace_fit="skip_oversized")
+    assert [t.trace_id for t in batch.traces] == ["t_under", "t_exact", "t_keep_last"]
+    assert batch.trace_fit == "skip_oversized"
+    assert batch.max_context_length == 101
+    assert len(batch.skipped_traces) == 2
+    assert [s["trace_id"] for s in batch.skipped_traces] == ["t_over", "t_multi_peak"]
+    assert all(s["policy"] == "skip_oversized" for s in batch.skipped_traces)
+    assert all(s["max_context_length"] == 101 for s in batch.skipped_traces)
+
+    # Conflicting --trace-fit and --oversized-policy fails closed with exit code 2.
+    rc = bench_http.main([
+        "run", "--base-url", "http://127.0.0.1:1",
+        "--trace-file", str(trace_file),
+        "--trace-fit", "scale",
+        "--oversized-policy", "skip",
+    ])
+    assert rc == 2
+
+    # End-to-end --oversized-policy skip receipt JSON records skipped_traces and max_context_length.
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class _SkipHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args):
+            return
+        def do_GET(self):
+            if self.path == "/v1/models":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"mock"}]}')
+                return
+            self.send_response(404)
+            self.end_headers()
+        def do_POST(self):
+            n = int(self.headers.get("Content-Length") or 0)
+            _ = self.rfile.read(n)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"choices":[{"index":0,"delta":{"content":"ok"}}]}\n\n'
+                b'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}}\n\n'
+                b'data: [DONE]\n\n'
+            )
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SkipHandler)
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        out_prefix = tmp_path / "skip_receipt"
+        rc_ok = bench_http.main([
+            "run", "--base-url", f"http://127.0.0.1:{srv.server_port}",
+            "--trace-file", str(trace_file),
+            "--max-context-length", "101",
+            "--max-traces", "5",
+            "--oversized-policy", "skip",
+            "--concurrency-levels", "1",
+            "--idle-time-scale", "0",
+            "--out", str(out_prefix), "--quiet",
+        ])
+        assert rc_ok == 0
+        receipt = json.loads(out_prefix.with_suffix(".json").read_text(encoding="utf-8"))
+        sc0 = receipt["scenarios"][0]
+        assert sc0["trace_fit"] == "skip_oversized"
+        assert sc0["max_context_length"] == 101
+        assert len(sc0["skipped_traces"]) == 2
+        assert [s["trace_id"] for s in sc0["skipped_traces"]] == ["t_over", "t_multi_peak"]
+        assert all(s["policy"] == "skip_oversized" for s in sc0["skipped_traces"])
+    finally:
+        srv.shutdown()
+        srv.server_close()
+

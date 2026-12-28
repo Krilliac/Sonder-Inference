@@ -112,12 +112,12 @@ PrefixWarmup::PrefixWarmup(const LlamaServerBackendOptions &options)
       poll_interval_(options.poll_interval) {
     request_.connect_timeout = options.connect_timeout;
     request_.total_timeout = options.request_timeout;
-    request_.tls.ca_bundle_path = options.tls.ca_bundle_path;
-    request_.tls.pinned_sha256 = options.tls.pinned_sha256;
-    request_.tls.pinned_cert_path = options.tls.pinned_cert_path;
-    request_.tls.insecure_skip_verify = options.tls.insecure_skip_verify;
-    request_.tls.server_name = options.tls.server_name;
-    request_.tls.handshake_timeout = options.tls.handshake_timeout;
+    tls_.ca_bundle_path = options.tls.ca_bundle_path;
+    tls_.pinned_sha256 = options.tls.pinned_sha256;
+    tls_.pinned_cert_path = options.tls.pinned_cert_path;
+    tls_.insecure_skip_verify = options.tls.insecure_skip_verify;
+    tls_.server_name = options.tls.server_name;
+    tls_.handshake_timeout = options.tls.handshake_timeout;
     if (!options_.messages_file.empty()) {
         status_.emplace();
         status_->status = "pending";
@@ -207,6 +207,11 @@ Status PrefixWarmup::replay(const std::string &base_url, bool wait_for_health, c
     request.host = url->host;
     request.port = url->port;
     request.use_tls = url->scheme == "https";
+    if (request.use_tls) {
+        request.tls = tls_;
+    } else {
+        request.tls = {};
+    }
     const auto target = [&](const char *path) { return (url->path == "/" ? "" : url->path) + path; };
     if (wait_for_health) {
         const auto deadline = Clock::now() + startup_timeout_;

@@ -44,6 +44,9 @@ struct PlacementPlanRequest {
     // inside discrete + iGPU UMA with zero CPU spill.
     bool allow_hybrid_gpu_spread = true;
     std::string device_hint;  // optional e.g. "CUDA0", "ROCm0", "Vulkan0", "multi", "cpu"
+    // Opt-in policy restricting eligible GPU classes (e.g. kIntegratedGpuOnly filters
+    // out all discrete adapters so sidecar/background workloads allocate 0.0 MiB dGPU VRAM).
+    DeviceSelectionPolicy device_policy = DeviceSelectionPolicy::kAuto;
     // Opt-in OCP FP8 (f8_e4m3, 1.0 byte/elem) initial KV cache on supported GPUs (Ada/Blackwell).
     bool prefer_fp8_kv = false;
     // Optional CPU topology hints for physical-core thread recommendations on CPU-offloaded MoE
@@ -89,6 +92,7 @@ struct PlacementPlan {
     bool fits_in_vram = false;
     bool fits_in_host_ram = true;
     bool uma_mode = false;
+    DeviceSelectionPolicy device_policy = DeviceSelectionPolicy::kAuto;
     // True when every model layer and MoE expert fits on GPU(s) with zero CPU
     // layer/expert/KV spill (excludes token_embd which llama.cpp keeps on host).
     bool zero_cpu_spill = false;

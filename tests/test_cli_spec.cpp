@@ -707,5 +707,82 @@ TEST_CASE("cli reblock-pq2: command spec and core GGUF re-block + verify on non-
     CHECK(jparsed->find("reblocked_tensors")->as_uint() == 1u);
     CHECK(jparsed->find("copied_tensors")->as_uint() == 1u);
     REQUIRE(verify_pq2_to_q2_gguf(cli_in, cli_out).ok());
+
+    // Wave-15H: standalone `reblock-pq2 --input <pq2> --verify <q2> --json`
+    const std::filesystem::path ver_json = dir / "cli-verify.json";
+#if defined(_WIN32)
+    const std::string ver_cmd = "\"\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                "\" --verify \"" + cli_out.string() + "\" --json > \"" + ver_json.string() + "\"\"";
+#else
+    const std::string ver_cmd = "\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                "\" --verify \"" + cli_out.string() + "\" --json > \"" + ver_json.string() + "\"";
 #endif
+    CHECK(std::system(ver_cmd.c_str()) == 0);
+    {
+        std::ifstream vf(ver_json, std::ios::binary);
+        REQUIRE(vf.good());
+        const std::string vbody((std::istreambuf_iterator<char>(vf)), std::istreambuf_iterator<char>());
+        const auto vparsed = json::parse(vbody);
+        REQUIRE_MESSAGE(vparsed.ok(), vparsed.status().to_string());
+        CHECK(vparsed->find("schema")->as_string() == "sonder.inference.pq2_reblock/1");
+        CHECK(vparsed->find("mode")->as_string() == "verify");
+        CHECK(vparsed->find("verified")->as_bool());
+    }
+
+    // Mutated Q2_0 file must fail standalone `--verify` with non-zero exit code.
+    const std::filesystem::path bad_q2 = dir / "cli-bad-q2.gguf";
+    {
+        std::ifstream src(cli_out, std::ios::binary);
+        std::string content((std::istreambuf_iterator<char>(src)), std::istreambuf_iterator<char>());
+        REQUIRE(content.size() > 64u);
+        content.back() = static_cast<char>(content.back() ^ 0xFF);
+        std::ofstream dst(bad_q2, std::ios::binary | std::ios::trunc);
+        dst.write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+    const std::filesystem::path bad_ver_json = dir / "cli-verify-bad.json";
+#if defined(_WIN32)
+    const std::string bad_ver_cmd = "\"\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                    "\" --verify \"" + bad_q2.string() + "\" --json > \"" + bad_ver_json.string() + "\"\"";
+#else
+    const std::string bad_ver_cmd = "\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                    "\" --verify \"" + bad_q2.string() + "\" --json > \"" + bad_ver_json.string() + "\"";
+#endif
+    CHECK(std::system(bad_ver_cmd.c_str()) != 0);
+    {
+        std::ifstream bf(bad_ver_json, std::ios::binary);
+        REQUIRE(bf.good());
+        const std::string bbody((std::istreambuf_iterator<char>(bf)), std::istreambuf_iterator<char>());
+        const auto bparsed = json::parse(bbody);
+        REQUIRE_MESSAGE(bparsed.ok(), bparsed.status().to_string());
+        CHECK(bparsed->find("mode")->as_string() == "verify");
+        CHECK_FALSE(bparsed->find("verified")->as_bool());
+        CHECK(bparsed->find("error") != nullptr);
+    }
+
+    // Mutually exclusive flags must return usage error (2).
+#if defined(_WIN32)
+    const std::string conflict_cmd = "\"\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                     "\" --inspect --verify \"" + cli_out.string() + "\"\"";
+#else
+    const std::string conflict_cmd = "\"" + exe + "\" reblock-pq2 --input \"" + cli_in.string() +
+                                     "\" --inspect --verify \"" + cli_out.string() + "\"";
+#endif
+    CHECK(std::system(conflict_cmd.c_str()) != 0);
+#endif
+}
+
+TEST_CASE("wave15h: cli spec includes reblock-pq2 --verify and plan --device-policy") {
+    const auto* reb = cli::find_command("reblock-pq2");
+    REQUIRE(reb != nullptr);
+    CHECK(reb->find("verify") != nullptr);
+    cli::ParsedCommand parsed;
+    std::string err;
+    CHECK(cli::parse_command(*reb, {"--input", "a.gguf", "--verify", "b.gguf", "--json"}, parsed, err));
+    CHECK(parsed.get("verify") == std::optional<std::string>("b.gguf"));
+
+    const auto* plan_cmd = cli::find_command("plan");
+    REQUIRE(plan_cmd != nullptr);
+    CHECK(plan_cmd->find("device-policy") != nullptr);
+    CHECK(cli::parse_command(*plan_cmd, {"--model", "m.gguf", "--device-policy", "igpu-only", "--json"}, parsed, err));
+    CHECK(parsed.get("device-policy") == std::optional<std::string>("igpu-only"));
 }

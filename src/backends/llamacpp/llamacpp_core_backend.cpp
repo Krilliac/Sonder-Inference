@@ -35,14 +35,19 @@
 #include "common/diag_log.hpp"
 #include "common/sha256.hpp"
 #include "device_health.hpp"
+#include "wave15k_diag_helpers.hpp"
 #include "fim_prompt.hpp"
 #include "graph_telemetry.hpp"
+#include "si_hint_wire.hpp"
 #include "kv_sequence_events.hpp"
 #include "kv_telemetry.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 #include "sonder/inference/backends/llamacpp.hpp"
 #include "sonder/inference/coopmat_canary.hpp"
 #include "sonder/inference/json.hpp"
+#if defined(SONDER_HAS_SERVER)
+#include "sonder/inference/moe_routing_telemetry.hpp"
+#endif
 #include "json_schema_normalize.hpp"
 #include "kv_policy.hpp"
 #include "llguidance_sampler.hpp"
@@ -62,6 +67,179 @@ namespace sonder::inference {
 namespace llamacpp_detail {
 
 namespace {
+
+constexpr std::size_t kWave15rWireMaxBytes = 4096u;
+
+bool IsPrintableAsciiBounded(std::string_view s, std::size_t max_len) noexcept {
+    if (s.size() > max_len) return false;
+    for (const char ch : s) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c < 0x20u || c > 0x7Eu) return false;
+    }
+    return true;
+}
+
+struct KvPrefixInspectWireRequest {
+    std::string principal_sha256;
+    std::string scope_sha256;
+    std::string model_id;
+    std::string tokenizer;
+    std::string chat_template;
+};
+
+Result<KvPrefixInspectWireRequest> ParseKvPrefixInspectRequestJson(std::string_view raw) {
+    if (raw.empty() || raw.size() > kWave15rWireMaxBytes) {
+        return Status(ErrorCode::invalid_argument, "invalid kv_prefix_inspect request size");
+    }
+    const auto parsed = json::parse(raw, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                           /*reject_duplicate_keys=*/true});
+    if (!parsed.ok()) {
+        return Status(ErrorCode::invalid_argument, "malformed kv_prefix_inspect JSON: " + parsed.status().message());
+    }
+    if (!parsed.value().is_object()) {
+        return Status(ErrorCode::invalid_argument, "kv_prefix_inspect payload must be a JSON object");
+    }
+    const json::Object& obj = parsed.value().as_object();
+    bool has_schema = false;
+    bool has_principal = false;
+    bool has_scope = false;
+    KvPrefixInspectWireRequest req{};
+    for (const auto& [k, v] : obj) {
+        if (k == "schema") {
+            if (!v.is_string() || v.as_string() != "sonder.runtime.kv_prefix_inspect/1") {
+                return Status(ErrorCode::invalid_argument, "invalid schema for kv_prefix_inspect");
+            }
+            has_schema = true;
+        } else if (k == "principal_sha256") {
+            if (!v.is_string() || !sonder::backends::llamacpp::kv_hint::wire_detail::IsHex(v.as_string())) {
+                return Status(ErrorCode::invalid_argument, "principal_sha256 must be 64 lowercase hex");
+            }
+            req.principal_sha256 = v.as_string();
+            has_principal = true;
+        } else if (k == "scope_sha256") {
+            if (!v.is_string() || !sonder::backends::llamacpp::kv_hint::wire_detail::IsHex(v.as_string())) {
+                return Status(ErrorCode::invalid_argument, "scope_sha256 must be 64 lowercase hex");
+            }
+            req.scope_sha256 = v.as_string();
+            has_scope = true;
+        } else if (k == "model_id") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "model_id must be printable ASCII <= 128 chars");
+            }
+            req.model_id = v.as_string();
+        } else if (k == "tokenizer") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "tokenizer must be printable ASCII <= 128 chars");
+            }
+            req.tokenizer = v.as_string();
+        } else if (k == "chat_template") {
+            if (!v.is_string() || !IsPrintableAsciiBounded(v.as_string(), 128u)) {
+                return Status(ErrorCode::invalid_argument, "chat_template must be printable ASCII <= 128 chars");
+            }
+            req.chat_template = v.as_string();
+        } else {
+            return Status(ErrorCode::invalid_argument, "unknown key in kv_prefix_inspect payload: " + k);
+        }
+    }
+    if (!has_schema || !has_principal || !has_scope) {
+        return Status(ErrorCode::invalid_argument,
+                      "kv_prefix_inspect requires schema, principal_sha256, and scope_sha256");
+    }
+    return req;
+}
+
+struct W2RepackPlanWireRequest {
+    std::string format;
+    std::uint64_t blocks = 0;
+    bool training_active = false;
+    bool igpu_available = false;
+    bool has_ccd1_us_per_group = false;
+    double ccd1_us_per_group = 0.0;
+};
+
+Result<W2RepackPlanWireRequest> ParseW2RepackPlanRequestJson(std::string_view raw) {
+    if (raw.empty() || raw.size() > kWave15rWireMaxBytes) {
+        return Status(ErrorCode::invalid_argument, "invalid w2_repack_plan request size");
+    }
+    const auto parsed = json::parse(raw, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                           /*reject_duplicate_keys=*/true});
+    if (!parsed.ok()) {
+        return Status(ErrorCode::invalid_argument, "malformed w2_repack_plan JSON: " + parsed.status().message());
+    }
+    if (!parsed.value().is_object()) {
+        return Status(ErrorCode::invalid_argument, "w2_repack_plan payload must be a JSON object");
+    }
+    const json::Object& obj = parsed.value().as_object();
+    bool has_schema = false;
+    bool has_format = false;
+    bool has_blocks = false;
+    bool has_training = false;
+    W2RepackPlanWireRequest req{};
+    for (const auto& [k, v] : obj) {
+        if (k == "schema") {
+            if (!v.is_string() || v.as_string() != "sonder.runtime.w2_repack_plan_request/1") {
+                return Status(ErrorCode::invalid_argument, "invalid schema for w2_repack_plan");
+            }
+            has_schema = true;
+        } else if (k == "format") {
+            if (!v.is_string() || (v.as_string() != "pq2_0" && v.as_string() != "q4_0")) {
+                return Status(ErrorCode::invalid_argument, "format must be pq2_0 or q4_0");
+            }
+            req.format = v.as_string();
+            has_format = true;
+        } else if (k == "blocks") {
+            if (!v.is_integer()) {
+                return Status(ErrorCode::invalid_argument, "blocks must be an integer");
+            }
+            const auto opt = v.try_as_int();
+            if (!opt.has_value() || *opt < 0 || *opt > 16777216) {
+                return Status(ErrorCode::invalid_argument, "blocks must be in [0, 16777216]");
+            }
+            req.blocks = static_cast<std::uint64_t>(*opt);
+            has_blocks = true;
+        } else if (k == "training_active") {
+            if (!v.is_bool()) {
+                return Status(ErrorCode::invalid_argument, "training_active must be a boolean");
+            }
+            req.training_active = v.as_bool();
+            has_training = true;
+        } else if (k == "igpu_available") {
+            if (!v.is_bool()) {
+                return Status(ErrorCode::invalid_argument, "igpu_available must be a boolean");
+            }
+            req.igpu_available = v.as_bool();
+        } else if (k == "ccd1_us_per_group") {
+            if (!v.is_number()) {
+                return Status(ErrorCode::invalid_argument, "ccd1_us_per_group must be a number");
+            }
+            double d = 0.0;
+            if (v.is_integer()) {
+                const auto opt = v.try_as_int();
+                if (!opt.has_value()) {
+                    return Status(ErrorCode::invalid_argument, "ccd1_us_per_group out of range");
+                }
+                d = static_cast<double>(*opt);
+            } else {
+                d = v.as_double();
+            }
+            if (!std::isfinite(d) || !(d > 0.0) || d > 1000.0) {
+                return Status(ErrorCode::invalid_argument, "ccd1_us_per_group must be finite in (0.0, 1000.0]");
+            }
+            req.ccd1_us_per_group = d;
+            req.has_ccd1_us_per_group = true;
+        } else {
+            return Status(ErrorCode::invalid_argument, "unknown key in w2_repack_plan payload: " + k);
+        }
+    }
+    if (!has_schema || !has_format || !has_blocks || !has_training) {
+        return Status(ErrorCode::invalid_argument,
+                      "w2_repack_plan requires schema, format, blocks, and training_active");
+    }
+    if (!req.has_ccd1_us_per_group) {
+        req.ccd1_us_per_group = (req.format == "pq2_0") ? 0.15071 : 0.40463;
+    }
+    return req;
+}
 
 std::uint64_t SaturatingAddU64(std::uint64_t a, std::uint64_t b) noexcept {
     return a > std::numeric_limits<std::uint64_t>::max() - b
@@ -210,6 +388,10 @@ void PopulateGenerateStats(const sonder::backends::llamacpp::GenerateResult& res
     BackendTimings timings;
     timings.prompt_n = evaluated;
     timings.cache_n = cached;
+    timings.spill_bytes = result.suspended_state_blob.size();
+    timings.spill_ns = result.spill_ns;
+    timings.restore_bytes = result.restored_bytes;
+    timings.restore_ns = result.restore_ns;
     timings.prompt_ms = prefill_ms;
     timings.predicted_n = generated;
     timings.predicted_ms = decode_ms;
@@ -422,6 +604,103 @@ llamacpp_detail::ProcessGpuMemoryProbe MakeDefaultGpuMemoryProbe(std::vector<std
     };
 }
 
+namespace {
+
+void ApplyCplmTree2BudgetFields(json::Object& cplm_obj,
+                                bool active,
+                                const std::string& schema,
+                                const std::string& sha256) {
+    if (active) {
+        cplm_obj.set("tree2_budget_active", true);
+        cplm_obj.set("tree2_budget_schema",
+                     schema.empty() ? std::string("cplm_tree2_budget_controller_v1") : schema);
+    } else if (!schema.empty()) {
+        cplm_obj.set("tree2_budget_schema", schema);
+    }
+    if (!sha256.empty()) {
+        cplm_obj.set("tree2_budget_sha256", sha256);
+    }
+}
+
+void ApplyCplmTree2LazyFields(json::Object& cplm_obj,
+                              bool active,
+                              const std::string& schema,
+                              const std::string& sha256) {
+    if (active) {
+        cplm_obj.set("tree2_lazy_active", true);
+        cplm_obj.set("tree2_lazy_schema",
+                     schema.empty() ? std::string("cplm_tree2_lazy_pregate_v1") : schema);
+    } else if (!schema.empty()) {
+        cplm_obj.set("tree2_lazy_schema", schema);
+    }
+    if (!sha256.empty()) {
+        cplm_obj.set("tree2_lazy_sha256", sha256);
+    }
+}
+
+json::Object BuildW2RepackObject(const lc::W2RepackDiagnostics& wr) {
+    return json::Object{
+        {"calls", wr.calls},
+        {"pq2_groups", wr.pq2_groups},
+        {"q4_groups", wr.q4_groups},
+        {"groups", wr.pq2_groups + wr.q4_groups},
+        {"ccd1_pinned", wr.ccd1_pinned},
+        {"last_elapsed_us", wr.last_elapsed_us}};
+}
+
+json::Object BuildLazyTree2CountersObject(const lc::Tree2LazyDiagnostics& tl) {
+    return json::Object{
+        {"calls", tl.calls},
+        {"ordinary_b1", tl.ordinary_b1},
+        {"root_b2", tl.root_b2},
+        {"preview_evals", tl.preview_evals},
+        {"greedy_fixed_b3_plus", tl.greedy_fixed_b3_plus},
+        {"fallback_uncalibrated", tl.fallback_uncalibrated}};
+}
+
+[[nodiscard]] std::uint64_t ComputeObservedRamWorkspaceBytes(
+    std::uint64_t q4_bytes,
+    std::uint64_t pq2_bytes) noexcept {
+    return (q4_bytes > std::numeric_limits<std::uint64_t>::max() - pq2_bytes)
+               ? std::numeric_limits<std::uint64_t>::max()
+               : (q4_bytes + pq2_bytes);
+}
+
+json::Object BuildSpeculativeDistributionObject(
+    const sonder::inference::SpeculativeDistributionDiagnostics& sd) {
+    return json::Object{
+        {"verifier_mode", std::string(sonder::inference::to_string(sd.verifier_mode))},
+        {"sample_count", sd.sample_count},
+        {"window_capacity", sd.window_capacity},
+        {"mean_expected_acceptance", sd.mean_expected_acceptance},
+        {"mean_tv_distance", sd.mean_tv_distance},
+        {"observed_accept_rate", sd.observed_accept_rate},
+        {"finite", sd.finite}};
+}
+
+json::Object BuildPrefixCheckpointEventObject(
+    std::int32_t tokens,
+    double elapsed_ms,
+    const std::string& detail,
+    const std::vector<std::pair<std::string, std::uint64_t>>& fields) {
+    constexpr std::uint64_t kMaxJsSafeInt = 9007199254740991ULL;  // (1ULL << 53) - 1
+    json::Object cp_fields;
+    for (const auto& [k, v] : fields) {
+        if (v <= kMaxJsSafeInt) {
+            cp_fields.set(k, v);
+        } else {
+            cp_fields.set(k, std::to_string(v));
+        }
+    }
+    return json::Object{
+        {"tokens", static_cast<std::int64_t>(tokens)},
+        {"elapsed_ms", elapsed_ms},
+        {"detail", detail},
+        {"fields", std::move(cp_fields)}};
+}
+
+}  // namespace
+
 struct ActiveModelEntry {
     std::uint64_t id = 0;
     std::uint32_t n_ctx = 0;
@@ -430,6 +709,23 @@ struct ActiveModelEntry {
     std::string target_identity;
     lc::SpeculativeLoadInfo spec_info;
     bool fim = false;  // the model's vocabulary has FIM prefix/suffix/middle tokens
+    bool moe_active = false;
+    std::string cplm_lex_receipt_sha256;  // optional bounded receipt SHA-256 (empty on legacy/non-CPLM)
+    bool cplm_richgate_active = false;
+    std::string cplm_richgate_schema;
+    std::string cplm_richgate_sha256;
+    bool cplm_tree2_draft_active = false;
+    std::string cplm_tree2_draft_schema;
+    std::string cplm_tree2_draft_sha256;
+    bool cplm_tree2_budget_active = false;
+    std::string cplm_tree2_budget_schema;
+    std::string cplm_tree2_budget_sha256;
+    bool cplm_tree2_lazy_active = false;
+    std::string cplm_tree2_lazy_schema;
+    std::string cplm_tree2_lazy_sha256;
+    std::string kv_rotation_support{"unknown"};
+    std::string kv_rotation_reason;
+    std::vector<std::string> gpu_devices;
 };
 
 struct RuntimeState {
@@ -438,6 +734,10 @@ struct RuntimeState {
     // Per-loaded-model physical KV event queues; drained by the engine sampler
     // through BackendRuntimeStatus::take_events so resident models stay isolated.
     std::shared_ptr<lc::KvTelemetryRegistry> kv_registry = std::make_shared<lc::KvTelemetryRegistry>();
+#if defined(SONDER_HAS_SERVER)
+    // Bounded Space-Saving heavy-hitter MoE routing telemetry (active only when CPU MoE / offload is on).
+    std::shared_ptr<MoeRoutingTelemetry> moe_telemetry = std::make_shared<MoeRoutingTelemetry>();
+#endif
 
     mutable std::mutex mutex;
     llamacpp_detail::ProcessGpuMemoryProbe probe;
@@ -472,6 +772,16 @@ struct RuntimeState {
     std::uint64_t chat_relaxed_tool_schemas = 0;
     std::uint64_t chat_budget_dropped = 0;      // reasoning budget not enforceable on the plan's syntax
     std::uint64_t chat_budget_close_rejected = 0;  // trip where the forced grammar refused the closer
+
+    struct PrefixCheckpointTelemetryRecord {
+        bool present = false;
+        std::uint64_t model_id = 0;
+        std::int32_t tokens = 0;
+        double elapsed_ms = 0.0;
+        std::string detail;
+        std::vector<std::pair<std::string, std::uint64_t>> fields;
+    };
+    PrefixCheckpointTelemetryRecord last_prefix_checkpoint{};
     std::uint64_t chat_token_id_losses = 0;  // an id-matching parser got text without token ids
 
     bool has_sampled = false;
@@ -480,6 +790,7 @@ struct RuntimeState {
     GpuMemoryStatus gpu_memory;
     std::uint64_t next_model_id = 1;
     std::vector<ActiveModelEntry> active_models;
+    std::vector<std::pair<std::uint64_t, lc::LlamaCppBackend*>> active_runtimes;
 
     // Observed runtime evidence (updated on actual request completions).
     bool observed_speculation_active = false;
@@ -487,6 +798,9 @@ struct RuntimeState {
     bool observed_host_l2_restore = false;
     bool observed_concurrent_batch = false;
     bool observed_layer_telemetry = false;
+    // Value-sampled backend telemetry keyed by model_id (Daybreak Rank 9): unloading model B
+    // while model A stays loaded removes B's snapshot so stale stats from B are never reported.
+    std::vector<lc::ModelBackendStatsSnapshot> backend_stats_by_model;
     std::optional<EffectiveExecutionReport> last_execution_report;
     std::shared_ptr<lc::DeviceHealthTracker> device_health;
 
@@ -534,13 +848,48 @@ struct RuntimeState {
 
     std::uint64_t RegisterModel(std::uint32_t n_ctx, bool gpu_offload, bool uma_target, std::string target_identity,
                                 lc::SpeculativeLoadInfo spec_info, std::shared_ptr<lc::KvTelemetry> kv,
-                                bool fim = false) {
+                                bool fim = false, bool moe_active = false,
+                                std::string cplm_lex_receipt_sha256 = {},
+                                bool cplm_richgate_active = false,
+                                std::string cplm_richgate_schema = {},
+                                std::string cplm_richgate_sha256 = {},
+                                bool cplm_tree2_draft_active = false,
+                                std::string cplm_tree2_draft_schema = {},
+                                std::string cplm_tree2_draft_sha256 = {},
+                                bool cplm_tree2_budget_active = false,
+                                std::string cplm_tree2_budget_schema = {},
+                                std::string cplm_tree2_budget_sha256 = {},
+                                std::string kv_rotation_support = "unknown",
+                                std::string kv_rotation_reason = {},
+                                std::vector<std::string> gpu_devices = {},
+                                bool cplm_tree2_lazy_active = false,
+                                std::string cplm_tree2_lazy_schema = {},
+                                std::string cplm_tree2_lazy_sha256 = {}) {
         std::uint64_t id = 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             id = next_model_id++;
-            active_models.push_back(
-                ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity, std::move(spec_info), fim});
+            active_models.push_back(ActiveModelEntry{id, n_ctx, gpu_offload, uma_target, target_identity,
+                                                     std::move(spec_info), fim, moe_active,
+                                                     std::move(cplm_lex_receipt_sha256),
+                                                     cplm_richgate_active,
+                                                     std::move(cplm_richgate_schema),
+                                                     std::move(cplm_richgate_sha256),
+                                                     cplm_tree2_draft_active,
+                                                     std::move(cplm_tree2_draft_schema),
+                                                     std::move(cplm_tree2_draft_sha256),
+                                                     cplm_tree2_budget_active,
+                                                     std::move(cplm_tree2_budget_schema),
+                                                     std::move(cplm_tree2_budget_sha256),
+                                                     cplm_tree2_lazy_active,
+                                                     std::move(cplm_tree2_lazy_schema),
+                                                     std::move(cplm_tree2_lazy_sha256),
+                                                     std::move(kv_rotation_support),
+                                                     std::move(kv_rotation_reason),
+                                                     std::move(gpu_devices)});
+#if defined(SONDER_HAS_SERVER)
+            if (moe_active && moe_telemetry) moe_telemetry->set_offload_active(true);
+#endif
         }
         if (kv) {
             kv_registry->Register(id, std::move(target_identity), std::move(kv));
@@ -554,8 +903,119 @@ struct RuntimeState {
             active_models.erase(std::remove_if(active_models.begin(), active_models.end(),
                                                [id](const ActiveModelEntry& e) noexcept { return e.id == id; }),
                                 active_models.end());
+            backend_stats_by_model.erase(
+                std::remove_if(backend_stats_by_model.begin(), backend_stats_by_model.end(),
+                               [id](const lc::ModelBackendStatsSnapshot& s) noexcept { return s.model_id == id; }),
+                backend_stats_by_model.end());
+            if (last_prefix_checkpoint.model_id == id) {
+                last_prefix_checkpoint = {};
+            }
+#if defined(SONDER_HAS_SERVER)
+            if (moe_telemetry) {
+                const bool any_moe = std::any_of(active_models.begin(), active_models.end(),
+                    [](const ActiveModelEntry& e) noexcept { return e.moe_active; });
+                moe_telemetry->set_offload_active(any_moe);
+                if (!any_moe) moe_telemetry->reset();
+            }
+#endif
         }
         kv_registry->Unregister(id);
+    }
+
+    void RecordPrefixCheckpointEvent(std::uint64_t model_id, const lc::TelemetryEvent& e) {
+        if (e.kind != lc::TelemetryKind::kPrefixCheckpoint) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        last_prefix_checkpoint.present = true;
+        last_prefix_checkpoint.model_id = model_id;
+        last_prefix_checkpoint.tokens = e.tokens;
+        last_prefix_checkpoint.elapsed_ms = e.elapsed_ms;
+        last_prefix_checkpoint.detail = e.detail;
+        last_prefix_checkpoint.fields = e.fields;
+    }
+
+    void RecordBackendStats(std::uint64_t model_id, const lc::LlamaCppBackend& runtime) {
+        // Sample all stats by value outside any backend lock so RuntimeState never holds pointers.
+        lc::ModelBackendStatsSnapshot snap{};
+        snap.model_id = model_id;
+        snap.queue_stats = runtime.GetQueueStats();
+        snap.prefix_coalescer_stats = runtime.GetPrefixCoalescerStats();
+        snap.shared_prefix_decode_stats = runtime.GetSharedPrefixDecodeStats();
+        snap.prefix_checkpoint_stats = runtime.GetPrefixCheckpointStats();
+        snap.kv_observe_dropped = runtime.GetKvObserveDropped();
+        snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
+        snap.pq2_routed_moe = runtime.GetPq2RoutedCpuMoeDiagnostics();
+        snap.fused_q8_lm_head = runtime.GetFusedQ8LmHeadDiagnostics();
+        snap.tree_draft_verify = runtime.GetTreeDraftVerifyDiagnostics();
+        snap.radix_soft_leases = runtime.GetRadixSoftLeaseDiagnostics();
+        snap.radix_cache_policy = runtime.GetRadixCachePolicySnapshot();
+        snap.hybrid_moe_vcache = runtime.GetHybridMoeVcacheDiagnostics();
+        snap.spec_dist = runtime.GetSpeculativeDistributionDiagnostics();
+        snap.batch_planner = runtime.GetBatchPlannerDiagnostics();
+        snap.cplm = runtime.GetCplmDiagnostics();
+        snap.swa_rollback = runtime.GetSwaRollbackDiagnostics();
+        snap.suffix_cost = runtime.GetSuffixCostDiagnostics();
+        snap.ngram_mod = runtime.GetNgramModDiagnostics();
+        snap.w2_repack = runtime.GetW2RepackDiagnostics();
+        snap.tree2_lazy = runtime.GetTree2LazyDiagnostics();
+        snap.concurrent_spec_cost_gate = runtime.GetConcurrentSpecCostDiagnostics();
+        std::lock_guard<std::mutex> lock(mutex);
+        const bool is_active = std::any_of(active_models.begin(), active_models.end(),
+                                           [model_id](const ActiveModelEntry& e) noexcept {
+                                               return e.id == model_id;
+                                           });
+        if (!is_active) {
+            return;
+        }
+        for (lc::ModelBackendStatsSnapshot& existing : backend_stats_by_model) {
+            if (existing.model_id == model_id) {
+                existing = std::move(snap);
+                return;
+            }
+        }
+        backend_stats_by_model.push_back(std::move(snap));
+    }
+
+    void BindRuntime(std::uint64_t model_id, lc::LlamaCppBackend* runtime) {
+        if (model_id == 0 || runtime == nullptr) return;
+        std::lock_guard<std::mutex> lock(mutex);
+        active_runtimes.emplace_back(model_id, runtime);
+    }
+
+    void UnbindRuntime(std::uint64_t model_id) {
+        std::lock_guard<std::mutex> lock(mutex);
+        active_runtimes.erase(
+            std::remove_if(active_runtimes.begin(), active_runtimes.end(),
+                           [model_id](const auto& p) noexcept { return p.first == model_id; }),
+            active_runtimes.end());
+    }
+
+    lc::PrefixEraseResult ErasePrefixAcrossActive(std::string_view cache_scope,
+                                                  std::span<const lc::Token> prefix) {
+        lc::PrefixEraseResult total{};
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& [id, rt] : active_runtimes) {
+            (void)id;
+            if (rt == nullptr) continue;
+            const auto r = rt->EraseCachedPrefix(cache_scope, prefix);
+            total.invalidated_entries += r.invalidated_entries;
+            total.cache_revision = std::max(total.cache_revision, r.cache_revision);
+            total.retained_bytes += r.retained_bytes;
+        }
+        return total;
+    }
+
+    std::string ExplainPrefixAcrossActiveJson(std::string_view cache_scope,
+                                              std::span<const lc::Token> prefix) const {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& [id, rt] : active_runtimes) {
+            (void)id;
+            if (rt == nullptr) continue;
+            const auto exp = rt->InspectCachedPrefix(cache_scope, prefix);
+            if (exp.present) {
+                return lc::FormatCachedPrefixExplanationJson(exp);
+            }
+        }
+        return lc::FormatCachedPrefixExplanationJson({});
     }
 
     void RecordExecution(const EffectiveExecutionReport& report) {
@@ -917,6 +1377,9 @@ struct RuntimeState {
         if (configured_ctx > 0) {
             status.context.configured_ctx = configured_ctx;
         }
+        if (!fitted_ctx.has_value() && !active_models.empty() && configured_ctx > 0) {
+            fitted_ctx = configured_ctx;
+        }
         status.context.fitted_ctx = fitted_ctx;
         status.context.fit_attempts = 0;
         status.context.outcome = "not_needed";
@@ -971,12 +1434,323 @@ struct RuntimeState {
         }
         status.capability_statuses = BuildCapabilityStatusesLocked();
         status.effective_execution = BuildEffectiveExecutionLocked();
-        if (configured_chat_template_override) {
-            json::Object tpl{{"overridden", true}};
-            if (!chat_effective_template_sha256.empty()) {
-                tpl.set("source_sha256", chat_effective_template_sha256);
+        const bool has_backend_stats = !backend_stats_by_model.empty();
+        bool has_any_lex_receipt = false;
+        bool has_any_richgate = false;
+        bool has_any_tree2_draft = false;
+        bool has_any_tree2_budget = false;
+        bool has_any_tree2_lazy = false;
+        bool has_any_kv_rotation = !active_models.empty();
+        for (const ActiveModelEntry& e : active_models) {
+            if (!e.cplm_lex_receipt_sha256.empty()) {
+                has_any_lex_receipt = true;
             }
-            status.diagnostics = json::Object{{"chat_template", std::move(tpl)}};
+            if (e.cplm_richgate_active || !e.cplm_richgate_sha256.empty()) {
+                has_any_richgate = true;
+            }
+            if (e.cplm_tree2_draft_active || !e.cplm_tree2_draft_sha256.empty()) {
+                has_any_tree2_draft = true;
+            }
+            if (e.cplm_tree2_budget_active || !e.cplm_tree2_budget_sha256.empty()) {
+                has_any_tree2_budget = true;
+            }
+            if (e.cplm_tree2_lazy_active || !e.cplm_tree2_lazy_sha256.empty()) {
+                has_any_tree2_lazy = true;
+            }
+        }
+        if (configured_chat_template_override || has_backend_stats || has_any_lex_receipt ||
+            has_any_richgate || has_any_tree2_draft || has_any_tree2_budget || has_any_tree2_lazy ||
+            has_any_kv_rotation || last_prefix_checkpoint.present) {
+            json::Object diag;
+            if (configured_chat_template_override) {
+                json::Object tpl{{"overridden", true}};
+                if (!chat_effective_template_sha256.empty()) {
+                    tpl.set("source_sha256", chat_effective_template_sha256);
+                }
+                diag.set("chat_template", std::move(tpl));
+            }
+            if (has_backend_stats) {
+                const lc::ModelBackendStatsSnapshot agg = lc::AggregateModelBackendStats(backend_stats_by_model);
+                const auto& queue_stats = agg.queue_stats;
+                const auto& prefix_coalescer_stats = agg.prefix_coalescer_stats;
+                const auto& shared_prefix_decode_stats = agg.shared_prefix_decode_stats;
+                const auto& prefix_checkpoint_stats = agg.prefix_checkpoint_stats;
+                const std::uint64_t kv_observe_dropped = agg.kv_observe_dropped;
+                const auto& fused_q4_moe = agg.fused_q4_moe;
+                const auto& batch_planner = agg.batch_planner;
+                const auto& cplm = agg.cplm;
+                const auto& swa_rollback = agg.swa_rollback;
+                diag.set("queue", json::Object{
+                    {"pending_requests", static_cast<std::uint64_t>(queue_stats.pending_requests)},
+                    {"pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.pending_prompt_bytes)},
+                    {"max_pending_requests", static_cast<std::uint64_t>(queue_stats.max_pending_requests)},
+                    {"max_pending_prompt_bytes", static_cast<std::uint64_t>(queue_stats.max_pending_prompt_bytes)},
+                    {"rejected_requests", queue_stats.rejected_requests},
+                    {"cancelled_pending_requests", queue_stats.cancelled_pending_requests}});
+                diag.set("prefix_coalescer", json::Object{
+                    {"coalesced_groups", prefix_coalescer_stats.coalesced_groups},
+                    {"coalesced_followers", prefix_coalescer_stats.coalesced_followers},
+                    {"coalesced_tokens_saved", prefix_coalescer_stats.coalesced_tokens_saved},
+                    {"coalesce_fallbacks_timeout", prefix_coalescer_stats.coalesce_fallbacks_timeout},
+                    {"coalesce_fallbacks_producer_failed",
+                     prefix_coalescer_stats.coalesce_fallbacks_producer_failed},
+                    {"coalescer_active_groups", prefix_coalescer_stats.active_groups},
+                    {"active_slots", prefix_coalescer_stats.active_slots},
+                    {"producer_slots", prefix_coalescer_stats.producer_slots},
+                    {"held_follower_slots", prefix_coalescer_stats.held_follower_slots}});
+                diag.set("shared_prefix_decode", json::Object{
+                    {"fused_decode_steps", shared_prefix_decode_stats.fused_decode_steps},
+                    {"fused_decode_groups", shared_prefix_decode_stats.fused_decode_groups},
+                    {"active_coalesced_agents",
+                     static_cast<std::uint64_t>(shared_prefix_decode_stats.active_coalesced_agents)},
+                    {"peak_coalesced_agents",
+                     static_cast<std::uint64_t>(shared_prefix_decode_stats.peak_coalesced_agents)},
+                    {"cumulative_coalesced_agent_steps",
+                     shared_prefix_decode_stats.cumulative_coalesced_agent_steps},
+                    {"planned_kv_token_reads_saved", shared_prefix_decode_stats.kv_token_reads_saved},
+                    {"executed_kv_token_reads_saved",
+                     shared_prefix_decode_stats.executed_kv_token_reads_saved},
+                    {"planned_saved_kv_bytes", shared_prefix_decode_stats.planned_saved_kv_bytes},
+                    {"executed_saved_kv_bytes", shared_prefix_decode_stats.executed_saved_kv_bytes}});
+                diag.set("prefix_checkpoints", json::Object{
+                    {"checkpoints_planned", prefix_checkpoint_stats.checkpoints_planned},
+                    {"checkpoints_captured", prefix_checkpoint_stats.checkpoints_captured},
+                    {"captured_bytes", prefix_checkpoint_stats.captured_bytes},
+                    {"slot_hits", prefix_checkpoint_stats.slot_hits},
+                    {"host_hits", prefix_checkpoint_stats.host_hits},
+                    {"misses", prefix_checkpoint_stats.misses},
+                    {"restored_tokens", prefix_checkpoint_stats.restored_tokens},
+                    {"host_puts", prefix_checkpoint_stats.host_puts},
+                    {"host_evictions", prefix_checkpoint_stats.host_evictions},
+                    {"host_rejected", prefix_checkpoint_stats.host_rejected},
+                    {"host_bytes", prefix_checkpoint_stats.host_bytes},
+                    {"host_entries", prefix_checkpoint_stats.host_entries}});
+                diag.set("kv_observe_dropped", kv_observe_dropped);
+                diag.set("fused_q4_cpu_moe_swiglu", json::Object{
+                    {"requested", fused_q4_moe.requested},
+                    {"effective", fused_q4_moe.effective},
+                    {"executed", fused_q4_moe.executed},
+                    {"fallback_reason", fused_q4_moe.fallback_reason},
+                    {"down_had32", fused_q4_moe.down_had32},
+                    {"down_encoding", fused_q4_moe.down_encoding},
+                    {"resident_bytes", fused_q4_moe.resident_bytes}});
+                const auto& pq2_moe = agg.pq2_routed_moe;
+                if (pq2_moe.compiled || pq2_moe.requested || pq2_moe.effective || pq2_moe.executed > 0u) {
+                    diag.set("pq2_routed_cpu_moe", json::Object{
+                        {"requested", pq2_moe.requested},
+                        {"compiled", pq2_moe.compiled},
+                        {"effective", pq2_moe.effective},
+                        {"down_had32", pq2_moe.down_had32},
+                        {"executed", pq2_moe.executed},
+                        {"resident_bytes", pq2_moe.resident_bytes},
+                        {"encoding", pq2_moe.encoding},
+                        {"fallback_reason", pq2_moe.fallback_reason}});
+                }
+                diag.set("fused_q8_lm_head", json::Object{
+                    {"calls", agg.fused_q8_lm_head.calls},
+                    {"hits", agg.fused_q8_lm_head.hits},
+                    {"fallbacks", agg.fused_q8_lm_head.fallbacks},
+                    {"topk_gumbel_calls", agg.fused_q8_lm_head.topk_gumbel_calls},
+                    {"topk_gumbel_hits", agg.fused_q8_lm_head.topk_gumbel_hits},
+                    {"topk_gumbel_fallbacks", agg.fused_q8_lm_head.topk_gumbel_fallbacks},
+                    {"wave15i_calls", agg.fused_q8_lm_head.wave15i_calls},
+                    {"wave15i_hits", agg.fused_q8_lm_head.wave15i_hits},
+                    {"wave15i_fallbacks", agg.fused_q8_lm_head.wave15i_fallbacks}});
+                diag.set("tree_draft_verify", json::Object{
+                    {"calls", agg.tree_draft_verify.calls},
+                    {"invalid_fallbacks", agg.tree_draft_verify.invalid_fallbacks},
+                    {"accepted_draws", agg.tree_draft_verify.accepted_draws},
+                    {"resampled_draws", agg.tree_draft_verify.resampled_draws},
+                    {"total_attempts", agg.tree_draft_verify.total_attempts}});
+                diag.set("radix_soft_leases", json::Object{
+                    {"soft_lease_renewals_ok", agg.radix_soft_leases.renewals_ok},
+                    {"soft_lease_renewals_missed", agg.radix_soft_leases.renewals_missed},
+                    {"pinned_entries", agg.radix_soft_leases.pinned_entries},
+                    {"hint_pinned_entries", agg.radix_soft_leases.hint_pinned_entries},
+                    {"active_leases", static_cast<std::uint64_t>(agg.radix_soft_leases.active_leases)},
+                    {"session_soft_lease_cap_bytes",
+                     static_cast<std::uint64_t>(agg.radix_soft_leases.session_soft_lease_cap_bytes)}});
+                diag.set("radix_cache_policy", json::Object{
+                    {"revision", agg.radix_cache_policy.revision},
+                    {"default_soft_lease_ttl_ms", agg.radix_cache_policy.default_soft_lease_ttl_ms},
+                    {"max_soft_lease_ttl_ms", agg.radix_cache_policy.max_soft_lease_ttl_ms},
+                    {"max_session_soft_lease_bytes", static_cast<std::uint64_t>(agg.radix_cache_policy.max_session_soft_lease_bytes)},
+                    {"max_session_soft_lease_fraction", agg.radix_cache_policy.max_session_soft_lease_fraction},
+                    {"max_session_cache_fraction", agg.radix_cache_policy.max_session_cache_fraction},
+                    {"soft_lease_boost", agg.radix_cache_policy.soft_lease_boost},
+                    {"recency_half_life_ms", agg.radix_cache_policy.recency_half_life_ms}});
+                if (agg.hybrid_moe_vcache.compiled || agg.hybrid_moe_vcache.executed > 0u) {
+                    diag.set("hybrid_moe_vcache", json::Object{
+                        {"compiled", agg.hybrid_moe_vcache.compiled},
+                        {"executed", agg.hybrid_moe_vcache.executed},
+                        {"hot_q4_experts", agg.hybrid_moe_vcache.hot_q4_experts},
+                        {"cold_pq2_experts", agg.hybrid_moe_vcache.cold_pq2_experts}});
+                }
+                if (agg.spec_dist.sample_count > 0u) {
+                    diag.set("speculative_distribution",
+                             BuildSpeculativeDistributionObject(agg.spec_dist));
+                }
+                if (agg.w2_repack.calls > 0u) {
+                    diag.set("w2_repack", BuildW2RepackObject(agg.w2_repack));
+                }
+#if defined(SONDER_HAS_SERVER)
+                if (moe_telemetry) {
+                    const MoeRoutingSnapshot moe_snap = moe_telemetry->snapshot();
+                    if (moe_snap.offload_active || moe_snap.total_routes > 0) {
+                        diag.set("moe_routing_telemetry", moe_routing_telemetry_to_json(moe_snap));
+                    }
+                }
+#endif
+                diag.set("batch_planner", lc::BuildBatchPlannerDiagnosticsJson(batch_planner));
+                diag.set("concurrent_spec_cost_gate",
+                         lc::BuildConcurrentSpecCostGateDiagnosticsJson(agg.concurrent_spec_cost_gate));
+                json::Object cplm_obj{
+                    {"scored_tokens", cplm.scored_tokens},
+                    {"total_touched_vocab", cplm.total_touched_vocab},
+                    {"max_touched_vocab", cplm.max_touched_vocab},
+                    {"last_touched_vocab", cplm.last_touched_vocab},
+                    {"q8_projection_bytes", cplm.q8_projection_bytes},
+                    {"max_pointer_key_bytes", cplm.max_pointer_key_bytes},
+                    {"resident_payload_bytes", cplm.resident_payload_bytes},
+                    {"richgate_active", false},
+                    {"tree2_draft_active", false},
+                    {"tree2_budget_active", false},
+                    {"tree2_lazy_active", false}};
+                for (const ActiveModelEntry& e : active_models) {
+                    if (!e.cplm_lex_receipt_sha256.empty()) {
+                        cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                    }
+                    if (e.cplm_richgate_active) {
+                        cplm_obj.set("richgate_active", true);
+                        cplm_obj.set("richgate_schema",
+                                     e.cplm_richgate_schema.empty()
+                                         ? std::string("contextual_richgate_6f_v1")
+                                         : e.cplm_richgate_schema);
+                    }
+                    if (!e.cplm_richgate_sha256.empty()) {
+                        cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
+                    }
+                    if (e.cplm_tree2_draft_active) {
+                        cplm_obj.set("tree2_draft_active", true);
+                        cplm_obj.set("tree2_draft_schema",
+                                     e.cplm_tree2_draft_schema.empty()
+                                         ? std::string("cplm_tree2_draft_gate_2x16_v1")
+                                         : e.cplm_tree2_draft_schema);
+                    }
+                    if (!e.cplm_tree2_draft_sha256.empty()) {
+                        cplm_obj.set("tree2_draft_sha256", e.cplm_tree2_draft_sha256);
+                    }
+                    ApplyCplmTree2BudgetFields(
+                        cplm_obj, e.cplm_tree2_budget_active,
+                        e.cplm_tree2_budget_schema, e.cplm_tree2_budget_sha256);
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, e.cplm_tree2_lazy_active,
+                        e.cplm_tree2_lazy_schema, e.cplm_tree2_lazy_sha256);
+                }
+                if (agg.tree2_lazy.active || agg.tree2_lazy.calls > 0u) {
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, agg.tree2_lazy.active,
+                        agg.tree2_lazy.schema, agg.tree2_lazy.sha256);
+                }
+                if (agg.tree2_lazy.calls > 0u) {
+                    cplm_obj.set("lazy_tree2", BuildLazyTree2CountersObject(agg.tree2_lazy));
+                }
+                diag.set("cplm", std::move(cplm_obj));
+                if (agg.ngram_mod.active) {
+                    diag.set("ngram_mod", json::Object{
+                        {"current_draft_cap", static_cast<std::uint64_t>(agg.ngram_mod.current_draft_cap)}});
+                }
+                if (swa_rollback.compact_active) {
+                    diag.set("swa_rollback", json::Object{
+                        {"rollback_checks", swa_rollback.rollback_checks},
+                        {"rollback_rejections", swa_rollback.rollback_rejections}});
+                }
+                if (agg.suffix_cost.active) {
+                    diag.set("suffix_cost", json::Object{
+                        {"baseline_ms_per_tok", agg.suffix_cost.baseline_ms_per_tok},
+                        {"suffix_ms_per_tok", agg.suffix_cost.suffix_ms_per_tok},
+                        {"baseline_samples", static_cast<std::uint64_t>(agg.suffix_cost.baseline_samples)},
+                        {"suffix_samples", static_cast<std::uint64_t>(agg.suffix_cost.suffix_samples)},
+                        {"regression_count", static_cast<std::uint64_t>(agg.suffix_cost.regression_count)},
+                        {"cost_paused", agg.suffix_cost.cost_paused}});
+                }
+            } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft ||
+                       has_any_tree2_budget || has_any_tree2_lazy) {
+                json::Object cplm_obj{
+                    {"richgate_active", false},
+                    {"tree2_draft_active", false},
+                    {"tree2_budget_active", false},
+                    {"tree2_lazy_active", false}};
+                for (const ActiveModelEntry& e : active_models) {
+                    if (!e.cplm_lex_receipt_sha256.empty()) {
+                        cplm_obj.set("lex_receipt_sha256", e.cplm_lex_receipt_sha256);
+                    }
+                    if (e.cplm_richgate_active) {
+                        cplm_obj.set("richgate_active", true);
+                        cplm_obj.set("richgate_schema",
+                                     e.cplm_richgate_schema.empty()
+                                         ? std::string("contextual_richgate_6f_v1")
+                                         : e.cplm_richgate_schema);
+                    }
+                    if (!e.cplm_richgate_sha256.empty()) {
+                        cplm_obj.set("richgate_sha256", e.cplm_richgate_sha256);
+                    }
+                    if (e.cplm_tree2_draft_active) {
+                        cplm_obj.set("tree2_draft_active", true);
+                        cplm_obj.set("tree2_draft_schema",
+                                     e.cplm_tree2_draft_schema.empty()
+                                         ? std::string("cplm_tree2_draft_gate_2x16_v1")
+                                         : e.cplm_tree2_draft_schema);
+                    }
+                    if (!e.cplm_tree2_draft_sha256.empty()) {
+                        cplm_obj.set("tree2_draft_sha256", e.cplm_tree2_draft_sha256);
+                    }
+                    ApplyCplmTree2BudgetFields(
+                        cplm_obj, e.cplm_tree2_budget_active,
+                        e.cplm_tree2_budget_schema, e.cplm_tree2_budget_sha256);
+                    ApplyCplmTree2LazyFields(
+                        cplm_obj, e.cplm_tree2_lazy_active,
+                        e.cplm_tree2_lazy_schema, e.cplm_tree2_lazy_sha256);
+                }
+                diag.set("cplm", std::move(cplm_obj));
+            }
+            if (has_any_kv_rotation) {
+                const ActiveModelEntry& latest = active_models.back();
+                diag.set("kv_rotation", json::Object{
+                    {"support", latest.kv_rotation_support},
+                    {"reason", latest.kv_rotation_reason}});
+            }
+            if (device_health && !active_models.empty()) {
+                std::vector<std::string> inventory;
+                for (const ActiveModelEntry& e : active_models) {
+                    for (const std::string& d : e.gpu_devices) {
+                        if (std::find(inventory.begin(), inventory.end(), d) == inventory.end()) {
+                            inventory.push_back(d);
+                        }
+                    }
+                }
+                if (!inventory.empty()) {
+                    json::Array dh_states;
+                    for (const std::string& d : inventory) {
+                        json::Object entry_obj;
+                        if (lc::QueryValidatedDeviceHealthJson(*device_health, d, inventory, entry_obj)) {
+                            dh_states.emplace_back(std::move(entry_obj));
+                        }
+                    }
+                    if (!dh_states.empty()) {
+                        diag.set("device_health_states", std::move(dh_states));
+                    }
+                }
+            }
+            if (last_prefix_checkpoint.present) {
+                diag.set("last_prefix_checkpoint_event",
+                         BuildPrefixCheckpointEventObject(
+                             last_prefix_checkpoint.tokens,
+                             last_prefix_checkpoint.elapsed_ms,
+                             last_prefix_checkpoint.detail,
+                             last_prefix_checkpoint.fields));
+            }
+            status.diagnostics = std::move(diag);
         }
         status.take_events = [dh = device_health, reg = kv_registry] {
             auto events = dh ? dh->DrainTelemetryEvents() : decltype(DrainKvEvents(*reg)){};
@@ -1023,6 +1797,26 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.kv_unified = o.kv_unified;
     lo.prefix_cache = o.prefix_cache;
     lo.prefix_coalesce = o.prefix_coalesce;
+    lo.enable_shared_prefix_gqa_cpu_hook = o.enable_shared_prefix_gqa_cpu_hook;
+    lo.enable_cplm_q8_pointer_keys = o.enable_cplm_q8_pointer_keys;
+    lo.enable_cplm_q8_projections = o.enable_cplm_q8_projections;
+    lo.enable_wave15n_lazy_tree2 = o.enable_wave15n_lazy_tree2;
+    lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
+    if (o.cpu_moe_down_encoding.empty() || o.cpu_moe_down_encoding == "auto") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAuto;
+    } else if (o.cpu_moe_down_encoding == "native") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kNative;
+    } else if (o.cpu_moe_down_encoding == "already_had32_rotated") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAlreadyHad32Rotated;
+    } else if (o.cpu_moe_down_encoding == "b5_had32") {
+        lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kB5Had32;
+    } else {
+        return Status(ErrorCode::invalid_argument,
+                      "unknown cpu_moe_down_encoding '" + o.cpu_moe_down_encoding +
+                          "' (expected auto, native, already_had32_rotated or b5_had32)");
+    }
+    lo.max_pending_requests = o.max_pending_requests;
+    lo.max_pending_prompt_bytes = o.max_pending_prompt_bytes;
     lo.min_coalesce_prefix_tokens = o.min_coalesce_prefix_tokens;
     lo.max_followers_per_producer = o.max_followers_per_producer;
     lo.max_coalesce_wait_ms = o.max_coalesce_wait_ms;
@@ -1176,7 +1970,8 @@ public:
                   std::vector<std::string> gpu_devices = {},
                   std::shared_ptr<lc::SpecController> spec_controller = nullptr,
                   lc::SpecModelCaps spec_caps = {}, ChatTemplateConfig chat_cfg = {},
-                  std::optional<ModelOffloadSummary> offload = std::nullopt)
+                  std::optional<ModelOffloadSummary> offload = std::nullopt,
+                  std::shared_ptr<lc::KvTelemetry> kv_telemetry = nullptr)
         : desc_(std::move(desc)),
           runtime_(std::move(runtime)),
           load_ns_(MsToNs(load_ms)),
@@ -1189,17 +1984,13 @@ public:
           gpu_devices_(std::move(gpu_devices)),
           spec_controller_(std::move(spec_controller)),
           spec_caps_(spec_caps),
-          offload_(std::move(offload)) {
+          offload_(std::move(offload)),
+          kv_telemetry_handle_(std::move(kv_telemetry)) {
         const std::string legacy_source =
             chat_cfg_.override_source.empty() ? runtime_.ChatTemplate() : chat_cfg_.override_source;
         chat_template_id_ = ChatFormatId(llamacpp_detail::ToString(chat_cfg_.engine), "sonder-hermes",
                                          detail::sha256_hex(legacy_source));
         template_tools_id_ = ChatFormatId("jinja", chat_cfg_.info.handler, chat_cfg_.info.source_sha256);
-        if (runtime_state_ && !gpu_devices_.empty()) {
-            if (auto dh = runtime_state_->DeviceHealth()) {
-                lc::BindBackendDeviceHealth(&runtime_, std::move(dh), gpu_devices_);
-            }
-        }
         if (spec_controller_) {
             const auto& sc = spec_controller_->config();
             const bool has_class_rule =
@@ -1213,9 +2004,33 @@ public:
         const std::vector<lc::ChatTurn> probe{lc::ChatTurn{"user", "x"}};
         std::string ignored;
         native_chat_ = apply_legacy_template(probe, true, ignored).ok() || chat_cfg_.use_jinja;
+        // Register external pointers only after every throwing constructor operation succeeds
+        // so a failed ctor never leaves a dangling LlamaCppBackend* in active registries.
+        bool dh_bound = false;
+        if (runtime_state_ && !gpu_devices_.empty()) {
+            if (auto dh = runtime_state_->DeviceHealth()) {
+                lc::BindBackendDeviceHealth(&runtime_, std::move(dh), gpu_devices_);
+                dh_bound = true;
+            }
+        }
+        if (runtime_state_ && runtime_model_id_ != 0) {
+            try {
+                runtime_state_->BindRuntime(runtime_model_id_, &runtime_);
+            } catch (...) {
+                if (dh_bound) {
+                    lc::UnbindBackendDeviceHealth(&runtime_);
+                }
+                throw;
+            }
+        }
     }
 
     ~LlamaCppModel() override {
+        if (runtime_state_ && runtime_model_id_ != 0) {
+            runtime_state_->UnbindRuntime(runtime_model_id_);
+        }
+        runtime_.Unload();
+        runtime_.SetTelemetrySink({});
         lc::UnbindBackendDeviceHealth(&runtime_);
         if (runtime_state_ && runtime_model_id_ != 0) {
             runtime_state_->UnregisterModel(runtime_model_id_);
@@ -1225,6 +2040,45 @@ public:
     [[nodiscard]] const ModelDescriptor& descriptor() const override { return desc_; }
 
     [[nodiscard]] std::optional<ModelOffloadSummary> offload_summary() const override { return offload_; }
+
+    Status save_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) override {
+        return ToStatus(runtime_.SaveSlot(slot_id, root_dir, slot_filename));
+    }
+
+    Status restore_slot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename) override {
+        return ToStatus(runtime_.RestoreSlot(slot_id, root_dir, slot_filename));
+    }
+
+    [[nodiscard]] std::optional<BackendModelFootprint> observed_footprint() const override {
+        BackendModelFootprint fp{};
+        const bool is_gpu = offload_ && offload_->gpu_layers > 0;
+        const std::uint64_t bpt = kv_telemetry_handle_ ? kv_telemetry_handle_->BytesPerToken() : 0u;
+        const std::uint64_t ctx = static_cast<std::uint64_t>(desc_.context_length);
+        const std::uint64_t kv_bytes =
+            (bpt == 0u || ctx == 0u)
+                ? 0u
+                : (bpt > std::numeric_limits<std::uint64_t>::max() / ctx
+                       ? std::numeric_limits<std::uint64_t>::max()
+                       : bpt * ctx);
+        const auto moe_diag = runtime_.GetFusedQ4CpuMoeDiagnostics();
+        const auto pq2_diag = runtime_.GetPq2RoutedCpuMoeDiagnostics();
+        const auto cplm_diag = runtime_.GetCplmDiagnostics();
+        const auto split = lc::ComputePartialOffloadWeightBytes(desc_.size_bytes, offload_);
+        fp.ram_weights_bytes = split.ram_weights_bytes;
+        fp.vram_weights_bytes = split.vram_weights_bytes;
+        if (is_gpu) {
+            fp.vram_kv_cache_bytes = kv_bytes;
+        } else {
+            fp.ram_kv_cache_bytes = kv_bytes;
+        }
+        const std::uint64_t base_workspace = ComputeObservedRamWorkspaceBytes(
+            moe_diag.resident_bytes, pq2_diag.resident_bytes);
+        fp.ram_workspace_bytes =
+            (base_workspace > std::numeric_limits<std::uint64_t>::max() - cplm_diag.q8_projection_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (base_workspace + cplm_diag.q8_projection_bytes);
+        return fp;
+    }
 
     // tokenize/detokenize touch only the vocabulary, which is fixed at load and read-only afterwards
     // (llama.cpp's own server tokenizes on its HTTP threads while the decode loop runs). They take no
@@ -1469,7 +2323,7 @@ public:
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                           /*budget_start_in_thinking=*/false, request.requeue_count, /*chat_gen=*/nullptr,
-                          request.request_id, request.no_cache_retain);
+                          request.request_id, request.no_cache_retain, request.cache_scope);
     }
 
     // Chat (design wf/si-design-chat-templates-2026-11-29.md 5.3). The route is chosen per request
@@ -1735,7 +2589,7 @@ private:
                                  request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                  request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
                                  prompt_in_thinking, request.requeue_count, &gen, request.request_id,
-                                 request.no_cache_retain);
+                                 request.no_cache_retain, request.cache_scope);
         if (!result.ok() || !adapter) return result;
         GenerateStats stats = std::move(result.value());
         if (stats.stop_reason != StopReason::callback && stats.stop_reason != StopReason::suspended &&
@@ -1819,7 +2673,8 @@ private:
                                       request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                                       request.telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                       /*budget_start_in_thinking=*/false, request.requeue_count,
-                                      /*chat_gen=*/nullptr, request.request_id, request.no_cache_retain);
+                                      /*chat_gen=*/nullptr, request.request_id, request.no_cache_retain,
+                                      request.cache_scope);
                 }
                 if (shared_guard.owns_lock()) shared_guard.unlock();
                 if (exclusive_guard.owns_lock()) exclusive_guard.unlock();
@@ -1861,7 +2716,7 @@ private:
                           request.telemetry_candidates_stride, request.telemetry_candidates_max_events,
                           request.telemetry_capture_text, reasoning_budget ? &*reasoning_budget : nullptr,
                           prompt_in_thinking, request.requeue_count, /*chat_gen=*/nullptr, request.request_id,
-                          request.no_cache_retain);
+                          request.no_cache_retain, request.cache_scope);
     }
 
 public:
@@ -1954,7 +2809,8 @@ private:
                                      std::uint32_t requeue_count = 0,
                                      const ChatGenerationPlan* chat_gen = nullptr,
                                      std::string_view owner_tag = {},
-                                     bool no_cache_retain = false) {
+                                     bool no_cache_retain = false,
+                                     std::string_view cache_scope = {}) {
         if (cancel.cancelled()) return Status(ErrorCode::cancelled, "cancelled before start");
 
         lc::GenerateRequest req;
@@ -2015,9 +2871,12 @@ private:
         req.allow_preempt_spill = allow_preempt_spill;
         req.requeue_count = requeue_count;
         req.no_cache_retain = no_cache_retain;
-        if (execution_resume != nullptr && !execution_resume->generated_token_ids.empty()) {
-            req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
-                              execution_resume->generated_token_ids.end());
+        req.cache_scope = std::string(cache_scope);
+        if (execution_resume != nullptr) {
+            if (!execution_resume->generated_token_ids.empty()) {
+                req.prompt.insert(req.prompt.end(), execution_resume->generated_token_ids.begin(),
+                                  execution_resume->generated_token_ids.end());
+            }
             if (!execution_resume->backend_state_blob.empty() && execution_resume->token_position > 0 &&
                 execution_resume->token_position < req.prompt.size()) {
                 req.restore_state = execution_resume->backend_state_blob;
@@ -2099,9 +2958,16 @@ private:
         auto deliver_split = [&](std::string_view text_part, std::string_view reasoning_part,
                                  std::optional<float> logprob = std::nullopt,
                                  std::vector<TopLogprob> top_logprobs = {},
-                                 const SampledTokenProbability* sampled_probability = nullptr) {
+                                 const SampledTokenProbability* sampled_probability = nullptr,
+                                 std::optional<float> cplm_copy_gate = std::nullopt,
+                                 const TokenChunk::CplmAggregateTelemetry* cplm_telemetry = nullptr) {
             if (!reasoning_part.empty() && !callback_stopped) {
-                if (on_chunk && !on_chunk(TokenChunk{std::string_view{}, stats.chunks, reasoning_part})) {
+                TokenChunk rchunk{std::string_view{}, stats.chunks, reasoning_part};
+                if (text_part.empty()) {
+                    rchunk.cplm_copy_gate = cplm_copy_gate;
+                    rchunk.cplm_telemetry = cplm_telemetry;
+                }
+                if (on_chunk && !on_chunk(rchunk)) {
                     callback_stopped = true;
                 }
                 ++stats.chunks;
@@ -2111,6 +2977,8 @@ private:
                 chunk.logprob = logprob;
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
+                chunk.cplm_copy_gate = cplm_copy_gate;
+                chunk.cplm_telemetry = cplm_telemetry;
                 if (on_chunk && !on_chunk(chunk)) {
                     callback_stopped = true;
                 }
@@ -2120,19 +2988,24 @@ private:
 
         auto deliver = [&](std::string_view text, std::optional<float> logprob = std::nullopt,
                            std::vector<TopLogprob> top_logprobs = {},
-                           const SampledTokenProbability* sampled_probability = nullptr) {
+                           const SampledTokenProbability* sampled_probability = nullptr,
+                           std::optional<float> cplm_copy_gate = std::nullopt,
+                           const TokenChunk::CplmAggregateTelemetry* cplm_telemetry = nullptr) {
             if (text.empty() || callback_stopped) return;
             if (!separate_reasoning) {
                 TokenChunk chunk{text, stats.chunks};
                 chunk.logprob = logprob;
                 chunk.top_logprobs = std::move(top_logprobs);
                 chunk.sampled_probability = sampled_probability;
+                chunk.cplm_copy_gate = cplm_copy_gate;
+                chunk.cplm_telemetry = cplm_telemetry;
                 if (on_chunk && !on_chunk(chunk)) callback_stopped = true;
                 ++stats.chunks;
                 return;
             }
             const ThinkingSplitResult split = thinking_splitter.Push(text);
-            deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability);
+            deliver_split(split.text, split.reasoning, logprob, std::move(top_logprobs), sampled_probability,
+                          cplm_copy_gate, cplm_telemetry);
         };
 
         const bool has_stop_filter =
@@ -2189,7 +3062,25 @@ private:
                     }
                     sampled_prob_ptr = &sampled_prob;
                 }
-                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr);
+                const std::optional<float> cplm_gate =
+                    (ev.has_cplm_copy_gate && ev.token >= 0) ? std::optional<float>(ev.cplm_copy_gate) : std::nullopt;
+                TokenChunk::CplmAggregateTelemetry cplm_telem{};
+                const TokenChunk::CplmAggregateTelemetry* cplm_telem_ptr = nullptr;
+                if (ev.has_cplm_telemetry && ev.token >= 0) {
+                    cplm_telem.lex_format = ev.cplm_lex_format;
+                    cplm_telem.lex_resident_bytes = ev.cplm_lex_resident_bytes;
+                    if (std::isfinite(ev.cplm_novel_lex_alpha)) {
+                        cplm_telem.novel_lex_alpha = ev.cplm_novel_lex_alpha;
+                    }
+                    if (std::isfinite(ev.cplm_support_tilt)) {
+                        cplm_telem.support_tilt = ev.cplm_support_tilt;
+                    }
+                    if (std::isfinite(ev.cplm_dirichlet_lam_bi)) {
+                        cplm_telem.dirichlet_lam_bi = ev.cplm_dirichlet_lam_bi;
+                    }
+                    cplm_telem_ptr = &cplm_telem;
+                }
+                deliver(visible_text, lp, std::move(top_lps), sampled_prob_ptr, cplm_gate, cplm_telem_ptr);
                 if (budget_verdict == BudgetVerdict::kDeliverThenStop) return false;  // resumed below
                 return !callback_stopped && (!has_stop_filter || !stop.matched());
             },
@@ -2213,6 +3104,9 @@ private:
         }
 
         llamacpp_detail::PopulateGenerateStats(r, req.restore_tokens, load_ns_, stats);
+        if (runtime_state_) {
+            runtime_state_->RecordBackendStats(runtime_model_id_, runtime_);
+        }
         if (stats.effective_execution) {
             stats.effective_execution->target_identity = desc_.name;
             if (runtime_state_) {
@@ -2329,7 +3223,7 @@ private:
                                   req.sampling.llguidance_json_schema, spec_task, telemetry_top_k, 1u, 0u,
                                   telemetry_capture_text, /*reasoning_budget=*/nullptr,
                                   /*budget_start_in_thinking=*/false, requeue_count,
-                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag, no_cache_retain);
+                                  resumed_gen ? &*resumed_gen : nullptr, owner_tag, no_cache_retain, cache_scope);
             };
             return llamacpp_detail::ResumeAfterReasoningBudget(std::move(resume), hooks);
         }
@@ -2423,6 +3317,7 @@ private:
     std::shared_ptr<lc::SpecController> spec_controller_;
     lc::SpecModelCaps spec_caps_;
     const std::optional<ModelOffloadSummary> offload_;  // fixed at load
+    const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle_;
     bool spec_controller_active_ = false;
     bool native_chat_ = false;  // set in the constructor, read-only afterwards
     // Waits for the model lock (shared when `shared`, else exclusive) without ignoring `cancel`:
@@ -2701,8 +3596,9 @@ public:
                 return dh;
             }
         }
+        lc::KvRotationProbeResult kv_rot_probe{};
         if (Status s = lc::CheckKvPolicyAtLoad(lo, options_.kv_cache_type_k, options_.kv_cache_type_v,
-                                               options_.kv_k_q4_allowed, enumerated_devices, path);
+                                               options_.kv_k_q4_allowed, enumerated_devices, path, &kv_rot_probe);
             !s.ok()) {
             return s;
         }
@@ -2711,14 +3607,28 @@ public:
         if (health && !active_gpu_devices.empty()) {
             lc::BindBackendDeviceHealth(&runtime, health, active_gpu_devices);
         }
-        double load_ms = 0.0;
+        auto load_ms_slot = std::make_shared<std::atomic<double>>(0.0);
+        auto model_id_slot = std::make_shared<std::atomic<std::uint64_t>>(0u);
         auto kv_telemetry = std::make_shared<lc::KvTelemetry>();
         const std::shared_ptr<lc::KvTelemetry> kv_telemetry_handle = kv_telemetry;
         runtime.SetKvTelemetry(kv_telemetry);
-        runtime.SetTelemetrySink([&](const lc::TelemetryEvent& e) {
-            if (e.kind == lc::TelemetryKind::kModelLoaded) load_ms = e.elapsed_ms;
+#if defined(SONDER_HAS_SERVER)
+        if (runtime_state_ && runtime_state_->moe_telemetry) {
+            runtime.SetMoeRoutingObserver(
+                [tel = runtime_state_->moe_telemetry](std::uint32_t layer_id, std::uint32_t expert_id) {
+                    tel->record_expert_access(layer_id, expert_id, /*cache_hit=*/true);
+                });
+        }
+#endif
+        runtime.SetTelemetrySink([state = runtime_state_, load_ms_slot, model_id_slot](const lc::TelemetryEvent& e) {
+            if (e.kind == lc::TelemetryKind::kModelLoaded) {
+                load_ms_slot->store(e.elapsed_ms, std::memory_order_release);
+            } else if (e.kind == lc::TelemetryKind::kPrefixCheckpoint && state) {
+                state->RecordPrefixCheckpointEvent(model_id_slot->load(std::memory_order_acquire), e);
+            }
         });
         if (lc::Status s = runtime.Load(lo); !s.ok()) {
+            runtime.SetTelemetrySink({});
             if (health && !active_gpu_devices.empty()) {
                 if (Status dh = health->CheckDevicesStatus(active_gpu_devices); !dh.ok()) {
                     return dh;
@@ -2726,7 +3636,7 @@ public:
             }
             return ToStatus(s);
         }
-        runtime.SetTelemetrySink({});
+        const double load_ms = load_ms_slot->load(std::memory_order_acquire);
         if (matched_alias.has_value()) {
             if (lc::Status ls = lc::ApplyLoraAdapters(runtime, matched_alias->adapters, effective_lora_roots);
                 !ls.ok()) {
@@ -2852,8 +3762,22 @@ public:
         }
         const std::uint32_t loaded_slots = std::max<std::uint32_t>(1u, runtime.SlotCount());
         const lc::SpeculativeLoadInfo spec_info = runtime.GetSpeculativeInfo();
+        const bool moe_active_for_model =
+            runtime.GetFusedQ4CpuMoeDiagnostics().effective || lo.moe_cache_mib > 0;
+        const std::string rot_support =
+            !kv_rot_probe.reason.empty() ? std::string(lc::ToString(kv_rot_probe.support)) : info.kv_rotation_support;
+        const std::string rot_reason =
+            !kv_rot_probe.reason.empty() ? kv_rot_probe.reason : info.kv_rotation_reason;
         const std::uint64_t model_id = runtime_state_->RegisterModel(
-            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim);
+            info.n_ctx, lo.n_gpu_layers != 0, uma_target, d.name, spec_info, std::move(kv_telemetry), d.fim,
+            moe_active_for_model, info.cplm_lex_receipt_sha256,
+            info.cplm_richgate_active, info.cplm_richgate_schema, info.cplm_richgate_sha256,
+            info.cplm_tree2_draft_active, info.cplm_tree2_draft_schema, info.cplm_tree2_draft_sha256,
+            info.cplm_tree2_budget_active, info.cplm_tree2_budget_schema, info.cplm_tree2_budget_sha256,
+            rot_support, rot_reason, active_gpu_devices,
+            info.cplm_tree2_lazy_active, info.cplm_tree2_lazy_schema, info.cplm_tree2_lazy_sha256);
+        model_id_slot->store(model_id, std::memory_order_release);
+        runtime_state_->RecordBackendStats(model_id, runtime);
         if (options_.telemetry_bus != nullptr) {
             // Direct kv.sequence.usage emission from the decode thread: a bounded,
             // non-blocking enqueue (rate limited by KvTelemetry). Without a bus the
@@ -2895,7 +3819,8 @@ public:
         ModelOffloadSummary offload = llamacpp_detail::BuildLlamaCppOffloadSummary(offload_in);
         return std::shared_ptr<BackendModel>(std::make_shared<LlamaCppModel>(
             std::move(d), std::move(runtime), load_ms, loaded_slots, runtime_state_, model_id,
-            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg), std::move(offload)));
+            std::move(active_gpu_devices), spec_controller_, spec_caps, std::move(chat_cfg), std::move(offload),
+            kv_telemetry_handle));
     }
 
     Status RecoverDevice(std::string_view device) {
@@ -2904,6 +3829,303 @@ public:
             return Status(ErrorCode::internal, "device health tracker is not initialized");
         }
         return dh->RecoverDevice(device);
+    }
+
+    // Production cache-control entry points wiring Wave-8 orphans (`ErasePrefix` / `InspectEntry`)
+    // against live registered model runtimes (zero dummy objects).
+    lc::PrefixEraseResult InvalidateModelPrefix(std::string_view cache_scope,
+                                                std::span<const lc::Token> prefix) {
+        if (!runtime_state_) return {};
+        return runtime_state_->ErasePrefixAcrossActive(cache_scope, prefix);
+    }
+
+    std::string ExplainModelPrefixJson(std::string_view cache_scope,
+                                       std::span<const lc::Token> prefix) const {
+        if (!runtime_state_) {
+            return lc::FormatCachedPrefixExplanationJson({});
+        }
+        return runtime_state_->ExplainPrefixAcrossActiveJson(cache_scope, prefix);
+    }
+
+    LlamaCppKvPrefixHintOutcome ApplyKvPrefixHintJson(
+        const LlamaCppKvPrefixHintIdentity& auth,
+        std::string_view json) {
+        if (!runtime_state_) return LlamaCppKvPrefixHintOutcome::kDenied;
+        lc::KvPrefixHintIdentity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            const auto r = rt->ApplyKvPrefixHintJson(id, json);
+            if (r != lc::KvPrefixHintOutcome::kDenied) {
+                return static_cast<LlamaCppKvPrefixHintOutcome>(r);
+            }
+        }
+        return LlamaCppKvPrefixHintOutcome::kDenied;
+    }
+
+    bool RevokeKvPrefixHintJson(
+        const LlamaCppKvPrefixHintIdentity& auth,
+        std::string_view json) {
+        if (!runtime_state_) return false;
+        lc::KvPrefixHintIdentity id{auth.principal, auth.scope, auth.model, auth.tokenizer, auth.chat_template};
+        bool any_ok = false;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            if (rt->RevokeKvPrefixHintJson(id, json)) {
+                any_ok = true;
+            }
+        }
+        return any_ok;
+    }
+
+    Result<bool> revoke_kv_prefix_hint_json(std::string_view canonical_revoke_json) override {
+        sonder::backends::llamacpp::kv_hint::RevokeHint rh{};
+        if (!sonder::backends::llamacpp::kv_hint::ParseCanonicalRevoke(canonical_revoke_json, rh)) {
+            return Status(ErrorCode::invalid_argument,
+                          "invalid canonical sonder.runtime.kv_prefix_revoke/1 payload");
+        }
+        if (!runtime_state_) {
+            return false;
+        }
+        bool any_ok = false;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            if (rt->RevokeKvPrefixHintByPrincipalScope(
+                    rh.principal_sha256, rh.scope_sha256, rh.minimum_generation)) {
+                any_ok = true;
+            }
+        }
+        return any_ok;
+    }
+
+    Result<std::string> inspect_kv_prefix_hint_json(std::string_view request_json) const override {
+        auto parsed = llamacpp_detail::ParseKvPrefixInspectRequestJson(request_json);
+        if (!parsed.ok()) {
+            return parsed.status();
+        }
+        const auto& req = parsed.value();
+        std::optional<lc::KvPrefixHintInspectMetrics> found;
+        if (runtime_state_) {
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                (void)mid;
+                if (rt == nullptr) continue;
+                auto m = rt->InspectKvPrefixHintByPrincipalScope(
+                    req.principal_sha256, req.scope_sha256,
+                    req.model_id, req.tokenizer, req.chat_template);
+                if (m.has_value()) {
+                    found = std::move(m);
+                    break;
+                }
+            }
+        }
+        json::Object out{
+            {"ok", true},
+            {"schema", "sonder.inference.kv_prefix_inspect_receipt/1"},
+            {"found", found.has_value()},
+            {"payload_bytes", static_cast<std::uint64_t>(found ? found->payload_bytes : 0u)},
+            {"dft_state_blob_bytes", static_cast<std::uint64_t>(found ? found->dft_state_blob_bytes : 0u)},
+            {"mtp_pending_h_len", static_cast<std::uint64_t>(found ? found->mtp_pending_h_len : 0u)},
+            {"token_count", static_cast<std::uint64_t>(found ? found->token_count : 0u)},
+            {"reuse_count", found ? found->reuse_count : std::uint64_t{0}},
+            {"soft_lease_active", found ? found->soft_lease_active : false},
+            {"pin_count", static_cast<std::uint64_t>(found ? found->pin_count : 0u)},
+            {"pinned_entries", found ? found->pinned_entries : std::uint64_t{0}},
+        };
+        return json::Value(std::move(out)).dump();
+    }
+
+    Result<std::string> plan_w2_repack_tier_json(std::string_view request_json) const override {
+        auto parsed = llamacpp_detail::ParseW2RepackPlanRequestJson(request_json);
+        if (!parsed.ok()) {
+            return parsed.status();
+        }
+        const auto& req = parsed.value();
+        const std::size_t had32_groups =
+            static_cast<std::size_t>((req.format == "pq2_0") ? (req.blocks * 4u) : req.blocks);
+        const lc::W2RepackTierDecision decision = lc::SelectW2RepackExecutionTier(
+            had32_groups, req.igpu_available, req.ccd1_us_per_group, req.training_active);
+        const std::string_view tier_name =
+            (decision.tier == lc::W2RepackExecutionTier::kIgpuRdna2Background)
+                ? "IGPU_RDNA2_AUX"
+                : "CPU_CCD1_AVX2";
+        json::Object out{
+            {"ok", true},
+            {"schema", "sonder.inference.w2_repack_plan_receipt/1"},
+            {"format", req.format},
+            {"blocks", req.blocks},
+            {"had32_groups", static_cast<std::uint64_t>(decision.group_count)},
+            {"execution_tier", tier_name},
+            {"meets_2048_floor", decision.meets_2048_floor},
+            {"igpu_isolated_verified", decision.igpu_isolated_verified},
+            {"training_active", req.training_active},
+            {"estimated_ccd1_us", decision.estimated_ccd1_us},
+            {"estimated_igpu_us", decision.estimated_igpu_us},
+            {"reason", decision.reason ? decision.reason : "unknown"},
+        };
+        return json::Value(std::move(out)).dump();
+    }
+
+    bool AuthorizeKvPrefixHintScope(
+        std::string_view model_id,
+        const LlamaCppVerifiedPrefixBinding& binding) {
+        if (!runtime_state_ || model_id.empty() || binding.model != model_id) {
+            return false;
+        }
+        try {
+            lc::KvPrefixHintIdentity owner{
+                binding.principal, binding.scope, binding.model, binding.tokenizer, binding.chat_template};
+            std::vector<lc::Token> tokens(binding.tokens.begin(), binding.tokens.end());
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return false;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    return rt->AuthorizeKvPrefixHintScope(
+                        owner, binding.calibration_sha256, binding.prefix_sha256,
+                        binding.shared_bytes, binding.selection_epoch, binding.policy_epoch,
+                        binding.revision, binding.generation, tokens);
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    bool PublishVerifiedForegroundPrefix(
+        std::string_view model_id,
+        const LlamaCppVerifiedPrefixBinding& binding,
+        std::span<const std::uint8_t> state_blob,
+        double estimated_recompute_ms) {
+        if (!runtime_state_ || model_id.empty() || state_blob.empty() || binding.model != model_id) {
+            return false;
+        }
+        try {
+            lc::KvPrefixHintBinding b{};
+            b.owner = {binding.principal, binding.scope, binding.model, binding.tokenizer, binding.chat_template};
+            b.calibration_sha256 = binding.calibration_sha256;
+            b.prefix_sha256 = binding.prefix_sha256;
+            b.shared_bytes = binding.shared_bytes;
+            b.selection_epoch = binding.selection_epoch;
+            b.policy_epoch = binding.policy_epoch;
+            b.revision = binding.revision;
+            b.generation = binding.generation;
+            b.tokens.assign(binding.tokens.begin(), binding.tokens.end());
+
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return false;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    return rt->PublishVerifiedForegroundPrefix(
+                        b, state_blob, estimated_recompute_ms,
+                        binding.dft_state_blob, binding.mtp_pending_h);
+                }
+            }
+            return false;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    std::optional<LlamaCppKvPrefixHintMetrics> InspectKvPrefixHint(
+        std::string_view model_id,
+        const LlamaCppKvPrefixHintIdentity& owner) const {
+        if (!runtime_state_ || model_id.empty() || owner.model != model_id) {
+            return std::nullopt;
+        }
+        try {
+            const lc::KvPrefixHintIdentity id{
+                owner.principal, owner.scope, owner.model, owner.tokenizer, owner.chat_template};
+            std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+            std::uint64_t target_id = 0;
+            for (const auto& entry : runtime_state_->active_models) {
+                if (entry.target_identity == model_id) {
+                    target_id = entry.id;
+                    break;
+                }
+            }
+            if (target_id == 0) return std::nullopt;
+            for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+                if (mid == target_id && rt != nullptr) {
+                    const auto m = rt->InspectKvPrefixHint(id);
+                    if (!m.has_value()) {
+                        return std::nullopt;
+                    }
+                    LlamaCppKvPrefixHintMetrics out{};
+                    out.payload_bytes = m->payload_bytes;
+                    out.metadata_overhead_bytes = m->metadata_overhead_bytes;
+                    out.retained_bytes = m->retained_bytes;
+                    out.token_count = m->token_count;
+                    out.reuse_count = m->reuse_count;
+                    out.shared_prefix_children = m->shared_prefix_children;
+                    out.last_access_ms = m->last_access_ms;
+                    out.soft_lease_active = m->soft_lease_active;
+                    out.soft_lease_expires_ms = m->soft_lease_expires_ms;
+                    out.last_restore_ms = m->last_restore_ms;
+                    out.predicted_restore_ms = m->predicted_restore_ms;
+                    out.recompute_ms = m->recompute_ms;
+                    out.value_score = m->value_score;
+                    out.pin_count = m->pin_count;
+                    out.dft_state_blob_bytes = m->dft_state_blob_bytes;
+                    out.mtp_pending_h_len = m->mtp_pending_h_len;
+                    out.pinned_entries = m->pinned_entries;
+                    out.session_total_bytes = m->session_total_bytes;
+                    return out;
+                }
+            }
+            return std::nullopt;
+        } catch (...) {
+            return std::nullopt;
+        }
+    }
+
+    LlamaCppRadixPolicySnapshot UpdateRadixCachePolicy(const LlamaCppRadixPolicyUpdate& update) {
+        LlamaCppRadixPolicySnapshot out{};
+        if (!runtime_state_) return out;
+        lc::RadixCachePolicyUpdate u{};
+        u.default_soft_lease_ttl_ms = update.default_soft_lease_ttl_ms;
+        u.max_soft_lease_ttl_ms = update.max_soft_lease_ttl_ms;
+        u.max_session_soft_lease_fraction = update.max_session_soft_lease_fraction;
+        u.max_session_soft_lease_bytes = update.max_session_soft_lease_bytes;
+        u.max_session_cache_fraction = update.max_session_cache_fraction;
+        u.soft_lease_boost = update.soft_lease_boost;
+        u.recency_half_life_ms = update.recency_half_life_ms;
+        std::lock_guard<std::mutex> lock(runtime_state_->mutex);
+        for (const auto& [mid, rt] : runtime_state_->active_runtimes) {
+            (void)mid;
+            if (rt == nullptr) continue;
+            const auto s = rt->UpdateRadixCachePolicy(u);
+            if (s.revision >= out.revision) {
+                out.revision = s.revision;
+                out.default_soft_lease_ttl_ms = s.default_soft_lease_ttl_ms;
+                out.max_soft_lease_ttl_ms = s.max_soft_lease_ttl_ms;
+                out.max_session_soft_lease_fraction = s.max_session_soft_lease_fraction;
+                out.max_session_soft_lease_bytes = s.max_session_soft_lease_bytes;
+                out.max_session_cache_fraction = s.max_session_cache_fraction;
+                out.soft_lease_boost = s.soft_lease_boost;
+                out.recency_half_life_ms = s.recency_half_life_ms;
+            }
+        }
+        return out;
     }
 
 private:
@@ -2934,6 +4156,104 @@ std::shared_ptr<Backend> MakeLlamaCppBackendForTest(LlamaCppBackendOptions optio
                                                  force_gpu_offload);
 }
 
+std::string BuildPrefixCheckpointEventJsonForTest(
+    std::int32_t tokens,
+    double elapsed_ms,
+    const std::string& detail,
+    const std::vector<std::pair<std::string, std::uint64_t>>& fields) {
+    return json::Value(BuildPrefixCheckpointEventObject(tokens, elapsed_ms, detail, fields)).dump();
+}
+
+std::string BuildCplmTree2BudgetDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256) {
+    json::Object cplm_obj{
+        {"richgate_active", false},
+        {"tree2_draft_active", false},
+        {"tree2_budget_active", false}};
+    if (has_backend_stats) {
+        cplm_obj.set("scored_tokens", static_cast<std::uint64_t>(0));
+    }
+    ApplyCplmTree2BudgetFields(cplm_obj, active, schema, sha256);
+    return json::Value(std::move(cplm_obj)).dump();
+}
+
+std::string BuildW2RepackDiagnosticsJsonForTest(
+    std::uint64_t calls,
+    std::uint64_t pq2_groups,
+    std::uint64_t q4_groups,
+    bool ccd1_pinned,
+    std::uint64_t last_elapsed_us) {
+    lc::W2RepackDiagnostics wr{};
+    wr.calls = calls;
+    wr.pq2_groups = pq2_groups;
+    wr.q4_groups = q4_groups;
+    wr.ccd1_pinned = ccd1_pinned;
+    wr.last_elapsed_us = last_elapsed_us;
+    return json::Value(BuildW2RepackObject(wr)).dump();
+}
+
+std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256,
+    std::uint64_t calls,
+    std::uint64_t ordinary_b1,
+    std::uint64_t root_b2,
+    std::uint64_t preview_evals,
+    std::uint64_t fallback_uncalibrated,
+    std::uint64_t greedy_fixed_b3_plus) {
+    json::Object cplm_obj{
+        {"richgate_active", false},
+        {"tree2_draft_active", false},
+        {"tree2_budget_active", false},
+        {"tree2_lazy_active", false}};
+    if (has_backend_stats) {
+        cplm_obj.set("scored_tokens", static_cast<std::uint64_t>(0));
+    }
+    ApplyCplmTree2LazyFields(cplm_obj, active, schema, sha256);
+    if (calls > 0u) {
+        lc::Tree2LazyDiagnostics tl{};
+        tl.active = active;
+        tl.calls = calls;
+        tl.ordinary_b1 = ordinary_b1;
+        tl.root_b2 = root_b2;
+        tl.preview_evals = preview_evals;
+        tl.greedy_fixed_b3_plus = greedy_fixed_b3_plus;
+        tl.fallback_uncalibrated = fallback_uncalibrated;
+        cplm_obj.set("lazy_tree2", BuildLazyTree2CountersObject(tl));
+    }
+    return json::Value(std::move(cplm_obj)).dump();
+}
+
+std::string BuildSpeculativeDistributionJsonForTest(
+    SpeculativeVerificationMode mode,
+    std::uint64_t sample_count,
+    std::uint64_t window_capacity,
+    double mean_expected_acceptance,
+    double mean_tv_distance,
+    double observed_accept_rate,
+    bool finite) {
+    SpeculativeDistributionDiagnostics sd{};
+    sd.verifier_mode = mode;
+    sd.sample_count = sample_count;
+    sd.window_capacity = window_capacity;
+    sd.mean_expected_acceptance = mean_expected_acceptance;
+    sd.mean_tv_distance = mean_tv_distance;
+    sd.observed_accept_rate = observed_accept_rate;
+    sd.finite = finite;
+    return json::Value(BuildSpeculativeDistributionObject(sd)).dump();
+}
+
+std::uint64_t ComputeObservedRamWorkspaceBytesForTest(
+    std::uint64_t fused_q4_bytes,
+    std::uint64_t pq2_routed_bytes) noexcept {
+    return ComputeObservedRamWorkspaceBytes(fused_q4_bytes, pq2_routed_bytes);
+}
+
 }  // namespace llamacpp_detail
 
 bool is_llamacpp_device_unhealthy_error(const Status& status) noexcept {
@@ -2946,6 +4266,93 @@ Status recover_llamacpp_device(Backend& backend, std::string_view device) {
         return lc::RecoverCoreBackendDevice(backend, device);
     }
     return core->RecoverDevice(device);
+}
+
+LlamaCppPrefixEraseSummary invalidate_llamacpp_prefix(
+    Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix) {
+    LlamaCppPrefixEraseSummary out{};
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return out;
+    }
+    const lc::PrefixEraseResult res = core->InvalidateModelPrefix(cache_scope, prefix);
+    out.invalidated_entries = res.invalidated_entries;
+    out.cache_revision = res.cache_revision;
+    out.retained_bytes = res.retained_bytes;
+    return out;
+}
+
+std::string explain_llamacpp_prefix_json(
+    const Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix) {
+    const auto* core = dynamic_cast<const LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return "{\"present\":false,\"cache_revision\":0,\"bytes\":0,\"token_count\":0,"
+               "\"hit_count\":0,\"cost_estimate\":0.000000,\"lease_active\":false,"
+               "\"pinned\":false,\"eviction_score\":0.000000,\"pinned_entries\":0}";
+    }
+    return core->ExplainModelPrefixJson(cache_scope, prefix);
+}
+
+LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return LlamaCppKvPrefixHintOutcome::kDenied;
+    }
+    return core->ApplyKvPrefixHintJson(auth, json);
+}
+
+bool revoke_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->RevokeKvPrefixHintJson(auth, json);
+}
+
+bool authorize_llamacpp_kv_prefix_hint(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->AuthorizeKvPrefixHintScope(model_id, binding);
+}
+
+bool publish_llamacpp_verified_foreground_prefix(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding,
+    std::span<const std::uint8_t> state_blob,
+    double estimated_recompute_ms) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return false;
+    }
+    return core->PublishVerifiedForegroundPrefix(model_id, binding, state_blob, estimated_recompute_ms);
+}
+
+std::optional<LlamaCppKvPrefixHintMetrics> inspect_llamacpp_kv_prefix_hint(
+    const Backend& backend,
+    std::string_view model_id,
+    const LlamaCppKvPrefixHintIdentity& owner) {
+    const auto* core = dynamic_cast<const LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return std::nullopt;
+    }
+    return core->InspectKvPrefixHint(model_id, owner);
+}
+
+LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(
+    Backend& backend, const LlamaCppRadixPolicyUpdate& update) {
+    auto* core = dynamic_cast<LlamaCppCoreBackend*>(&backend);
+    if (core == nullptr) {
+        return {};
+    }
+    return core->UpdateRadixCachePolicy(update);
 }
 
 Status validate_llamacpp_options(const LlamaCppBackendOptions& options) {

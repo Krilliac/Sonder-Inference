@@ -25,6 +25,8 @@
 //                            --stall-hold-ms expires; fires once like die-*
 //   --stall-hold-ms N        longest a stall is held (30000)
 //   --flood-timeout-ms N     send timeout for POST /flood (300)
+//   --fake-openai            answer GET /v1/models, GET /props, and SSE OpenAI
+//                            POST /v1/chat/completions deltas (test helper)
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -62,6 +64,7 @@ struct Config {
     int stall_hold_ms = 30000;
     int flood_timeout_ms = 300;
     int port = 0;
+    bool fake_openai = false;
 };
 
 Config g_cfg;
@@ -111,6 +114,10 @@ bool arm_die_fault() {
 bool parse_args(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
+        if (arg == "--fake-openai") {
+            g_cfg.fake_openai = true;
+            continue;
+        }
         if (i + 1 >= argc)
             return false;
         const std::string value = argv[++i];
@@ -289,7 +296,21 @@ void serve_connection(Sock s) {
     if (read_request(s, request)) {
         if (request.method == "GET" && request.path == "/health")
             handle_health(s);
-        else if (request.method == "POST" && request.path == "/flood")
+        else if (g_cfg.fake_openai && request.method == "GET" && request.path == "/v1/models") {
+            const std::string body = R"({"object":"list","data":[{"id":"spawn-pin-model","object":"model"}]})";
+            send_text(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        } else if (g_cfg.fake_openai && request.method == "GET" && request.path == "/props") {
+            const std::string body = R"({"default_generation_settings":{"n_ctx":1024},"total_slots":1})";
+            send_text(s, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        } else if (g_cfg.fake_openai && request.method == "POST" && request.path == "/v1/chat/completions") {
+            const std::string body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"
+                "data: [DONE]\n\n";
+            send_text(s, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+                             std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body);
+        } else if (request.method == "POST" && request.path == "/flood")
             handle_flood(s);
         else if (request.method == "POST" && request.path == "/v1/chat/completions")
             handle_chat(s, request.body_bytes);

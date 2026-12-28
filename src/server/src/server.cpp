@@ -2,7 +2,9 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -30,8 +32,12 @@
 #include "server_policy.hpp"
 #include "socket.hpp"
 #include "tool_call_parser.hpp"
+#include "wave15i_server_helpers.hpp"
 #include "sonder/inference/engine.hpp"
 #include "sonder/inference/json.hpp"
+#if defined(SONDER_HAS_SCHEDULER)
+#include "sonder/inference/scheduler/kv_capacity.hpp"
+#endif
 
 namespace sonder::inference::server {
 
@@ -112,6 +118,15 @@ struct Server::Impl {
     // on first use, pinned by in-flight requests, optionally evicted when
     // idle (docs/SERVER.md "Model residency").
     std::shared_ptr<ModelResidency> residency;
+
+    // Dynamic KV pool capacity tracked against remaining resident VRAM budget (Wave-15G).
+    mutable std::mutex kv_cap_mu;
+#if defined(SONDER_HAS_SCHEDULER)
+    scheduler::DynamicKvCapacity dynamic_kv_capacity{0, 16};
+    scheduler::KvGeometry kv_cap_geometry{};
+    bool kv_cap_geometry_valid = false;
+#endif
+    DynamicKvCapacitySnapshot kv_cap_snap{};
 
     // Backend probe cache (health must stay cheap: it never does backend I/O).
     BackendProbeRefresher probe;
@@ -235,7 +250,29 @@ struct Server::Impl {
             return Status(ErrorCode::unavailable, "sonder-inference is draining");
         }
         // Every load goes through here: eager, lazy and after an eviction.
-        return e->load_model(backend_name, make_model_load_options(opts, id));
+        auto loaded = e->load_model(backend_name, make_model_load_options(opts, id));
+        if (!loaded.ok()) {
+            return loaded;
+        }
+        const bool has_budget = opts.max_resident_vram_bytes > 0 || opts.max_resident_ram_bytes > 0;
+        if (has_budget && loaded.value() && loaded.value()->descriptor().size_bytes == 0u) {
+            const ModelProfileBinding* binding = find_profile_binding(opts, id);
+            const bool estimated_empty = (binding == nullptr) || binding->estimated_footprint.empty();
+            if (estimated_empty) {
+                const bool partial_gpu =
+                    detail::is_partial_gpu_offload(loaded.value()->backend_model().offload_summary());
+                const auto bfp = loaded.value()->backend_model().observed_footprint();
+                if (partial_gpu || !bfp || (bfp->ram_weights_bytes == 0u && bfp->vram_weights_bytes == 0u)) {
+                    const std::string model_instance = loaded.value()->instance_id();
+                    loaded.value().reset();
+                    (void)e->unload_model(model_instance);
+                    return Status(ErrorCode::invalid_state,
+                                  "cannot admit model '" + id +
+                                      "' under active RAM/VRAM budget: weight footprint unknown (size_bytes=0)");
+                }
+            }
+        }
+        return loaded;
     }
 
     // Reconciles a freshly loaded model's pre-load byte reservation against
@@ -245,12 +282,31 @@ struct Server::Impl {
                                                                   const ModelResourceFootprint& reserved) {
         (void)id;
         ModelResourceFootprint observed = reserved;
-        if (model && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
-            model->descriptor().size_bytes > 0) {
-            if (model->device_id().rfind("gpu:", 0) == 0) {
-                observed.vram.weights_bytes = model->descriptor().size_bytes;
-            } else {
-                observed.ram.weights_bytes = model->descriptor().size_bytes;
+        if (model) {
+            if (const auto bfp = model->backend_model().observed_footprint()) {
+                observed.vram.weights_bytes = std::max(observed.vram.weights_bytes, bfp->vram_weights_bytes);
+                observed.vram.kv_cache_bytes = std::max(observed.vram.kv_cache_bytes, bfp->vram_kv_cache_bytes);
+                observed.vram.workspace_bytes = std::max(observed.vram.workspace_bytes, bfp->vram_workspace_bytes);
+                observed.ram.weights_bytes = std::max(observed.ram.weights_bytes, bfp->ram_weights_bytes);
+                observed.ram.kv_cache_bytes = std::max(observed.ram.kv_cache_bytes, bfp->ram_kv_cache_bytes);
+                observed.ram.workspace_bytes = std::max(observed.ram.workspace_bytes, bfp->ram_workspace_bytes);
+            }
+            const bool partial_gpu = detail::is_partial_gpu_offload(model->backend_model().offload_summary());
+            if (partial_gpu && model->descriptor().size_bytes > 0) {
+                // Wave-15K SI-RAM-01: partial offload must never leave host RAM weights at 0.
+                if (observed.ram.weights_bytes == 0) {
+                    observed.ram.weights_bytes = model->descriptor().size_bytes;
+                }
+                if (observed.vram.weights_bytes == 0) {
+                    observed.vram.weights_bytes = model->descriptor().size_bytes;
+                }
+            } else if (!partial_gpu && observed.vram.weights_bytes == 0 && observed.ram.weights_bytes == 0 &&
+                       model->descriptor().size_bytes > 0) {
+                if (model->device_id().rfind("gpu:", 0) == 0) {
+                    observed.vram.weights_bytes = model->descriptor().size_bytes;
+                } else {
+                    observed.ram.weights_bytes = model->descriptor().size_bytes;
+                }
             }
         }
         std::shared_ptr<Backend> b;
@@ -282,6 +338,105 @@ struct Server::Impl {
         return observed;
     }
 
+    static bool is_terminal_sse_frame(std::string_view data) noexcept {
+        return detail::is_terminal_sse_frame(data);
+    }
+
+    struct ReconcileGuard {
+        Impl* self = nullptr;
+        std::string id;
+        std::shared_ptr<Model> model;
+        bool done = false;
+        void finish() {
+            if (!done && self && model && !id.empty()) {
+                done = true;
+                self->reconcile_runtime_footprint(id, model);
+            }
+        }
+        ~ReconcileGuard() noexcept {
+            try {
+                finish();
+            } catch (...) {
+            }
+        }
+    };
+
+    void refresh_dynamic_kv_capacity() {
+#if defined(SONDER_HAS_SCHEDULER)
+        if (opts.max_resident_vram_bytes == 0 || !residency) {
+            return;
+        }
+        // Strict lock order: kv_cap_mu -> residency->mu_ (residency never touches kv_cap_mu).
+        // Serializes totals() read + update_from_vram_budget() + kv_cap_snap publish atomically.
+        std::lock_guard<std::mutex> lk(kv_cap_mu);
+        const ResidencyTotals t = residency->totals();
+        const std::uint64_t remaining =
+            opts.max_resident_vram_bytes > t.resident_vram_bytes
+                ? (opts.max_resident_vram_bytes - t.resident_vram_bytes)
+                : 0u;
+        if (!kv_cap_geometry_valid) {
+            kv_cap_geometry.kv_layers = 32;
+            kv_cap_geometry.kv_heads = 8;
+            kv_cap_geometry.head_dim_k = 128;
+            kv_cap_geometry.block_size_tokens = 16;
+            kv_cap_geometry.k_format = scheduler::KvQuantFormat::f16;
+            kv_cap_geometry.v_format = scheduler::KvQuantFormat::f16;
+            kv_cap_geometry_valid = true;
+        }
+        // A configured byte count is exact, including odd values. Do not floor it
+        // through a fabricated f16 K+V geometry.
+        if (opts.kv_bytes_per_token && *opts.kv_bytes_per_token > 0) {
+            const std::uint64_t blocks = detail::compute_exact_kv_blocks(
+                remaining, *opts.kv_bytes_per_token, dynamic_kv_capacity.block_size_tokens());
+            dynamic_kv_capacity.set_total_blocks(blocks);
+        } else {
+            dynamic_kv_capacity.update_from_vram_budget(remaining, kv_cap_geometry);
+        }
+        std::uint64_t observed_used_blocks = dynamic_kv_capacity.used_blocks();
+        if (engine_ptr() && engine_ptr()->scheduling_active()) {
+            const KvUsage u = engine_ptr()->kv_usage();
+            if (u.total_blocks >= u.free_blocks) {
+                observed_used_blocks = u.total_blocks - u.free_blocks;
+            }
+        }
+        kv_cap_snap.configured = true;
+        kv_cap_snap.budget_bytes = remaining;
+        kv_cap_snap.block_size_tokens = dynamic_kv_capacity.block_size_tokens();
+        kv_cap_snap.total_blocks = dynamic_kv_capacity.total_blocks();
+        kv_cap_snap.used_blocks = observed_used_blocks;
+        kv_cap_snap.free_blocks = kv_cap_snap.total_blocks > observed_used_blocks
+                                      ? (kv_cap_snap.total_blocks - observed_used_blocks)
+                                      : 0u;
+        kv_cap_snap.over_budget_blocks = observed_used_blocks > kv_cap_snap.total_blocks
+                                             ? (observed_used_blocks - kv_cap_snap.total_blocks)
+                                             : 0u;
+        kv_cap_snap.resize_count = dynamic_kv_capacity.resize_count();
+#endif
+    }
+
+    void reconcile_runtime_footprint(const std::string& id, const std::shared_ptr<Model>& model) {
+        if (!residency || !model) {
+            return;
+        }
+        const auto observed = observe_model_footprint(id, model, ModelResourceFootprint{});
+        if (!observed || observed->empty()) {
+            refresh_dynamic_kv_capacity();
+            return;
+        }
+        bool changed = false;
+        for (const auto& s : residency->snapshot()) {
+            if (s.id == id && s.state == ResidencyState::resident) {
+                changed = (s.observed_footprint.vram_bytes() != observed->vram_bytes()) ||
+                          (s.observed_footprint.ram_bytes() != observed->ram_bytes());
+                break;
+            }
+        }
+        if (changed) {
+            (void)residency->reconcile_footprint(id, *observed);
+        }
+        refresh_dynamic_kv_capacity();
+    }
+
     // Residency evictor: `model.evicted`, then the engine's `model.unload`.
     void on_model_evicted(Eviction& ev) {
         if (!ev.model) {
@@ -309,6 +464,7 @@ struct Server::Impl {
                                          {"eviction_cost", ev.eviction_cost}},
                             TelemetryLevel::metrics);
         (void)e->unload_model(model_instance);
+        refresh_dynamic_kv_capacity();
         log_message("info", "unloaded model '" + ev.id + "' (" + ev.reason + ")");
     }
 
@@ -514,10 +670,15 @@ struct Server::Impl {
             http_requests_4xx.load(std::memory_order_relaxed),
             http_requests_5xx.load(std::memory_order_relaxed),
             http_requests_other.load(std::memory_order_relaxed)};
+        DynamicKvCapacitySnapshot kv_cap;
+        {
+            std::lock_guard<std::mutex> lk(kv_cap_mu);
+            kv_cap = kv_cap_snap;
+        }
         return HealthSnapshot{
             opts, s, available, std::move(version), std::move(b), *residency, hub->stats(), emitted, dropped,
             admission.queued(), log_queue.stats(), instance_id, node_id, started_at, synthetic,
-            grammar_cache.stats(), std::move(sched), http_metrics};
+            grammar_cache.stats(), std::move(sched), http_metrics, kv_cap};
     }
 
     void handle_health(Exchange& ex) {
@@ -549,7 +710,11 @@ struct Server::Impl {
         std::string wanted = "default";
         if (!head.query.empty()) {
             if (const auto m = query_param(head.query, "model")) {
-                wanted = *m;
+                const bool has_non_space =
+                    std::any_of(m->begin(), m->end(), [](unsigned char ch) { return !std::isspace(ch); });
+                if (has_non_space) {
+                    wanted = *m;
+                }
             }
         }
         const auto served_id = residency->resolve(wanted);
@@ -685,6 +850,340 @@ struct Server::Impl {
         write_json(ex, 200, std::get<json::Object>(planned));
     }
 
+    static bool is_canonical_kv_prefix_revoke_json(std::string_view raw) noexcept {
+        constexpr std::size_t kMaxBytes = 512u;
+        constexpr std::string_view kPrefix = "{\"minimum_generation\":";
+        constexpr std::string_view kMid1 = ",\"principal_sha256\":\"";
+        constexpr std::string_view kMid2 = "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"";
+        constexpr std::string_view kSuffix = "\"}";
+        if (raw.empty() || raw.size() > kMaxBytes) return false;
+        auto take = [&](std::string_view lit) noexcept -> bool {
+            if (raw.size() < lit.size() || raw.substr(0, lit.size()) != lit) return false;
+            raw.remove_prefix(lit.size());
+            return true;
+        };
+        auto take_hex64 = [&]() noexcept -> bool {
+            if (raw.size() < 64u) return false;
+            for (std::size_t i = 0; i < 64u; ++i) {
+                const char c = raw[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+            }
+            raw.remove_prefix(64u);
+            return true;
+        };
+        if (!take(kPrefix)) return false;
+        if (raw.empty() || raw[0] < '1' || raw[0] > '9') return false;
+        std::uint64_t gen = 0;
+        constexpr std::uint64_t kMaxInt = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+        while (!raw.empty() && raw[0] >= '0' && raw[0] <= '9') {
+            const auto d = static_cast<std::uint64_t>(raw[0] - '0');
+            if (gen > (kMaxInt - d) / 10u) return false;
+            gen = gen * 10u + d;
+            raw.remove_prefix(1);
+        }
+        return gen >= 1u && take(kMid1) && take_hex64() && take(kMid2) && take_hex64() &&
+               take(kSuffix) && raw.empty();
+    }
+
+    void handle_kv_prefix_revoke(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (!is_canonical_kv_prefix_revoke_json(body)) {
+                write_error(ex, make_error(400, "invalid_request",
+                                           "invalid canonical sonder.runtime.kv_prefix_revoke/1 payload"));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        bool any_revoked = false;
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->revoke_kv_prefix_hint_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            if (res.value()) {
+                any_revoked = true;
+            }
+        }
+        write_json(ex, 200, json::Object{{"ok", true}, {"revoked", any_revoked}});
+    }
+
+    static bool is_lower_hex64(std::string_view s) noexcept {
+        if (s.size() != 64u) return false;
+        for (const char c : s) {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+        }
+        return true;
+    }
+
+    static bool is_printable_ascii_bounded(std::string_view s, std::size_t max_len) noexcept {
+        if (s.size() > max_len) return false;
+        for (const char ch : s) {
+            const auto c = static_cast<unsigned char>(ch);
+            if (c < 0x20u || c > 0x7Eu) return false;
+        }
+        return true;
+    }
+
+    static std::optional<std::string> validate_kv_prefix_inspect_json(std::string_view body) {
+        if (body.empty() || body.size() > kKvPrefixInspectMaxBodyBytes) {
+            return std::string("invalid kv_prefix_inspect request size");
+        }
+        const auto parsed = json::parse(body, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                                /*reject_duplicate_keys=*/true});
+        if (!parsed.ok() || !parsed.value().is_object()) {
+            return std::string("invalid sonder.runtime.kv_prefix_inspect/1 JSON payload");
+        }
+        bool has_schema = false;
+        bool has_principal = false;
+        bool has_scope = false;
+        for (const auto& [k, v] : parsed.value().as_object()) {
+            if (k == "schema") {
+                if (!v.is_string() || v.as_string() != "sonder.runtime.kv_prefix_inspect/1") {
+                    return std::string("invalid schema for kv_prefix_inspect");
+                }
+                has_schema = true;
+            } else if (k == "principal_sha256") {
+                if (!v.is_string() || !is_lower_hex64(v.as_string())) {
+                    return std::string("principal_sha256 must be 64 lowercase hex");
+                }
+                has_principal = true;
+            } else if (k == "scope_sha256") {
+                if (!v.is_string() || !is_lower_hex64(v.as_string())) {
+                    return std::string("scope_sha256 must be 64 lowercase hex");
+                }
+                has_scope = true;
+            } else if (k == "model_id" || k == "tokenizer" || k == "chat_template") {
+                if (!v.is_string() || !is_printable_ascii_bounded(v.as_string(), 128u)) {
+                    return k + " must be printable ASCII <= 128 chars";
+                }
+            } else {
+                return "unknown key in kv_prefix_inspect payload: " + k;
+            }
+        }
+        if (!has_schema || !has_principal || !has_scope) {
+            return std::string("kv_prefix_inspect requires schema, principal_sha256, and scope_sha256");
+        }
+        return std::nullopt;
+    }
+
+    static std::optional<std::string> validate_w2_repack_plan_json(std::string_view body) {
+        if (body.empty() || body.size() > kW2RepackPlanMaxBodyBytes) {
+            return std::string("invalid w2_repack_plan request size");
+        }
+        const auto parsed = json::parse(body, json::ParseLimits{/*max_depth=*/4, /*max_values=*/32,
+                                                                /*reject_duplicate_keys=*/true});
+        if (!parsed.ok() || !parsed.value().is_object()) {
+            return std::string("invalid sonder.runtime.w2_repack_plan_request/1 JSON payload");
+        }
+        bool has_schema = false;
+        bool has_format = false;
+        bool has_blocks = false;
+        bool has_training = false;
+        for (const auto& [k, v] : parsed.value().as_object()) {
+            if (k == "schema") {
+                if (!v.is_string() || v.as_string() != "sonder.runtime.w2_repack_plan_request/1") {
+                    return std::string("invalid schema for w2_repack_plan");
+                }
+                has_schema = true;
+            } else if (k == "format") {
+                if (!v.is_string() || (v.as_string() != "pq2_0" && v.as_string() != "q4_0")) {
+                    return std::string("format must be pq2_0 or q4_0");
+                }
+                has_format = true;
+            } else if (k == "blocks") {
+                if (!v.is_integer()) {
+                    return std::string("blocks must be an integer");
+                }
+                const auto opt = v.try_as_int();
+                if (!opt.has_value() || *opt < 0 || *opt > 16777216) {
+                    return std::string("blocks must be in [0, 16777216]");
+                }
+                has_blocks = true;
+            } else if (k == "training_active") {
+                if (!v.is_bool()) {
+                    return std::string("training_active must be a boolean");
+                }
+                has_training = true;
+            } else if (k == "igpu_available") {
+                if (!v.is_bool()) {
+                    return std::string("igpu_available must be a boolean");
+                }
+            } else if (k == "ccd1_us_per_group") {
+                if (!v.is_number()) {
+                    return std::string("ccd1_us_per_group must be a number");
+                }
+                double d = 0.0;
+                if (v.is_integer()) {
+                    const auto opt = v.try_as_int();
+                    if (!opt.has_value()) {
+                        return std::string("ccd1_us_per_group out of range");
+                    }
+                    d = static_cast<double>(*opt);
+                } else {
+                    d = v.as_double();
+                }
+                if (!std::isfinite(d) || !(d > 0.0) || d > 1000.0) {
+                    return std::string("ccd1_us_per_group must be finite in (0.0, 1000.0]");
+                }
+            } else {
+                return "unknown key in w2_repack_plan payload: " + k;
+            }
+        }
+        if (!has_schema || !has_format || !has_blocks || !has_training) {
+            return std::string("w2_repack_plan requires schema, format, blocks, and training_active");
+        }
+        return std::nullopt;
+    }
+
+    void handle_kv_prefix_inspect(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (auto err = validate_kv_prefix_inspect_json(body); err.has_value()) {
+                write_error(ex, make_error(400, "invalid_request", *err));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        std::string fallback_json;
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->inspect_kv_prefix_hint_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            const auto parsed_receipt = json::parse(res.value());
+            if (parsed_receipt.ok() && parsed_receipt.value().is_object()) {
+                const json::Value* found_val = parsed_receipt.value().find("found");
+                if (found_val != nullptr && found_val->is_bool() && found_val->as_bool()) {
+                    write_text(ex, 200, "application/json", res.value());
+                    return;
+                }
+            }
+            if (fallback_json.empty()) {
+                fallback_json = res.value();
+            }
+        }
+        if (!fallback_json.empty()) {
+            write_text(ex, 200, "application/json", fallback_json);
+            return;
+        }
+        write_json(ex, 200,
+                   json::Object{
+                       {"ok", true},
+                       {"schema", "sonder.inference.kv_prefix_inspect_receipt/1"},
+                       {"found", false},
+                       {"payload_bytes", std::uint64_t{0}},
+                       {"dft_state_blob_bytes", std::uint64_t{0}},
+                       {"mtp_pending_h_len", std::uint64_t{0}},
+                       {"token_count", std::uint64_t{0}},
+                       {"reuse_count", std::uint64_t{0}},
+                       {"soft_lease_active", false},
+                       {"pin_count", std::uint64_t{0}},
+                       {"pinned_entries", std::uint64_t{0}},
+                   });
+    }
+
+    void handle_w2_repack_plan(Exchange& ex, const std::string& body) {
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) {
+                    return;
+                }
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            if (auto err = validate_w2_repack_plan_json(body); err.has_value()) {
+                write_error(ex, make_error(400, "invalid_request", *err));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        Engine* e = engine_ptr();
+        if (e == nullptr) {
+            write_error(ex, not_ready_error(state.load()));
+            return;
+        }
+        for (const std::string& bname : e->backend_names()) {
+            auto backend_ptr = e->find_backend(bname);
+            if (!backend_ptr) continue;
+            auto res = backend_ptr->plan_w2_repack_tier_json(body);
+            if (!res.ok()) {
+                if (res.status().code() == ErrorCode::invalid_argument) {
+                    write_error(ex, make_error(400, "invalid_request", res.status().message()));
+                    return;
+                }
+                if (res.status().code() == ErrorCode::unsupported) {
+                    continue;
+                }
+                write_error(ex, make_error(500, "internal_error", res.status().message()));
+                return;
+            }
+            write_text(ex, 200, "application/json", res.value());
+            return;
+        }
+        write_error(ex, make_error(501, "not_implemented", "w2_repack_plan unsupported by active backends"));
+    }
+
     void handle_chat(Exchange& ex, const RequestHead& head, const std::string& body,
                      ChatProtocol protocol = ChatProtocol::openai) {
         ex.request_id = make_id("req");
@@ -741,6 +1240,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -836,7 +1336,12 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
@@ -844,8 +1349,14 @@ struct Server::Impl {
                 h.emplace_back("X-Accel-Buffering", "no");
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; chat request refused (503)"); }};
         execute_chat(exchange, job, corr, pin.id(), pin.backend(), session, protocol,
                      backend_has_capability(Capability::tool_calling), &grammar_cache, tokenizer_id,
@@ -901,6 +1412,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if ((job.response_format_type.has_value() || !job.grammar.empty()) &&
             !backend_has_capability(Capability::structured_output)) {
             fail_inference_request(
@@ -994,7 +1506,12 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
@@ -1002,8 +1519,14 @@ struct Server::Impl {
                 h.emplace_back("X-Accel-Buffering", "no");
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; responses request refused (503)"); }};
         const std::string caller_scope = derive_responses_caller_scope(head, corr);
         execute_responses(exchange, job, corr, pin.id(), pin.backend(), session, response_history,
@@ -1061,6 +1584,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
         if (job.fim) {
             // Fill-in-the-middle is assembled by token id inside the backend (llamacpp only; the
             // mock does not advertise Capability::fim). Other backends (llamaserver, ollama, ollama_cloud, remote)
@@ -1145,6 +1669,11 @@ struct Server::Impl {
             inflight.insert(session);
         }
 
+        Headers completion_extra_headers;
+        if (!job.infill && !job.fim.has_value() && has_raw_fim_tags_in_completion_prompt(job.prompt)) {
+            completion_extra_headers.emplace_back("X-Sonder-Warning", kRawFimPromptWarningHeader);
+        }
+
         ChatExchange exchange{
             opts, ex.sock, ex.request_id, ex.status, synthetic,
             ex.started, admission, hard_stop, engine_ptr()->telemetry(),
@@ -1155,16 +1684,30 @@ struct Server::Impl {
                 }
                 inflight_cv.notify_all();
             },
-            [&](std::string_view data) { return write_raw(ex, data); },
+            [&](std::string_view data) {
+                if (is_terminal_sse_frame(data)) {
+                    reconcile_guard.finish();
+                }
+                return write_raw(ex, data);
+            },
             [&] {
                 ex.status = 200;
                 ex.keep_alive = false;
                 Headers h = base_headers(ex, "text/event-stream; charset=utf-8");
                 h.emplace_back("X-Accel-Buffering", "no");
+                for (const auto& kv : completion_extra_headers) {
+                    h.push_back(kv);
+                }
                 return write_raw(ex, format_head(200, h));
             },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc, completion_extra_headers);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; completion request refused (503)"); }};
         execute_completion(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1218,6 +1761,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1273,8 +1817,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; embeddings request refused (503)"); }};
         execute_embeddings(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1328,6 +1878,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1383,8 +1934,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; rerank request refused (503)"); }};
         execute_rerank(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1438,6 +1995,7 @@ struct Server::Impl {
             return;
         }
         const ModelResidency::Pin pin = std::move(*pinned);
+        ReconcileGuard reconcile_guard{this, pin.id(), pin.model()};
 
         SessionOptions so;
         so.run_id = corr.run_id;
@@ -1493,8 +2051,14 @@ struct Server::Impl {
             },
             [&](std::string_view data) { return write_raw(ex, data); },
             [&] { return false; },
-            [&](int status, const json::Object& doc) { write_json(ex, status, doc); },
-            [&](const ApiError& error) { write_error(ex, error); },
+            [&](int status, const json::Object& doc) {
+                reconcile_guard.finish();
+                write_json(ex, status, doc);
+            },
+            [&](const ApiError& error) {
+                reconcile_guard.finish();
+                write_error(ex, error);
+            },
             [&] { log_message("warning", "cannot start a request thread; score request refused (503)"); }};
         execute_score(exchange, job, corr, pin.id(), pin.backend(), session);
     }
@@ -1627,6 +2191,191 @@ struct Server::Impl {
                    json::Object{{"content", std::move(res).value()}, {"model", pin.id()}, {"sonder", std::move(meta)}});
     }
 
+    static bool is_safe_slot_filename(std::string_view name) noexcept {
+        if (name.empty() || name.size() > 255u || name == "." || name == "..") {
+            return false;
+        }
+        if (name.size() <= 5u || name.substr(name.size() - 5u) != ".slot") {
+            return false;
+        }
+        if (name.back() == '.' || name.back() == ' ') {
+            return false;
+        }
+        for (const char raw : name) {
+            const auto ch = static_cast<unsigned char>(raw);
+            if (ch < 0x20u || ch == 0x7Fu) return false;
+            if (ch == '/' || ch == '\\' || ch == ':' || ch == '<' || ch == '>' ||
+                ch == '"' || ch == '|' || ch == '?' || ch == '*') {
+                return false;
+            }
+        }
+        const std::size_t dot = name.find('.');
+        std::string_view stem = (dot == std::string_view::npos) ? name : name.substr(0, dot);
+        while (!stem.empty() && stem.back() == ' ') stem.remove_suffix(1);
+        auto lower = [](char c) noexcept {
+            return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
+        };
+        if (stem.size() == 3u) {
+            const char c0 = lower(stem[0]), c1 = lower(stem[1]), c2 = lower(stem[2]);
+            if ((c0 == 'c' && c1 == 'o' && c2 == 'n') || (c0 == 'p' && c1 == 'r' && c2 == 'n') ||
+                (c0 == 'a' && c1 == 'u' && c2 == 'x') || (c0 == 'n' && c1 == 'u' && c2 == 'l')) {
+                return false;
+            }
+        } else if (stem.size() == 4u || stem.size() == 5u) {
+            const char c0 = lower(stem[0]), c1 = lower(stem[1]), c2 = lower(stem[2]);
+            const bool com_lpt = (c0 == 'c' && c1 == 'o' && c2 == 'm') || (c0 == 'l' && c1 == 'p' && c2 == 't');
+            if (com_lpt) {
+                if (stem.size() == 4u && stem[3] >= '0' && stem[3] <= '9') {
+                    return false;
+                }
+                if (stem.size() == 5u && static_cast<unsigned char>(stem[3]) == 0xC2u) {
+                    const auto lo = static_cast<unsigned char>(stem[4]);
+                    if (lo == 0xB2u || lo == 0xB3u || lo == 0xB9u) return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    static bool parse_slot_action_query(std::string_view query, std::string& out_action) {
+        out_action.clear();
+        if (query.empty()) return false;
+        // Strict: accept exactly one query parameter `action=save` or `action=restore`.
+        if (query.find('&') != std::string_view::npos || query.find(';') != std::string_view::npos) {
+            return false;
+        }
+        constexpr std::string_view kKey = "action=";
+        if (query.size() <= kKey.size() || query.substr(0, kKey.size()) != kKey) {
+            return false;
+        }
+        const auto decoded = url_decode(query.substr(kKey.size()));
+        if (!decoded) return false;
+        if (*decoded != "save" && *decoded != "restore") return false;
+        out_action = *decoded;
+        return true;
+    }
+
+    void handle_slot_action(Exchange& ex, const RequestHead& head, const std::string& body) {
+        auto corr_v = parse_correlation(head);
+        if (auto* e = std::get_if<ApiError>(&corr_v)) {
+            write_error(ex, *e);
+            return;
+        }
+        const Correlation corr = std::get<Correlation>(corr_v);
+        if (opts.slot_save_path.empty()) {
+            write_error(ex, make_error(403, "slot_persistence_disabled",
+                                       "slot persistence is disabled; configure slot_save_path to enable POST /slots/{id}"));
+            return;
+        }
+        std::int32_t slot_id = -1;
+        if (!parse_slot_route_id(head.path, slot_id)) {
+            write_error(ex, make_error(400, "invalid_request",
+                                       "slot_id in path must be a non-negative integer (/slots/{id})"));
+            return;
+        }
+        std::string action;
+        if (!parse_slot_action_query(head.query, action)) {
+            write_error(ex, make_error(400, "invalid_request",
+                                       "query string must specify exactly action=save or action=restore"));
+            return;
+        }
+        std::string filename;
+        std::string model_req = "default";
+        {
+            const auto parse_timeout = std::min(opts.read_timeout, std::chrono::milliseconds(2000));
+            auto parse_guard = parse_gate.acquire(body.size(), parse_timeout);
+            if (!parse_guard) {
+                if (!require_ready(ex)) return;
+                ApiError e = make_error(503, "overloaded", "request parser concurrency limit reached; retry later");
+                e.retry_after = 1;
+                write_error(ex, e);
+                return;
+            }
+            const auto parsed = json::parse(body);
+            if (!parsed.ok() || !parsed.value().is_object()) {
+                write_error(ex, make_error(400, "invalid_request", "request body must be a JSON object"));
+                return;
+            }
+            const json::Object& obj = parsed.value().as_object();
+            bool has_filename = false;
+            for (const auto& kv : obj) {
+                if (kv.first == "filename") {
+                    if (!kv.second.is_string()) {
+                        write_error(ex, make_error(400, "invalid_request", "'filename' must be a string", "filename"));
+                        return;
+                    }
+                    filename = kv.second.as_string();
+                    has_filename = true;
+                } else if (kv.first == "model") {
+                    if (!kv.second.is_string() || kv.second.as_string().empty()) {
+                        write_error(ex, make_error(400, "invalid_request", "'model' must be a non-empty string", "model"));
+                        return;
+                    }
+                    model_req = kv.second.as_string();
+                } else {
+                    write_error(ex, make_error(400, "invalid_request", "unknown field '" + kv.first + "'", kv.first));
+                    return;
+                }
+            }
+            if (!has_filename || !is_safe_slot_filename(filename)) {
+                write_error(ex, make_error(400, "invalid_request",
+                                           "'filename' must be a safe basename ending in '.slot'", "filename"));
+                return;
+            }
+        }
+        if (!require_ready(ex)) {
+            return;
+        }
+        if (refuse_local_only_remote(ex, corr)) {
+            return;
+        }
+        const auto served_id = residency->resolve(model_req);
+        if (!served_id) {
+            write_error(ex, make_error(404, "model_not_found", "model '" + model_req + "' is not served", "model"));
+            return;
+        }
+        auto pinned = acquire_utility_model(ex, *served_id, corr);
+        if (!pinned) {
+            return;
+        }
+        const ModelResidency::Pin pin = std::move(*pinned);
+        const Status st = (action == "save")
+                              ? pin.model()->backend_model().save_slot(slot_id, opts.slot_save_path, filename)
+                              : pin.model()->backend_model().restore_slot(slot_id, opts.slot_save_path, filename);
+        if (!st.ok()) {
+            const std::string& msg = st.message();
+            switch (st.code()) {
+                case ErrorCode::unsupported:
+                    write_error(ex, make_error(403, "unsupported", msg));
+                    return;
+                case ErrorCode::not_found:
+                    write_error(ex, make_error(404, "slot_file_not_found", msg));
+                    return;
+                case ErrorCode::invalid_argument:
+                    if (msg.find("busy") != std::string::npos) {
+                        write_error(ex, make_error(409, "slot_busy", msg));
+                    } else {
+                        write_error(ex, make_error(400, "invalid_request", msg));
+                    }
+                    return;
+                case ErrorCode::unavailable:
+                case ErrorCode::cancelled:
+                case ErrorCode::timeout:
+                    write_error(ex, make_error(503, "not_ready", msg));
+                    return;
+                default:
+                    write_error(ex, make_error(409, "slot_action_failed", msg));
+                    return;
+            }
+        }
+        write_json(ex, 200,
+                   json::Object{{"ok", true},
+                                {"slot_id", static_cast<std::int64_t>(slot_id)},
+                                {"action", action},
+                                {"model", pin.id()},
+                                {"filename", filename}});
+    }
+
     // --------------------------------------------------------- connection
 
     void serve_connection(Socket sock, ConnFlags& flags) {
@@ -1757,6 +2506,9 @@ struct Server::Impl {
             case Route::identity: handle_identity(ex, head); break;
             case Route::sonder_node: handle_node(ex); break;
             case Route::sonder_plan: handle_plan(ex, checked.body); break;
+            case Route::sonder_kv_prefix_revoke: handle_kv_prefix_revoke(ex, checked.body); break;
+            case Route::sonder_kv_prefix_inspect: handle_kv_prefix_inspect(ex, checked.body); break;
+            case Route::sonder_w2_repack_plan: handle_w2_repack_plan(ex, checked.body); break;
             case Route::chat: handle_chat(ex, head, checked.body); break;
             case Route::completions: handle_completions(ex, head, checked.body); break;
             case Route::infill: handle_completions(ex, head, checked.body, /*infill=*/true); break;
@@ -1767,6 +2519,7 @@ struct Server::Impl {
             case Route::score: handle_score(ex, head, checked.body); break;
             case Route::tokenize: handle_tokenize(ex, head, checked.body); break;
             case Route::detokenize: handle_detokenize(ex, head, checked.body); break;
+            case Route::slot_action: handle_slot_action(ex, head, checked.body); break;
             case Route::discovery:
                 write_json(ex, 200, build_discovery_document(opts, *hub, instance_id, node_id, synthetic));
                 break;
@@ -2150,6 +2903,8 @@ struct Server::Impl {
             if (const ModelProfileBinding* binding = find_profile_binding(opts, ids[i])) {
                 estimated = binding->estimated_footprint;
             }
+            const bool has_budget = opts.max_resident_vram_bytes > 0 || opts.max_resident_ram_bytes > 0;
+            const bool estimated_empty = estimated.empty();
             (void)residency->add(ids[i], backend_name, i == 0, std::move(estimated));
             if (opts.lazy_models || (opts.max_resident_models != 0 && i >= opts.max_resident_models)) {
                 continue;
@@ -2158,6 +2913,18 @@ struct Server::Impl {
             if (!loaded.ok()) {
                 return Status(loaded.status().code(), "cannot load model '" + ids[i] + "' on " + backend_name + ": " +
                                                           loaded.status().message());
+            }
+            if (has_budget && estimated_empty && loaded.value().model() &&
+                loaded.value().model()->descriptor().size_bytes == 0u) {
+                const bool partial_gpu =
+                    detail::is_partial_gpu_offload(loaded.value().model()->backend_model().offload_summary());
+                const auto bfp = loaded.value().model()->backend_model().observed_footprint();
+                if (partial_gpu || !bfp || (bfp->ram_weights_bytes == 0u && bfp->vram_weights_bytes == 0u)) {
+                    loaded.value().release();
+                    return Status(ErrorCode::invalid_state,
+                                  "cannot admit model '" + ids[i] +
+                                      "' under active RAM/VRAM budget: weight footprint unknown (size_bytes=0)");
+                }
             }
         }
         {
@@ -2175,6 +2942,7 @@ struct Server::Impl {
             admission.configure(capacity, opts.max_concurrent_subagent, opts.max_concurrent_background,
                                 opts.max_queue_per_class);
         }
+        refresh_dynamic_kv_capacity();
         State expected = State::starting;
         state.compare_exchange_strong(expected, State::ready);
         return Status::success();

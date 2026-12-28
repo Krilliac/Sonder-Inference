@@ -269,6 +269,37 @@ PreemptionMode Scheduler::decide_preemption_mode(TokenCount kv_tokens) const noe
     return evaluate_preemption(kv_tokens).mode;
 }
 
+bool Scheduler::update_preemption_cost_model(const PreemptionCostModel& model) noexcept {
+    const auto bounded = [](double value, double low, double high) noexcept {
+        return std::isfinite(value) && value >= low && value <= high;
+    };
+    const auto increment = [](std::uint64_t& value) noexcept {
+        if (value != std::numeric_limits<std::uint64_t>::max()) ++value;
+    };
+    if (model.kv_bytes_per_token == 0 || model.kv_bytes_per_token > (std::uint64_t{1} << 30) ||
+        !bounded(model.prefill_tokens_per_sec, 1.0, 1.0e9) ||
+        !bounded(model.spill_bandwidth_bytes_per_sec, 1.0, 1.0e13) ||
+        !bounded(model.restore_bandwidth_bytes_per_sec, 1.0, 1.0e13) ||
+        !bounded(model.fixed_spill_overhead_us, 0.0, 60.0e6) ||
+        !bounded(model.fixed_recompute_overhead_us, 0.0, 60.0e6) ||
+        !bounded(model.spill_cost_margin, 1.0, 100.0)) {
+        increment(preemption_cost_diagnostics_.rejected_updates);
+        return false;
+    }
+    config_.preemption_cost = model;
+    preemption_cost_updated_at_ = clock_.now();
+    increment(preemption_cost_diagnostics_.updates);
+    return true;
+}
+
+PreemptionCostDiagnostics Scheduler::preemption_cost_diagnostics() const noexcept {
+    auto diagnostics = preemption_cost_diagnostics_;
+    if (diagnostics.updates != 0) {
+        diagnostics.age_us = elapsed_us(preemption_cost_updated_at_, clock_.now());
+    }
+    return diagnostics;
+}
+
 std::uint32_t Scheduler::requeue_count(RequestId id) const noexcept {
     const auto it = seqs_.find(id);
     return it == seqs_.end() ? 0 : it->second.requeues;

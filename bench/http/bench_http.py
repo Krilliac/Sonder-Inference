@@ -91,7 +91,10 @@ def build_parser() -> argparse.ArgumentParser:
     ax.add_argument("--trace-fit", choices=list(TRACE_FIT_MODES), default=DEFAULT_TRACE_FIT,
                     action=_TrackExplicit,
                     help=f"how to handle traces exceeding --max-context-length: 'scale' shrinks proportionally "
-                         f"(default: {DEFAULT_TRACE_FIT}); 'drop' skips whole traces (AIPerf parity)")
+                         f"(default: {DEFAULT_TRACE_FIT}); 'drop' skips whole traces (AIPerf parity); "
+                         f"'skip_oversized' filters via filter_traces_by_context before replay")
+    ax.add_argument("--oversized-policy", choices=["scale", "drop", "skip"], default=None,
+                    help="alias for --trace-fit ('skip' maps to 'skip_oversized')")
     ax.add_argument("--max-traces", type=int,
                     help="maximum fitted traces to load while streaming a trace file (default: max concurrency * sessions)")
     ax.add_argument("--concurrency-levels", type=_csv_ints,
@@ -186,6 +189,17 @@ def cmd_run(args: argparse.Namespace) -> int:
             return 2
     max_ctx_explicit = bool(getattr(args, "_max_context_length_explicit", False))
     trace_fit_explicit = bool(getattr(args, "_trace_fit_explicit", False))
+    effective_trace_fit = args.trace_fit
+    if args.oversized_policy is not None:
+        mapped_fit = "skip_oversized" if args.oversized_policy == "skip" else args.oversized_policy
+        if trace_fit_explicit and effective_trace_fit != mapped_fit:
+            print(
+                f"error: --trace-fit ({effective_trace_fit}) conflicts with --oversized-policy ({args.oversized_policy})",
+                file=sys.stderr,
+            )
+            return 2
+        effective_trace_fit = mapped_fit
+        trace_fit_explicit = True
     for s in cfg["scenarios"]:
         if args.api:
             s["api"] = args.api
@@ -200,7 +214,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if max_ctx_explicit or "max_context_length" not in s:
                 s["max_context_length"] = args.max_context_length
             if trace_fit_explicit or "trace_fit" not in s:
-                s["trace_fit"] = args.trace_fit
+                s["trace_fit"] = effective_trace_fit
             if args.max_traces is not None:
                 s["max_traces"] = args.max_traces
             if args.concurrency_levels:

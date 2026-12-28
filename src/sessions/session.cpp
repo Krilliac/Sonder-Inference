@@ -1311,7 +1311,7 @@ Result<GenerateStats> run_sonder_sampling(
     const ExecutionCheckpointRecord* exact_resume, std::optional<std::int32_t> max_additional_tokens,
     ExecutionCheckpointRecord* out_continuation, SuspendedExecutionState* out_suspended,
     std::vector<TokenId>& out_generated_tokens, std::vector<std::string>& out_generated_pieces,
-    StageTimings* stage_timings = nullptr) {
+    StageTimings* stage_timings = nullptr, detail::RequestRuntime* runtime = nullptr) {
     namespace smp = sampling;
     GenerateStats stats;
     stats.prompt_tokens = stream.prompt_tokens().size();
@@ -1335,9 +1335,17 @@ Result<GenerateStats> run_sonder_sampling(
         // Restore backend stream state (spill blob) or replay generated tokens (recompute).
         bool restored_stream = false;
         if (!exact_resume->backend_state_blob.empty()) {
+            const auto restore_started = std::chrono::steady_clock::now();
             Status rst = stream.restore_state(exact_resume->backend_state_blob,
                                               exact_resume->backend_state_token_position);
+            const auto restore_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - restore_started).count();
             if (rst.ok()) {
+                if (runtime && restore_ns > 0) {
+                    runtime->observe_preemption_cost(detail::PreemptionCostMetric::restore,
+                        static_cast<std::uint64_t>(exact_resume->backend_state_blob.size()),
+                        static_cast<std::uint64_t>(restore_ns));
+                }
                 restored_stream = true;
                 stats.cached_tokens = exact_resume->backend_state_token_position;
             } else if (rst.code() != ErrorCode::unsupported) {
@@ -1385,6 +1393,23 @@ Result<GenerateStats> run_sonder_sampling(
         chain.accept_prompt(stream.prompt_tokens());
     }
 
+    // Wave-15M Rank #10: normalize effective selector at the per-sequence sampler owner
+    // via `SamplerChain::set_selector` while preserving installed stages, penalties,
+    // constraints, and RNG state across mode transitions / ExactResume.
+    auto apply_selector_mode = [&](smp::Selector target) {
+        if (chain.selector() != target) {
+            const smp::Selector prev = chain.selector();
+            chain.set_selector(target);
+            bus.emit("sampling.selector_switched", ctx,
+                     json::Object{{"previous", prev == smp::Selector::Greedy ? "greedy" : "distribution"},
+                                  {"effective", target == smp::Selector::Greedy ? "greedy" : "distribution"}},
+                     TelemetryLevel::metrics);
+        }
+    };
+    const smp::Selector initial_selector =
+        (config.temperature == 0.0f) ? smp::Selector::Greedy : smp::Selector::Distribution;
+    apply_selector_mode(initial_selector);
+
     {
         json::Array stages;
         for (const auto name : chain.stage_names()) {
@@ -1392,7 +1417,7 @@ Result<GenerateStats> run_sonder_sampling(
         }
         bus.emit("sampling.configured", ctx,
                  json::Object{{"sampler", "sonder"},
-                              {"selector", config.temperature == 0.0f ? "greedy" : "distribution"},
+                              {"selector", chain.selector() == smp::Selector::Greedy ? "greedy" : "distribution"},
                               {"stages", std::move(stages)},
                               {"seed", config.seed},
                               {"vocab_size", stream.vocab_size()},
@@ -1404,8 +1429,16 @@ Result<GenerateStats> run_sonder_sampling(
                                           bool do_suspend) {
         std::vector<std::uint8_t> stream_blob;
         if (!do_suspend || suspend_act == SuspendAction::yield_spill) {
-            if (auto cap = stream.capture_state(max_spill_bytes); cap.ok()) {
+            const auto spill_started = std::chrono::steady_clock::now();
+            auto cap = stream.capture_state(max_spill_bytes);
+            const auto spill_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - spill_started).count();
+            if (cap.ok()) {
                 stream_blob = std::move(cap).value();
+                if (runtime && !stream_blob.empty() && spill_ns > 0) {
+                    runtime->observe_preemption_cost(detail::PreemptionCostMetric::spill,
+                        static_cast<std::uint64_t>(stream_blob.size()), static_cast<std::uint64_t>(spill_ns));
+                }
             }
         }
         const bool reclaimed = do_suspend ? stream.reclaim_physical_state() : false;
@@ -1474,6 +1507,8 @@ Result<GenerateStats> run_sonder_sampling(
         if (!logits.ok()) {
             return logits.status();
         }
+        // Token-boundary selector sync (preserves stages, penalties, constraints, and RNG state).
+        apply_selector_mode((config.temperature == 0.0f) ? smp::Selector::Greedy : smp::Selector::Distribution);
         ScopedStageTimer sample_timer(stage_timings != nullptr ? &stage_timings->sampling_ms : nullptr);
         const smp::SampleResult sampled = chain.sample(logits.value());
         sample_timer.stop();
@@ -2608,6 +2643,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
     request.telemetry_candidates_max_events = candidates_cap;
     request.telemetry_capture_text = capture_text;
     request.no_cache_retain = request_options.no_text_capture;
+    request.cache_scope = request_options.cache_scope;
     const bool has_media = (messages != nullptr) && has_chat_media(*messages);
     // Chat with a backend-native template bypasses the generic prompt (and
     // therefore Sonder's token-level sampler, which works on that prompt).
@@ -2946,6 +2982,25 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             if (capture_text) {
                 attrs.set("text", std::string(chunk.text));
             }
+            if (chunk.cplm_copy_gate.has_value() && std::isfinite(*chunk.cplm_copy_gate)) {
+                attrs.set("cplm_copy_gate", static_cast<double>(*chunk.cplm_copy_gate));
+            }
+            if (chunk.cplm_telemetry != nullptr) {
+                attrs.set("cplm_lex_format", chunk.cplm_telemetry->lex_format);
+                attrs.set("cplm_lex_resident_bytes", static_cast<std::int64_t>(chunk.cplm_telemetry->lex_resident_bytes));
+                if (chunk.cplm_telemetry->novel_lex_alpha.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->novel_lex_alpha)) {
+                    attrs.set("cplm_novel_lex_alpha", static_cast<double>(*chunk.cplm_telemetry->novel_lex_alpha));
+                }
+                if (chunk.cplm_telemetry->support_tilt.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->support_tilt)) {
+                    attrs.set("cplm_support_tilt", static_cast<double>(*chunk.cplm_telemetry->support_tilt));
+                }
+                if (chunk.cplm_telemetry->dirichlet_lam_bi.has_value() &&
+                    std::isfinite(*chunk.cplm_telemetry->dirichlet_lam_bi)) {
+                    attrs.set("cplm_dirichlet_lam_bi", static_cast<double>(*chunk.cplm_telemetry->dirichlet_lam_bi));
+                }
+            }
             bus.emit("inference.token.generated", ctx, std::move(attrs), TelemetryLevel::standard);
             if (token_id) {
                 if (telemetry_top_k > 0) {
@@ -3216,13 +3271,17 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
             generated = run_sonder_sampling(*stream, backend_model, sampling, token, bus, ctx, gate, produced, deliver,
                                             poll_safe_point, request_options, exact_resume, max_additional_tokens,
                                             &captured_continuation, &suspended_state, generated_tokens_accum,
-                                            generated_pieces_accum, stage_profiling ? &session_stages : nullptr);
+                                            generated_pieces_accum, stage_profiling ? &session_stages : nullptr, runtime);
             has_captured_continuation = generated.ok();
 #endif
         } else {
             ExecutionResumeState exec_resume;
             if (exact_resume != nullptr) {
-                exec_resume.token_position = exact_resume->handle.token_position;
+                exec_resume.token_position = !exact_resume->backend_state_blob.empty()
+                                                 ? exact_resume->backend_state_token_position
+                                                 : (exact_resume->backend_state_token_position > 0
+                                                        ? exact_resume->backend_state_token_position
+                                                        : exact_resume->handle.token_position);
                 exec_resume.generated_tokens = exact_resume->delivered_completion_tokens;
                 exec_resume.backend_step_index = exact_resume->backend_step_index;
                 exec_resume.generated_token_ids = exact_resume->generated_tokens;
@@ -3305,6 +3364,7 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 chat_request.telemetry_candidates_max_events = candidates_cap;
                 chat_request.telemetry_capture_text = capture_text;
                 chat_request.no_cache_retain = request_options.no_text_capture;
+                chat_request.cache_scope = request_options.cache_scope;
                 chat_request.priority_rank = request.priority_rank;
                 // Spill is deliberately not requested for chat: the chat path has
                 // no resume (suspended_state is null), so a spilled blob would be
@@ -3350,10 +3410,16 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
                 captured_continuation.backend_state_blob = suspended_state.backend_state_blob;
                 captured_continuation.backend_step_index =
                     suspended_state.backend_step_index > 0 ? suspended_state.backend_step_index : total_gen;
-                const std::uint64_t tok_pos = suspended_state.token_position > 0
+                const bool has_explicit_kv_pos = suspended_state.token_position > 0;
+                const std::uint64_t tok_pos = has_explicit_kv_pos
                                                   ? suspended_state.token_position
                                                   : (static_cast<std::uint64_t>(tracked_prompt_tokens.size()) + total_gen);
-                captured_continuation.backend_state_token_position = tok_pos;
+                if (!suspended_state.backend_state_blob.empty() && !has_explicit_kv_pos) {
+                    captured_continuation.backend_state_blob.clear();
+                    captured_continuation.backend_state_token_position = 0;
+                } else {
+                    captured_continuation.backend_state_token_position = tok_pos;
+                }
                 captured_continuation.handle.token_position = tok_pos;
                 captured_continuation.handle.delivered_chunks = captured_continuation.delivered_chunks;
                 captured_continuation.handle.delivered_completion_tokens = total_gen;
@@ -3442,6 +3508,9 @@ Result<GenerationResult> Session::run_request(const char* kind, const std::strin
         result.stats = generated.value();
     }
     result.outcome = outcome;
+
+    if (runtime && generated.ok() && outcome == RequestOutcome::completed)
+        runtime->observe_backend_costs(result.stats);
 
     const bool was_suspended = (outcome == RequestOutcome::completed && result.stats.stop_reason == StopReason::suspended);
     if (was_suspended) {

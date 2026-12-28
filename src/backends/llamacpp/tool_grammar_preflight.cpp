@@ -163,6 +163,9 @@ std::string_view ToString(ToolGrammarPreflightErrorKind kind) noexcept {
 }
 
 Status ToolGrammarPreflightError::to_status() const {
+    if (!has_error()) {
+        return Status::success();
+    }
     switch (kind) {
         case ToolGrammarPreflightErrorKind::none:
             return Status::success();

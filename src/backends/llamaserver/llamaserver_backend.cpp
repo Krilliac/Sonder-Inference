@@ -318,18 +318,31 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
                 s.stall_guard.stall_seconds = options_.stall_guard.stall_seconds;
                 s.stall_guard.policy = options_.stall_guard.policy;
                 attached_monitor_ = std::make_unique<llamaserver::Supervisor>(std::move(s));
-                // Observer startup failure remains diagnostic, never changes requests.
-                (void)attached_monitor_->start();
             }
         }
     }
     ~LlamaServerBackendImpl() override {
         if (supervisor_)
             supervisor_->stop();
-        if (attached_monitor_)
-            attached_monitor_->stop();
+        stop_attached_monitor();
         if (warmup_)
             warmup_->stop();
+    }
+    bool sonder_serve_compat() const noexcept { return sonder_serve_compat_.load(std::memory_order_acquire); }
+    bool effective_native_completion() const noexcept { return options_.native_completion && !sonder_serve_compat(); }
+    void ensure_attached_monitor_started() const {
+        if (sonder_serve_compat())
+            return;
+        std::lock_guard<std::mutex> lock(monitor_mutex_);
+        if (attached_monitor_ && !attached_monitor_started_) {
+            attached_monitor_started_ = true;
+            // Observer startup failure remains diagnostic, never changes requests.
+            (void)attached_monitor_->start();
+        }
+    }
+    void note_sonder_serve_upstream() {
+        sonder_serve_compat_.store(true, std::memory_order_release);
+        stop_attached_monitor();
     }
     std::string name() const override { return kLlamaServerBackendName; }
     std::string description() const override {
@@ -347,20 +360,24 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         if (options_.upstream_grammar || !options_.grammar.empty())
             c.add(Capability::structured_output);
         // These indicate delegation support, not measured acceleration or KV ownership.
-        if (options_.native_completion)
-            c.add(Capability::speculative_decode).add(Capability::prefix_reuse).add(Capability::reranking);
+        const bool native = effective_native_completion();
+        if (native)
+            c.add(Capability::speculative_decode).add(Capability::prefix_reuse);
+        if (native || sonder_serve_compat())
+            c.add(Capability::reranking);
         return c;
     }
     std::vector<CapabilityStatusEntry> capability_statuses() const override {
+        const bool native = effective_native_completion();
         std::vector<CapabilityStatusEntry> out;
         {
             CapabilityStatus s;
-            s.adapter_supports = capability_state_from_bool(options_.native_completion);
+            s.adapter_supports = capability_state_from_bool(native);
             s.build_supports = CapabilityState::unknown;  // external executable capability is not proven by adapter
-            if (!options_.native_completion) {
+            if (!native) {
                 s.configured = CapabilityState::no;
                 s.observed_active = CapabilityState::no;
-                s.note = "generic_openai_mode";
+                s.note = sonder_serve_compat() ? "sonder_serve_openai_compat" : "generic_openai_mode";
             } else {
                 if (parsed_spec_.has_spec_flag) {
                     s.configured = CapabilityState::yes;
@@ -379,12 +396,12 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         }
         {
             CapabilityStatus s;
-            s.adapter_supports = capability_state_from_bool(options_.native_completion);
+            s.adapter_supports = capability_state_from_bool(native);
             s.build_supports = CapabilityState::unknown;
-            s.configured = capability_state_from_bool(options_.native_completion);
-            if (!options_.native_completion) {
+            s.configured = capability_state_from_bool(native);
+            if (!native) {
                 s.observed_active = CapabilityState::no;
-                s.note = "generic_openai_mode";
+                s.note = sonder_serve_compat() ? "sonder_serve_openai_compat" : "generic_openai_mode";
             } else {
                 s.observed_active =
                     observed_prefix_reuse_.load(std::memory_order_relaxed) ? CapabilityState::yes
@@ -426,13 +443,14 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
             out.emplace_back(cap_name, std::move(s));
         }
         {
+            const bool rerank_ok = native || sonder_serve_compat();
             CapabilityStatus s;
-            s.adapter_supports = capability_state_from_bool(options_.native_completion);
-            s.build_supports = options_.native_completion ? CapabilityState::unknown : CapabilityState::no;
-            s.configured = options_.native_completion ? CapabilityState::unknown : CapabilityState::no;
-            s.observed_active = options_.native_completion ? CapabilityState::unknown : CapabilityState::no;
+            s.adapter_supports = capability_state_from_bool(rerank_ok);
+            s.build_supports = rerank_ok ? CapabilityState::unknown : CapabilityState::no;
+            s.configured = rerank_ok ? CapabilityState::unknown : CapabilityState::no;
+            s.observed_active = rerank_ok ? CapabilityState::unknown : CapabilityState::no;
             s.qualified_beneficial = CapabilityState::unknown;
-            s.note = options_.native_completion ? "delegated_upstream" : "generic_openai_mode";
+            s.note = rerank_ok ? "delegated_upstream" : "generic_openai_mode";
             out.emplace_back("reranking", std::move(s));
         }
         {
@@ -465,7 +483,7 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
             }
         }
         EffectiveExecutionReport eff;
-        if (!options_.native_completion) {
+        if (!effective_native_completion()) {
             eff.configured_spec_method = "none";
             eff.effective_spec_method = "none";
             eff.fallback_reason = std::string(kSpecReasonNotSupported);
@@ -489,6 +507,8 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         auto models = list_models();
         if (!models.ok())
             return models.status();
+        if (sonder_serve_compat())
+            return std::string("sonder-infer serve (OpenAI-compatible HTTP API)");
         return std::string("OpenAI-compatible HTTP API");  // no fabricated upstream version
     }
     Result<std::vector<ModelDescriptor>> list_models() override {
@@ -498,6 +518,13 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         auto parsed = json::parse(response.value());
         if (!parsed.ok())
             return llamaserver::protocol_error("malformed /v1/models response");
+        if (options_.mode == LlamaServerMode::attach && options_.native_completion) {
+            if (is_sonder_serve_envelope(parsed.value())) {
+                note_sonder_serve_upstream();
+            } else {
+                ensure_attached_monitor_started();
+            }
+        }
         const auto *data = parsed->find("data");
         if (!data || !data->is_array())
             return llamaserver::protocol_error("missing model data array");
@@ -510,6 +537,15 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
             model.name = id->as_string();
             model.backend = kLlamaServerBackendName;
             model.resident = false;
+            if (const auto *sonder_item = item.find("sonder"); sonder_item && sonder_item->is_object()) {
+                if (const auto *ctx = sonder_item->find("context_length");
+                    ctx && ctx->is_integer() && ctx->as_int(0) > 0) {
+                    model.context_length = ctx->as_uint();
+                }
+                if (const auto *res = sonder_item->find("resident"); res && res->is_bool()) {
+                    model.resident = res->as_bool();
+                }
+            }
             models.push_back(std::move(model));
         }
         return models;
@@ -530,12 +566,20 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
     // Native attach observes the upstream without owning its process. Generic
     // OpenAI attach stays silent unless prefix warm-up was configured.
     std::optional<BackendRuntimeStatus> runtime_status() const override {
+        ensure_attached_monitor_started();
+        std::optional<BackendRuntimeStatus> monitor_status;
+        {
+            std::lock_guard<std::mutex> lock(monitor_mutex_);
+            if (attached_monitor_)
+                monitor_status = attached_monitor_->runtime_status();
+        }
+        const bool native = effective_native_completion();
         const bool generic_report = options_.stall_guard.generic_progress || !options_.api_key_env.empty();
-        if (!supervisor_ && !attached_monitor_ && !warmup_ && !adaptive_spec_ && !generic_report)
+        if (!supervisor_ && !monitor_status.has_value() && !warmup_ && !(adaptive_spec_ && native) && !generic_report)
             return std::nullopt;
-        auto status = supervisor_       ? supervisor_->runtime_status()
-                      : attached_monitor_ ? attached_monitor_->runtime_status()
-                                          : BackendRuntimeStatus{};
+        auto status = supervisor_              ? supervisor_->runtime_status()
+                      : monitor_status         ? std::move(*monitor_status)
+                                               : BackendRuntimeStatus{};
         if (!options_.api_key_env.empty()) {
             // Name of the variable only; the header value is always redacted.
             if (!status.diagnostics)
@@ -545,7 +589,7 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
                                                  {"api_key_env", options_.api_key_env},
                                                  {"value", net::redacted_header_value("Authorization", "")}});
         }
-        if (adaptive_spec_) {
+        if (adaptive_spec_ && native) {
             if (!status.diagnostics)
                 status.diagnostics.emplace();
             status.diagnostics->set("adaptive_speculation", adaptive_spec_->status_json());
@@ -610,12 +654,14 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         request.connect_timeout = options_.connect_timeout;
         request.total_timeout = options_.request_timeout;
         request.use_tls = url->scheme == "https";
-        request.tls.ca_bundle_path = options_.tls.ca_bundle_path;
-        request.tls.pinned_sha256 = options_.tls.pinned_sha256;
-        request.tls.pinned_cert_path = options_.tls.pinned_cert_path;
-        request.tls.insecure_skip_verify = options_.tls.insecure_skip_verify;
-        request.tls.server_name = options_.tls.server_name;
-        request.tls.handshake_timeout = options_.tls.handshake_timeout;
+        if (request.use_tls) {
+            request.tls.ca_bundle_path = options_.tls.ca_bundle_path;
+            request.tls.pinned_sha256 = options_.tls.pinned_sha256;
+            request.tls.pinned_cert_path = options_.tls.pinned_cert_path;
+            request.tls.insecure_skip_verify = options_.tls.insecure_skip_verify;
+            request.tls.server_name = options_.tls.server_name;
+            request.tls.handshake_timeout = options_.tls.handshake_timeout;
+        }
         if (!options_.api_key_env.empty() && !supervisor_) {
             // Read per request so a rotated token is picked up; never cached
             // in options_, never logged.
@@ -708,7 +754,7 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
             if (request.first_progress_timeout.count() > 0 || request.progress_stall_timeout.count() > 0)
                 request.progress_counter = [&progress_events] { return progress_events; };
         }
-        const bool native = !chat && options_.native_completion;
+        const bool native = !chat && effective_native_completion();
         return llamaserver::run_completion_stream(request, chat, native, separate_reasoning, cancel, callback,
                                                   progress_events, tools_requested,
                                                   llamaserver::kMaxToolCallDeltaBytes, probabilities);
@@ -735,6 +781,11 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
     // auto_fit relaunch re-reads it). A missing or malformed /props caches
     // "unknown" (0) for that instance; options.context_length fills in n_ctx.
     llamaserver::ServerProps served_props(const CancellationToken &cancel) {
+        if (sonder_serve_compat()) {
+            llamaserver::ServerProps compat_props;
+            compat_props.n_ctx = options_.context_length;
+            return compat_props;
+        }
         auto ep = endpoint(cancel);
         llamaserver::ServerProps props;
         if (ep.ok()) {
@@ -774,8 +825,8 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
     llamaserver::RequestExtras extras(const llamaserver::ServerProps &props, std::string_view session_key,
                                       llamaserver::SlotAffinity::Lease &lease) {
         llamaserver::RequestExtras e;
-        if (!options_.native_completion) {
-            e.generic_thinking = true;
+        if (!effective_native_completion()) {
+            e.generic_thinking = !sonder_serve_compat();
             return e;
         }
         e.cache_prompt = true;
@@ -793,6 +844,27 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
             return supervisor_->acquire_request(cancel);
         return llamaserver::Supervisor::RequestLease{};
     }
+    static bool is_sonder_serve_envelope(const json::Value &doc) noexcept {
+        if (!doc.is_object())
+            return false;
+        const auto *sonder = doc.find("sonder");
+        if (!sonder || !sonder->is_object())
+            return false;
+        const auto *api_v = sonder->find("api_version");
+        return api_v != nullptr && api_v->is_integer() && api_v->as_int(0) >= 1;
+    }
+    void stop_attached_monitor() {
+        std::unique_ptr<llamaserver::Supervisor> monitor;
+        bool was_started = false;
+        {
+            std::lock_guard<std::mutex> lock(monitor_mutex_);
+            monitor = std::move(attached_monitor_);
+            was_started = attached_monitor_started_;
+            attached_monitor_started_ = false;
+        }
+        if (monitor && was_started)
+            monitor->stop();
+    }
     // `definitive` is set only when the upstream gave a final answer (200 or
     // 404); anything else leaves it false so the caller does not cache it.
     llamaserver::ServerProps fetch_props(const CancellationToken &cancel, bool &definitive) {
@@ -809,11 +881,20 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
         const auto response = net::http_request_buffered(prepared.value(), body, cancel, 1024 * 1024);
         if (!response.ok())
             return props;
-        if (response->status == 404)
+        if (response->status == 404) {
             definitive = true;
+            if (options_.mode == LlamaServerMode::attach && options_.native_completion) {
+                if (const auto err_json = json::parse(body); err_json.ok() && is_sonder_serve_envelope(err_json.value())) {
+                    note_sonder_serve_upstream();
+                } else {
+                    ensure_attached_monitor_started();
+                }
+            }
+        }
         if (response->status != 200)
             return props;
         definitive = true;
+        ensure_attached_monitor_started();
         auto parsed = json::parse(body);
         if (!parsed.ok() || !llamaserver::parse_props(parsed.value(), props).ok())
             return {};
@@ -822,7 +903,7 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
     Status slot_action(std::uint32_t slot, const std::string &filename, std::string_view action) {
         if (!validation_.ok())
             return validation_;
-        if (!options_.native_completion)
+        if (!effective_native_completion())
             return {ErrorCode::unsupported, "llamaserver: slot API requires native mode"};
         if (filename.empty() || filename == "." || filename == ".." || filename.size() > 255 ||
             filename.find_first_of("/\\:") != std::string::npos || filename.back() == '.' ||
@@ -846,7 +927,10 @@ class LlamaServerBackendImpl final : public LlamaServerBackend,
     LlamaServerBackendOptions options_;
     Status validation_;
     std::unique_ptr<llamaserver::Supervisor> supervisor_;
-    std::unique_ptr<llamaserver::Supervisor> attached_monitor_;
+    mutable std::mutex monitor_mutex_;
+    mutable std::unique_ptr<llamaserver::Supervisor> attached_monitor_;
+    mutable bool attached_monitor_started_ = false;
+    std::atomic<bool> sonder_serve_compat_{false};
     mutable std::mutex props_mutex_;
     bool props_fetched_ = false;
     std::string props_key_;
@@ -871,7 +955,7 @@ void populate_llamaserver_effective_execution(LlamaServerBackendImpl &backend,
                                               const llamaserver::SpeculationDecision &spec_decision,
                                               bool enable_stage_profiling,
                                               GenerateStats &stats) {
-    const auto &opts = backend.options();
+    const bool native = backend.effective_native_completion();
     const auto &parsed = backend.parsed_spec_config();
     EffectiveExecutionReport eff;
     eff.target_identity = target_model;
@@ -879,7 +963,7 @@ void populate_llamaserver_effective_execution(LlamaServerBackendImpl &backend,
     eff.configured_spec_method = parsed.configured_method;
     eff.configured_draft_limit = parsed.configured_draft_limit;
 
-    if (!opts.native_completion) {
+    if (!native) {
         eff.configured_spec_method = "none";
         eff.effective_spec_method = "none";
         eff.configured_draft_limit = 0u;
@@ -908,7 +992,7 @@ void populate_llamaserver_effective_execution(LlamaServerBackendImpl &backend,
     }
     eff.proposed_draft_tokens = stats.draft_tokens;
     eff.accepted_draft_tokens = stats.draft_accepted_tokens;
-    if (opts.native_completion) {
+    if (native) {
         if (stats.draft_tokens.has_value()) {
             eff.speculation_observed_active =
                 (*stats.draft_tokens > 0u) ? CapabilityState::yes : CapabilityState::no;
@@ -971,11 +1055,12 @@ class LlamaServerModel final : public BackendModel {
         if (auto status = validate(request.sampling); !status.ok())
             return status;
         const auto props = backend_->served_props(cancel);
-        if (auto status = llamaserver::validate_sampling(request.sampling, props.n_ctx); !status.ok())
+        const std::uint64_t effective_n_ctx = props.n_ctx > 0 ? props.n_ctx : descriptor_.context_length;
+        if (auto status = llamaserver::validate_sampling(request.sampling, effective_n_ctx); !status.ok())
             return status;
         ActiveGenerationGuard active_guard(backend_->active_generations());
-        const bool native = backend_->options().native_completion;
-        auto *policy = backend_->adaptive_speculation();
+        const bool native = backend_->effective_native_completion();
+        auto *policy = native ? backend_->adaptive_speculation() : nullptr;
         llamaserver::SpeculationContextKey spec_key;
         bool has_spec_decision = false;
         llamaserver::SpeculationDecision spec_decision;
@@ -1037,10 +1122,12 @@ class LlamaServerModel final : public BackendModel {
         if (auto status = validate(request.sampling); !status.ok())
             return status;
         const auto props = backend_->served_props(cancel);
-        if (auto status = llamaserver::validate_sampling(request.sampling, props.n_ctx); !status.ok())
+        const std::uint64_t effective_n_ctx = props.n_ctx > 0 ? props.n_ctx : descriptor_.context_length;
+        if (auto status = llamaserver::validate_sampling(request.sampling, effective_n_ctx); !status.ok())
             return status;
         ActiveGenerationGuard active_guard(backend_->active_generations());
-        auto *policy = backend_->adaptive_speculation();
+        const bool native = backend_->effective_native_completion();
+        auto *policy = native ? backend_->adaptive_speculation() : nullptr;
         llamaserver::SpeculationContextKey spec_key;
         bool has_spec_decision = false;
         llamaserver::SpeculationDecision spec_decision;
@@ -1065,7 +1152,7 @@ class LlamaServerModel final : public BackendModel {
         const bool tools_requested = llamaserver::chat_tools_requested(request);
         const auto probabilities =
             telemetry_probabilities(request.telemetry_top_k, request.sampling.logprobs, !request.tools.empty(),
-                                    backend_->options().native_completion, req_extras);
+                                    native, req_extras);
         auto body = llamaserver::build_chat_body(descriptor_.name, request, backend_->options().grammar, req_extras);
         bool saw_first_token = false;
         std::chrono::steady_clock::time_point first_token_at{};
@@ -1108,7 +1195,7 @@ class LlamaServerModel final : public BackendModel {
         if (request.dimensions.has_value()) {
             if (*request.dimensions == 0)
                 return Status(ErrorCode::invalid_argument, "llamaserver: embed dimensions must be positive");
-            if (backend_->options().native_completion)
+            if (backend_->effective_native_completion())
                 return Status(ErrorCode::invalid_argument,
                               "llamaserver backend does not support dimensions reduction");
         }
@@ -1322,7 +1409,8 @@ Result<std::shared_ptr<BackendModel>> LlamaServerBackendImpl::load_model(const M
             // Readiness is proven: read the served context and slot count now,
             // so the first request does not pay for it.
             ModelDescriptor descriptor = model;
-            descriptor.context_length = served_props({}).n_ctx;
+            if (const auto ctx = served_props({}).n_ctx; ctx > 0)
+                descriptor.context_length = ctx;
             return std::shared_ptr<BackendModel>(
                 std::make_shared<LlamaServerModel>(shared_from_this(), std::move(descriptor)));
         }

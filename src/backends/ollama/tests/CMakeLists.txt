@@ -15,7 +15,9 @@ if(TARGET sonder_ollama_tests)
     # sonder_inference. See INTEGRATION_NOTES.md.
     include(FetchContent)
     FetchContent_Declare(sonder_test_cpp_httplib
-        URL https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.58.0/httplib.h
+        URL
+            https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.58.0/httplib.h
+            https://github.com/yhirose/cpp-httplib/raw/v0.58.0/httplib.h
         URL_HASH SHA256=aa14e7e7bd2703694e0a6b6855af3b8c406102ab1fc56ac905fe33619b31faa5
         DOWNLOAD_NO_EXTRACT TRUE)
     FetchContent_MakeAvailable(sonder_test_cpp_httplib)

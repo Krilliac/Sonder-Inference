@@ -119,7 +119,14 @@ struct SchedulerCounters {
     std::uint64_t preemptions_priority = 0;
     std::uint64_t preemptions_recompute = 0;
     std::uint64_t preemptions_swap = 0;
+    std::uint64_t recomputed_tokens = 0;
+    std::uint64_t swapped_tokens = 0;
+    std::uint64_t spill_budget_fallbacks = 0;
+    std::uint64_t anti_starvation_protections = 0;
     double batch_token_occupancy = 0.0;
+    std::optional<bool> plan_in_flight = std::nullopt;
+    std::optional<double> mean_batch_sequences = std::nullopt;
+    std::optional<double> prefill_share = std::nullopt;
 };
 
 namespace detail {

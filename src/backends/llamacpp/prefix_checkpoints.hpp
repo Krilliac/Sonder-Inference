@@ -253,20 +253,22 @@ public:
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
     [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
 
-    // Stores the checkpoint covering `prefix` (the tokens [0, n)). An existing
-    // entry for the identical prefix is replaced. LRU entries are evicted
+    // Stores the checkpoint covering `prefix` (the tokens [0, n)) within `cache_scope`. An existing
+    // entry for the identical `(cache_scope, prefix)` is replaced. LRU entries are evicted
     // first until the new entry fits; an entry that alone exceeds the budget,
     // an empty prefix/state, or a disabled tier is rejected (returns false)
     // WITHOUT evicting anything.
-    bool Put(std::span<const Token> prefix, std::vector<std::uint8_t> state, std::vector<float> pending_h = {});
+    bool Put(std::span<const Token> prefix, std::vector<std::uint8_t> state, std::vector<float> pending_h = {},
+             std::string_view cache_scope = {});
 
-    // Longest stored checkpoint that is a token-for-token prefix of `prompt`
+    // Longest stored checkpoint in `cache_scope` that is a token-for-token prefix of `prompt`
     // with n_tokens <= max_match_tokens. Marks it most recently used.
-    [[nodiscard]] std::optional<Hit> Lookup(std::span<const Token> prompt, std::size_t max_match_tokens);
+    [[nodiscard]] std::optional<Hit> Lookup(std::span<const Token> prompt, std::size_t max_match_tokens,
+                                            std::string_view cache_scope = {});
 
-    // Drops every entry whose prefix is NOT a prefix of `keep` (used when the
+    // Drops every entry in `cache_scope` whose prefix is NOT a prefix of `keep` (used when the
     // slot's history diverges). Returns the number dropped.
-    std::size_t EraseNotPrefixOf(std::span<const Token> keep) noexcept;
+    std::size_t EraseNotPrefixOf(std::span<const Token> keep, std::string_view cache_scope = {}) noexcept;
 
     // Copies the host counters into `out` (gauges and cumulative counts).
     void FillStats(PrefixCheckpointStats& out) const noexcept;
@@ -277,6 +279,7 @@ public:
 
 private:
     struct Entry {
+        std::string cache_scope;
         std::vector<Token> tokens;
         std::vector<std::uint8_t> state;
         std::vector<float> pending_h;

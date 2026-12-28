@@ -479,10 +479,11 @@ json::Array build_health_models(const ModelResidency& residency) {
     return models;
 }
 
-json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency) {
+json::Object build_residency_summary(const ServerOptions& opts, const ModelResidency& residency,
+                                     const DynamicKvCapacitySnapshot& kv_cap) {
     const ResidencyTotals t = residency.totals();
     const ResidencyConfig& c = residency.config();
-    return json::Object{
+    json::Object out{
         {"mode", opts.lazy_models ? "lazy" : "eager"},
         {"idle_ttl_s", c.idle_ttl.count() > 0 ? json::Value(std::chrono::duration<double>(c.idle_ttl).count())
                                               : json::Value(nullptr)},
@@ -503,6 +504,17 @@ json::Object build_residency_summary(const ServerOptions& opts, const ModelResid
         {"resident_ram_bytes", t.resident_ram_bytes},
         {"reserved_vram_bytes", t.reserved_vram_bytes},
         {"reserved_ram_bytes", t.reserved_ram_bytes}};
+    if (kv_cap.configured) {
+        out.set("dynamic_kv_capacity", json::Object{
+            {"budget_bytes", kv_cap.budget_bytes},
+            {"block_size_tokens", kv_cap.block_size_tokens},
+            {"total_blocks", kv_cap.total_blocks},
+            {"used_blocks", kv_cap.used_blocks},
+            {"free_blocks", kv_cap.free_blocks},
+            {"over_budget_blocks", kv_cap.over_budget_blocks},
+            {"resize_count", kv_cap.resize_count}});
+    }
+    return out;
 }
 
 namespace {
@@ -547,7 +559,7 @@ json::Object kv_usage_json(const KvUsage& k) {
 }
 
 json::Object scheduler_counters_json(const SchedulerCounters& c) {
-    return json::Object{
+    json::Object obj{
         {"steps", c.steps},
         {"empty_steps", c.empty_steps},
         {"prefill_tokens", c.prefill_tokens},
@@ -563,7 +575,21 @@ json::Object scheduler_counters_json(const SchedulerCounters& c) {
                                      {"priority", c.preemptions_priority},
                                      {"recompute", c.preemptions_recompute},
                                      {"swap", c.preemptions_swap}}},
+        {"recomputed_tokens", c.recomputed_tokens},
+        {"swapped_tokens", c.swapped_tokens},
+        {"spill_budget_fallbacks", c.spill_budget_fallbacks},
+        {"anti_starvation_protections", c.anti_starvation_protections},
         {"batch_token_occupancy", c.batch_token_occupancy}};
+    if (c.plan_in_flight.has_value()) {
+        obj.set("plan_in_flight", *c.plan_in_flight);
+    }
+    if (c.mean_batch_sequences.has_value() && std::isfinite(*c.mean_batch_sequences)) {
+        obj.set("mean_batch_sequences", *c.mean_batch_sequences);
+    }
+    if (c.prefill_share.has_value() && std::isfinite(*c.prefill_share)) {
+        obj.set("prefill_share", *c.prefill_share);
+    }
+    return obj;
 }
 
 const char* scheduler_mode_name(SchedulerPolicy p) noexcept {
@@ -585,6 +611,34 @@ json::Object build_scheduler_health(const ServerOptions& opts, const SchedulerHe
 }
 
 }  // namespace
+
+const char* effective_device_policy_name(const ServerOptions& opts,
+                                         const std::shared_ptr<Backend>& backend) noexcept {
+    (void)backend;
+    const std::string& dev = opts.device;
+    if (dev == "cpu" || dev == "cpu-only") return "cpu-only";
+    if (dev == "igpu" || dev == "igpu-only") return "igpu-only";
+    if (dev == "dgpu-only") return "dgpu-only";
+    if (dev == "dgpu-preferred") return "dgpu-preferred";
+    if (dev.rfind("gpu:", 0) == 0) return "dgpu-preferred";
+    if (dev.empty() || dev == "auto") {
+        if (opts.profile_bindings.empty()) {
+            return "auto";
+        }
+        bool any_non_cpu = false;
+        for (const auto& b : opts.profile_bindings) {
+            for (const std::string& d : b.devices) {
+                if (!d.empty() && d != "cpu" && d != "cpu-only" && d != "CPU") {
+                    any_non_cpu = true;
+                    break;
+                }
+            }
+            if (any_non_cpu) break;
+        }
+        return any_non_cpu ? "auto" : "cpu-only";
+    }
+    return "auto";
+}
 
 json::Object build_health_body(const HealthSnapshot& s) {
     std::optional<BackendRuntimeStatus> runtime = s.backend ? s.backend->runtime_status() : std::nullopt;
@@ -619,13 +673,14 @@ json::Object build_health_body(const HealthSnapshot& s) {
         {"process", json::Object{{"pid", current_process_id()}}},
         {"uptime_s", seconds_since(s.started_at)},
         {"synthetic", s.synthetic},
+        {"device_policy", effective_device_policy_name(s.opts, s.backend)},
         {"auth_required", !s.opts.token.empty()},
         {"backends", std::move(backends)},
         {"models", build_health_models(s.residency)},
         {"queued_by_class", json::Object{{"interactive", s.queued_by_class[0]},
                                          {"subagent", s.queued_by_class[1]},
                                          {"background", s.queued_by_class[2]}}},
-        {"residency", build_residency_summary(s.opts, s.residency)},
+        {"residency", build_residency_summary(s.opts, s.residency, s.dynamic_kv_capacity)},
         {"telemetry", json::Object{{"level", to_string(s.opts.telemetry_level)},
                                    {"subscribers", s.hub_stats.subscribers},
                                    {"retained", s.hub_stats.retained},
@@ -892,6 +947,22 @@ std::string build_metrics_body(const HealthSnapshot& s) {
                      {{"reason", "recompute"}});
         w.sample_u64("sonder_inference_scheduler_preemptions_total", c.preemptions_swap, {{"reason", "swap"}});
 
+        w.header("sonder_inference_scheduler_recomputed_tokens_total", "counter",
+                 "Cumulative KV tokens discarded by recompute preemption.");
+        w.sample_u64("sonder_inference_scheduler_recomputed_tokens_total", c.recomputed_tokens);
+
+        w.header("sonder_inference_scheduler_swapped_tokens_total", "counter",
+                 "Cumulative KV tokens moved out by spill/swap preemption.");
+        w.sample_u64("sonder_inference_scheduler_swapped_tokens_total", c.swapped_tokens);
+
+        w.header("sonder_inference_scheduler_spill_budget_fallbacks_total", "counter",
+                 "Cumulative fallbacks to recompute because the spill tier lacked budget.");
+        w.sample_u64("sonder_inference_scheduler_spill_budget_fallbacks_total", c.spill_budget_fallbacks);
+
+        w.header("sonder_inference_scheduler_anti_starvation_protections_total", "counter",
+                 "Cumulative priority-preemption skips due to the anti-starvation cap.");
+        w.sample_u64("sonder_inference_scheduler_anti_starvation_protections_total", c.anti_starvation_protections);
+
         w.header("sonder_inference_scheduler_batch_token_occupancy", "gauge",
                  "Current scheduler batch token occupancy ratio.");
         w.sample_double("sonder_inference_scheduler_batch_token_occupancy", c.batch_token_occupancy);
@@ -998,9 +1069,62 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         // The effective_execution report describes one model; keep it only on that model's entry.
         std::optional<BackendRuntimeStatus> runtime = backend_runtime;
         attribute_effective_execution(runtime, residency, m.id);
-        json::Object ext{{"backend", m.backend}, {"default", m.is_default}, {"synthetic", synthetic}};
+        const std::optional<ModelDescriptor> desc = residency.last_descriptor(m.id);
+        const ModelProfileBinding* binding = find_profile_binding(opts, m.id);
+        const bool own_runtime = backend && backend->name() == m.backend;
+        const bool is_resident = (m.state == ResidencyState::resident);
+        std::uint64_t ctx_len = (desc && desc->context_length > 0) ? desc->context_length : 0u;
+        if (ctx_len == 0u && own_runtime && runtime && runtime->context.fitted_ctx &&
+            *runtime->context.fitted_ctx > 0u) {
+            ctx_len = *runtime->context.fitted_ctx;
+        }
+        if (ctx_len == 0u && own_runtime && runtime && runtime->context.configured_ctx &&
+            *runtime->context.configured_ctx > 0u) {
+            ctx_len = *runtime->context.configured_ctx;
+        }
+        if (ctx_len == 0u && binding != nullptr) {
+            if (const json::Value* pctx = binding->metadata.find("context_length");
+                pctx != nullptr && pctx->is_integer() && pctx->as_int(0) > 0) {
+                ctx_len = pctx->as_uint();
+            }
+        }
+        json::Object ext{{"backend", m.backend},
+                         {"default", m.is_default},
+                         {"synthetic", synthetic},
+                         {"resident", is_resident}};
+        if (ctx_len > 0u) {
+            ext.set("context_length", ctx_len);
+        }
+        if (own_runtime && runtime) {
+            if (runtime->context.configured_ctx && *runtime->context.configured_ctx > 0u) {
+                ext.set("configured_ctx", *runtime->context.configured_ctx);
+            }
+            if (runtime->context.fitted_ctx && *runtime->context.fitted_ctx > 0u) {
+                ext.set("fitted_ctx", *runtime->context.fitted_ctx);
+            } else if (is_resident && desc && desc->context_length > 0u) {
+                ext.set("fitted_ctx", desc->context_length);
+            }
+        }
+        // Additive: tool-calling posture for non-mock served backends (matching
+        // health_features.cpp's non-mock native_tools gating and preserving the
+        // exact 5-key synthetic mock /v1/models fixture contract).
+        if (!synthetic && !m.backend.empty() && m.backend != "mock") {
+            const BackendCapabilities bc = (own_runtime && backend) ? backend->capabilities() : BackendCapabilities{};
+            const bool backend_native_tools = own_runtime && bc.has(Capability::tool_calling);
+            const bool structured_grammar = own_runtime && bc.has(Capability::structured_output);
+            const bool server_prompt_injected = !backend_native_tools;
+            ext.set("tool_calling", true);
+            ext.set("prompt_injected_tools_ready", true);
+            ext.set("server_prompt_injected_tools", server_prompt_injected);
+            ext.set("tool_calling_posture",
+                    json::Object{{"mode", backend_native_tools ? "backend_native" : "server_prompt_injected"},
+                                 {"native_tools", true},
+                                 {"backend_native_tools", backend_native_tools},
+                                 {"server_prompt_injected_tools", server_prompt_injected},
+                                 {"structured_grammar", structured_grammar}});
+        }
         // Additive: per-model capabilities ("fim" when the model's vocabulary has FIM tokens).
-        if (auto caps = model_capabilities_json(residency.last_descriptor(m.id)); !caps.empty()) {
+        if (auto caps = model_capabilities_json(desc); !caps.empty()) {
             ext.set("capabilities", std::move(caps));
         }
         // Additive: context fit, GPU memory and warnings of the backend
@@ -1008,13 +1132,12 @@ json::Object build_models_body(const ServerOptions& opts, const ModelResidency& 
         // describes the backend process, not the model handle, so it is
         // reported whatever the model's residency state (a lazy or
         // evicted model is still served by that process).
-        if (runtime && backend->name() == m.backend) {
+        if (runtime && own_runtime) {
             ext.set("runtime", to_json(*runtime));
         }
         // Additive: the launch profile behind this model (whatever its
         // residency state, like `runtime` above).
-        if (const ModelProfileBinding* binding = find_profile_binding(opts, m.id)) {
-            const bool own_runtime = backend && backend->name() == m.backend;
+        if (binding != nullptr) {
             ext.set("profile",
                     profile_with_runtime_context(binding->metadata,
                                                  own_runtime ? runtime : std::optional<BackendRuntimeStatus>{}));
@@ -1061,11 +1184,21 @@ json::Object build_identity_body(const ModelResidency& residency, const std::str
     const std::optional<ModelDescriptor> identity_desc =
         resident ? std::optional<ModelDescriptor>(resident->descriptor()) : residency.last_descriptor(served_id);
     identity_caps.set("fim", identity_desc && identity_desc->fim);
+    const std::optional<std::uint64_t> identity_ctx_len =
+        (identity_desc && identity_desc->context_length > 0u)
+            ? std::optional<std::uint64_t>(identity_desc->context_length)
+            : std::nullopt;
+    const std::optional<std::uint64_t> identity_fitted_ctx = resident ? identity_ctx_len : std::nullopt;
+    json::Object context_obj{{"context_length", json::Value(identity_ctx_len)},
+                             {"configured_ctx", json::Value(nullptr)},
+                             {"fitted_ctx", json::Value(identity_fitted_ctx)},
+                             {"resident", resident != nullptr}};
     return json::Object{{"schema", "sonder.inference.identity/1"},
                         {"model", served_id},
                         {"synthetic", synthetic},
                         {"backend_identity", id.backend_identity},
                         {"reason", id.reason},
+                        {"context", std::move(context_obj)},
                         {"capabilities", std::move(identity_caps)},
                         {"sonder", sonder_meta()}};
 }
@@ -1149,6 +1282,7 @@ json::Object build_node_body(const NodeSnapshot& s) {
                         {"abi_version", SONDER_ABI_VERSION},
                         {"api_version", kApiVersion},
                         {"synthetic", s.synthetic},
+                        {"device_policy", effective_device_policy_name(s.opts, s.backend)},
                         {"host_memory", std::move(host_memory)},
                         {"devices", std::move(devices)},
                         {"gpus", gpu_inventory_json(gpus)},
@@ -1401,11 +1535,45 @@ json::Object build_identity_body(const ServerOptions& opts, const ModelResidency
     } else {
         id = backend_identity(backend_name, served_id, descriptor, probed);
     }
+    const bool is_resident = (resident != nullptr);
+    const std::optional<BackendRuntimeStatus> runtime =
+        (backend && backend->name() == backend_name) ? backend->runtime_status() : std::nullopt;
+    std::optional<std::uint64_t> configured_ctx;
+    std::optional<std::uint64_t> fitted_ctx;
+    if (runtime) {
+        if (runtime->context.configured_ctx && *runtime->context.configured_ctx > 0u) {
+            configured_ctx = *runtime->context.configured_ctx;
+        }
+        if (runtime->context.fitted_ctx && *runtime->context.fitted_ctx > 0u) {
+            fitted_ctx = *runtime->context.fitted_ctx;
+        }
+    }
+    if (!fitted_ctx.has_value() && is_resident && descriptor != nullptr && descriptor->context_length > 0u) {
+        fitted_ctx = descriptor->context_length;
+    }
+    std::optional<std::uint64_t> ctx_len;
+    if (descriptor != nullptr && descriptor->context_length > 0u) {
+        ctx_len = descriptor->context_length;
+    } else if (fitted_ctx.has_value()) {
+        ctx_len = *fitted_ctx;
+    } else if (configured_ctx.has_value()) {
+        ctx_len = *configured_ctx;
+    } else if (const ModelProfileBinding* binding = find_profile_binding(opts, served_id); binding != nullptr) {
+        if (const json::Value* pctx = binding->metadata.find("context_length");
+            pctx != nullptr && pctx->is_integer() && pctx->as_int(0) > 0) {
+            ctx_len = pctx->as_uint();
+        }
+    }
+    json::Object context_obj{{"context_length", json::Value(ctx_len)},
+                             {"configured_ctx", json::Value(configured_ctx)},
+                             {"fitted_ctx", json::Value(fitted_ctx)},
+                             {"resident", is_resident}};
     return json::Object{{"schema", "sonder.inference.identity/1"},
                         {"model", served_id},
                         {"synthetic", synthetic},
                         {"backend_identity", id.backend_identity},
                         {"reason", id.reason},
+                        {"context", std::move(context_obj)},
                         {"capabilities", server_capabilities(backend, opts)},
                         {"sonder", sonder_meta()}};
 }

@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -87,6 +88,21 @@ struct LlamaCppBackendOptions {
     // Coalesce simultaneous cold shared-prefix prefills on attention-only models
     // (requires slots > 1 and prefix_cache = true; bypassed on hybrid/recurrent).
     bool prefix_coalesce = true;
+    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16/Q8_0/Q4_0 GQA execution hook (default off).
+    bool enable_shared_prefix_gqa_cpu_hook = false;
+    // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
+    bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
+    bool enable_cplm_q8_projections = false;
+    // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
+    bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Load-time down-projection encoding for fused Q4_0 CPU MoE:
+    // "auto" (default; detects GGUF `sonder.moe.down_had32`), "native",
+    // "already_had32_rotated", or "b5_had32".
+    std::string cpu_moe_down_encoding = "auto";
+    // Bounded pending queue limits forwarded into LoadOptions (0 = backend default).
+    std::size_t max_pending_requests = 0;
+    std::size_t max_pending_prompt_bytes = 0;
     std::uint32_t min_coalesce_prefix_tokens = 64;
     std::uint32_t max_followers_per_producer = 8;
     std::uint32_t max_coalesce_wait_ms = 5000;
@@ -112,6 +128,8 @@ struct LlamaCppBackendOptions {
     // a stochastic proposer supplies real post-processor proposal probabilities;
     // greedy MTP and deterministic suffix/n-gram proposers stay on TargetMatch.
     SpeculativeVerificationMode spec_verification_mode = SpeculativeVerificationMode::TargetMatch;
+    // Opt-in Wave-15N lazy TREE2 policy dispatch using wave15n_lazy_tree2.hpp (default off).
+    bool enable_wave15n_lazy_tree2 = false;
     // Bounded L2 host-RAM prefix state cache budget in MiB (0 = disabled, max 65536).
     std::uint32_t cache_ram_mib = 0;
     // Context checkpoint spacing in tokens (normal / dense for hybrid & recurrent models) and per-slot cap.
@@ -240,5 +258,153 @@ std::shared_ptr<Backend> make_llamacpp_backend(LlamaCppBackendOptions options = 
 inline constexpr std::string_view kLlamaCppDeviceUnhealthyError = "device_unhealthy";
 [[nodiscard]] bool is_llamacpp_device_unhealthy_error(const Status& status) noexcept;
 Status recover_llamacpp_device(Backend& backend, std::string_view device);
+
+// Wave-15L scoped prefix cache control & redacted explanation helpers (Ranks #2 & #6).
+struct LlamaCppPrefixEraseSummary {
+    std::size_t invalidated_entries = 0;
+    std::uint64_t cache_revision = 0;
+    std::size_t retained_bytes = 0;
+};
+[[nodiscard]] LlamaCppPrefixEraseSummary invalidate_llamacpp_prefix(
+    Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix);
+[[nodiscard]] std::string explain_llamacpp_prefix_json(
+    const Backend& backend, std::string_view cache_scope, std::span<const TokenId> prefix);
+
+// Wave-15M native kv_prefix_hint/1 receiver and live Radix cache-policy control helpers.
+enum class LlamaCppKvPrefixHintOutcome : std::uint8_t {
+    kAccepted = 0,
+    kDuplicate = 1,
+    kDenied = 2,
+    kMiss = 3,
+    kBusy = 4,
+};
+struct LlamaCppKvPrefixHintIdentity {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+};
+[[nodiscard]] LlamaCppKvPrefixHintOutcome apply_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
+[[nodiscard]] bool revoke_llamacpp_kv_prefix_hint_json(
+    Backend& backend, const LlamaCppKvPrefixHintIdentity& auth, std::string_view json);
+
+struct LlamaCppVerifiedPrefixBinding {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+    std::string calibration_sha256;
+    std::string prefix_sha256;
+    std::uint64_t shared_bytes = 0;
+    std::uint64_t selection_epoch = 0;
+    std::uint64_t policy_epoch = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t generation = 0;
+    std::vector<TokenId> tokens;
+    std::vector<std::uint8_t> dft_state_blob;
+    std::vector<float> mtp_pending_h;
+};
+struct LlamaCppKvPrefixHintMetrics {
+    std::size_t payload_bytes = 0;
+    std::size_t metadata_overhead_bytes = 0;
+    std::size_t retained_bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t reuse_count = 0;
+    std::size_t shared_prefix_children = 0;
+    std::uint64_t last_access_ms = 0;
+    bool soft_lease_active = false;
+    std::uint64_t soft_lease_expires_ms = 0;
+    double last_restore_ms = 0.0;
+    double predicted_restore_ms = 0.0;
+    double recompute_ms = 0.0;
+    double value_score = 0.0;
+    std::size_t pin_count = 0;
+    std::size_t dft_state_blob_bytes = 0;
+    std::size_t mtp_pending_h_len = 0;
+    std::uint64_t pinned_entries = 0;
+    std::size_t session_total_bytes = 0;
+};
+[[nodiscard]] std::optional<LlamaCppKvPrefixHintMetrics> inspect_llamacpp_kv_prefix_hint(
+    const Backend& backend,
+    std::string_view model_id,
+    const LlamaCppKvPrefixHintIdentity& owner);
+[[nodiscard]] bool authorize_llamacpp_kv_prefix_hint(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding);
+[[nodiscard]] bool publish_llamacpp_verified_foreground_prefix(
+    Backend& backend,
+    std::string_view model_id,
+    const LlamaCppVerifiedPrefixBinding& binding,
+    std::span<const std::uint8_t> state_blob,
+    double estimated_recompute_ms = 0.0);
+
+struct LlamaCppRadixPolicyUpdate {
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+struct LlamaCppRadixPolicySnapshot {
+    std::uint64_t revision = 0;
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+[[nodiscard]] LlamaCppRadixPolicySnapshot update_llamacpp_radix_cache_policy(
+    Backend& backend, const LlamaCppRadixPolicyUpdate& update);
+
+namespace llamacpp_detail {
+// Production JSON builders used directly by LlamaCppCoreBackend::runtime_status()
+// and exposed here for exact-path unit tests (zero duplicated test logic).
+[[nodiscard]] std::string BuildPrefixCheckpointEventJsonForTest(
+    std::int32_t tokens,
+    double elapsed_ms,
+    const std::string& detail,
+    const std::vector<std::pair<std::string, std::uint64_t>>& fields);
+[[nodiscard]] std::string BuildCplmTree2BudgetDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256);
+[[nodiscard]] std::string BuildW2RepackDiagnosticsJsonForTest(
+    std::uint64_t calls,
+    std::uint64_t pq2_groups,
+    std::uint64_t q4_groups,
+    bool ccd1_pinned,
+    std::uint64_t last_elapsed_us);
+[[nodiscard]] std::string BuildCplmTree2LazyDiagnosticsJsonForTest(
+    bool has_backend_stats,
+    bool active,
+    const std::string& schema,
+    const std::string& sha256,
+    std::uint64_t calls,
+    std::uint64_t ordinary_b1,
+    std::uint64_t root_b2,
+    std::uint64_t preview_evals,
+    std::uint64_t fallback_uncalibrated,
+    std::uint64_t greedy_fixed_b3_plus = 0u);
+[[nodiscard]] std::string BuildSpeculativeDistributionJsonForTest(
+    SpeculativeVerificationMode mode,
+    std::uint64_t sample_count,
+    std::uint64_t window_capacity,
+    double mean_expected_acceptance,
+    double mean_tv_distance,
+    double observed_accept_rate,
+    bool finite);
+[[nodiscard]] std::uint64_t ComputeObservedRamWorkspaceBytesForTest(
+    std::uint64_t fused_q4_bytes,
+    std::uint64_t pq2_routed_bytes) noexcept;
+}  // namespace llamacpp_detail
 
 }  // namespace sonder::inference

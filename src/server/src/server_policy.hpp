@@ -35,7 +35,8 @@ inline constexpr const char* kAllowHeaders =
     "Accept, Authorization, Cache-Control, Content-Type, Last-Event-ID, X-Sonder-Run-Id, "
     "X-Sonder-Parent-Request-Id, X-Sonder-Agent-Id, X-Sonder-Task-Id, X-Sonder-Workload, X-Sonder-Priority, "
     "X-Sonder-Deadline-Ms, X-Sonder-Reasoning-Budget, X-Sonder-No-Capture, X-Sonder-Local-Only";
-inline constexpr const char* kExposeHeaders = "X-Sonder-Inference-Api, X-Sonder-Request-Id, Retry-After";
+inline constexpr const char* kExposeHeaders =
+    "X-Sonder-Inference-Api, X-Sonder-Request-Id, X-Sonder-Warning, Retry-After";
 // Backend name of the only off-premises provider. X-Sonder-Local-Only requests
 // against it are refused before residency (no model load, no network I/O).
 inline constexpr const char* kRemoteProviderBackend = "ollama_cloud";
@@ -52,6 +53,9 @@ enum class Route {
     identity,
     sonder_node,
     sonder_plan,
+    sonder_kv_prefix_revoke,
+    sonder_kv_prefix_inspect,
+    sonder_w2_repack_plan,
     chat,
     completions,
     infill,
@@ -62,6 +66,7 @@ enum class Route {
     score,
     tokenize,
     detokenize,
+    slot_action,
     discovery,
     telemetry,
     telemetry_sse,
@@ -70,6 +75,14 @@ enum class Route {
 
 // Maximum JSON request body size accepted by POST /v1/sonder/plan.
 inline constexpr std::size_t kPlanMaxBodyBytes = 64u * 1024u;
+// Maximum JSON request body size accepted by POST /v1/sonder/kv-prefix/revoke.
+inline constexpr std::size_t kKvPrefixRevokeMaxBodyBytes = 4096u;
+// Maximum JSON request body size accepted by POST /v1/sonder/kv-prefix/inspect.
+inline constexpr std::size_t kKvPrefixInspectMaxBodyBytes = 4096u;
+// Maximum JSON request body size accepted by POST /v1/sonder/w2-repack/plan.
+inline constexpr std::size_t kW2RepackPlanMaxBodyBytes = 4096u;
+// Maximum JSON request body size accepted by POST /slots/{id}?action=save|restore.
+inline constexpr std::size_t kSlotActionMaxBodyBytes = 4096u;
 
 struct RouteInfo {
     Route route = Route::none;
@@ -77,6 +90,8 @@ struct RouteInfo {
 };
 
 RouteInfo lookup_route(std::string_view path);
+// Strictly parses a non-negative int32 slot id from "/slots/<digits>".
+bool parse_slot_route_id(std::string_view path, std::int32_t& out_slot_id) noexcept;
 
 // A serialized origin as browsers send it in the Origin header (RFC 6454
 // section 6.2): lowercase scheme "://" lowercase host, an optional numeric

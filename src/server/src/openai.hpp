@@ -169,6 +169,19 @@ std::variant<ScoreJob, ApiError> parse_score_request(std::string_view body);
 // POST /v1/completions. `suffix` (a string) turns the request into fill-in-the-middle: the job's
 // `fim` carries prompt as the prefix. An empty `prompt` is accepted only with a non-empty suffix.
 std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view body);
+
+// Detects literal FIM / repo-context special-token markers (e.g. <|fim_prefix|> +
+// <|fim_middle|>/<|fim_suffix|>, <fim_prefix> + <fim_middle>/<fim_suffix>, or <|file_sep|>) in a
+// plain /v1/completions string prompt where control-token parsing is disabled (parse_special=false),
+// so the server can emit an additive X-Sonder-Warning header and sonder.warnings hint pointing to
+// POST /v1/infill or `suffix`.
+inline constexpr const char* kRawFimPromptWarningHeader =
+    "raw FIM tags in /v1/completions prompt are tokenized as literal text (parse_special=false) - "
+    "use POST /v1/infill (or /infill) or pass suffix on /v1/completions";
+inline constexpr const char* kRawFimPromptWarningCode =
+    "raw_fim_tags_in_prompt: /v1/completions tokenizes prompt with parse_special=false; "
+    "use POST /v1/infill (or /infill) or pass suffix on /v1/completions";
+bool has_raw_fim_tags_in_completion_prompt(std::string_view prompt) noexcept;
 // POST /infill (llama.cpp shape): input_prefix and input_suffix (required strings), prompt
 // (optional string, appended to the prefix), input_extra (optional array of {text, filename?}),
 // n_predict (-1 or 1..limit) / max_tokens, stream, model, sampling fields and scheduling hints.
@@ -208,7 +221,16 @@ struct Correlation {
     // the request before residency (no model load, no network I/O) and the
     // backend refuses it again; other backends ignore it.
     bool local_only = false;
+    // Trusted tenant/credential cache-partition key derived from Authorization,
+    // X-Api-Key, and optional X-Sonder-Tenant-Id (empty when none present =
+    // local single-tenant default).
+    std::string cache_scope{};
 };
+
+// Derives a SHA-256 tenant cache-partition key from Authorization, X-Api-Key,
+// and optional X-Sonder-Tenant-Id headers (empty string when no credential or
+// tenant header is present, preserving local single-tenant sharing).
+std::string derive_tenant_cache_scope(const RequestHead& head);
 
 // X-Sonder-Run-Id, -Parent-Request-Id, -Agent-Id, -Task-Id, -Workload,
 // -Priority. X-Sonder-Priority accepts the legacy integer -16..16 (retained
@@ -245,7 +267,8 @@ const char* finish_reason(const GenerationResult& result) noexcept;
 // when raw llama-server timing fields are present. Existing cached counts win.
 json::Object usage_json(const GenerationResult& result);
 // prompt_n (uncached evaluated prompt tokens: backend_timings->prompt_n when
-// reported, else prompt_tokens minus cached tokens), predicted_n, total_ms,
+// reported, else prompt_tokens minus cached tokens), prompt_total_n (prompt_n +
+// cache_n when checked addition does not overflow), predicted_n, total_ms,
 // plus only measured values: ttft_ms, prompt_ms, predicted_ms,
 // prompt_per_second (computed from prompt_n / prompt_ms, omitted when
 // prompt_n == 0), predicted_per_second, and the backend's cache_n

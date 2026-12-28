@@ -20,6 +20,7 @@
 #endif
 #include "sonder/inference.hpp"
 #include "sonder/inference/coopmat_canary.hpp"
+#include "sonder/inference/igpu_lease_verifier.hpp"
 #include "sonder_inference.h"
 // Header-only CLI helpers (option specs, checked values, environment, chat
 // files and the chat loop); shared with the unit tests (tests/test_cli_*.cpp).
@@ -389,6 +390,14 @@ int cmd_plan(const Args& a) {
         }
     }
     if (const auto device = a.get("device")) base_req.device_hint = *device;
+    if (const auto policy_raw = a.get("device-policy")) {
+        const auto parsed_policy = si::parse_device_selection_policy(*policy_raw);
+        if (!parsed_policy) {
+            return usage_error("plan", "invalid value '" + *policy_raw +
+                                           "' for --device-policy (expected auto|dgpu-preferred|igpu-only|cpu-only)");
+        }
+        base_req.device_policy = *parsed_policy;
+    }
     if (a.has("total-vram")) base_req.prefer_free_vram = false;
     if (a.has("no-quantized-kv")) base_req.allow_quantized_kv = false;
     if (a.has("no-speculative")) base_req.allow_speculative = false;
@@ -426,6 +435,7 @@ int cmd_plan(const Args& a) {
         std::cout << "profile=" << plan.profile.name << "  vendor=" << si::to_string(plan.selected_vendor)
                   << "  backend_hint=" << plan.recommended_backend_hint
                   << "  uma=" << (plan.uma_mode ? "true" : "false")
+                  << "  device_policy=" << si::to_string(plan.device_policy)
                   << "  prism_runtime=" << (plan.requires_prism_runtime ? "true" : "false") << "\n";
         std::cout << "fits_vram=" << (plan.fits_in_vram ? "true" : "false")
                   << "  fits_host_ram=" << (plan.fits_in_host_ram ? "true" : "false")
@@ -969,6 +979,13 @@ int cmd_bench(const Args& a, const cli::EnvDefaults& env) {
     }
     setup.model = load_model("bench", *setup.engine, setup.choice, rc);
     if (!setup.model) return rc;
+    if (!quiet && setup.choice.backend == "llamaserver") {
+        if (auto b = setup.engine->find_backend("llamaserver")) {
+            if (const auto probed = b->probe(); probed.ok() && probed.value().rfind("sonder-infer serve", 0) == 0) {
+                err() << "[bench] detected sonder-infer serve endpoint; using OpenAI-compatible /v1/completions\n";
+            }
+        }
+    }
     opts.sampling = setup.sampling;
     opts.run_id = setup.meta.run_id;
     opts.agent_id = setup.meta.agent_id;
@@ -1142,7 +1159,40 @@ int cmd_reblock_pq2(const Args& a) {
         return usage_error("reblock-pq2", "--input is required");
     }
     const bool inspect_only = a.has("inspect");
+    const auto verify_opt = a.get("verify");
     const auto out_opt = a.get("output");
+    if (inspect_only && verify_opt.has_value()) {
+        return usage_error("reblock-pq2", "--verify cannot be combined with --inspect");
+    }
+    if (verify_opt.has_value()) {
+        if (out_opt.has_value()) {
+            return usage_error("reblock-pq2", "--output cannot be combined with --verify");
+        }
+        if (verify_opt->empty()) {
+            return usage_error("reblock-pq2", "--verify path must not be empty");
+        }
+        const std::filesystem::path in_path = si::pq2_path_from_utf8(*in_opt);
+        const std::filesystem::path q2_path = si::pq2_path_from_utf8(*verify_opt);
+        const si::Status ver_st = si::verify_pq2_to_q2_gguf(in_path, q2_path);
+        if (a.has("json")) {
+            si::json::Object doc{
+                {"schema", "sonder.inference.pq2_reblock/1"},
+                {"mode", "verify"},
+                {"verified", ver_st.ok()},
+                {"input", *in_opt},
+                {"verify", *verify_opt},
+            };
+            if (!ver_st.ok()) {
+                doc.set("error", ver_st.to_string());
+            }
+            std::cout << si::json::Value(doc).dump() << "\n";
+        } else if (ver_st.ok()) {
+            std::cout << "verified=true  input=" << *in_opt << "  q2=" << *verify_opt << "\n";
+        } else {
+            err() << "error: reblock-pq2: parity verification failed: " << ver_st.to_string() << "\n";
+        }
+        return ver_st.ok() ? cli::kExitOk : cli::kExitFailure;
+    }
     if (inspect_only) {
         if (out_opt.has_value()) {
             return usage_error("reblock-pq2", "--output cannot be combined with --inspect");
@@ -1180,7 +1230,7 @@ int cmd_reblock_pq2(const Args& a) {
     }
 
     if (!out_opt || out_opt->empty()) {
-        return usage_error("reblock-pq2", "--output is required (or pass --inspect)");
+        return usage_error("reblock-pq2", "--output is required (or pass --inspect or --verify)");
     }
 
     const std::filesystem::path in_path = si::pq2_path_from_utf8(*in_opt);
@@ -1254,8 +1304,54 @@ int cmd_help(const std::vector<std::string>& args) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Fail-closed preflight for SONDER_REQUIRE_IGPU_ISOLATION / --igpu-lease-file.
+    // Zero GPU driver calls occur if key/token/evidence is missing, expired, or READY_DRY_RUN.
     std::vector<std::string> args;
-    for (int i = 1; i < argc; ++i) args.emplace_back(argv[i]);
+    std::optional<std::string> igpu_lease_file_arg;
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
+        if (arg == "--igpu-lease-file") {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') {
+                err() << "error: --igpu-lease-file requires a non-empty path\n";
+                return cli::kExitUsage;
+            }
+            igpu_lease_file_arg = std::string(argv[++i]);
+            continue;
+        }
+        if (arg.rfind("--igpu-lease-file=", 0) == 0) {
+            const std::string_view val = arg.substr(18);
+            if (val.empty()) {
+                err() << "error: --igpu-lease-file requires a non-empty path\n";
+                return cli::kExitUsage;
+            }
+            igpu_lease_file_arg = std::string(val);
+            continue;
+        }
+        args.emplace_back(arg);
+    }
+    const auto require_isolation = cli::detail::env_value({}, "SONDER_REQUIRE_IGPU_ISOLATION");
+    if (require_isolation.has_value() || igpu_lease_file_arg.has_value()) {
+        std::string lease_path;
+        if (igpu_lease_file_arg.has_value()) {
+            lease_path = *igpu_lease_file_arg;
+        } else if (auto env_lease = cli::detail::env_value({}, "SONDER_IGPU_LEASE_FILE"); env_lease.has_value()) {
+            lease_path = *env_lease;
+        }
+        if (lease_path.empty()) {
+            err() << "error: iGPU isolation lease missing (--igpu-lease-file / SONDER_IGPU_LEASE_FILE)\n";
+            return cli::kExitUsage;
+        }
+        const sonder::inference::IgpuLeaseVerifier verifier;
+        const auto verdict = verifier.verify_file(std::filesystem::path(lease_path));
+        if (!verdict.ok) {
+            err() << "error: iGPU isolation lease rejected (" << verdict.reason << ")\n";
+            return cli::kExitUsage;
+        }
+        if (require_isolation.has_value()) {
+            err() << "error: isolated iGPU worker unavailable in this build\n";
+            return cli::kExitUsage;
+        }
+    }
     if (args.empty()) {
         err() << cli::short_usage();
         return cli::kExitUsage;

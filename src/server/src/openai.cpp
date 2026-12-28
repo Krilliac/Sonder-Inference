@@ -2,6 +2,7 @@
 #include "embeddings_route.hpp"
 #include "json_schema_gbnf.hpp"
 #include "reasoning_budget.hpp"
+#include "sha256.hpp"
 #include "tool_call_parser.hpp"
 
 #include <algorithm>
@@ -1074,6 +1075,28 @@ std::variant<CompletionJob, ApiError> parse_completion_request(std::string_view 
     return job;
 }
 
+bool has_raw_fim_tags_in_completion_prompt(std::string_view prompt) noexcept {
+    const auto has = [&](std::string_view needle) noexcept {
+        return prompt.find(needle) != std::string_view::npos;
+    };
+    if (has("<|file_sep|>")) {
+        return true;
+    }
+    if (has("<|fim_prefix|>") && (has("<|fim_middle|>") || has("<|fim_suffix|>"))) {
+        return true;
+    }
+    if (has("<fim_prefix>") && (has("<fim_middle>") || has("<fim_suffix>"))) {
+        return true;
+    }
+    // DeepSeek-Coder fullwidth FIM markers (<｜fim▁begin｜> ... <｜fim▁hole｜> ... <｜fim▁end｜>).
+    if (has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "begin\xEF\xBD\x9C>") &&
+        (has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "hole\xEF\xBD\x9C>") ||
+         has("<\xEF\xBD\x9C" "fim\xE2\x96\x81" "end\xEF\xBD\x9C>"))) {
+        return true;
+    }
+    return false;
+}
+
 std::variant<CompletionJob, ApiError> parse_infill_request(std::string_view body_text) {
     auto parsed = json::parse(body_text, json::ParseLimits{128, 65536});
     if (!parsed.ok()) {
@@ -1253,9 +1276,54 @@ std::optional<WorkloadClass> parse_workload(std::string_view name) noexcept {
     return std::nullopt;
 }
 
+std::string derive_tenant_cache_scope(const RequestHead& head) {
+    std::string auth_part;
+    if (const std::string* auth = head.header("authorization"); auth != nullptr && !auth->empty()) {
+        if (auth->size() >= 7u) {
+            std::string scheme = auth->substr(0, 7u);
+            std::transform(scheme.begin(), scheme.end(), scheme.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            if (scheme == "bearer ") {
+                auth_part = "bearer:" + auth->substr(7u);
+            } else {
+                auth_part = "auth:" + *auth;
+            }
+        } else {
+            auth_part = "auth:" + *auth;
+        }
+    }
+    std::string key_part;
+    if (const std::string* key = head.header("x-api-key"); key != nullptr && !key->empty()) {
+        key_part = "apikey:" + *key;
+    }
+    std::string tenant_part;
+    if (const std::string* tenant = head.header("x-sonder-tenant-id"); tenant != nullptr && !tenant->empty()) {
+        tenant_part = *tenant;
+    }
+    if (auth_part.empty() && key_part.empty() && tenant_part.empty()) {
+        return {};
+    }
+    std::string canonical;
+    canonical.reserve(auth_part.size() + key_part.size() + tenant_part.size() + 48u);
+    canonical += "a=";
+    canonical += std::to_string(auth_part.size());
+    canonical.push_back(':');
+    canonical += auth_part;
+    canonical += ";k=";
+    canonical += std::to_string(key_part.size());
+    canonical.push_back(':');
+    canonical += key_part;
+    canonical += ";t=";
+    canonical += std::to_string(tenant_part.size());
+    canonical.push_back(':');
+    canonical += tenant_part;
+    return "scope:" + sha256_hex(canonical);
+}
+
 std::variant<Correlation, ApiError> parse_correlation(const RequestHead& head) {
-    for (const auto* name :
-         {"x-sonder-priority", "x-sonder-deadline-ms", "x-sonder-no-capture", "x-sonder-local-only"}) {
+    for (const auto* name : {"x-sonder-priority", "x-sonder-deadline-ms", "x-sonder-no-capture",
+                             "x-sonder-local-only", "x-sonder-tenant-id", "authorization",
+                             "x-api-key"}) {
         std::size_t count = 0;
         for (const auto& field : head.headers) if (field.first == name) ++count;
         if (count > 1) return bad("invalid_correlation_header", std::string(name) + " must occur once", name);
@@ -1344,6 +1412,13 @@ std::variant<Correlation, ApiError> parse_correlation(const RequestHead& head) {
                        "X-Sonder-Local-Only");
         }
     }
+    if (const std::string* tid = head.header("x-sonder-tenant-id")) {
+        if (!is_correlation_value(*tid)) {
+            return bad("invalid_correlation_header",
+                       "X-Sonder-Tenant-Id must match [A-Za-z0-9._:-]{1,128}", "X-Sonder-Tenant-Id");
+        }
+    }
+    c.cache_scope = derive_tenant_cache_scope(head);
     return c;
 }
 
@@ -1436,6 +1511,11 @@ json::Object timings_json(const GenerationResult& result) {
     // Backend observations: present only when reported (0 is a real value).
     if (has_cached_tokens) {
         t.set("cache_n", cached_tokens);
+        if (evaluated_prompt_tokens <= std::numeric_limits<std::uint64_t>::max() - cached_tokens) {
+            t.set("prompt_total_n", evaluated_prompt_tokens + cached_tokens);
+        }
+    } else {
+        t.set("prompt_total_n", std::max(evaluated_prompt_tokens, result.stats.prompt_tokens));
     }
     if (result.stats.draft_tokens) {
         t.set("draft_n", *result.stats.draft_tokens);

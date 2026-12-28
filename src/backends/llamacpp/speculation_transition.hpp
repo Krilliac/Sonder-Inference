@@ -606,6 +606,16 @@ enum class ConcurrentSpecFallbackReason : std::uint8_t {
     return "unknown";
 }
 
+struct ConcurrentSpecCostSnapshot {
+    double plain_ms_per_tok_ema = 0.0;
+    double spec_ms_per_tok_ema = 0.0;
+    std::uint32_t plain_samples = 0;
+    std::uint32_t spec_samples = 0;
+    std::uint32_t cooldown_remaining = 0;
+    std::uint32_t regression_trips = 0;
+    bool regressed = false;
+};
+
 // Measured verification cost-regression gate comparing concurrent speculative
 // ms/committed-token against ordinary 1-token batched decode ms/committed-token.
 class ConcurrentSpecCostGate {
@@ -661,8 +671,9 @@ public:
         const double ratio = (std::isfinite(policy.verify_regression_ratio) && policy.verify_regression_ratio > 0.0)
                                  ? policy.verify_regression_ratio
                                  : 1.05;
-        if (plain_samples_ >= min_samples && spec_samples_ >= min_samples && plain_ms_per_tok_ema_ > 0.0 &&
-            spec_ms_per_tok_ema_ > plain_ms_per_tok_ema_ * ratio) {
+        const ConcurrentSpecCostSnapshot cost = Snapshot();
+        if (cost.plain_samples >= min_samples && cost.spec_samples >= min_samples &&
+            cost.plain_ms_per_tok_ema > 0.0 && cost.spec_ms_per_tok_ema > cost.plain_ms_per_tok_ema * ratio) {
             TripCooldown(policy);
             return true;
         }
@@ -694,6 +705,19 @@ public:
     [[nodiscard]] double spec_ms_per_tok_ema() const noexcept { return spec_ms_per_tok_ema_; }
     [[nodiscard]] std::uint32_t plain_samples() const noexcept { return plain_samples_; }
     [[nodiscard]] std::uint32_t spec_samples() const noexcept { return spec_samples_; }
+    [[nodiscard]] ConcurrentSpecCostSnapshot Snapshot() const noexcept {
+        const double raw_plain = plain_ms_per_tok_ema();
+        const double raw_spec = spec_ms_per_tok_ema();
+        ConcurrentSpecCostSnapshot snap;
+        snap.plain_ms_per_tok_ema = (std::isfinite(raw_plain) && raw_plain > 0.0) ? raw_plain : 0.0;
+        snap.spec_ms_per_tok_ema = (std::isfinite(raw_spec) && raw_spec > 0.0) ? raw_spec : 0.0;
+        snap.plain_samples = plain_samples();
+        snap.spec_samples = spec_samples();
+        snap.cooldown_remaining = cooldown_remaining();
+        snap.regression_trips = regression_trips();
+        snap.regressed = IsRegressed();
+        return snap;
+    }
 
 private:
     void TripCooldown(const ConcurrentSpecPolicy& policy) noexcept {

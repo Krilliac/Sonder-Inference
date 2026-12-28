@@ -81,6 +81,15 @@ struct SubmitResult {
     FailureReason reason = FailureReason::None;
 };
 
+/// Value snapshot. Scheduler operations require single-thread ownership or
+/// external synchronization, including updates and reads of these counters.
+struct PreemptionCostDiagnostics {
+    std::uint64_t updates = 0;
+    std::uint64_t rejected_updates = 0;
+    /// -1 until the first accepted live update, otherwise elapsed clock time.
+    TimeUs age_us = -1;
+};
+
 class Scheduler {
 public:
     Scheduler(SchedulerConfig config, const Clock& clock, KvCapacity& kv);
@@ -143,9 +152,11 @@ public:
 
     /// Update live measured cost-model parameters (prefill throughput, spill/restore
     /// bandwidth, free spill-tier bytes).
-    void update_preemption_cost_model(const PreemptionCostModel& model) noexcept {
-        config_.preemption_cost = model;
-    }
+    /// Copies valid bounded parameters. Invalid updates preserve the model.
+    /// Call under the same synchronization as plan_step()/complete_step().
+    /// Returns true on acceptance, independently of saturating counters.
+    bool update_preemption_cost_model(const PreemptionCostModel& model) noexcept;
+    [[nodiscard]] PreemptionCostDiagnostics preemption_cost_diagnostics() const noexcept;
 
     /// Number of times `id` has been preempted and requeued (0 if unknown).
     [[nodiscard]] std::uint32_t requeue_count(RequestId id) const noexcept;
@@ -215,6 +226,8 @@ private:
 
     // Live counters.
     SchedulerStats counters_;
+    PreemptionCostDiagnostics preemption_cost_diagnostics_;
+    TimeUs preemption_cost_updated_at_ = 0;
     // Most recent inter-token gaps per class (ring of latency_sample_window).
     PerClass<std::vector<TimeUs>> inter_token_samples_{};
     PerClass<std::size_t> inter_token_next_{};

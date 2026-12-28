@@ -176,7 +176,7 @@ bool GraphTelemetryAggregator::BeginEval(GraphEvalKind kind, std::int32_t batch_
     }
     ++eval_seq_;
     const std::uint32_t stride = config_.sample_every_n == 0 ? 1u : config_.sample_every_n;
-    if (((eval_seq_ - 1) % stride) != 0) {
+    if (((EvalCount() - 1) % stride) != 0) {
         active_for_eval_ = false;
         return false;
     }
@@ -310,7 +310,7 @@ bool GraphTelemetryAggregator::EndEval(GraphEvalSummary& out) {
     }
 
     out = GraphEvalSummary{};
-    out.eval_index = eval_seq_;
+    out.eval_index = EvalCount();
     out.sample_every_n = config_.sample_every_n;
     out.eval_kind = current_kind_;
     out.batch_tokens = current_batch_tokens_;

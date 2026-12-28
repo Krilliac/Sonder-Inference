@@ -17,6 +17,7 @@
 #include <variant>
 
 #include "engine/kv_capacity_adapter.hpp"
+#include "engine/preemption_cost_observation.hpp"
 #include "sonder/inference/cache/kv_cache_manager.hpp"
 #include "sonder/inference/scheduler/scheduler.hpp"
 
@@ -256,6 +257,7 @@ struct EvPreempted {
     sch::PreemptionEvent ev{};
     std::uint32_t preemptions = 0;
     double queue_ms = 0.0;
+    sch::PreemptionCostDiagnostics cost_model;
 };
 struct EvAdmitted {
     sch::RequestId id = 0;
@@ -719,6 +721,20 @@ public:
         return summary;
     }
 
+    void observe_preemption_cost(PreemptionCostMetric metric, std::uint64_t units,
+                                 std::uint64_t elapsed_ns) override {
+        MuGuard lock(*this);
+        (void)detail::observe_preemption_cost(scheduler_, metric, units, elapsed_ns);
+    }
+
+    PreemptionCostObservationDiagnostics preemption_cost_diagnostics() const override {
+        MuGuard lock(*this);
+        const auto d = scheduler_.preemption_cost_diagnostics();
+        const auto& model = scheduler_.config().preemption_cost;
+        return {d.updates, d.rejected_updates, d.age_us, model.prefill_tokens_per_sec,
+                model.spill_bandwidth_bytes_per_sec, model.restore_bandwidth_bytes_per_sec};
+    }
+
     Status register_checkpoint(std::uint64_t id, std::uint64_t token_position,
                                std::vector<std::uint8_t> bytes) override {
         if (token_position == 0) {
@@ -1025,7 +1041,14 @@ public:
         c.preemptions_priority = s.preemptions_priority;
         c.preemptions_recompute = s.preemptions_recompute;
         c.preemptions_swap = s.preemptions_swap;
+        c.recomputed_tokens = s.recomputed_tokens;
+        c.swapped_tokens = s.swapped_tokens;
+        c.spill_budget_fallbacks = s.spill_budget_fallbacks;
+        c.anti_starvation_protections = s.anti_starvation_protections;
         c.batch_token_occupancy = s.batch_token_occupancy();
+        c.plan_in_flight = scheduler_.plan_in_flight();
+        c.mean_batch_sequences = s.mean_batch_sequences();
+        c.prefill_share = s.prefill_share();
         return c;
     }
 
@@ -1298,6 +1321,9 @@ private:
                                               {"recompute_cost_us", p.ev.recompute_cost_us},
                                               {"spill_restore_cost_us", p.ev.spill_restore_cost_us},
                                               {"estimated_spill_bytes", p.ev.estimated_spill_bytes},
+                                              {"cost_model_age_us", p.cost_model.age_us},
+                                              {"cost_model_updates", p.cost_model.updates},
+                                              {"cost_model_rejected_updates", p.cost_model.rejected_updates},
                                               {"beneficiary_scheduler_request_id", p.ev.beneficiary},
                                               {"preemptions", p.preemptions},
                                               {"queue_ms", p.queue_ms},
@@ -1554,7 +1580,8 @@ private:
                 ev.reason == sch::PreemptionReason::KvPressure ? "kv_pressure" : "priority_admission";
             free_cache(*r, "preempted");
             queue_event(r->ctx, TelemetryLevel::metrics,
-                        EvPreempted{ev, r->summary.preemptions, r->summary.queue_ms});
+                        EvPreempted{ev, r->summary.preemptions, r->summary.queue_ms,
+                                    scheduler_.preemption_cost_diagnostics()});
             PendingPublication pub;
             pub.kind = PendingPublication::Kind::preempted;
             pub.id = ev.id;

@@ -300,6 +300,8 @@ struct RequestOptions {
     // telemetry text-capture policy to `off` for this request only; it can
     // never enable capture.
     bool no_text_capture = false;
+    // Trusted tenant/credential cache-partition key (empty = local single-tenant default).
+    std::string cache_scope{};
     // Optional GBNF grammar constraining output (empty = unconstrained).
     std::string grammar;
     // Optional fill-in-the-middle prompt (generate() only). `prompt` then carries the prefix for

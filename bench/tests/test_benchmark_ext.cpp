@@ -22,6 +22,9 @@
 #include "cli/cli_args.hpp"
 #include "cli/sonder_infer_commands.hpp"
 #include "sonder/inference/benchmark.hpp"
+#if defined(SONDER_HAS_SERVER) && defined(SONDER_HAS_LLAMASERVER_BACKEND)
+#include "sonder/inference/server.hpp"
+#endif
 #include "test_helpers.hpp"
 
 using namespace sonder::inference;
@@ -1668,4 +1671,82 @@ TEST_CASE("parse_bench_cli_args: llamacpp batch, slots, KV cache, flash-attn, an
                                             parsed, error));
     CHECK(error.find("--no-prefix-cache") != std::string::npos);
 }
+
+#if defined(SONDER_HAS_SERVER) && defined(SONDER_HAS_LLAMASERVER_BACKEND)
+TEST_CASE("llamaserver bench against sonder-infer serve auto-falls back to OpenAI completions without 404s") {
+    auto log_state = std::make_shared<std::pair<std::mutex, std::vector<std::string>>>();
+    server::ServerOptions srv_opts;
+    srv_opts.host = "127.0.0.1";
+    srv_opts.port = 0;
+    srv_opts.backend.backend = "mock";
+    srv_opts.models = {"mock:tiny"};
+    srv_opts.shutdown_grace = std::chrono::milliseconds(1000);
+    srv_opts.log = [log_state](const std::string& line) {
+        std::lock_guard<std::mutex> lock(log_state->first);
+        log_state->second.push_back(line);
+    };
+    server::Server srv(std::move(srv_opts));
+    REQUIRE_MESSAGE(srv.start().ok(), "failed to start in-process sonder-infer serve");
+
+    bench::LlamaServerBenchOptions lso;
+    lso.url = srv.url();
+    auto backend = bench::make_llamaserver_bench_backend(lso);
+    REQUIRE_MESSAGE(backend.ok(), backend.status().to_string());
+
+    EngineOptions eo;
+    eo.sample_devices_on_start = false;
+    eo.telemetry.level = TelemetryLevel::metrics;
+    Engine engine(std::move(eo));
+    REQUIRE(engine.register_backend(backend.value()).ok());
+
+    ModelLoadOptions lo;
+    lo.model = "mock:tiny";
+    auto model = engine.load_model("llamaserver", lo);
+    REQUIRE_MESSAGE(model.ok(), model.status().to_string());
+
+    auto corpus = bench::parse_corpus(R"({"schema":"sonder.inference.corpus/1","name":"sonder-serve-compat","prompts":[
+        {"id":"chat-single","workload":"interactive_chat","prompt":"hello sonder serve","max_tokens":8},
+        {"id":"fan-two","workload":"agent_fanout","shared_prefix":"ctx","children":["task-a","task-b"],"max_tokens":6}]})");
+    REQUIRE_MESSAGE(corpus.ok(), corpus.status().to_string());
+
+    bench::Options opts;
+    opts.warmup_runs = 1;
+    opts.measured_runs = 2;
+    opts.concurrency = 2;
+    opts.capture_gpu_snapshot = false;
+
+    const json::Value doc = bench::run(engine, model.value(), corpus.value(), opts);
+    srv.stop();
+    srv.wait();
+
+    const auto* backend_doc = doc.find("backend");
+    REQUIRE(backend_doc != nullptr);
+    CHECK(backend_doc->find("name")->as_string() == "llamaserver");
+    CHECK(backend_doc->find("version")->as_string() == "sonder-infer serve (OpenAI-compatible HTTP API)");
+
+    const auto* summary = doc.find("summary");
+    REQUIRE(summary != nullptr);
+    CHECK(summary->find("failures")->as_int() == 0);
+    // chat-single: concurrency=2 * measured=2 = 4; fan-two: 2 children * measured=2 = 4 -> 8 measured requests.
+    CHECK(summary->find("measured_requests")->as_int() == 8);
+    CHECK(summary->find("total_completion_tokens")->as_uint() > 0u);
+
+    for (const auto& row : doc.find("runs")->as_array()) {
+        CHECK(row.find("outcome")->as_string() == "completed");
+    }
+
+    // Confirm zero HTTP 404 requests hit /slots, /props, or /completion on sonder-infer serve.
+    std::lock_guard<std::mutex> lock(log_state->first);
+    bool saw_v1_completions = false;
+    for (const auto& line : log_state->second) {
+        CHECK_MESSAGE(line.find(" 404 ") == std::string::npos, "unexpected 404 log line: " << line);
+        CHECK_MESSAGE(line.find("/slots") == std::string::npos, "unexpected /slots poll: " << line);
+        CHECK_MESSAGE(line.find("/props") == std::string::npos, "unexpected /props poll: " << line);
+        if (line.find("POST /v1/completions 200") != std::string::npos) {
+            saw_v1_completions = true;
+        }
+    }
+    CHECK(saw_v1_completions);
+}
+#endif
 }

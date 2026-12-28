@@ -277,7 +277,8 @@ bool ParseSpecPolicyOverlay(std::string_view text, SpecPolicyOverlay& out, std::
         if (comma == std::string_view::npos) break;
         rest.remove_prefix(comma + 1);
     }
-    if (result.mode && !IsModelBasedSpecStrategy(*result.mode) && result.p_min && *result.p_min > 0.0) {
+    if (result.mode && (IsHistoryBasedSpecStrategy(*result.mode) || *result.mode == SpecStrategy::kNone) &&
+        result.p_min && *result.p_min > 0.0) {
         error = "p_min > 0 is only supported for model-based strategies (draft-model, draft-mtp)";
         return false;
     }

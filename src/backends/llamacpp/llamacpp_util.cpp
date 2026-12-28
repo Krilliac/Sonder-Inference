@@ -1362,17 +1362,18 @@ Status ValidateMediaBlobs(const std::vector<std::vector<std::uint8_t>>& media_bl
 }
 
 SlotSelection SelectPrefixSlot(std::span<const PrefixSlotMeta> slots, std::span<const Token> prompt,
-                               std::string_view session_key) noexcept {
+                               std::string_view session_key, std::string_view cache_scope) noexcept {
     if (slots.empty()) return {};
     const std::size_t max_reuse = prompt.size() > 1 ? prompt.size() - 1 : 0;
 
-    // 1. Exact non-empty session_key match takes precedence (best LCP, then MRU).
+    // 1. Exact non-empty session_key match within the same trusted tenant cache_scope takes precedence.
     if (!session_key.empty()) {
         bool found_sess = false;
         std::size_t best_sess_idx = 0;
         std::size_t best_sess_lcp = 0;
         std::uint64_t best_sess_used = 0;
         for (std::size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].cache_scope != cache_scope) continue;
             if (slots[i].session_key == session_key) {
                 const std::size_t lcp = std::min(LongestCommonPrefix(slots[i].tokens, prompt), max_reuse);
                 if (!found_sess || lcp > best_sess_lcp ||
@@ -1387,12 +1388,13 @@ SlotSelection SelectPrefixSlot(std::span<const PrefixSlotMeta> slots, std::span<
         if (found_sess) return {best_sess_idx, best_sess_lcp};
     }
 
-    // 2. Longest common prefix (> 0), tie-broken by most recently used.
+    // 2. Longest common prefix (> 0) within the same trusted tenant cache_scope, tie-broken by MRU.
     bool found_lcp = false;
     std::size_t best_idx = 0;
     std::size_t best_lcp = 0;
     std::uint64_t best_used = 0;
     for (std::size_t i = 0; i < slots.size(); ++i) {
+        if (slots[i].cache_scope != cache_scope) continue;
         const std::size_t lcp = std::min(LongestCommonPrefix(slots[i].tokens, prompt), max_reuse);
         if (lcp > best_lcp || (lcp > 0 && lcp == best_lcp && slots[i].last_used > best_used)) {
             found_lcp = true;

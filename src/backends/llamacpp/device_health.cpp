@@ -173,21 +173,21 @@ std::string DeviceHealthError::FormatMessage() const {
     if (kind == DeviceHealthErrorKind::kOk) {
         return {};
     }
-    if (kind == DeviceHealthErrorKind::kInvalidDevice) {
-        return "invalid device identifier";
+    if (is_device_unhealthy()) {
+        return std::string(kDeviceUnhealthyErrorCode) + ": device '" + device + "' is unhealthy (reason=" +
+               std::string(ToString(reason)) + ", status=" + std::to_string(raw_status) + ")";
     }
-    return std::string(kDeviceUnhealthyErrorCode) + ": device '" + device + "' is unhealthy (reason=" +
-           std::string(ToString(reason)) + ", status=" + std::to_string(raw_status) + ")";
+    return "invalid device identifier";
 }
 
 sonder::inference::Status DeviceHealthError::ToInferenceStatus() const {
     if (kind == DeviceHealthErrorKind::kOk) {
         return sonder::inference::Status::success();
     }
-    if (kind == DeviceHealthErrorKind::kInvalidDevice) {
-        return sonder::inference::Status(sonder::inference::ErrorCode::invalid_argument, FormatMessage());
+    if (is_device_unhealthy()) {
+        return sonder::inference::Status(sonder::inference::ErrorCode::unavailable, FormatMessage());
     }
-    return sonder::inference::Status(sonder::inference::ErrorCode::unavailable, FormatMessage());
+    return sonder::inference::Status(sonder::inference::ErrorCode::invalid_argument, FormatMessage());
 }
 
 bool IsDeviceUnhealthyInferenceStatus(const sonder::inference::Status& status) noexcept {
@@ -561,6 +561,45 @@ void UnbindBackendDeviceHealth(const LlamaCppBackend* backend) noexcept {
                                      [backend](const BackendHealthBinding& b) { return b.backend == backend; }),
                       reg.entries.end());
     reg.count.store(reg.entries.size(), std::memory_order_release);
+}
+
+bool QueryValidatedDeviceHealthJson(
+    const DeviceHealthTracker& tracker,
+    std::string_view device,
+    std::span<const std::string> authoritative_inventory,
+    sonder::inference::json::Object& out_json) {
+    out_json = sonder::inference::json::Object{};
+    if (!DeviceHealthTracker::IsValidDeviceName(device)) {
+        return false;
+    }
+    bool found = false;
+    for (const std::string& inv : authoritative_inventory) {
+        if (inv == device) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        // Also allow registered aliases whose resolved canonical entry matches the inventory.
+        const DeviceHealthEntry probe = tracker.GetDeviceState(device);
+        for (const std::string& inv : authoritative_inventory) {
+            if (inv == probe.device) {
+                found = true;
+                break;
+            }
+        }
+    }
+    if (!found) {
+        return false;
+    }
+    const DeviceHealthEntry entry = tracker.GetDeviceState(device);
+    out_json = sonder::inference::json::Object{
+        {"device", entry.device},
+        {"state", std::string(ToString(entry.state))},
+        {"reason", std::string(ToString(entry.reason))},
+        {"raw_status", static_cast<std::int64_t>(entry.raw_status)},
+        {"fault_count", entry.fault_count}};
+    return true;
 }
 
 bool HasBoundBackendDeviceTracker(const LlamaCppBackend* backend) noexcept {

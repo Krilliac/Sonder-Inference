@@ -22,6 +22,7 @@
 #include <string>
 #include <vector>
 
+#include "engine/preemption_cost_metric.hpp"
 #include "sonder/inference/backend.hpp"
 #include "sonder/inference/cancellation.hpp"
 #include "sonder/inference/engine.hpp"
@@ -232,6 +233,31 @@ public:
     // Requests the runtime and its scheduler still hold state for. Returns to
     // zero once every submitted request has finished (no per-request leak).
     [[nodiscard]] virtual std::size_t tracked_requests() const = 0;
+    // Called after a successful backend return, never while holding its
+    // execution lock. Only evaluated tokens contribute to measured prefill.
+    void observe_backend_costs(const GenerateStats& stats) {
+        if (stats.backend_timings) {
+            const auto& t = *stats.backend_timings;
+            if (t.spill_bytes && t.spill_ns)
+                observe_preemption_cost(PreemptionCostMetric::spill, t.spill_bytes, t.spill_ns);
+            if (t.restore_bytes && t.restore_ns)
+                observe_preemption_cost(PreemptionCostMetric::restore, t.restore_bytes, t.restore_ns);
+        }
+        if (!stats.token_counts_from_backend || !stats.prompt_eval_ns) return;
+        const auto cached = stats.cached_tokens.value_or(0);
+        if (cached < stats.prompt_tokens)
+            observe_preemption_cost(PreemptionCostMetric::prefill, stats.prompt_tokens - cached, stats.prompt_eval_ns);
+    }
+
+    // Successful backend measurements only. Thread-safe implementations copy
+    // the sample under the scheduler mutex. No caller buffer is retained.
+    virtual void observe_preemption_cost(PreemptionCostMetric metric, std::uint64_t units,
+                                         std::uint64_t elapsed_ns) {
+        (void)metric;
+        (void)units;
+        (void)elapsed_ns;
+    }
+    [[nodiscard]] virtual PreemptionCostObservationDiagnostics preemption_cost_diagnostics() const { return {}; }
 };
 
 // Returns null when scheduling is disabled or the modules are not built.

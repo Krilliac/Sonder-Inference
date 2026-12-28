@@ -7,9 +7,13 @@
 // No llama.cpp header is included here; all llama.cpp types stay in the .cpp.
 #pragma once
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -24,6 +28,7 @@
 #include "sonder/inference/request_priority.hpp"
 #include "sonder/inference/speculative_verifier.hpp"
 #include "sonder/inference/swa_policy.hpp"
+#include "sonder/inference/vulkan_igpu_pin.hpp"
 
 namespace sonder::backends::llamacpp {
 
@@ -94,6 +99,24 @@ enum class FlashAttention { kAuto, kDisabled, kEnabled };
 // How llama.cpp distributes model weights and KV cache across GPUs
 // (--split-mode). kLayer matches llama.cpp's default.
 enum class SplitMode { kNone, kLayer, kRow };
+
+// Load-time down-projection encoding for fused Q4_0 CPU MoE (Wave-15G).
+enum class CpuMoeDownEncoding : std::uint8_t {
+    kAuto = 0,                 // Detect GGUF `sonder.moe.down_had32`; else Native.
+    kNative = 1,               // Ordinary GGUF Q4_0 down weights (B3 execution).
+    kAlreadyHad32Rotated = 2,  // Pre-rotated Had32 Q4_0 down weights (bit-exact copy).
+    kB5Had32 = 3,              // Opt-in FP32 Had32 rotation + Q4_0 requant via PackRoutedMoeLayerB5Had32.
+};
+
+[[nodiscard]] inline std::string_view ToString(CpuMoeDownEncoding enc) noexcept {
+    switch (enc) {
+        case CpuMoeDownEncoding::kAuto: return "auto";
+        case CpuMoeDownEncoding::kNative: return "native";
+        case CpuMoeDownEncoding::kAlreadyHad32Rotated: return "already_had32_rotated";
+        case CpuMoeDownEncoding::kB5Had32: return "b5_had32";
+    }
+    return "auto";
+}
 
 // In-process speculative decoding strategy.
 enum class SpeculativeType { kNone, kAuto, kNgram, kNgramMod, kSuffix, kDraftMtp };
@@ -225,6 +248,26 @@ struct LoadOptions {
     // (when n_slots > 1 and prefix_cache is enabled). Explicitly bypassed on
     // hybrid/recurrent models without a valid checkpoint.
     bool prefix_coalesce = true;
+    // Opt-in live CPU `ggml_custom_4d` shared-prefix BF16/Q8_0/Q4_0 GQA execution hook (Patch 0009,
+    // default off). When enabled on eligible CPU-only unified-KV contexts, `llama_decode`
+    // invokes the hook for verified `seq_cp` decode groups and records callback-measured
+    // `executed_saved_kv_bytes` separately from `planned_saved_kv_bytes`.
+    bool enable_shared_prefix_gqa_cpu_hook = false;
+    // Opt-in symmetric Q8_0 pointer key ring on loaded CPLM sidecar sessions (default off).
+    // Fails closed at load time when an active CPLM sidecar has `dim % 32 != 0`.
+    bool enable_cplm_q8_pointer_keys = false;
+    // Opt-in Wave-15B lane10 Q2 fused Q8_0 4-projection on loaded CPLM sidecar (default off).
+    bool enable_cplm_q8_projections = false;
+    // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
+    bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Opt-in Wave-15L V-Cache capacity tier: PQ2_0 x Q8_0 grouped routed MoE (default off; Q4_0 stays default).
+    bool enable_pq2_routed_cpu_moe = false;
+    // Opt-in Wave-15N lazy TREE2 policy dispatch using wave15n_lazy_tree2.hpp (default off).
+    bool enable_wave15n_lazy_tree2 = false;
+    // Opt-in speculative verifier distribution observation (expected acceptance + TV distance).
+    bool spec_observe_distributions = false;
+    // Load-time down-projection encoding for fused Q4_0 CPU MoE (default kAuto).
+    CpuMoeDownEncoding cpu_moe_down_encoding = CpuMoeDownEncoding::kAuto;
     std::uint32_t min_coalesce_prefix_tokens = kDefaultMinCoalescePrefixTokens;
     std::uint32_t max_followers_per_producer = kDefaultMaxCoalesceFollowers;
     std::uint32_t max_coalesce_wait_ms = kDefaultMaxCoalesceWaitMs;
@@ -404,6 +447,19 @@ public:
     ScopedSmokeDecodeFaultInjectorForTest& operator=(const ScopedSmokeDecodeFaultInjectorForTest&) = delete;
 
     [[nodiscard]] static std::uint32_t CallsObserved() noexcept;
+};
+
+// RAII test seam that makes the continuous-batching worker wait (one-shot, up to
+// `timeout_ms`) until at least `min_pending` requests are queued before admitting
+// the first request from idle. Eliminates OS-thread-scheduling flakes when testing
+// concurrent cold-prefix coalescing under heavy CPU contention.
+class ScopedWaitForPendingBeforeFirstAdmitForTest {
+public:
+    explicit ScopedWaitForPendingBeforeFirstAdmitForTest(std::size_t min_pending,
+                                                         std::uint32_t timeout_ms = 5000u) noexcept;
+    ~ScopedWaitForPendingBeforeFirstAdmitForTest() noexcept;
+    ScopedWaitForPendingBeforeFirstAdmitForTest(const ScopedWaitForPendingBeforeFirstAdmitForTest&) = delete;
+    ScopedWaitForPendingBeforeFirstAdmitForTest& operator=(const ScopedWaitForPendingBeforeFirstAdmitForTest&) = delete;
 };
 
 }  // namespace detail
@@ -612,6 +668,10 @@ struct GenerateRequest {
     // this request's prompt/output tokens in shared KV prefix slots, L2 radix cache, host
     // checkpoints, prefix coalescer, or global speculative decoding tables.
     bool no_cache_retain = false;
+    // Trusted tenant/credential cache-partition key (empty = local single-tenant default).
+    // Cross-slot prefix matching, active-slot `seq_cp` cloning, cold prefix coalescing, L2 radix
+    // cache, and host checkpoints are strictly isolated across distinct `cache_scope` values.
+    std::string cache_scope{};
 };
 
 // One event per generated token. After the last token a final event with
@@ -632,9 +692,18 @@ struct TokenEvent {
     // Bytes of an incomplete UTF-8 sequence still held back after this token
     // (0 = the text released so far ends on a character boundary).
     std::uint32_t utf8_pending_bytes = 0;
+    // Optional CPLM pointer-sidecar copy-gate mass (`1 - p_lm` in `[0, 1]`) when active.
+    bool has_cplm_copy_gate = false;
+    float cplm_copy_gate = 0.0F;
+    // Aggregate Wave-14 lane08 Rank 19 CPLM sidecar telemetry (no token IDs or prompt text).
+    bool has_cplm_telemetry = false;
+    std::string cplm_lex_format{};
+    std::uint64_t cplm_lex_resident_bytes = 0;
+    float cplm_novel_lex_alpha = 0.0F;
+    float cplm_support_tilt = 0.0F;
+    float cplm_dirichlet_lam_bi = 0.0F;
+    std::uint64_t cplm_touched_vocab = 0;
 };
-
-// Return false to stop generation (treated as cancellation).
 using TokenCallback = std::function<bool(const TokenEvent&)>;
 // Polled between tokens, between prefill batches, and from llama.cpp's abort
 // callback inside llama_decode; return true to cancel. Must be thread-safe.
@@ -706,6 +775,11 @@ struct GenerateResult {
     // True when Generate() rejected this request prior to queueing because
     // `max_pending_requests` or `max_pending_prompt_bytes` was exceeded.
     bool queue_overloaded = false;
+
+    // Successful physical checkpoint transfers. Zero time = unavailable.
+    std::uint64_t spill_ns = 0;
+    std::uint64_t restore_ns = 0;
+    std::uint64_t restored_bytes = 0;
 
     [[nodiscard]] double decode_tokens_per_second() const noexcept;
     [[nodiscard]] double prefill_tokens_per_second() const noexcept;
@@ -823,6 +897,25 @@ struct ModelInfo {
     std::uint64_t n_params = 0;
     std::int32_t n_vocab = 0;
     std::uint32_t n_ctx = 0;  // context actually allocated (0 when vocab_only)
+    std::uint64_t cplm_lexical_resident_bytes = 0;
+    std::uint64_t cplm_lexical_allocated_bytes = 0;
+    std::uint64_t cplm_q8_projection_bytes = 0;
+    std::string cplm_lex_receipt_sha256{};
+    bool cplm_richgate_active = false;
+    std::string cplm_richgate_schema{};
+    std::string cplm_richgate_sha256{};
+    bool cplm_tree2_draft_active = false;
+    std::string cplm_tree2_draft_schema{};
+    std::string cplm_tree2_draft_sha256{};
+    bool cplm_tree2_budget_active = false;
+    std::string cplm_tree2_budget_schema{};
+    std::string cplm_tree2_budget_sha256{};
+    bool cplm_tree2_lazy_active = false;
+    std::string cplm_tree2_lazy_schema{};
+    std::string cplm_tree2_lazy_sha256{};
+    std::uint64_t pq2_routed_moe_resident_bytes = 0;
+    std::string kv_rotation_support{"unknown"};
+    std::string kv_rotation_reason{};
     sonder::inference::ModelArchitecture architecture =
         sonder::inference::ModelArchitecture::attention_only;
 };
@@ -841,6 +934,7 @@ struct TelemetryEvent {
     std::int32_t tokens = 0;   // tokens covered by this event
     double elapsed_ms = 0.0;   // wall time covered by this event
     std::string detail;
+    std::vector<std::pair<std::string, std::uint64_t>> fields{};
 };
 
 using TelemetrySink = std::function<void(const TelemetryEvent&)>;
@@ -855,6 +949,460 @@ struct PrefixCoalescerStats {
     std::uint64_t coalesced_tokens_saved = 0;
     std::uint64_t coalesce_fallbacks_timeout = 0;
     std::uint64_t coalesce_fallbacks_producer_failed = 0;
+    std::uint64_t active_groups = 0;
+    std::uint64_t active_slots = 0;
+    std::uint64_t producer_slots = 0;
+    std::uint64_t held_follower_slots = 0;
+};
+
+// Telemetry counters for shared-prefix multi-agent GQA decode group scheduling.
+// In `LlamaCppBackend::BatchWorkerLoop` (`kv_unified=true`), tracks active decode steps where
+// >= 2 non-`no_cache_retain` slots physically share cloned unified-KV prefix cells (`llama_memory_seq_cp`)
+// and packs sibling decode items contiguously in `llama_batch` for cache-warm `seq_cp` execution.
+// NOTE: `llama_decode` itself still evaluates upstream `ggml` attention per sequence
+// (`ExecuteSharedPrefixGqaDecodeBf16` / `ExecuteSharedPrefixGqaDecodeQ8_0` in `shared_prefix_gqa_decode.hpp`
+// provide the standalone CPU L2-tiled single-read kernel), so `kv_token_reads_saved` counts
+// *planned/coalescable* shared-prefix KV-token reads across physical `seq_cp` groups
+// (`(group_size - 1) * shared_prefix_len`) rather than reads physically elided inside `llama_decode`.
+// Wire the `ggml` custom-op kernel (or rename the counter) before emitting `kv_token_reads_saved`
+// as physical KV bandwidth savings in live telemetry.
+struct SharedPrefixDecodeStats {
+    std::uint64_t fused_decode_steps = 0;
+    std::uint64_t fused_decode_groups = 0;
+    // Instantaneous count of coalesced agents in the most recent decode step (0 when idle / uncoalesced).
+    std::uint64_t active_coalesced_agents = 0;
+    // High-water instantaneous count of concurrent coalesced agents observed in a single decode step.
+    std::uint64_t peak_coalesced_agents = 0;
+    // Cumulative sum of coalesced agent-steps across all `fused_decode_steps`.
+    std::uint64_t cumulative_coalesced_agent_steps = 0;
+    // Planned/coalescable shared-prefix KV-token reads across physical `seq_cp` groups.
+    std::uint64_t kv_token_reads_saved = 0;
+    // Shared-prefix KV-token reads physically elided by single-read fused GQA kernel execution.
+    std::uint64_t executed_kv_token_reads_saved = 0;
+    // Planned/coalescable vs physically executed KV-byte reads saved (`reads_saved * kv_bytes_per_token`).
+    std::uint64_t planned_saved_kv_bytes = 0;
+    std::uint64_t executed_saved_kv_bytes = 0;
+};
+
+// Diagnostics for `LoadOptions::enable_fused_q4_cpu_moe_swiglu` (Wave-16 lane07 Rank 2).
+struct FusedQ4CpuMoeDiagnostics {
+    bool requested = false;
+    bool effective = false;
+    std::uint64_t executed = 0;
+    std::string fallback_reason{};
+    bool down_had32 = false;
+    std::string down_encoding = "native";
+    std::uint64_t resident_bytes = 0;
+};
+
+// Diagnostics for opt-in Wave-15L PQ2_0 x Q8_0 grouped routed MoE V-Cache capacity tier.
+// Q4_0 remains the default execution path when Q4_0 weights are loaded/fit.
+struct Pq2RoutedCpuMoeDiagnostics {
+    bool requested = false;
+    bool compiled = false;
+    bool effective = false;
+    bool down_had32 = false;
+    std::uint64_t executed = 0;
+    std::uint64_t resident_bytes = 0;
+    std::string encoding = "pq2_0_q8_0";
+    std::string fallback_reason{};
+};
+
+// Result of scoped prefix invalidation (`EraseCachedPrefix` -> `RadixPrefixCache::ErasePrefix`).
+struct PrefixEraseResult {
+    std::size_t invalidated_entries = 0;
+    std::uint64_t cache_revision = 0;
+    std::size_t retained_bytes = 0;
+};
+
+// Closed numeric explanation snapshot for `InspectCachedPrefix` (`RadixPrefixCache::InspectEntry`).
+// Omits raw session IDs and token contents.
+struct CachedPrefixExplanation {
+    bool present = false;
+    std::uint64_t cache_revision = 0;
+    std::size_t bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t hit_count = 0;
+    double cost_estimate = 0.0;
+    bool lease_active = false;
+    bool pinned = false;
+    double eviction_score = 0.0;
+    std::size_t pinned_entries = 0;
+};
+
+// Wave-15M Seam 3: bounded fused Q8_0 lm_head summary call/hit/fallback counters.
+struct FusedQ8LmHeadDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t hits = 0;
+    std::uint64_t fallbacks = 0;
+    std::uint64_t topk_gumbel_calls = 0;
+    std::uint64_t topk_gumbel_hits = 0;
+    std::uint64_t topk_gumbel_fallbacks = 0;
+    std::uint64_t wave15i_calls = 0;
+    std::uint64_t wave15i_hits = 0;
+    std::uint64_t wave15i_fallbacks = 0;
+};
+
+// Wave-15S: lock-free per-call speculative row verification diagnostics for VerifyTreeDraftRow.
+struct TreeDraftVerifyDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t invalid_fallbacks = 0;
+    std::uint64_t accepted_draws = 0;
+    std::uint64_t resampled_draws = 0;
+    std::uint64_t total_attempts = 0;
+};
+
+// Wave-15M lane05: native `sonder.runtime.kv_prefix_hint/1` receiver outcome.
+enum class KvPrefixHintOutcome : std::uint8_t {
+    kAccepted = 0,
+    kDuplicate = 1,
+    kDenied = 2,
+    kMiss = 3,
+    kBusy = 4,
+};
+struct KvPrefixHintIdentity {
+    std::string principal;
+    std::string scope;
+    std::string model;
+    std::string tokenizer;
+    std::string chat_template;
+};
+struct KvPrefixHintBinding {
+    KvPrefixHintIdentity owner;
+    std::string calibration_sha256;
+    std::string prefix_sha256;
+    std::uint64_t shared_bytes = 0;
+    std::uint64_t selection_epoch = 0;
+    std::uint64_t policy_epoch = 0;
+    std::uint64_t revision = 0;
+    std::uint64_t generation = 0;
+    std::vector<Token> tokens;
+};
+
+// Wave-15Q Group C #1: redacted read-only snapshot from KvPrefixHintReceiver::Inspect.
+// Omits raw session IDs and token contents.
+struct KvPrefixHintInspectMetrics {
+    std::size_t payload_bytes = 0;
+    std::size_t metadata_overhead_bytes = 0;
+    std::size_t retained_bytes = 0;
+    std::size_t token_count = 0;
+    std::uint64_t reuse_count = 0;
+    std::size_t shared_prefix_children = 0;
+    std::uint64_t last_access_ms = 0;
+    bool soft_lease_active = false;
+    std::uint64_t soft_lease_expires_ms = 0;
+    double last_restore_ms = 0.0;
+    double predicted_restore_ms = 0.0;
+    double recompute_ms = 0.0;
+    double value_score = 0.0;
+    std::size_t pin_count = 0;
+    std::size_t dft_state_blob_bytes = 0;
+    std::size_t mtp_pending_h_len = 0;
+    std::uint64_t pinned_entries = 0;
+    std::size_t session_total_bytes = 0;
+};
+
+// Layout-verified public POD mirrors for Wave-15I Q8_0 lm_head and CPLM tree row verification.
+// Kept independent of internal AVX2 / llama.cpp headers so llamacpp_backend.h stays portable.
+struct alignas(4) Q8LmHeadActBlock {
+    float d = 0.0F;
+    std::int8_t code[32]{};
+};
+struct Q8LmHeadTopKItem {
+    float z = 0.0F;
+    std::int32_t id = -1;
+};
+struct TreeDraftProposal {
+    Token token = -1;
+    double weight = 0.0;
+};
+struct TreeDraftDraw {
+    Token token = -1;
+    bool accepted = false;
+    int attempts = 0;
+};
+
+// Wave-15Q Group B: deterministic RDNA2 iGPU vs CCD1 AVX2 W2 repack tier selection.
+enum class W2RepackExecutionTier : std::uint8_t {
+    kCpuCcd1Avx2 = 0,
+    kIgpuRdna2Background = 1,
+};
+
+struct W2RepackTierDecision {
+    W2RepackExecutionTier tier = W2RepackExecutionTier::kCpuCcd1Avx2;
+    std::size_t group_count = 0;
+    bool meets_2048_floor = false;
+    bool igpu_isolated_verified = false;
+    double estimated_ccd1_us = 0.0;
+    double estimated_igpu_us = 0.0;
+    const char* reason = "below_2048_group_floor";
+};
+
+[[nodiscard]] W2RepackTierDecision SelectW2RepackExecutionTier(
+    std::size_t group_count,
+    bool igpu_available,
+    double ccd1_us_per_group = 0.15071,
+    bool training_active_zero_vram = false,
+    double igpu_us_per_group = 0.02533,
+    double igpu_dispatch_overhead_us = 40.0) noexcept;
+
+[[nodiscard]] W2RepackTierDecision SelectW2RepackExecutionTierWithPin(
+    std::size_t group_count,
+    const sonder::inference::VulkanIgpuPin& pin,
+    std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+    double ccd1_us_per_group = 0.15071,
+    bool training_active_zero_vram = false,
+    double igpu_us_per_group = 0.02533,
+    double igpu_dispatch_overhead_us = 40.0) noexcept;
+
+// Wave-15O Group A: opt-in background CCD1-pinned W2 Had32 scale-repack diagnostics.
+struct W2RepackDiagnostics {
+    std::uint64_t calls = 0;
+    std::uint64_t pq2_groups = 0;  // 4 Had32 32-element groups per 128-element PQ2_0 wire block
+    std::uint64_t q4_groups = 0;   // 1 Had32 32-element group per 32-element Q4_0 wire block
+    bool ccd1_pinned = false;
+    std::uint64_t last_elapsed_us = 0;
+};
+
+// Wave-15O Group B: bounded opt-in wave15n_lazy_tree2 policy & dispatch diagnostics.
+struct Tree2LazyDiagnostics {
+    bool active = false;
+    std::uint64_t calls = 0;
+    std::uint64_t ordinary_b1 = 0;
+    std::uint64_t root_b2 = 0;
+    std::uint64_t preview_evals = 0;
+    std::uint64_t greedy_fixed_b3_plus = 0;
+    std::uint64_t fallback_uncalibrated = 0;
+    std::string schema{};
+    std::string sha256{};
+};
+
+struct Wave15nLazyDraft {
+    std::int32_t primary = -1;
+    std::int32_t sibling = -1;
+    std::int32_t child = -1;
+    double first_weight = 0.0;
+    double second_weight = 0.0;
+    double prob_primary = 0.0;
+    double prob_sibling = 0.0;
+    double prob_child_given_primary = 0.0;
+};
+
+struct Wave15nLazyEvalRequest {
+    std::span<const std::int32_t> history{};
+    int uni_decile = 0;  // 0..10
+    int bi_decile = 0;   // 0..10
+    int vocab = 0;
+    int blocks = 1;
+    int remaining = 1;
+    float temperature = 0.0F;
+    std::int32_t eos_token_id = -1;
+    std::int32_t sep_token_id = -1;
+    std::array<double, 4> head_batch_costs{};
+    double preview_cost = 0.0;
+    std::array<float, 66u * 2u> survival_pairs{};  // flattened [primary, joint] per slot
+    double root_cut = 0.0;
+    double child_cut = 0.0;
+    std::string_view schema{};
+    std::string_view sha256{};
+    const void* w15k_weights = nullptr;
+    std::size_t w15k_weight_count = 0;
+    const void* w15k_acts = nullptr;
+    std::size_t w15k_act_count = 0;
+    std::uint64_t rng_seed = 0x12345678ULL;
+    std::array<double, 20> accept_uniforms{};
+    bool has_greedy_fixed_budget = false;
+    bool greedy_dynamic_opt_in = true;
+    int greedy_fixed_budget = 2;
+};
+
+struct Wave15nLazyEvalResult {
+    bool used_lazy_policy = false;
+    bool fallback_uncalibrated = false;
+    std::uint8_t action = 0;  // 0=ordinary, 1=root, 2=preview
+    int selected_budget = 1;  // 1..4
+    bool configured_ok = false;
+    bool resolved_ok = false;
+    int emitted_count = 0;
+    std::array<std::int32_t, 3> emitted_tokens{};
+    int attempts = 0;
+    int accepted = 0;
+    int retries = 0;
+};
+
+// Wave-15M Rank #2: bounded Radix soft-lease renewal counters (no session/prefix text).
+struct RadixSoftLeaseDiagnostics {
+    std::uint64_t renewals_ok = 0;
+    std::uint64_t renewals_missed = 0;
+    std::uint64_t pinned_entries = 0;
+    std::uint64_t hint_pinned_entries = 0;
+    std::size_t active_leases = 0;
+    std::size_t session_soft_lease_cap_bytes = 0;
+};
+
+// Wave-15M Rank #6: validated live Radix cache-policy update & sanitized snapshot.
+struct RadixCachePolicyUpdate {
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+
+struct RadixCachePolicySnapshot {
+    std::uint64_t revision = 0;
+    std::uint64_t default_soft_lease_ttl_ms = 30'000;
+    std::uint64_t max_soft_lease_ttl_ms = 120'000;
+    double max_session_soft_lease_fraction = 0.50;
+    std::size_t max_session_soft_lease_bytes = 0;
+    double max_session_cache_fraction = 1.0;
+    double soft_lease_boost = 4.0;
+    double recency_half_life_ms = 60'000.0;
+};
+
+// Wave-15M lane03: hybrid Q4_0+PQ2_0 MoE vcache tiering diagnostics.
+struct HybridMoeVcacheDiagnostics {
+    bool compiled = false;
+    std::uint64_t executed = 0;
+    std::uint64_t hot_q4_experts = 0;
+    std::uint64_t cold_pq2_experts = 0;
+};
+
+[[nodiscard]] std::string FormatCachedPrefixExplanationJson(const CachedPrefixExplanation& exp) noexcept;
+
+// Pure eligibility helper for Wave-15L PQ2_0 x Q8_0 routed CPU MoE capacity tier.
+[[nodiscard]] inline Pq2RoutedCpuMoeDiagnostics EvaluatePq2RoutedCpuMoeEligibility(
+    bool requested, bool compiled, bool cpu_only, bool has_avx2,
+    bool has_pq2_bank, bool layout_compatible,
+    bool down_had32 = false, std::uint64_t resident_bytes = 0) {
+    Pq2RoutedCpuMoeDiagnostics out{};
+    out.requested = requested;
+    out.compiled = compiled;
+    out.down_had32 = down_had32;
+    out.resident_bytes = resident_bytes;
+    if (!requested) {
+        out.fallback_reason = "disabled";
+        return out;
+    }
+    if (!compiled) {
+        out.fallback_reason = "wave15l_not_compiled";
+        return out;
+    }
+    if (!cpu_only) {
+        out.fallback_reason = "gpu_offload_active";
+        return out;
+    }
+    if (!has_avx2) {
+        out.fallback_reason = "missing_avx2_fma_f16c";
+        return out;
+    }
+    if (!has_pq2_bank) {
+        out.fallback_reason = "no_pq2_bank_loaded";
+        return out;
+    }
+    if (!layout_compatible) {
+        out.fallback_reason = "incompatible_layer_layout";
+        return out;
+    }
+    out.effective = true;
+    return out;
+}
+
+// Pure eligibility helper for CPU Q4 MoE SwiGLU fusion (Wave-16 lane07 Rank 2).
+[[nodiscard]] inline FusedQ4CpuMoeDiagnostics EvaluateFusedQ4CpuMoeEligibility(
+    bool requested, bool cpu_only, bool has_avx2, bool layout_compatible) {
+    FusedQ4CpuMoeDiagnostics out{};
+    out.requested = requested;
+    if (!requested) {
+        out.fallback_reason = "disabled";
+        return out;
+    }
+    if (!cpu_only) {
+        out.fallback_reason = "gpu_offload_active";
+        return out;
+    }
+    if (!has_avx2) {
+        out.fallback_reason = "missing_avx2_fma_f16c";
+        return out;
+    }
+    if (!layout_compatible) {
+        out.fallback_reason = "unsupported_model_layout";
+        return out;
+    }
+    out.effective = true;
+    return out;
+}
+
+// Diagnostics from `PlanLatencyAwareBatchStep`'s `AdaptiveBudgetDecision` (Wave-16 lane07 Rank 6).
+struct BatchPlannerDiagnostics {
+    std::uint64_t planned_steps = 0;
+    std::uint64_t observed_steps = 0;
+    std::uint64_t floor_bound_steps = 0;
+    std::uint64_t starvation_floor_steps = 0;
+    std::uint64_t min_chunk_floor_steps = 0;
+    std::uint64_t retry_steps = 0;
+    std::uint64_t aborted_plans = 0;
+    std::uint64_t active_preemptions = 0;
+    std::uint64_t preemption_spills = 0;
+    std::uint64_t preemption_recomputes = 0;
+    std::uint64_t preemption_budget_exceeded = 0;
+    std::uint64_t preemption_requeue_limit_hits = 0;
+    std::uint64_t preemption_protected_bypasses = 0;
+    double last_predicted_step_ms = 0.0;
+    double last_observed_step_ms = 0.0;
+    double last_target_itl_ms = 0.0;
+    double last_preemption_recompute_cost_us = 0.0;
+    double last_preemption_spill_cost_us = 0.0;
+    std::int32_t last_effective_budget = 0;
+    std::int32_t last_prefill_budget = 0;
+    bool last_used_cost_estimator = false;
+    bool last_used_fallback_default = false;
+    bool has_last_preemption_choice = false;
+    bool last_preemption_used_spill = false;
+    double estimator_last_observed_ms = 0.0;
+    std::uint64_t estimator_total_samples = 0;
+    std::uint64_t estimator_decode_samples = 0;
+    std::uint64_t estimator_mixed_samples = 0;
+    double estimator_base_ms = 0.0;
+    double estimator_ms_per_decode_token = 0.0;
+    double estimator_ms_per_kv_ktoken = 0.0;
+    std::uint64_t spec_batch_suspends = 0;
+    std::uint64_t spec_permanently_disabled_slots = 0;
+    std::uint64_t spec_max_low_concurrency_steps = 0;
+    std::uint64_t spec_reactivations = 0;
+    std::uint8_t spec_last_suspend_reason = 0;
+};
+
+// Bounded aggregate CPLM scorer diagnostics (Wave-16 lane07 Rank 11; zero token IDs/contents).
+struct CplmDiagnostics {
+    std::uint64_t scored_tokens = 0;
+    std::uint64_t total_touched_vocab = 0;
+    std::uint64_t max_touched_vocab = 0;
+    std::uint64_t last_touched_vocab = 0;
+    std::uint64_t q8_projection_bytes = 0;
+    std::uint64_t max_pointer_key_bytes = 0;
+    std::uint64_t resident_payload_bytes = 0;
+};
+
+// Cumulative per-loaded-context compact sliding-window rollback diagnostics (W19-N04).
+// `compact_active` is false when compact SWA is unavailable/inactive (omitted from status JSON).
+struct SwaRollbackDiagnostics {
+    bool compact_active = false;
+    std::uint64_t rollback_checks = 0;
+    std::uint64_t rollback_rejections = 0;
+};
+
+// Bounded read-only SuffixMatcher adaptive cost diagnostics (Wave-15K Rank #13).
+struct SuffixCostDiagnostics {
+    bool active = false;
+    double baseline_ms_per_tok = 0.0;
+    double suffix_ms_per_tok = 0.0;
+    std::uint32_t baseline_samples = 0;
+    std::uint32_t suffix_samples = 0;
+    std::uint32_t regression_count = 0;
+    bool cost_paused = false;
 };
 
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
@@ -882,6 +1430,357 @@ struct QueueStats {
     std::uint64_t rejected_requests = 0;
     std::uint64_t cancelled_pending_requests = 0;
 };
+
+// Wave-10 Rank #2: instantaneous bounded ngram_mod draft cap observed under table ownership.
+struct NgramModDiagnostics {
+    bool active = false;
+    std::size_t current_draft_cap = 0;
+};
+
+// Bounded read-only ConcurrentSpecCostGate regression diagnostics (Wave-15Z).
+struct ConcurrentSpecCostDiagnostics {
+    double plain_ms_per_tok_ema = 0.0;
+    double spec_ms_per_tok_ema = 0.0;
+    std::uint32_t plain_samples = 0;
+    std::uint32_t spec_samples = 0;
+    std::uint32_t cooldown_remaining = 0;
+    std::uint32_t regression_trips = 0;
+    bool regressed = false;
+};
+
+// Per-model backend stats snapshot keyed by `model_id` (Daybreak Rank 9).
+struct ModelBackendStatsSnapshot {
+    std::uint64_t model_id = 0;
+    QueueStats queue_stats{};
+    PrefixCoalescerStats prefix_coalescer_stats{};
+    SharedPrefixDecodeStats shared_prefix_decode_stats{};
+    PrefixCheckpointCounters prefix_checkpoint_stats{};
+    std::uint64_t kv_observe_dropped = 0;
+    FusedQ4CpuMoeDiagnostics fused_q4_moe{};
+    Pq2RoutedCpuMoeDiagnostics pq2_routed_moe{};
+    FusedQ8LmHeadDiagnostics fused_q8_lm_head{};
+    TreeDraftVerifyDiagnostics tree_draft_verify{};
+    RadixSoftLeaseDiagnostics radix_soft_leases{};
+    RadixCachePolicySnapshot radix_cache_policy{};
+    HybridMoeVcacheDiagnostics hybrid_moe_vcache{};
+    sonder::inference::SpeculativeDistributionDiagnostics spec_dist{};
+    BatchPlannerDiagnostics batch_planner{};
+    CplmDiagnostics cplm{};
+    SwaRollbackDiagnostics swa_rollback{};
+    SuffixCostDiagnostics suffix_cost{};
+    NgramModDiagnostics ngram_mod{};
+    W2RepackDiagnostics w2_repack{};
+    Tree2LazyDiagnostics tree2_lazy{};
+    ConcurrentSpecCostDiagnostics concurrent_spec_cost_gate{};
+};
+
+// Aggregates snapshots for currently active models without letting idle models clobber `last_*` fields.
+[[nodiscard]] inline ModelBackendStatsSnapshot AggregateModelBackendStats(
+    std::span<const ModelBackendStatsSnapshot> snapshots) {
+    ModelBackendStatsSnapshot agg{};
+    double conc_plain_wsum = 0.0;
+    std::uint64_t conc_plain_w = 0u;
+    double conc_spec_wsum = 0.0;
+    std::uint64_t conc_spec_w = 0u;
+    std::uint64_t conc_plain_samples = 0u;
+    std::uint64_t conc_spec_samples = 0u;
+    std::uint64_t conc_regression_trips = 0u;
+    for (const ModelBackendStatsSnapshot& s : snapshots) {
+        agg.queue_stats.pending_requests += s.queue_stats.pending_requests;
+        agg.queue_stats.pending_prompt_bytes += s.queue_stats.pending_prompt_bytes;
+        if (s.queue_stats.max_pending_requests > agg.queue_stats.max_pending_requests) {
+            agg.queue_stats.max_pending_requests = s.queue_stats.max_pending_requests;
+        }
+        if (s.queue_stats.max_pending_prompt_bytes > agg.queue_stats.max_pending_prompt_bytes) {
+            agg.queue_stats.max_pending_prompt_bytes = s.queue_stats.max_pending_prompt_bytes;
+        }
+        agg.queue_stats.rejected_requests += s.queue_stats.rejected_requests;
+        agg.queue_stats.cancelled_pending_requests += s.queue_stats.cancelled_pending_requests;
+
+        agg.prefix_coalescer_stats.coalesced_groups += s.prefix_coalescer_stats.coalesced_groups;
+        agg.prefix_coalescer_stats.coalesced_followers += s.prefix_coalescer_stats.coalesced_followers;
+        agg.prefix_coalescer_stats.coalesced_tokens_saved += s.prefix_coalescer_stats.coalesced_tokens_saved;
+        agg.prefix_coalescer_stats.coalesce_fallbacks_timeout += s.prefix_coalescer_stats.coalesce_fallbacks_timeout;
+        agg.prefix_coalescer_stats.coalesce_fallbacks_producer_failed +=
+            s.prefix_coalescer_stats.coalesce_fallbacks_producer_failed;
+        agg.prefix_coalescer_stats.active_groups += s.prefix_coalescer_stats.active_groups;
+        agg.prefix_coalescer_stats.active_slots += s.prefix_coalescer_stats.active_slots;
+        agg.prefix_coalescer_stats.producer_slots += s.prefix_coalescer_stats.producer_slots;
+        agg.prefix_coalescer_stats.held_follower_slots += s.prefix_coalescer_stats.held_follower_slots;
+
+        agg.shared_prefix_decode_stats.fused_decode_steps += s.shared_prefix_decode_stats.fused_decode_steps;
+        agg.shared_prefix_decode_stats.fused_decode_groups += s.shared_prefix_decode_stats.fused_decode_groups;
+        agg.shared_prefix_decode_stats.active_coalesced_agents +=
+            s.shared_prefix_decode_stats.active_coalesced_agents;
+        if (s.shared_prefix_decode_stats.peak_coalesced_agents >
+            agg.shared_prefix_decode_stats.peak_coalesced_agents) {
+            agg.shared_prefix_decode_stats.peak_coalesced_agents = s.shared_prefix_decode_stats.peak_coalesced_agents;
+        }
+        agg.shared_prefix_decode_stats.cumulative_coalesced_agent_steps +=
+            s.shared_prefix_decode_stats.cumulative_coalesced_agent_steps;
+        agg.shared_prefix_decode_stats.kv_token_reads_saved += s.shared_prefix_decode_stats.kv_token_reads_saved;
+        agg.shared_prefix_decode_stats.executed_kv_token_reads_saved +=
+            s.shared_prefix_decode_stats.executed_kv_token_reads_saved;
+        agg.shared_prefix_decode_stats.planned_saved_kv_bytes += s.shared_prefix_decode_stats.planned_saved_kv_bytes;
+        agg.shared_prefix_decode_stats.executed_saved_kv_bytes += s.shared_prefix_decode_stats.executed_saved_kv_bytes;
+
+        agg.prefix_checkpoint_stats.checkpoints_planned += s.prefix_checkpoint_stats.checkpoints_planned;
+        agg.prefix_checkpoint_stats.checkpoints_captured += s.prefix_checkpoint_stats.checkpoints_captured;
+        agg.prefix_checkpoint_stats.captured_bytes += s.prefix_checkpoint_stats.captured_bytes;
+        agg.prefix_checkpoint_stats.slot_hits += s.prefix_checkpoint_stats.slot_hits;
+        agg.prefix_checkpoint_stats.host_hits += s.prefix_checkpoint_stats.host_hits;
+        agg.prefix_checkpoint_stats.misses += s.prefix_checkpoint_stats.misses;
+        agg.prefix_checkpoint_stats.restored_tokens += s.prefix_checkpoint_stats.restored_tokens;
+        agg.prefix_checkpoint_stats.host_puts += s.prefix_checkpoint_stats.host_puts;
+        agg.prefix_checkpoint_stats.host_evictions += s.prefix_checkpoint_stats.host_evictions;
+        agg.prefix_checkpoint_stats.host_rejected += s.prefix_checkpoint_stats.host_rejected;
+        agg.prefix_checkpoint_stats.host_bytes += s.prefix_checkpoint_stats.host_bytes;
+        agg.prefix_checkpoint_stats.host_entries += s.prefix_checkpoint_stats.host_entries;
+
+        agg.kv_observe_dropped += s.kv_observe_dropped;
+
+        agg.fused_q4_moe.requested = agg.fused_q4_moe.requested || s.fused_q4_moe.requested;
+        agg.fused_q4_moe.effective = agg.fused_q4_moe.effective || s.fused_q4_moe.effective;
+        agg.fused_q4_moe.executed += s.fused_q4_moe.executed;
+        agg.fused_q4_moe.down_had32 = agg.fused_q4_moe.down_had32 || s.fused_q4_moe.down_had32;
+        if (!s.fused_q4_moe.down_encoding.empty() && s.fused_q4_moe.down_encoding != "native") {
+            agg.fused_q4_moe.down_encoding = s.fused_q4_moe.down_encoding;
+        }
+        agg.fused_q4_moe.resident_bytes += s.fused_q4_moe.resident_bytes;
+        if (!s.fused_q4_moe.fallback_reason.empty()) {
+            agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
+        }
+        agg.pq2_routed_moe.requested = agg.pq2_routed_moe.requested || s.pq2_routed_moe.requested;
+        agg.pq2_routed_moe.compiled = agg.pq2_routed_moe.compiled || s.pq2_routed_moe.compiled;
+        agg.pq2_routed_moe.effective = agg.pq2_routed_moe.effective || s.pq2_routed_moe.effective;
+        agg.pq2_routed_moe.down_had32 = agg.pq2_routed_moe.down_had32 || s.pq2_routed_moe.down_had32;
+        agg.pq2_routed_moe.executed += s.pq2_routed_moe.executed;
+        agg.pq2_routed_moe.resident_bytes += s.pq2_routed_moe.resident_bytes;
+        if (!s.pq2_routed_moe.fallback_reason.empty()) {
+            agg.pq2_routed_moe.fallback_reason = s.pq2_routed_moe.fallback_reason;
+        }
+        if (s.ngram_mod.active) {
+            agg.ngram_mod.active = true;
+            agg.ngram_mod.current_draft_cap = s.ngram_mod.current_draft_cap;
+        }
+        agg.fused_q8_lm_head.calls += s.fused_q8_lm_head.calls;
+        agg.fused_q8_lm_head.hits += s.fused_q8_lm_head.hits;
+        agg.fused_q8_lm_head.fallbacks += s.fused_q8_lm_head.fallbacks;
+        agg.fused_q8_lm_head.topk_gumbel_calls += s.fused_q8_lm_head.topk_gumbel_calls;
+        agg.fused_q8_lm_head.topk_gumbel_hits += s.fused_q8_lm_head.topk_gumbel_hits;
+        agg.fused_q8_lm_head.topk_gumbel_fallbacks += s.fused_q8_lm_head.topk_gumbel_fallbacks;
+        agg.fused_q8_lm_head.wave15i_calls += s.fused_q8_lm_head.wave15i_calls;
+        agg.fused_q8_lm_head.wave15i_hits += s.fused_q8_lm_head.wave15i_hits;
+        agg.fused_q8_lm_head.wave15i_fallbacks += s.fused_q8_lm_head.wave15i_fallbacks;
+        agg.tree_draft_verify.calls += s.tree_draft_verify.calls;
+        agg.tree_draft_verify.invalid_fallbacks += s.tree_draft_verify.invalid_fallbacks;
+        agg.tree_draft_verify.accepted_draws += s.tree_draft_verify.accepted_draws;
+        agg.tree_draft_verify.resampled_draws += s.tree_draft_verify.resampled_draws;
+        agg.tree_draft_verify.total_attempts += s.tree_draft_verify.total_attempts;
+        agg.radix_soft_leases.renewals_ok += s.radix_soft_leases.renewals_ok;
+        agg.radix_soft_leases.renewals_missed += s.radix_soft_leases.renewals_missed;
+        agg.radix_soft_leases.pinned_entries += s.radix_soft_leases.pinned_entries;
+        agg.radix_soft_leases.hint_pinned_entries += s.radix_soft_leases.hint_pinned_entries;
+        agg.radix_soft_leases.active_leases += s.radix_soft_leases.active_leases;
+        agg.radix_soft_leases.session_soft_lease_cap_bytes =
+            std::max(agg.radix_soft_leases.session_soft_lease_cap_bytes,
+                     s.radix_soft_leases.session_soft_lease_cap_bytes);
+        if (s.radix_cache_policy.revision >= agg.radix_cache_policy.revision) {
+            agg.radix_cache_policy = s.radix_cache_policy;
+        }
+        agg.hybrid_moe_vcache.compiled = agg.hybrid_moe_vcache.compiled || s.hybrid_moe_vcache.compiled;
+        agg.hybrid_moe_vcache.executed += s.hybrid_moe_vcache.executed;
+        agg.hybrid_moe_vcache.hot_q4_experts =
+            std::max(agg.hybrid_moe_vcache.hot_q4_experts, s.hybrid_moe_vcache.hot_q4_experts);
+        agg.hybrid_moe_vcache.cold_pq2_experts =
+            std::max(agg.hybrid_moe_vcache.cold_pq2_experts, s.hybrid_moe_vcache.cold_pq2_experts);
+        if (s.spec_dist.sample_count > 0u) {
+            const double prev_n = static_cast<double>(agg.spec_dist.sample_count);
+            const double cur_n = static_cast<double>(s.spec_dist.sample_count);
+            const double tot_n = prev_n + cur_n;
+            agg.spec_dist.mean_expected_acceptance =
+                (agg.spec_dist.mean_expected_acceptance * prev_n +
+                 s.spec_dist.mean_expected_acceptance * cur_n) / tot_n;
+            agg.spec_dist.mean_tv_distance =
+                (agg.spec_dist.mean_tv_distance * prev_n +
+                 s.spec_dist.mean_tv_distance * cur_n) / tot_n;
+            agg.spec_dist.observed_accept_rate =
+                (agg.spec_dist.observed_accept_rate * prev_n +
+                 s.spec_dist.observed_accept_rate * cur_n) / tot_n;
+            agg.spec_dist.sample_count += s.spec_dist.sample_count;
+            agg.spec_dist.window_capacity = std::max(agg.spec_dist.window_capacity, s.spec_dist.window_capacity);
+            agg.spec_dist.verifier_mode = s.spec_dist.verifier_mode;
+            agg.spec_dist.finite = agg.spec_dist.finite && s.spec_dist.finite;
+        }
+
+        if (s.swa_rollback.compact_active) {
+            agg.swa_rollback.compact_active = true;
+            agg.swa_rollback.rollback_checks += s.swa_rollback.rollback_checks;
+            agg.swa_rollback.rollback_rejections += s.swa_rollback.rollback_rejections;
+        }
+        if (s.suffix_cost.active) {
+            agg.suffix_cost.active = true;
+            agg.suffix_cost.baseline_samples += s.suffix_cost.baseline_samples;
+            agg.suffix_cost.suffix_samples += s.suffix_cost.suffix_samples;
+            agg.suffix_cost.regression_count += s.suffix_cost.regression_count;
+            agg.suffix_cost.cost_paused = agg.suffix_cost.cost_paused || s.suffix_cost.cost_paused;
+            if (s.suffix_cost.baseline_samples > 0u) {
+                agg.suffix_cost.baseline_ms_per_tok = s.suffix_cost.baseline_ms_per_tok;
+            }
+            if (s.suffix_cost.suffix_samples > 0u) {
+                agg.suffix_cost.suffix_ms_per_tok = s.suffix_cost.suffix_ms_per_tok;
+            }
+        }
+
+        agg.batch_planner.planned_steps += s.batch_planner.planned_steps;
+        agg.batch_planner.observed_steps += s.batch_planner.observed_steps;
+        agg.batch_planner.floor_bound_steps += s.batch_planner.floor_bound_steps;
+        agg.batch_planner.starvation_floor_steps += s.batch_planner.starvation_floor_steps;
+        agg.batch_planner.min_chunk_floor_steps += s.batch_planner.min_chunk_floor_steps;
+        agg.batch_planner.retry_steps += s.batch_planner.retry_steps;
+        agg.batch_planner.aborted_plans += s.batch_planner.aborted_plans;
+        agg.batch_planner.active_preemptions += s.batch_planner.active_preemptions;
+        agg.batch_planner.preemption_spills += s.batch_planner.preemption_spills;
+        agg.batch_planner.preemption_recomputes += s.batch_planner.preemption_recomputes;
+        agg.batch_planner.preemption_budget_exceeded += s.batch_planner.preemption_budget_exceeded;
+        agg.batch_planner.preemption_requeue_limit_hits += s.batch_planner.preemption_requeue_limit_hits;
+        agg.batch_planner.preemption_protected_bypasses += s.batch_planner.preemption_protected_bypasses;
+        if (s.batch_planner.has_last_preemption_choice ||
+            s.batch_planner.preemption_spills > 0u ||
+            s.batch_planner.preemption_recomputes > 0u) {
+            agg.batch_planner.has_last_preemption_choice = true;
+            agg.batch_planner.last_preemption_recompute_cost_us = s.batch_planner.last_preemption_recompute_cost_us;
+            agg.batch_planner.last_preemption_spill_cost_us = s.batch_planner.last_preemption_spill_cost_us;
+            agg.batch_planner.last_preemption_used_spill = s.batch_planner.last_preemption_used_spill;
+        }
+        if (s.batch_planner.observed_steps > 0u) {
+            agg.batch_planner.last_predicted_step_ms = s.batch_planner.last_predicted_step_ms;
+            agg.batch_planner.last_observed_step_ms = s.batch_planner.last_observed_step_ms;
+            agg.batch_planner.last_target_itl_ms = s.batch_planner.last_target_itl_ms;
+            agg.batch_planner.last_effective_budget = s.batch_planner.last_effective_budget;
+            agg.batch_planner.last_prefill_budget = s.batch_planner.last_prefill_budget;
+            agg.batch_planner.last_used_cost_estimator = s.batch_planner.last_used_cost_estimator;
+            agg.batch_planner.last_used_fallback_default = s.batch_planner.last_used_fallback_default;
+        }
+        agg.batch_planner.estimator_total_samples += s.batch_planner.estimator_total_samples;
+        agg.batch_planner.estimator_decode_samples += s.batch_planner.estimator_decode_samples;
+        agg.batch_planner.estimator_mixed_samples += s.batch_planner.estimator_mixed_samples;
+        const auto sat_add_u64 = [](std::uint64_t& dst, std::uint64_t delta) noexcept {
+            dst = (dst > std::numeric_limits<std::uint64_t>::max() - delta)
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : (dst + delta);
+        };
+        sat_add_u64(agg.batch_planner.spec_batch_suspends, s.batch_planner.spec_batch_suspends);
+        sat_add_u64(agg.batch_planner.spec_permanently_disabled_slots,
+                    s.batch_planner.spec_permanently_disabled_slots);
+        sat_add_u64(agg.batch_planner.spec_reactivations, s.batch_planner.spec_reactivations);
+        if (s.batch_planner.spec_max_low_concurrency_steps > agg.batch_planner.spec_max_low_concurrency_steps) {
+            agg.batch_planner.spec_max_low_concurrency_steps = s.batch_planner.spec_max_low_concurrency_steps;
+        }
+        if (s.batch_planner.spec_last_suspend_reason != 0u) {
+            agg.batch_planner.spec_last_suspend_reason = s.batch_planner.spec_last_suspend_reason;
+        }
+        if (s.batch_planner.estimator_total_samples > 0u) {
+            agg.batch_planner.estimator_last_observed_ms = s.batch_planner.estimator_last_observed_ms;
+            if (std::isfinite(s.batch_planner.estimator_base_ms) && s.batch_planner.estimator_base_ms >= 0.0) {
+                agg.batch_planner.estimator_base_ms = s.batch_planner.estimator_base_ms;
+            }
+            if (std::isfinite(s.batch_planner.estimator_ms_per_decode_token) &&
+                s.batch_planner.estimator_ms_per_decode_token >= 0.0) {
+                agg.batch_planner.estimator_ms_per_decode_token = s.batch_planner.estimator_ms_per_decode_token;
+            }
+            if (std::isfinite(s.batch_planner.estimator_ms_per_kv_ktoken) &&
+                s.batch_planner.estimator_ms_per_kv_ktoken >= 0.0) {
+                agg.batch_planner.estimator_ms_per_kv_ktoken = s.batch_planner.estimator_ms_per_kv_ktoken;
+            }
+        }
+
+        agg.cplm.scored_tokens += s.cplm.scored_tokens;
+        agg.cplm.total_touched_vocab += s.cplm.total_touched_vocab;
+        if (s.cplm.max_touched_vocab > agg.cplm.max_touched_vocab) {
+            agg.cplm.max_touched_vocab = s.cplm.max_touched_vocab;
+        }
+        if (s.cplm.scored_tokens > 0u) {
+            agg.cplm.last_touched_vocab = s.cplm.last_touched_vocab;
+        }
+        agg.cplm.q8_projection_bytes =
+            (agg.cplm.q8_projection_bytes > std::numeric_limits<std::uint64_t>::max() - s.cplm.q8_projection_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (agg.cplm.q8_projection_bytes + s.cplm.q8_projection_bytes);
+        if (s.cplm.max_pointer_key_bytes > agg.cplm.max_pointer_key_bytes) {
+            agg.cplm.max_pointer_key_bytes = s.cplm.max_pointer_key_bytes;
+        }
+        agg.cplm.resident_payload_bytes =
+            (agg.cplm.resident_payload_bytes >
+             std::numeric_limits<std::uint64_t>::max() - s.cplm.resident_payload_bytes)
+                ? std::numeric_limits<std::uint64_t>::max()
+                : (agg.cplm.resident_payload_bytes + s.cplm.resident_payload_bytes);
+
+        if (s.w2_repack.calls > 0u) {
+            agg.w2_repack.calls += s.w2_repack.calls;
+            agg.w2_repack.pq2_groups += s.w2_repack.pq2_groups;
+            agg.w2_repack.q4_groups += s.w2_repack.q4_groups;
+            agg.w2_repack.ccd1_pinned = s.w2_repack.ccd1_pinned;
+            if (s.w2_repack.last_elapsed_us > 0u) {
+                agg.w2_repack.last_elapsed_us = s.w2_repack.last_elapsed_us;
+            }
+        }
+
+        if (s.tree2_lazy.active || s.tree2_lazy.calls > 0u) {
+            agg.tree2_lazy.active = agg.tree2_lazy.active || s.tree2_lazy.active;
+            agg.tree2_lazy.calls += s.tree2_lazy.calls;
+            agg.tree2_lazy.ordinary_b1 += s.tree2_lazy.ordinary_b1;
+            agg.tree2_lazy.root_b2 += s.tree2_lazy.root_b2;
+            agg.tree2_lazy.preview_evals += s.tree2_lazy.preview_evals;
+            agg.tree2_lazy.greedy_fixed_b3_plus += s.tree2_lazy.greedy_fixed_b3_plus;
+            agg.tree2_lazy.fallback_uncalibrated += s.tree2_lazy.fallback_uncalibrated;
+            if (!s.tree2_lazy.schema.empty()) {
+                agg.tree2_lazy.schema = s.tree2_lazy.schema;
+            }
+            if (!s.tree2_lazy.sha256.empty()) {
+                agg.tree2_lazy.sha256 = s.tree2_lazy.sha256;
+            }
+        }
+
+        const auto& cg = s.concurrent_spec_cost_gate;
+        conc_plain_samples += cg.plain_samples;
+        conc_spec_samples += cg.spec_samples;
+        conc_regression_trips += cg.regression_trips;
+        if (cg.plain_samples > 0u && std::isfinite(cg.plain_ms_per_tok_ema) &&
+            cg.plain_ms_per_tok_ema > 0.0) {
+            conc_plain_wsum += cg.plain_ms_per_tok_ema * static_cast<double>(cg.plain_samples);
+            conc_plain_w += cg.plain_samples;
+        }
+        if (cg.spec_samples > 0u && std::isfinite(cg.spec_ms_per_tok_ema) &&
+            cg.spec_ms_per_tok_ema > 0.0) {
+            conc_spec_wsum += cg.spec_ms_per_tok_ema * static_cast<double>(cg.spec_samples);
+            conc_spec_w += cg.spec_samples;
+        }
+        if (cg.cooldown_remaining > agg.concurrent_spec_cost_gate.cooldown_remaining) {
+            agg.concurrent_spec_cost_gate.cooldown_remaining = cg.cooldown_remaining;
+        }
+        agg.concurrent_spec_cost_gate.regressed =
+            agg.concurrent_spec_cost_gate.regressed || cg.regressed;
+    }
+    const auto clamp_u32 = [](std::uint64_t v) noexcept -> std::uint32_t {
+        return static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(v, std::numeric_limits<std::uint32_t>::max()));
+    };
+    agg.concurrent_spec_cost_gate.plain_samples = clamp_u32(conc_plain_samples);
+    agg.concurrent_spec_cost_gate.spec_samples = clamp_u32(conc_spec_samples);
+    agg.concurrent_spec_cost_gate.regression_trips = clamp_u32(conc_regression_trips);
+    if (conc_plain_w > 0u && std::isfinite(conc_plain_wsum) && conc_plain_wsum > 0.0) {
+        const double avg = conc_plain_wsum / static_cast<double>(conc_plain_w);
+        agg.concurrent_spec_cost_gate.plain_ms_per_tok_ema =
+            (std::isfinite(avg) && avg > 0.0) ? avg : 0.0;
+    }
+    if (conc_spec_w > 0u && std::isfinite(conc_spec_wsum) && conc_spec_wsum > 0.0) {
+        const double avg = conc_spec_wsum / static_cast<double>(conc_spec_w);
+        agg.concurrent_spec_cost_gate.spec_ms_per_tok_ema =
+            (std::isfinite(avg) && avg > 0.0) ? avg : 0.0;
+    }
+    return agg;
+}
 
 // One chat message for chat-template formatting (role: system, user,
 // assistant, tool).
@@ -1118,20 +2017,335 @@ public:
     // Restores sequence 0 state via llama_state_seq_set_data.
     Status RestoreSequenceState(std::span<const std::uint8_t> bytes,
                                 std::size_t max_bytes = kMaxSequenceStateBytes);
+    // Persists a single sequence slot (`SNDRSLOT`) strictly confined inside `root_dir`.
+    Status SaveSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename);
+    // Restores a single sequence slot (`SNDRSLOT`) strictly confined inside `root_dir`,
+    // verifying model header identity, KV cache types, context length, and payload SHA-256
+    // before mutating the slot or KV cache.
+    Status RestoreSlot(std::int32_t slot_id, std::string_view root_dir, std::string_view slot_filename);
+    // Performs a real KV-cache context shift on `slot_id`: removes positions [n_keep, n_keep + n_discard),
+    // shifts remaining positions >= n_keep + n_discard left by -n_discard, updates slot tokens/SWA state,
+    // and emits `kv.shifted` via `KvTelemetry`.
+    Status ShiftSlot(std::int32_t slot_id, std::int32_t n_keep, std::int32_t n_discard);
+
+    // Optional lock-free-when-unset callback invoked for each routed expert selected by live CPU MoE.
+    using MoeRoutingObserver = std::function<void(std::uint32_t layer_id, std::uint32_t expert_id)>;
+    void SetMoeRoutingObserver(MoeRoutingObserver observer);
 
     void SetTelemetrySink(TelemetrySink sink);
+    // Test hook: invokes production EmitPrefixCheckpoint under telemetry_mu.
+    void EmitPrefixCheckpointForTest(std::string_view event, std::size_t tokens, double ms) const;
     // Physical KV telemetry (kv_telemetry.hpp). Set before Load(): the backend
     // queues kv.pool.configured when the context is created, kv.usage as slots
     // change and kv.evicted on idle-slot eviction; the owner drains the queue.
     void SetKvTelemetry(std::shared_ptr<KvTelemetry> kv);
     void SetGraphEvalSink(GraphEvalSink sink);
     [[nodiscard]] PrefixCoalescerStats GetPrefixCoalescerStats() const noexcept;
+    [[nodiscard]] SharedPrefixDecodeStats GetSharedPrefixDecodeStats() const noexcept;
     [[nodiscard]] std::shared_ptr<DecodeAwareAuxGate> GetAuxGate() const noexcept;
     [[nodiscard]] std::string GetAuxExecutionDomain() const;
     [[nodiscard]] PrefixCheckpointCounters GetPrefixCheckpointStats() const noexcept;
     // Cumulative kv.sequence.usage observations lost to an allocation failure (0 when unloaded).
     [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
+    [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
+    [[nodiscard]] Pq2RoutedCpuMoeDiagnostics GetPq2RoutedCpuMoeDiagnostics() const;
+    // Wave-15L Part A: opt-in PQ2_0 x Q8_0 routed CPU MoE bank binding & dispatch.
+    bool BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_bytes,
+                           int experts, int width, int ffn, bool down_had32 = false,
+                           int layer_id = 0);
+    [[nodiscard]] bool ExecutePq2RoutedMoe(int batch, int slots,
+                                           const int (&ids)[4][3],
+                                           const float (&weights)[4][3],
+                                           const void* x_jq8, std::size_t nx,
+                                           void* hidden_jq8, std::size_t nh,
+                                           float* y, std::size_t ny,
+                                           int expected_layer_id = -1,
+                                           int expected_experts = 0,
+                                           int expected_ffn = 0) noexcept;
+    // Seam 5: opt-in hot-step CPU routed-MoE dispatch hook for a bank previously bound
+    // via `BindPq2RoutedBank` at load/placement time. Never re-binds on the hot path;
+    // returns false cleanly when unbound, mismatched, disabled, or ineligible so callers fall back.
+    [[nodiscard]] bool TryDispatchPq2RoutedMoe(int batch, int slots,
+                                               const int (&ids)[4][3],
+                                               const float (&weights)[4][3],
+                                               const void* x_jq8, std::size_t nx,
+                                               void* hidden_jq8, std::size_t nh,
+                                               float* y, std::size_t ny,
+                                               int expected_layer_id = -1,
+                                               int expected_experts = 0,
+                                               int expected_ffn = 0) noexcept;
+    void SetPq2RoutedCpuMoeEnabledForTest(bool enabled, int n_gpu_layers = 0) noexcept;
+    // Wave-10 Rank #2: instantaneous ngram_mod draft cap snapshot.
+    [[nodiscard]] NgramModDiagnostics GetNgramModDiagnostics() const noexcept;
+    // Wave-15L Part C: Rank #2 scoped prefix invalidation, Rank #6 redacted prefix explanation,
+    // and Ranks #10/#14 speculative verifier distribution observation.
+    PrefixEraseResult EraseCachedPrefix(std::string_view cache_scope, std::span<const Token> prefix);
+    [[nodiscard]] CachedPrefixExplanation InspectCachedPrefix(std::string_view cache_scope,
+                                                              std::span<const Token> prefix) const;
+    bool ObserveProposalDistribution(std::span<const double> target_probs,
+                                     std::span<const double> proposal_probs,
+                                     int accepted_outcome = -1) noexcept;
+    bool ObserveSlotSpeculativeDistribution(std::int32_t slot_id,
+                                            std::span<const double> target_probs,
+                                            std::span<const double> proposal_probs,
+                                            int accepted_outcome = -1) noexcept;
+    // Wave-15P: purges cross-request SuffixMatcher history and active state safely.
+    void ResetSuffixMatcher() noexcept;
+    // Wave-15Q: non-blocking sticky privacy reset (purges immediately if idle; arms worker drain if busy).
+    void RequestSuffixResetAsync() noexcept;
+    [[nodiscard]] bool IsSuffixResetPending() const noexcept;
+    // Test-only inspection helpers for verifying suffix-ring purge and radix hard-pin projection.
+    [[nodiscard]] std::uint64_t SuffixResetCompletedEpochsForTest() const noexcept;
+    [[nodiscard]] std::size_t SuffixSessionRingSizeForTest() const noexcept;
+    [[nodiscard]] bool HasSuffixDraftForTest(std::span<const Token> query) const noexcept;
+    void ClearHostPrefixCachesForTest() noexcept;
+    void SetMaxPendingRequestsForTest(std::size_t max_pending) noexcept;
+    void WithPinnedRadixEntryForTest(std::string_view cache_scope,
+                                     std::span<const Token> prefix,
+                                     std::size_t blob_bytes,
+                                     const std::function<void()>& fn);
+    // Wave-15V: opt-in deterministic mid-drain test hook invoked inside
+    // DrainPendingL2HintRevokesLocked right after PopPendingL2Revoke returns true
+    // and before radix_control_mu is acquired. Acquires kv_hint_l2_drain_mu so no
+    // in-flight callback runs after SetMidDrainL2RevokeHookForTest(nullptr, nullptr)
+    // returns (callers blocking inside a callback latch must release the latch
+    // before clearing/replacing the hook). Zero-overhead no-op when unset or when
+    // SONDER_WAVE15M is disabled.
+    void SetMidDrainL2RevokeHookForTest(void (*fn)(void*) noexcept, void* ctx) noexcept;
+    // Wave-15T: exercises prefix_coalescer admission + SyncCoalescerStats() -> teardown
+    // so tests verify non-zero backend active_slots, active_groups, and RoleOf counts.
+    void WithCoalescerGroupForTest(std::string_view cache_scope,
+                                   std::span<const Token> prefix,
+                                   std::size_t follower_count,
+                                   const std::function<void()>& fn);
+    // Wave-15T: returns total L2 Radix bytes accounted to `session_id` (0 when absent/unloaded).
+    [[nodiscard]] std::size_t GetRadixSessionBytes(std::string_view session_id) const noexcept;
+    // Wave-15T: links an already-inserted L2 Radix checkpoint with matching authorized
+    // kv_hint_receiver rows without nesting radix_control_mu and kv_hint_receiver.mu_.
+    // Drains pending L2 hint revokes first so previously revoked links are retired cleanly.
+    [[nodiscard]] bool RegisterKvPrefixResidentFromL2(
+        std::span<const Token> tokens,
+        std::string_view session_key,
+        std::string_view cache_scope,
+        std::size_t bytes,
+        bool require_scope_match = false) noexcept;
+    [[nodiscard]] bool ValidateProposalDistributionPair(std::span<const double> target_probs,
+                                                        std::span<const double> proposal_probs,
+                                                        double& out_expected_accept,
+                                                        double& out_tv_distance) const noexcept;
+    [[nodiscard]] sonder::inference::SpeculativeDistributionDiagnostics
+    GetSpeculativeDistributionDiagnostics() const noexcept;
+    [[nodiscard]] std::string FormatSpeculativeDistributionDiagnosticsJson() const;
+    // Wave-15O Orphan #3: resets windowed speculative TV/acceptance observations without wiping cumulative metrics.
+    void ResetSpeculativeDistributionWindow() noexcept;
+    // Wave-15O Group A: strictly opt-in background CCD1-pinned W2 Had32 scale-repack calibration API.
+    Status CalibrateW2RepackPq2(std::span<const float> input,
+                                std::span<std::uint8_t> output,
+                                bool pin_background_ccd1 = true);
+    Status CalibrateW2RepackQ4(std::span<const float> input,
+                               std::span<std::uint8_t> output,
+                               bool pin_background_ccd1 = true);
+    [[nodiscard]] W2RepackDiagnostics GetW2RepackDiagnostics() const noexcept;
+    // Wave-15O Group B: strictly opt-in live wave15n_lazy_tree2 policy dispatch & verification API.
+    void SetWave15nLazyTree2Enabled(bool enabled) noexcept;
+    [[nodiscard]] bool IsWave15nLazyTree2Enabled() const noexcept;
+    [[nodiscard]] Tree2LazyDiagnostics GetTree2LazyDiagnostics() const;
+    [[nodiscard]] Wave15nLazyEvalResult EvaluateWave15nLazyTree2(
+        const Wave15nLazyEvalRequest& req,
+        const std::function<void(Wave15nLazyDraft&)>& fill_root,
+        const std::function<void(Wave15nLazyDraft&)>& fill_preview);
+    [[nodiscard]] BatchPlannerDiagnostics GetBatchPlannerDiagnostics() const;
+    // Wave-15K production hooks for Rank #2 (single-slot scoped LoRA override)
+    // and Rank #10 (CPU-only single-flight offline STT slice job).
+    Status ExecuteScopedLoraSingleSlot(
+        const std::vector<std::pair<std::string, float>>& adapters,
+        const std::function<Status()>& generate_fn,
+        bool* out_restored = nullptr);
+    Status RunOfflineCpuSttJob(
+        std::uint64_t total_pcm_samples,
+        std::uint32_t sample_rate_hz,
+        std::uint32_t frame_hop_samples,
+        std::uint32_t encoder_downsample,
+        std::uint32_t overlap_tokens,
+        const std::function<Status(std::size_t slice_index, std::uint64_t offset, std::uint64_t count, bool decode_active)>& run_slice,
+        const std::function<bool()>& should_cancel = {});
+    // Wave-15K production caller for TryWave15kOrWave15iHead (B=1..4 Q8_0 lm_head summary).
+    [[nodiscard]] bool TryFusedQ8LmHeadSummary(
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int vocab,
+        int blocks,
+        int batch,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp = nullptr) const;
+    // Wave-15M Seam 3: bind validated owned Q8_0 lm_head summary descriptor (`n_embd % 32 == 0`).
+    bool BindOwnedQ8LmHead(const void* q8_weights,
+                           std::size_t weight_blocks,
+                           const void* hidden_acts,
+                           std::size_t act_blocks,
+                           int n_vocab,
+                           int n_embd,
+                           int threads = 2) noexcept;
+    void ClearOwnedQ8LmHead() noexcept;
+    // Wave-15M Seam 3: owned decode logits-summary path. Uses fused Q8_0 head only when
+    // quantization is Q8_0, batch in [1..4], and full logits/logprobs/unsupported filters
+    // are NOT requested; invokes `standard_fallback` otherwise.
+    [[nodiscard]] bool RunOwnedLogitsSummary(
+        bool is_q8_0_head,
+        bool wants_full_logits,
+        bool wants_logprobs,
+        bool has_unsupported_filter,
+        const void* q8_weights,
+        std::size_t weight_blocks,
+        const void* hidden_acts,
+        std::size_t act_blocks,
+        int vocab,
+        int blocks,
+        int batch,
+        float temperature,
+        bool compute_lse,
+        int threads,
+        std::int32_t* out_greedy_ids,
+        double* out_logsumexp,
+        const std::function<bool()>& standard_fallback,
+        bool* out_used_fused = nullptr) const;
+    [[nodiscard]] FusedQ8LmHeadDiagnostics GetFusedQ8LmHeadDiagnostics() const noexcept;
+    // Wave-15R: production callers for SampleFusedQ8HeadGumbel and TryWave15iHead on the
+    // thread-safe owned Q8_0 lm_head snapshot (zero logit-buffer allocation).
+    [[nodiscard]] int SampleOwnedQ8LmHeadTopK(
+        std::span<const Q8LmHeadActBlock> x,
+        float temperature,
+        int k,
+        std::uint64_t seed,
+        std::span<Q8LmHeadTopKItem> out_sorted) const noexcept;
+    [[nodiscard]] bool TrySampleOwnedQ8LmHeadWave15i(
+        std::span<const Q8LmHeadActBlock> x,
+        int top_k,
+        float temperature,
+        float min_p,
+        bool temperature_before_min_p,
+        std::uint64_t seed,
+        bool token_only_unconstrained,
+        int& out_chosen) const noexcept;
+    // Wave-15R: production bridge calling TreeDriver::VerifySpeculativeRow -> VerifyRow.
+    [[nodiscard]] TreeDraftDraw VerifyTreeDraftRow(
+        std::span<double> logits,
+        std::span<Token> order,
+        double temperature,
+        double top_p,
+        std::span<const TreeDraftProposal> kids,
+        const std::function<double()>& next_uniform) const noexcept;
+    [[nodiscard]] TreeDraftVerifyDiagnostics GetTreeDraftVerifyDiagnostics() const noexcept;
+    // Wave-15M Seam 3: opt-in CPU quantized placement hook invoking `DispatchPq2Q8GemvB1B4`.
+    [[nodiscard]] bool DispatchPq2PlacementRow(
+        const std::uint8_t* weights,
+        const std::uint8_t* activations,
+        float* output,
+        std::size_t rows,
+        std::size_t columns,
+        unsigned batch,
+        bool* out_used_avx2 = nullptr) const noexcept;
+    // Wave-15M Rank #2: owned session prefix-cache lease renewal (`RadixPrefixCache::RefreshSoftLease`).
+    bool RefreshCachedPrefixSoftLease(std::string_view cache_scope,
+                                      std::span<const Token> prefix,
+                                      std::string_view session_id,
+                                      std::uint64_t ttl_ms = 0);
+    [[nodiscard]] RadixSoftLeaseDiagnostics GetRadixSoftLeaseDiagnostics() const noexcept;
+    // Wave-15M lane05: native `sonder.runtime.kv_prefix_hint/1` receiver dispatch & scope auth.
+    bool AuthorizeKvPrefixHintScope(const KvPrefixHintIdentity& owner,
+                                    std::string_view calibration_sha256,
+                                    std::string_view prefix_sha256,
+                                    std::uint64_t shared_bytes,
+                                    std::uint64_t selection_epoch,
+                                    std::uint64_t policy_epoch,
+                                    std::uint64_t revision,
+                                    std::uint64_t generation,
+                                    std::span<const Token> tokens);
+    [[nodiscard]] KvPrefixHintOutcome ApplyKvPrefixHintJson(
+        const KvPrefixHintIdentity& auth,
+        std::string_view json);
+    // Wave-15O Orphan #1: advance floor and revoke active soft leases in L1 & linked L2.
+    [[nodiscard]] bool RevokeKvPrefixHintGeneration(
+        const KvPrefixHintIdentity& auth,
+        std::uint64_t minimum_generation);
+    [[nodiscard]] bool RevokeKvPrefixHintJson(
+        const KvPrefixHintIdentity& auth,
+        std::string_view json);
+    [[nodiscard]] bool RevokeKvPrefixHintByPrincipalScope(
+        std::string_view principal,
+        std::string_view scope,
+        std::uint64_t minimum_generation) noexcept;
+    // Wave-15O Orphan #2: authenticated foreground prefix-checkpoint publication (request_soft_lease=false).
+    // Wave-15Q: preserves optional dft_state_blob & mtp_pending_h (rejecting non-finite floats).
+    [[nodiscard]] bool PublishVerifiedForegroundPrefix(
+        const KvPrefixHintBinding& verified_binding,
+        std::span<const std::uint8_t> state_blob,
+        double estimated_recompute_ms = 0.0,
+        std::span<const std::uint8_t> dft_state_blob = {},
+        std::span<const float> mtp_pending_h = {});
+    // Wave-15Q Group C #1: owner-authenticated read-only inspection of resident KV prefix hints.
+    [[nodiscard]] std::optional<KvPrefixHintInspectMetrics> InspectKvPrefixHint(
+        const KvPrefixHintIdentity& owner_identity) const;
+    // Wave-15R: principal+scope inspection with optional exact model/tokenizer/chat_template filters.
+    [[nodiscard]] std::optional<KvPrefixHintInspectMetrics> InspectKvPrefixHintByPrincipalScope(
+        std::string_view principal,
+        std::string_view scope,
+        std::string_view model_filter = {},
+        std::string_view tokenizer_filter = {},
+        std::string_view chat_template_filter = {}) const;
+    // Wave-15R: wires RadixPrefixCache::SetClock across both L2 radix_cache and L1 kv_hint_receiver.
+    void SetRadixCacheClock(std::function<std::uint64_t()> clock_ms);
+    [[nodiscard]] std::size_t GetPendingL2HintRevokeCount() const noexcept;
+    // Wave-15Q Group B / C #2: pin-verified W2 repack execution tier selection (zero VRAM probes).
+    [[nodiscard]] W2RepackTierDecision PlanW2RepackTier(
+        std::size_t group_count,
+        const sonder::inference::VulkanIgpuPin& pin,
+        std::span<const sonder::inference::VulkanIgpuPin::Observed> observed_devices,
+        double ccd1_us_per_group = 0.15071,
+        bool training_active_zero_vram = false,
+        double igpu_us_per_group = 0.02533,
+        double igpu_dispatch_overhead_us = 40.0) const noexcept;
+    void NotifyKvPrefixHintForegroundStart() noexcept;
+    void NotifyKvPrefixHintForegroundEnd();
+    // Wave-15P: reaps expired soft-leased prefix hints in L1 and drains pending L2 revocations.
+    bool TickKvPrefixHints() noexcept;
+    // Wave-15M Rank #6: live cache-policy reconfiguration (`RadixPrefixCache::SetPolicy`).
+    RadixCachePolicySnapshot UpdateRadixCachePolicy(const RadixCachePolicyUpdate& update);
+    [[nodiscard]] RadixCachePolicySnapshot GetRadixCachePolicySnapshot() const noexcept;
+    // Wave-15M lane03: hybrid Q4_0+PQ2_0 MoE tier planner and execution wrappers.
+    bool BindHybridRoutedBank(const void* const* expert_ptrs,
+                              const std::size_t* expert_bytes,
+                              const std::uint64_t* expert_freq,
+                              int num_experts,
+                              int width,
+                              int ffn,
+                              std::size_t vcache_budget_bytes,
+                              bool had32 = false);
+    [[nodiscard]] bool ExecuteHybridRoutedMoe(int batch, int slots,
+                                              const int (&ids)[4][3],
+                                              const float (&weights)[4][3],
+                                              const void* x_jq8, std::size_t nx,
+                                              void* hidden_jq8, std::size_t nh,
+                                              float* y, std::size_t ny) noexcept;
+    [[nodiscard]] bool ComputeHybridMoeTierPlan(
+        const std::uint64_t* expert_freq,
+        int num_experts,
+        std::size_t q4_expert_bytes,
+        std::size_t pq2_expert_bytes,
+        std::size_t vcache_budget_bytes,
+        std::uint8_t* out_tier) const noexcept;
+    [[nodiscard]] HybridMoeVcacheDiagnostics GetHybridMoeVcacheDiagnostics() const noexcept;
+
+    [[nodiscard]] CplmDiagnostics GetCplmDiagnostics() const noexcept;
+    [[nodiscard]] SwaRollbackDiagnostics GetSwaRollbackDiagnostics() const noexcept;
+    [[nodiscard]] SuffixCostDiagnostics GetSuffixCostDiagnostics() const noexcept;
+    [[nodiscard]] ConcurrentSpecCostDiagnostics GetConcurrentSpecCostDiagnostics() const noexcept;
 
 private:
     struct Impl;
@@ -1215,6 +2429,15 @@ struct TokenLogprobInfo {
     float logprob = 0.0F;
     std::vector<std::pair<Token, float>> top_logprobs;
     SampledProbInfo sampled_prob{};
+    bool has_cplm_copy_gate = false;
+    float cplm_copy_gate = 0.0F;
+    bool has_cplm_telemetry = false;
+    std::string cplm_lex_format{};
+    std::uint64_t cplm_lex_resident_bytes = 0;
+    float cplm_novel_lex_alpha = 0.0F;
+    float cplm_support_tilt = 0.0F;
+    float cplm_dirichlet_lam_bi = 0.0F;
+    std::uint64_t cplm_touched_vocab = 0;
 };
 
 // Computes exact log-softmax logprob for `chosen_token` and up to `top_k`
@@ -1255,6 +2478,7 @@ struct PrefixSlotMeta {
     std::int32_t id = 0;
     std::vector<Token> tokens;
     std::string session_key;
+    std::string cache_scope;
     std::uint64_t last_used = 0;
     // KV ownership (kv.sequence.usage). `owner_tag` is the request that last held
     // the slot (it stays after release); `last_active_ms` is the steady clock in ms
@@ -1269,14 +2493,15 @@ struct SlotSelection {
     std::size_t matched_prefix = 0;  // clamped to min(lcp, prompt.size() - 1)
 };
 
-// Selects a KV slot for `prompt` and optional `session_key`:
-//   1. Exact non-empty `session_key` match
-//   2. Longest common token prefix (> 0), tie-broken by most recently used
-//   3. Least recently used slot (lowest `last_used`)
+// Selects a KV slot for `prompt`, optional `session_key`, and tenant `cache_scope`:
+//   1. Exact non-empty `session_key` match within the same `cache_scope`
+//   2. Longest common token prefix (> 0) within the same `cache_scope`, tie-broken by MRU
+//   3. Least recently used slot (lowest `last_used`, with `matched_prefix = 0`)
 // `matched_prefix` is clamped to `prompt.size() - 1` (0 when prompt has <= 1
 // token) so at least one prompt token is always decoded for fresh logits.
 [[nodiscard]] SlotSelection SelectPrefixSlot(std::span<const PrefixSlotMeta> slots, std::span<const Token> prompt,
-                                             std::string_view session_key) noexcept;
+                                             std::string_view session_key,
+                                             std::string_view cache_scope = {}) noexcept;
 
 // Fast, allocation-light rolling 4-gram / 3-gram self-speculation matcher.
 // Stores indices into the caller's token history in flat fixed-size hash tables
