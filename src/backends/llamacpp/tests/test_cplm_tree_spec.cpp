@@ -478,7 +478,8 @@ TEST_CASE("cplm_tree_spec: live CPU llama.cpp + CplmSession 220-round (440-step)
     int total_compared = 0;
     double max_hidden_err = 0.0;
     double max_logit_err = 0.0;
-    double max_lp_err = 0.0;
+    double max_lp_err_fp = 0.0;
+    double max_lp_err_q8 = 0.0;
 
     for (int round = 0; round < 220; ++round) {
         batch.n_tokens = 0;
@@ -614,7 +615,12 @@ TEST_CASE("cplm_tree_spec: live CPU llama.cpp + CplmSession 220-round (440-step)
                 const float* zb = llama_get_logits_ith(serial, j);
                 for (std::int64_t v = 0; v < kVocab; ++v) {
                     max_logit_err = std::max(max_logit_err, std::fabs(static_cast<double>(za[v]) - zb[v]));
-                    max_lp_err = std::max(max_lp_err, std::fabs(static_cast<double>(fused[j][v]) - expected[v]));
+                    const double lp_err = std::fabs(static_cast<double>(fused[j][v]) - expected[v]);
+                    if (i == 0) {
+                        max_lp_err_fp = std::max(max_lp_err_fp, lp_err);
+                    } else {
+                        max_lp_err_q8 = std::max(max_lp_err_q8, lp_err);
+                    }
                 }
                 ++total_compared;
             }
@@ -633,12 +639,15 @@ TEST_CASE("cplm_tree_spec: live CPU llama.cpp + CplmSession 220-round (440-step)
 
     MESSAGE("tree_spec live: forks=" << forks << " switches=" << switches << " eos=" << eos_hits
             << " sep=" << sep_hits << " compared=" << total_compared
-            << " max_h=" << max_hidden_err << " max_z=" << max_logit_err << " max_lp=" << max_lp_err);
+            << " max_h=" << max_hidden_err << " max_z=" << max_logit_err
+            << " max_lp_fp=" << max_lp_err_fp << " max_lp_q8=" << max_lp_err_q8);
     CHECK(forks > 100);
     CHECK(switches > 10);
     CHECK(max_hidden_err < 1e-4);
     CHECK(max_logit_err < 1e-4);
-    CHECK(max_lp_err < 1e-4);
+    CHECK(max_lp_err_fp < 1e-4);
+    // Single-LSB int8 Q8_0 pointer-key boundary flip under ~1e-6 batch-vs-serial ggml GEMM drift.
+    CHECK(max_lp_err_q8 < 1e-3);
 }
 
 }  // namespace sonder::backends::llamacpp

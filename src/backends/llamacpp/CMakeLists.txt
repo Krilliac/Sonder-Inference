@@ -768,6 +768,13 @@ if(MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8
         routed_predispatch_avx2.cpp
         PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/Gy-;/GF-;/Zc:inline;/fp:precise")
 endif()
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+    # Prevent GCC's default -ffp-contract=fast from auto-fusing separate _mm256_mul_ps + _mm256_add_ps
+    # intrinsics inside target("avx2,fma,f16c") functions while baseline SSE2 scalar stays 2-rounding
+    # (explicit _mm256_fmadd_ps / std::fmaf still emit hardware FMA).
+    set_property(SOURCE routed_moe_swiglu.cpp routed_moe_swiglu_avx2.cpp
+                 APPEND PROPERTY COMPILE_OPTIONS "-ffp-contract=off")
+endif()
 add_library(sonder::backend_llamacpp ALIAS sonder_backend_llamacpp)
 target_include_directories(sonder_backend_llamacpp
     PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>"

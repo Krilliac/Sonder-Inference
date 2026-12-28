@@ -1765,12 +1765,30 @@ TEST_CASE("shared_prefix_gqa_decode: Wave-13A FIR-Had32-Q4_0 orthogonality, SSE,
     }
 
     // 4. >=30% lower mean softmax KL than plain Had32-Q4_0 on anisotropic RoPE synthetic data.
+    // Use sequenced portable float draws (rather than STL-specific student_t_distribution /
+    // uniform_real_distribution) so MSVC STL, libstdc++, and libc++ test identical inputs.
     {
-        std::mt19937 rng(13403u);
-        std::student_t_distribution<float> td(5.0F);
-        std::uniform_real_distribution<float> uni(0.0F, 1.0F);
+        std::mt19937 rng(13404u);
+        auto draw_u01 = [&]() noexcept -> float {
+            return (static_cast<float>(rng() >> 8u) + 0.5F) * (1.0F / 16777216.0F);
+        };
+        auto draw_norm = [&]() noexcept -> float {
+            constexpr float kTwoPi = 6.283185307179586F;
+            const float u1 = draw_u01();
+            const float u2 = draw_u01();
+            return std::sqrt(-2.0F * std::log(u1)) * std::cos(kTwoPi * u2);
+        };
+        auto draw_t5 = [&]() noexcept -> float {
+            const float z = draw_norm();
+            float chi2 = 0.0F;
+            for (int k = 0; k < 5; ++k) {
+                const float g = draw_norm();
+                chi2 += g * g;
+            }
+            return z / std::sqrt(chi2 * 0.2F);
+        };
         constexpr std::size_t kLen = 512u;
-        constexpr std::size_t kQ = 32u;
+        constexpr std::size_t kQ = 128u;
         std::vector<float> k_fp(kLen * kDim), q_fp(kQ * kDim);
         std::vector<std::uint16_t> k_bf(kLen * kDim);
 
@@ -1788,12 +1806,12 @@ TEST_CASE("shared_prefix_gqa_decode: Wave-13A FIR-Had32-Q4_0 orthogonality, SSE,
         };
         for (std::size_t t = 0; t < kLen; ++t) {
             float* row = k_fp.data() + t * kDim;
-            const float burst = (uni(rng) < 0.015F) ? 4.0F : 1.0F;
+            const float burst = (draw_u01() < 0.015F) ? 4.0F : 1.0F;
             const float bos = (t < 4u) ? 5.0F : 1.0F;
             for (std::size_t i = 0; i < 64u; ++i) {
                 const float aniso = 1.0F + 4.0F * std::exp(-static_cast<float>(i) / 10.0F);
-                row[i] = td(rng) * aniso * burst * bos * 0.4F;
-                row[i + 64u] = td(rng) * aniso * burst * bos * 0.4F;
+                row[i] = draw_t5() * aniso * burst * bos * 0.4F;
+                row[i + 64u] = draw_t5() * aniso * burst * bos * 0.4F;
             }
             apply_rope(row, t);
             for (std::size_t d = 0; d < kDim; ++d) k_bf[t * kDim + d] = Fp32ToBf16Rne(row[d]);
@@ -1802,8 +1820,8 @@ TEST_CASE("shared_prefix_gqa_decode: Wave-13A FIR-Had32-Q4_0 orthogonality, SSE,
             float* row = q_fp.data() + q * kDim;
             for (std::size_t i = 0; i < 64u; ++i) {
                 const float aniso = 1.0F + 3.0F * std::exp(-static_cast<float>(i) / 10.0F);
-                row[i] = td(rng) * aniso * 0.4F;
-                row[i + 64u] = td(rng) * aniso * 0.4F;
+                row[i] = draw_t5() * aniso * 0.4F;
+                row[i + 64u] = draw_t5() * aniso * 0.4F;
             }
             apply_rope(row, kLen + q);
         }

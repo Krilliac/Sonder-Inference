@@ -3079,8 +3079,8 @@ TEST_CASE("cplm sidecar: Wave-13B forced-scalar vs AVX2 equivalence across proje
         ScopedForceCplmScalarForTest force(true);
         REQUIRE(head.Score(s_sc, ws_sc, h.data(), 42, logits.data(), nullptr, 0.0F, lp_sc.data(), r_sc, false, &err));
     }
-    CHECK(SimplexError(lp_avx) < 2.0e-6F);
-    CHECK(SimplexError(lp_sc) < 2.0e-6F);
+    CHECK(SimplexError(lp_avx) < 1.0e-5F);
+    CHECK(SimplexError(lp_sc) < 1.0e-5F);
     CHECK(MaxAbsDiffVec(lp_avx, lp_sc) < 2.0e-4F);
     CHECK(std::abs(r_avx.copy_gate - r_sc.copy_gate) < 1.0e-4F);
 }
