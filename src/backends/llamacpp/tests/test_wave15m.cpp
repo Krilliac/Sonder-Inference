@@ -1007,12 +1007,19 @@ TEST_CASE("wave15m R3 end-to-end: LoadFromMemory 12f_decl/lazy_pregate, Truncate
     const std::string p_hex(64u, 'a'), s_hex(64u, 'b'), pr_hex(64u, 'c'), cal_hex(64u, 'd');
     KvPrefixHintIdentity hid{p_hex, s_hex, "m", "t", "chat"};
     const std::vector<Token> htoks{10, 20, 30};
-    REQUIRE(be.AuthorizeKvPrefixHintScope(hid, cal_hex, pr_hex, 4096u, 1u, 1u, 1u, 1u, htoks));
     const std::string hjson = MakeHintJson(p_hex, s_hex, pr_hex, cal_hex, 4096u, 1u, 1u, 1u, 1u, 5000u);
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    REQUIRE(be.AuthorizeKvPrefixHintScope(hid, cal_hex, pr_hex, 4096u, 1u, 1u, 1u, 1u, htoks));
     CHECK(be.ApplyKvPrefixHintJson(hid, hjson) == KvPrefixHintOutcome::kMiss);
     be.NotifyKvPrefixHintForegroundStart();
     CHECK(be.ApplyKvPrefixHintJson(hid, hjson) == KvPrefixHintOutcome::kBusy);
     be.NotifyKvPrefixHintForegroundEnd();
+#else
+    CHECK_FALSE(be.AuthorizeKvPrefixHintScope(hid, cal_hex, pr_hex, 4096u, 1u, 1u, 1u, 1u, htoks));
+    CHECK(be.ApplyKvPrefixHintJson(hid, hjson) == KvPrefixHintOutcome::kDenied);
+    be.NotifyKvPrefixHintForegroundStart();
+    be.NotifyKvPrefixHintForegroundEnd();
+#endif
 
 #if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     if (HasRoutedMoeAvx2Support()) {

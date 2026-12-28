@@ -378,12 +378,13 @@ TEST_CASE("wave15q Group A2 & C1: dft_state_blob/mtp_pending_h preservation and 
     LlamaCppBackend be;
     const KvPrefixHintIdentity auth{p_hex, s_hex, "m1", "t1", "c1"};
     const KvPrefixHintBinding binding{auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, toks};
-    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, toks));
-
-    // Non-finite mtp_pending_h rejected fail-closed.
     const std::vector<float> bad_nan{1.0f, std::numeric_limits<float>::quiet_NaN()};
     const std::vector<float> bad_inf{std::numeric_limits<float>::infinity()};
     const std::vector<float> bad_ninf{-std::numeric_limits<float>::infinity()};
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, toks));
+
+    // Non-finite mtp_pending_h rejected fail-closed.
     CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_nan));
     CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_inf));
     CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_ninf));
@@ -405,6 +406,15 @@ TEST_CASE("wave15q Group A2 & C1: dft_state_blob/mtp_pending_h preservation and 
     CHECK(insp->token_count == toks.size());
     CHECK_FALSE(insp->soft_lease_active);
     CHECK(insp->recompute_ms == doctest::Approx(3.5));
+#else
+    (void)expected_payload;
+    CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, toks));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_nan));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_inf));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 1.0, dft_blob, bad_ninf));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, state_blob, 3.5, dft_blob, mtp_h));
+    CHECK_FALSE(be.InspectKvPrefixHint(auth).has_value());
+#endif
 
     // CoreBackend bridge: publish with dft_state_blob + mtp_pending_h and inspect via si::inspect_llamacpp_kv_prefix_hint.
     DummyNonLlamaBackend dummy;
@@ -441,23 +451,29 @@ TEST_CASE("wave15q Group A2 & C1: dft_state_blob/mtp_pending_h preservation and 
     cb.dft_state_blob = dft_blob;
     cb.mtp_pending_h = mtp_h;
 
-    REQUIRE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, cb));
-    // Reject non-finite mtp_pending_h through CoreBackend too.
     si::LlamaCppVerifiedPrefixBinding bad_cb = cb;
     bad_cb.mtp_pending_h = bad_nan;
-    CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, bad_cb, state_blob, 2.0));
-    REQUIRE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, cb, state_blob, 2.0));
-
     si::LlamaCppKvPrefixHintIdentity live_owner{p_hex, s_hex, model_id, "t1", "c1"};
     CHECK_FALSE(si::inspect_llamacpp_kv_prefix_hint(*core, "wrong-model", live_owner).has_value());
     si::LlamaCppKvPrefixHintIdentity bad_owner = live_owner;
     bad_owner.chat_template = "wrong-template";
     CHECK_FALSE(si::inspect_llamacpp_kv_prefix_hint(*core, model_id, bad_owner).has_value());
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    REQUIRE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, cb));
+    // Reject non-finite mtp_pending_h through CoreBackend too.
+    CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, bad_cb, state_blob, 2.0));
+    REQUIRE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, cb, state_blob, 2.0));
 
     const auto core_insp = si::inspect_llamacpp_kv_prefix_hint(*core, model_id, live_owner);
     REQUIRE(core_insp.has_value());
     CHECK(core_insp->payload_bytes == expected_payload);
     CHECK(core_insp->token_count == cb.tokens.size());
+#else
+    CHECK_FALSE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, cb));
+    CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, bad_cb, state_blob, 2.0));
+    CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, cb, state_blob, 2.0));
+    CHECK_FALSE(si::inspect_llamacpp_kv_prefix_hint(*core, model_id, live_owner).has_value());
+#endif
 
     // Live CoreBackend invalidate_llamacpp_prefix exercises EraseCachedPrefix -> RequestSuffixResetAsync().
     const std::array<si::TokenId, 4> inv_pfx{1, 2, 3, 4};
@@ -706,14 +722,21 @@ TEST_CASE("wave15q Group C3 & C4: ActiveGroupCount & pinned_entries production d
     const KvPrefixHintIdentity auth{p_hex, s_hex, "m1", "t1", "c1"};
     const KvPrefixHintBinding binding{auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks};
     const std::vector<std::uint8_t> blob(64u, 0x44u);
+    const std::string hint = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, 128u, 1u, 1u, 5000u);
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks));
     REQUIRE(be.PublishVerifiedForegroundPrefix(binding, blob, 1.0));
-    const std::string hint = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, 128u, 1u, 1u, 5000u);
     REQUIRE(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kAccepted);
     const auto hint_insp = be.InspectKvPrefixHint(auth);
     REQUIRE(hint_insp.has_value());
     CHECK(hint_insp->soft_lease_active);
     CHECK(be.GetRadixSoftLeaseDiagnostics().hint_pinned_entries == 0u);
+#else
+    CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, 1.0));
+    CHECK(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kDenied);
+    CHECK_FALSE(be.InspectKvPrefixHint(auth).has_value());
+#endif
 
     // Real RAII hard-pinned entry in radix_cache projects pinned_entries==1 across
     // GetRadixSoftLeaseDiagnostics(), InspectCachedPrefix(), and FormatCachedPrefixExplanationJson().

@@ -1224,10 +1224,18 @@ TEST_CASE("wave15o Group C: all 4 Wave-11 SI AST orphans through real production
         const KvPrefixHintIdentity auth{p_hex, s_hex, "m1", "t1", "c1"};
         const std::vector<Token> tokens{10, 20, 30, 40};
         const std::uint64_t bytes = 4096u;
-        REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
-
         KvPrefixHintBinding binding{auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens};
         const std::vector<std::uint8_t> blob(64u, 0x5Au);
+        const std::string hint_g1 = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, bytes, 1u, 1u, 1000u);
+        const std::string bad_revoke =
+            "{\"minimum_generation\":2,\"principal_sha256\":\"" + std::string(64u, 'f') +
+            "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
+        const std::string ok_revoke =
+            "{\"minimum_generation\":2,\"principal_sha256\":\"" + p_hex +
+            "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+        REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
+
         // Empty blob, mismatched binding, and negative/NaN estimated_recompute_ms rejected fail-closed.
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, {}));
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, -0.5));
@@ -1238,27 +1246,28 @@ TEST_CASE("wave15o Group C: all 4 Wave-11 SI AST orphans through real production
         // Valid StoreResident succeeds with request_soft_lease=false.
         REQUIRE(be.PublishVerifiedForegroundPrefix(binding, blob, 1.25));
 
-        const std::string hint_g1 = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, bytes, 1u, 1u, 1000u);
         CHECK(be.ApplyKvPrefixHintJson(auth, hint_g1) == KvPrefixHintOutcome::kAccepted);
         // Consumed binding cannot overwrite resident entry via StoreResident.
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob));
 
         // Revocation JSON validation: wrong principal/scope/schema/floor rejected.
-        const std::string bad_revoke =
-            "{\"minimum_generation\":2,\"principal_sha256\":\"" + std::string(64u, 'f') +
-            "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
         CHECK_FALSE(be.RevokeKvPrefixHintJson(auth, bad_revoke));
         CHECK_FALSE(be.RevokeKvPrefixHintGeneration(auth, 0u));
         CHECK(be.RevokeKvPrefixHintGeneration(auth, 1u));
 
         // Valid revocation advances floor to 2 and revokes active lease.
-        const std::string ok_revoke =
-            "{\"minimum_generation\":2,\"principal_sha256\":\"" + p_hex +
-            "\",\"schema\":\"sonder.runtime.kv_prefix_revoke/1\",\"scope_sha256\":\"" + s_hex + "\"}";
         CHECK(be.RevokeKvPrefixHintJson(auth, ok_revoke));
         // Stale gen=1 hint is now denied after floor bumped to 2.
         CHECK(be.ApplyKvPrefixHintJson(auth, hint_g1) == KvPrefixHintOutcome::kDenied);
         CHECK_FALSE(be.RevokeKvPrefixHintGeneration(auth, 1u));
+#else
+        CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
+        CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, 1.25));
+        CHECK(be.ApplyKvPrefixHintJson(auth, hint_g1) == KvPrefixHintOutcome::kDenied);
+        CHECK_FALSE(be.RevokeKvPrefixHintJson(auth, bad_revoke));
+        CHECK_FALSE(be.RevokeKvPrefixHintJson(auth, ok_revoke));
+        CHECK_FALSE(be.RevokeKvPrefixHintGeneration(auth, 1u));
+#endif
 
         // Core Backend wrapper `revoke_llamacpp_kv_prefix_hint_json` fails closed cleanly with no active runtime.
         auto core_be = si::make_llamacpp_backend();

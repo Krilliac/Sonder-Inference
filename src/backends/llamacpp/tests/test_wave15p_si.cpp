@@ -279,10 +279,12 @@ TEST_CASE("wave15p Group A: foreground binding match, PublishVerifiedForegroundP
     {
         LlamaCppBackend be;
         const KvPrefixHintIdentity auth{p_hex, s_hex, "m1", "t1", "c1"};
-        REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, tokens));
-
         KvPrefixHintBinding binding{auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, tokens};
         const std::vector<std::uint8_t> blob(64u, 0x7Au);
+        const std::string hint = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, 256u, 1u, 1u, 5000u);
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+        REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, tokens));
+
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, {}));
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, -1.0));
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, std::numeric_limits<double>::quiet_NaN()));
@@ -294,9 +296,14 @@ TEST_CASE("wave15p Group A: foreground binding match, PublishVerifiedForegroundP
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(wrong_scope, blob));
         REQUIRE(be.PublishVerifiedForegroundPrefix(binding, blob, 2.5));
 
-        const std::string hint = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, 256u, 1u, 1u, 5000u);
         CHECK(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kAccepted);
         CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, 2.5));
+#else
+        (void)other_scope;
+        CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, 256u, 1u, 1u, 1u, 1u, tokens));
+        CHECK_FALSE(be.PublishVerifiedForegroundPrefix(binding, blob, 2.5));
+        CHECK(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kDenied);
+#endif
     }
 
     // 3) CoreBackend bridge `si::publish_llamacpp_verified_foreground_prefix` rejects non-LlamaCpp
@@ -342,6 +349,7 @@ TEST_CASE("wave15p Group A: foreground binding match, PublishVerifiedForegroundP
 
         cb.model = model_id;
         CHECK_FALSE(si::authorize_llamacpp_kv_prefix_hint(*core, "wrong-model-id", cb));
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
         REQUIRE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, cb));
         REQUIRE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, cb, blob, 1.5));
 
@@ -364,6 +372,10 @@ TEST_CASE("wave15p Group A: foreground binding match, PublishVerifiedForegroundP
         const auto stale_rev_res = core->revoke_kv_prefix_hint_json(stale_revoke);
         REQUIRE(stale_rev_res.ok());
         CHECK_FALSE(stale_rev_res.value());
+#else
+        CHECK_FALSE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, cb));
+        CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, cb, blob, 1.5));
+#endif
         loaded.value().reset();
     }
 }
@@ -611,14 +623,21 @@ TEST_CASE("wave15p Group C: all 4 Wave-12 SI AST orphans via real production cal
         // Also exercise the real LlamaCppBackend::TickKvPrefixHints() caller with a short real TTL.
         LlamaCppBackend be;
         const KvPrefixHintIdentity be_auth{p_hex, s_hex, "m1", "t1", "c1"};
-        REQUIRE(be.AuthorizeKvPrefixHintScope(be_auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks));
         const KvPrefixHintBinding be_b{be_auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks};
         const std::vector<std::uint8_t> blob(64u, 0x33u);
-        REQUIRE(be.PublishVerifiedForegroundPrefix(be_b, blob, 1.0));
         const std::string short_hint = MakeCanonicalHintJson(p_hex, s_hex, cal_sha, pfx_sha, 128u, 1u, 1u, 10u);
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+        REQUIRE(be.AuthorizeKvPrefixHintScope(be_auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks));
+        REQUIRE(be.PublishVerifiedForegroundPrefix(be_b, blob, 1.0));
         CHECK(be.ApplyKvPrefixHintJson(be_auth, short_hint) == KvPrefixHintOutcome::kAccepted);
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
         CHECK(be.TickKvPrefixHints());
+#else
+        CHECK_FALSE(be.AuthorizeKvPrefixHintScope(be_auth, cal_sha, pfx_sha, 128u, 1u, 1u, 1u, 1u, toks));
+        CHECK_FALSE(be.PublishVerifiedForegroundPrefix(be_b, blob, 1.0));
+        CHECK(be.ApplyKvPrefixHintJson(be_auth, short_hint) == KvPrefixHintOutcome::kDenied);
+        CHECK_FALSE(be.TickKvPrefixHints());
+#endif
     }
 
     // Orphan #2: SuffixMatcher::ResetAll clears cross-request session_ring_ + ResetSuffixMatcher caller.

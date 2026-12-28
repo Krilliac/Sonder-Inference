@@ -395,6 +395,7 @@ TEST_CASE("wave15r: live HTTP POST /v1/sonder/kv-prefix/inspect & /v1/sonder/w2-
         CHECK(obj.size() == 11u);
         CHECK(obj.find("ok")->as_bool());
         CHECK(obj.find("schema")->as_string() == "sonder.inference.kv_prefix_inspect_receipt/1");
+        REQUIRE(obj.find("found") != nullptr);
         CHECK_FALSE(obj.find("found")->as_bool());
         CHECK(obj.find("payload_bytes")->as_uint() == 0u);
         CHECK(obj.find("dft_state_blob_bytes")->as_uint() == 0u);
@@ -426,6 +427,7 @@ TEST_CASE("wave15r: live HTTP POST /v1/sonder/kv-prefix/inspect & /v1/sonder/w2-
     binding.mtp_pending_h = {0.25F, -0.5F, 1.0F, 2.0F};
     std::vector<std::uint8_t> state_blob(100u, 0x11u);
 
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
     REQUIRE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, binding));
     REQUIRE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, binding, state_blob, 2.5));
 
@@ -464,6 +466,25 @@ TEST_CASE("wave15r: live HTTP POST /v1/sonder/kv-prefix/inspect & /v1/sonder/w2-
         REQUIRE_MESSAGE(rm.status == 200, rm.body);
         CHECK_FALSE(rm.parsed().as_object().find("found")->as_bool());
     }
+#else
+    CHECK_FALSE(si::authorize_llamacpp_kv_prefix_hint(*core, model_id, binding));
+    CHECK_FALSE(si::publish_llamacpp_verified_foreground_prefix(*core, model_id, binding, state_blob, 2.5));
+    {
+        const std::string inspect_filtered =
+            "{\"schema\":\"sonder.runtime.kv_prefix_inspect/1\","
+            "\"principal_sha256\":\"" + p_hex + "\","
+            "\"scope_sha256\":\"" + s_hex + "\","
+            "\"model_id\":\"" + model_id + "\","
+            "\"tokenizer\":\"tok-v1\","
+            "\"chat_template\":\"tpl-v1\"}";
+        const HttpReply r = HttpPost(port, "/v1/sonder/kv-prefix/inspect", inspect_filtered, sopts.token);
+        REQUIRE_MESSAGE(r.status == 200, r.body);
+        const auto obj = r.parsed().as_object();
+        CHECK(obj.size() == 11u);
+        REQUIRE(obj.find("found") != nullptr);
+        CHECK_FALSE(obj.find("found")->as_bool());
+    }
+#endif
 
     // Strict validation rejections (400) for w2-repack/plan.
     CHECK(HttpPost(port, "/v1/sonder/w2-repack/plan",
@@ -675,18 +696,21 @@ TEST_CASE("wave15r: Wave-14 AST orphan #1 SetClock via KvPrefixHintReceiver & Ll
     CHECK_FALSE(rx.InspectByPrincipalScope(p_hex, s_hex, "wrong-model").has_value());
 
     // LlamaCppBackend::SetRadixCacheClock updates both L2 radix_cache and L1 kv_hint_receiver.
-    LlamaCppBackend be;
     std::atomic<std::uint64_t> be_now{5000u};
+    std::atomic<std::uint64_t> lower_now{100u};
+    LlamaCppBackend be;
     be.SetRadixCacheClock([&]() { return be_now.load(); });
     KvPrefixHintIdentity auth{p_hex, s_hex, "m", "t", "c"};
     const std::array<Token, 4> toks{1, 2, 3, 4};
-    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_hex, pfx_hex, 64u, 1u, 1u, 1u, 1u, toks));
     KvPrefixHintBinding vb{auth, cal_hex, pfx_hex, 64u, 1u, 1u, 1u, 1u, {1, 2, 3, 4}};
     const std::array<std::uint8_t, 16> blob{};
     const std::array<std::uint8_t, 8> dft{};
     const std::array<float, 2> mtp{0.5F, -0.5F};
-    REQUIRE(be.PublishVerifiedForegroundPrefix(vb, blob, 1.0, dft, mtp));
     const std::string hint = MakeCanonicalHintJson(p_hex, s_hex, cal_hex, pfx_hex, 64u, 1u, 1u, 500u);
+    const std::string hint2 = MakeCanonicalHintJson(p_hex, s_hex, cal_hex, pfx_hex, 64u, 1u, 2u, 1000u);
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_hex, pfx_hex, 64u, 1u, 1u, 1u, 1u, toks));
+    REQUIRE(be.PublishVerifiedForegroundPrefix(vb, blob, 1.0, dft, mtp));
     CHECK(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kAccepted);
     auto insp_active = be.InspectKvPrefixHintByPrincipalScope(p_hex, s_hex, "m", "t", "c");
     REQUIRE(insp_active.has_value());
@@ -701,17 +725,24 @@ TEST_CASE("wave15r: Wave-14 AST orphan #1 SetClock via KvPrefixHintReceiver & Ll
     CHECK_FALSE(insp_expired->soft_lease_active);
 
     // Swapping to a lower clock epoch via SetClock must preempt active leases from the higher epoch.
-    const std::string hint2 = MakeCanonicalHintJson(p_hex, s_hex, cal_hex, pfx_hex, 64u, 1u, 2u, 1000u);
     REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_hex, pfx_hex, 64u, 1u, 1u, 2u, 1u, toks));
     CHECK(be.ApplyKvPrefixHintJson(auth, hint2) == KvPrefixHintOutcome::kAccepted);
     auto insp_rearmed = be.InspectKvPrefixHint(auth);
     REQUIRE(insp_rearmed.has_value());
     CHECK(insp_rearmed->soft_lease_active);
-    std::atomic<std::uint64_t> lower_now{100u};
     be.SetRadixCacheClock([&]() { return lower_now.load(); });
     auto insp_preempted = be.InspectKvPrefixHint(auth);
     REQUIRE(insp_preempted.has_value());
     CHECK_FALSE(insp_preempted->soft_lease_active);
+#else
+    CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_hex, pfx_hex, 64u, 1u, 1u, 1u, 1u, toks));
+    CHECK_FALSE(be.PublishVerifiedForegroundPrefix(vb, blob, 1.0, dft, mtp));
+    CHECK(be.ApplyKvPrefixHintJson(auth, hint) == KvPrefixHintOutcome::kDenied);
+    CHECK(be.ApplyKvPrefixHintJson(auth, hint2) == KvPrefixHintOutcome::kDenied);
+    CHECK_FALSE(be.InspectKvPrefixHintByPrincipalScope(p_hex, s_hex, "m", "t", "c").has_value());
+    be.SetRadixCacheClock([&]() { return lower_now.load(); });
+    CHECK_FALSE(be.InspectKvPrefixHint(auth).has_value());
+#endif
 }
 
 TEST_CASE("wave15r: Wave-14 AST orphans #2 & #3 SampleOwnedQ8LmHeadTopK & TrySampleOwnedQ8LmHeadWave15i") {

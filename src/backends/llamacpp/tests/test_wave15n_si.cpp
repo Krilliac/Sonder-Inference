@@ -187,7 +187,6 @@ TEST_CASE("wave15n Group A: RefreshSoftLease false-return yields kMiss on ApplyK
         "[\"sonder.runtime.kv_prefix_hint/1\",\"" + p_hex + "\",\"" + s_hex + "\",\"" +
         pfx_sha + "\"," + std::to_string(bytes) + "," + std::to_string(est_tokens) +
         ",1,1,1,\"" + cal_sha + "\",1000," + std::to_string(slot_hint) + ",1]");
-    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
     const std::string hint_json =
         "{\"calibration_sha256\":\"" + cal_sha +
         "\",\"estimated_shared_tokens\":" + std::to_string(est_tokens) +
@@ -199,8 +198,14 @@ TEST_CASE("wave15n Group A: RefreshSoftLease false-return yields kMiss on ApplyK
         ",\"scope_sha256\":\"" + s_hex +
         "\",\"selection_epoch\":1,\"shared_byte_len\":" + std::to_string(bytes) +
         ",\"slot_hint\":" + std::to_string(slot_hint) + ",\"ttl_ms\":1000}";
+#if defined(SONDER_WAVE15M) && SONDER_WAVE15M
+    REQUIRE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
     // Prefix is NOT in radix_cache -> RefreshSoftLease returns false -> must report kMiss!
     CHECK(be.ApplyKvPrefixHintJson(auth, hint_json) == KvPrefixHintOutcome::kMiss);
+#else
+    CHECK_FALSE(be.AuthorizeKvPrefixHintScope(auth, cal_sha, pfx_sha, bytes, 1u, 1u, 1u, 1u, tokens));
+    CHECK(be.ApplyKvPrefixHintJson(auth, hint_json) == KvPrefixHintOutcome::kDenied);
+#endif
 }
 
 TEST_CASE("wave15n Group A: lane03 residual other-bucket, masked Gumbel merge & Lazy TREE2 guard") {
