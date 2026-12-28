@@ -12397,8 +12397,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             s.ngram_indexed = s.committed_tokens.size();
         }
         s.spec_initialized = true;
-        s.local_matcher_synced = true;
         s.spec_transition.MarkHistorySynced(true);
+        s.local_matcher_synced = s.spec_transition.history_synced();
         return true;
     };
 
@@ -12472,7 +12472,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.spec_initialized = false;
-        s.local_matcher_synced = false;
+        s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
         s.batch_logit_idx = -1;
     };
     std::uint64_t next_admit_order = 1;
@@ -12508,7 +12508,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.committed_tokens.clear();
-        s.local_matcher_synced = false;
+        s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
         if (s.local_suffix_matcher != nullptr) {
             s.local_suffix_matcher->ClearActive();
         }
@@ -13934,6 +13934,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             s.spec_transition.MarkSlotInvalidated();
                             record_spec_transition_delta(s.spec_transition, prev);
                             sync_slot_flags_from_transition(s);
+                            s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
                             s.result.spec_transitioned_during_request = true;
                             s.result.effective_spec_method = "none";
                             s.result.effective_draft_limit = 0;

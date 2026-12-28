@@ -2,6 +2,8 @@
 // (host_memory.hpp). Everything here runs on the monitor thread; nothing runs
 // on the request path except the single bool read in acquire_request().
 #include <algorithm>
+#include <cstdint>
+#include <string>
 #include <utility>
 
 #include "prefix_warmup.hpp"
@@ -135,7 +137,9 @@ bool Supervisor::host_memory_tick() {
                                             "; the floor guard keeps its last state (" +
                                             (host_floor_.admitting() ? "admitting" : "admission closed") +
                                             ") until a reading succeeds",
-                                        {{"floor_bytes", std::to_string(floor.floor_bytes)}}, 1});
+                                        {{"floor_bytes", std::to_string(floor.floor_bytes)},
+                                         {"unknown_samples", std::to_string(host_floor_.unknown_samples())}},
+                                        1});
         return host_floor_.restart_pending() ? restart_if_idle() : false;
     }
     clear_host_warning("host_memory_unknown");

@@ -1,7 +1,9 @@
 #include "host_memory.hpp"
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <string>
 #include <utility>
 
 namespace sonder::inference::llamaserver {
@@ -74,11 +76,14 @@ HostAdmissionVerdict check_host_admission(const HostMemoryAdmissionOptions &opti
     verdict.required_bytes = saturating_add(options.estimated_resident_bytes, options.reserve_bytes);
     const auto &available = memory.available_physical;
     verdict.available_bytes = available.bytes_or(0);
-    const bool physical_short = available.is_known() && *available.value() < verdict.required_bytes;
+    const bool physical_short =
+        available.is_known_zero() || (available.is_known() && *available.value() < verdict.required_bytes);
 
     const std::uint64_t commit_required = saturating_add(options.estimated_commit_bytes, options.reserve_bytes);
-    const bool commit_short = options.estimated_commit_bytes != 0 && memory.available_commit.is_known() &&
-                              *memory.available_commit.value() < commit_required;
+    const bool commit_short =
+        memory.available_commit.is_known_zero() ||
+        (options.estimated_commit_bytes != 0 && memory.available_commit.is_known() &&
+         *memory.available_commit.value() < commit_required);
 
     if (!physical_short && !commit_short) {
         if (!available.is_known()) {

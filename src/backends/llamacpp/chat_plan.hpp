@@ -301,7 +301,8 @@ public:
     // The plan's parser matches tags by id and some text reached it without ids: a chunk without
     // any (the track was not fed or lost sync), or injected bytes whose ids could not be placed.
     [[nodiscard]] bool token_id_loss() const noexcept {
-        return stream_ && stream_->needs_token_ids() && (stream_->token_ids_missing() || track_.ids_lost());
+        return stream_ && stream_->needs_token_ids() &&
+               (stream_->token_ids_missing() || track_.desynced() || track_.ids_lost());
     }
 
 private:
