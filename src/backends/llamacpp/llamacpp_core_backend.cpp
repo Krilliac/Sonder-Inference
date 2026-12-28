@@ -772,6 +772,7 @@ struct RuntimeState {
     std::uint64_t chat_relaxed_tool_schemas = 0;
     std::uint64_t chat_budget_dropped = 0;      // reasoning budget not enforceable on the plan's syntax
     std::uint64_t chat_budget_close_rejected = 0;  // trip where the forced grammar refused the closer
+    std::uint64_t chat_budget_mid_character = 0;  // forced resume with an incomplete UTF-8 character
 
     struct PrefixCheckpointTelemetryRecord {
         bool present = false;
@@ -1057,6 +1058,7 @@ struct RuntimeState {
         kRelaxedSchema,
         kBudgetDropped,
         kBudgetCloseRejected,
+        kBudgetMidCharacter,
         kTokenIdLoss
     };
     void CountChatEvent(ChatEvent ev, std::uint64_t n = 1) {
@@ -1069,6 +1071,7 @@ struct RuntimeState {
             case ChatEvent::kRelaxedSchema: chat_relaxed_tool_schemas += n; break;
             case ChatEvent::kBudgetDropped: chat_budget_dropped += n; break;
             case ChatEvent::kBudgetCloseRejected: chat_budget_close_rejected += n; break;
+            case ChatEvent::kBudgetMidCharacter: chat_budget_mid_character += n; break;
             case ChatEvent::kTokenIdLoss: chat_token_id_losses += n; break;
         }
     }
@@ -1080,6 +1083,7 @@ struct RuntimeState {
                " relaxed_tool_schemas=" + std::to_string(chat_relaxed_tool_schemas) +
                " budget_dropped=" + std::to_string(chat_budget_dropped) +
                " budget_close_rejected=" + std::to_string(chat_budget_close_rejected) +
+               " budget_mid_character=" + std::to_string(chat_budget_mid_character) +
                " token_id_losses=" + std::to_string(chat_token_id_losses);
     }
 
@@ -1672,7 +1676,9 @@ struct RuntimeState {
                         {"baseline_samples", static_cast<std::uint64_t>(agg.suffix_cost.baseline_samples)},
                         {"suffix_samples", static_cast<std::uint64_t>(agg.suffix_cost.suffix_samples)},
                         {"regression_count", static_cast<std::uint64_t>(agg.suffix_cost.regression_count)},
-                        {"cost_paused", agg.suffix_cost.cost_paused}});
+                        {"cost_paused", agg.suffix_cost.cost_paused},
+                        {"latest_matcher_session_ring_compactions",
+                         agg.suffix_cost.latest_matcher_session_ring_compactions}});
                 }
             } else if (has_any_lex_receipt || has_any_richgate || has_any_tree2_draft ||
                        has_any_tree2_budget || has_any_tree2_lazy) {
@@ -3125,6 +3131,9 @@ private:
             // the model write its answer from prompt + reasoning so far.
             llamacpp_detail::BudgetResumeArgs resume;
             resume.prompt = std::move(req.prompt);
+            if (budget_gate->controller().tripped_mid_character()) {
+                count_chat(RuntimeState::ChatEvent::kBudgetMidCharacter);
+            }
             resume.generated = budget_gate->TakeResumeTokens();
             resume.dropped_tail_tokens = budget_gate->dropped_tail_tokens();
             resume.max_tokens = sampling.max_tokens;

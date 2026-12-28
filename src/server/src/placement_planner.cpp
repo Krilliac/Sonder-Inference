@@ -981,6 +981,10 @@ std::string format_mib_list(const std::vector<std::uint64_t>& values) {
 PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector<GpuDeviceInfo>& gpus,
                                    const HostMemory& host, const PlacementPlanRequest& request_in) {
     PlacementPlan plan;
+    if (model.routed_experts && model.routed_experts->active > 0 &&
+        model.routed_experts->active <= model.routed_experts->total) {
+        plan.routed_experts = model.routed_experts;
+    }
     plan.device_policy = request_in.device_policy;
 
     // Keep `gpus` uncompacted so per-backend ggml ordinals (e.g. Vulkan1, ROCm1)
@@ -2571,6 +2575,11 @@ json::Object placement_plan_to_json(const PlacementPlan& plan) {
     spread_obj.set("per_device_split", std::move(per_device_split));
 
     json::Object out;
+    if (plan.routed_experts && plan.routed_experts->active > 0 &&
+        plan.routed_experts->active <= plan.routed_experts->total) {
+        out.set("routed_experts", json::Object{{"total", plan.routed_experts->total},
+                                              {"active", plan.routed_experts->active}});
+    }
     out.set("budget_mib", plan.budget_mib);
     out.set("combined_gpu_vram_mib", plan.combined_gpu_vram_mib);
     out.set("fits_in_vram", plan.fits_in_vram);

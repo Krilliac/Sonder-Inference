@@ -121,6 +121,9 @@ struct PlacementPlan {
     std::vector<std::pair<std::string, std::string>> recommended_env;
     std::vector<std::string> reasons;   // concrete measured/arithmetic rationale for every decision
     std::vector<std::string> warnings;  // runtime, headroom, UMA bandwidth, or partial-offload cautions
+    // Owned copy of validated header metadata (0 < active <= total), not observed
+    // routing or a resident-weight estimate. Absent for unavailable/invalid counts.
+    std::optional<RoutedExpertCounts> routed_experts;
 };
 
 PlacementPlan plan_model_placement(const GgufModelInfo& model, const std::vector<GpuDeviceInfo>& gpus,
