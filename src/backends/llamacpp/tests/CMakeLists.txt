@@ -150,7 +150,7 @@ endif()
 
 add_executable(sonder_llamacpp_integration test_llamacpp_integration.cpp)
 target_link_libraries(sonder_llamacpp_integration PRIVATE
-    sonder::inference sonder_backend_llamacpp sonder_doctest)
+    sonder_backend_llamacpp sonder::inference sonder_doctest)
 target_include_directories(sonder_llamacpp_integration PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/..")
 sonder_set_warnings(sonder_llamacpp_integration)
 add_test(NAME sonder.llamacpp.integration COMMAND sonder_llamacpp_integration)

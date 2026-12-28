@@ -828,6 +828,12 @@ sonder_module_sources(${CMAKE_CURRENT_SOURCE_DIR}/json_schema_normalize.cpp)
 sonder_module_include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 sonder_module_define(SONDER_HAS_LLAMACPP_BACKEND)
 target_link_libraries(sonder_inference PRIVATE sonder_backend_llamacpp)
+if(NOT BUILD_SHARED_LIBS)
+    # Static archives have a mutual call edge (sonder_backend_llamacpp's pq2_reblock.cpp ->
+    # sonder_inference's src/common/pq2_reblock.cpp); declaring the cycle on static builds makes
+    # CMake repeat libsonder_inference.a after libsonder_backend_llamacpp.a for single-pass GNU ld.
+    target_link_libraries(sonder_backend_llamacpp PRIVATE sonder_inference)
+endif()
 target_include_directories(sonder_inference PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
 # llama.cpp's bundled vocab-only GGUF fixtures (tokenizer metadata, no
