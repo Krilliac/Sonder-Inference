@@ -96,10 +96,10 @@ struct PartialOffloadWeightSplit {
         {"preemption_requeue_limit_hits", batch_planner.preemption_requeue_limit_hits},
         {"preemption_protected_bypasses", batch_planner.preemption_protected_bypasses},
         {"last_preemption_recompute_cost_us",
-         has_preempt_choice ? json::Value(batch_planner.last_preemption_recompute_cost_us)
+         has_preempt_choice ? json::Value(clean_nonneg_ms(batch_planner.last_preemption_recompute_cost_us))
                             : json::Value(nullptr)},
         {"last_preemption_spill_cost_us",
-         has_preempt_choice ? json::Value(batch_planner.last_preemption_spill_cost_us)
+         has_preempt_choice ? json::Value(clean_nonneg_ms(batch_planner.last_preemption_spill_cost_us))
                             : json::Value(nullptr)},
         {"last_preemption_used_spill",
          has_preempt_choice ? json::Value(batch_planner.last_preemption_used_spill)
@@ -108,9 +108,9 @@ struct PartialOffloadWeightSplit {
          has_preempt_choice
              ? json::Value(batch_planner.last_preemption_used_spill ? "spill" : "recompute")
              : json::Value(nullptr)},
-        {"last_predicted_step_ms", batch_planner.last_predicted_step_ms},
-        {"last_observed_step_ms", batch_planner.last_observed_step_ms},
-        {"last_target_itl_ms", batch_planner.last_target_itl_ms},
+        {"last_predicted_step_ms", clean_nonneg_ms(batch_planner.last_predicted_step_ms)},
+        {"last_observed_step_ms", clean_nonneg_ms(batch_planner.last_observed_step_ms)},
+        {"last_target_itl_ms", clean_nonneg_ms(batch_planner.last_target_itl_ms)},
         {"last_effective_budget", static_cast<std::int64_t>(batch_planner.last_effective_budget)},
         {"last_prefill_budget", static_cast<std::int64_t>(batch_planner.last_prefill_budget)},
         {"last_used_cost_estimator", batch_planner.last_used_cost_estimator},
@@ -118,7 +118,7 @@ struct PartialOffloadWeightSplit {
         {"estimator_total_samples", batch_planner.estimator_total_samples},
         {"estimator_decode_samples", batch_planner.estimator_decode_samples},
         {"estimator_mixed_samples", batch_planner.estimator_mixed_samples},
-        {"estimator_last_observed_ms", batch_planner.estimator_last_observed_ms},
+        {"estimator_last_observed_ms", clean_nonneg_ms(batch_planner.estimator_last_observed_ms)},
         {"estimator_base_ms", clean_nonneg_ms(batch_planner.estimator_base_ms)},
         {"estimator_ms_per_decode_token", clean_nonneg_ms(batch_planner.estimator_ms_per_decode_token)},
         {"estimator_ms_per_kv_ktoken", clean_nonneg_ms(batch_planner.estimator_ms_per_kv_ktoken)},

@@ -2944,6 +2944,14 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
                 }
             }
         } else if (lex_format == "rans_v1") {
+            // OCSR14 encodes the document separator as token 15 in its tables.
+            // Reject any declared separator metadata that disagrees with 15 (and
+            // CplmCompanionMatchesModel requires explicit sep == 15 on glm4moe).
+            if (cfg.bos_token_id >= 0 &&
+                cfg.bos_token_id != static_cast<std::int32_t>(kOcsr14SepToken)) {
+                err_out = "CPLM rans_v1 (OCSR14) requires sep_token_id == 15";
+                return false;
+            }
             if (cfg.vocab_size != kOcsr14VocabSize) {
                 err_out = "CPLM rans_v1 (OCSR14) requires vocab_size == 32768";
                 return false;
