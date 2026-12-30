@@ -516,6 +516,7 @@ std::vector<std::uint8_t> BuildDeployableRansSafetensors(
                        ",\"orrery_cplm_use_mkn_backoff\":\"1\""
                        ",\"orrery_cplm_use_skip_bigram\":\"1\""
                        ",\"orrery_cplm_lex_format\":\"rans_v1\""
+                       ",\"orrery_bos_token_id\":\"15\""
                        ",\"orrery_cplm_lex_rans_blob_sha256\":\"" + bsha_hex + "\"";
     if (!omit_companion_kind) {
         meta += ",\"cplm_companion_kind\":\"" + std::string(companion_kind) + "\"";
@@ -1182,6 +1183,7 @@ TEST_CASE("wave15o Group B: golden deployable .cplm.safetensors companion load &
             ",\"orrery_cplm_use_rich_lex_gate\":\"1\""
             ",\"orrery_cplm_use_subword_morphology\":\"1\""
             ",\"orrery_cplm_lex_format\":\"rans_v1\""
+            ",\"orrery_bos_token_id\":\"15\""
             ",\"orrery_cplm_lex_score_encoding\":\"mkn_u16_v1\""
             ",\"orrery_cplm_lex_vocab_size\":\"32768\""
             ",\"orrery_cplm_lex_rans_blob_sha256\":\"" + bsha_hex + "\""

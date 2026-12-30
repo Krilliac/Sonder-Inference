@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <string_view>
@@ -111,6 +112,12 @@ inline EmbedBatchPlan PlanEmbedBatches(std::span<const std::size_t> lengths,
         } else {
             normal.push_back(Entry{i, len});
         }
+        if (len > std::numeric_limits<std::size_t>::max() - plan.total_tokens) {
+            plan.failed_index = i;
+            plan.context_overflow = true;
+            plan.error = "embedding total token count overflows size_t";
+            return plan;
+        }
         plan.total_tokens += len;
     }
 
@@ -125,7 +132,9 @@ inline EmbedBatchPlan PlanEmbedBatches(std::span<const std::size_t> lengths,
         PlannedEmbedBatch current;
         for (const Entry& e : normal) {
             const bool would_exceed_tokens =
-                !current.items.empty() && (current.total_tokens + e.len > config.max_batch_tokens);
+                !current.items.empty() &&
+                (current.total_tokens > config.max_batch_tokens ||
+                 e.len > config.max_batch_tokens - current.total_tokens);
             const bool would_exceed_seqs = current.items.size() >= config.max_sequences_per_batch;
             if (would_exceed_tokens || would_exceed_seqs) {
                 plan.max_batch_tokens_used = std::max(plan.max_batch_tokens_used, current.total_tokens);

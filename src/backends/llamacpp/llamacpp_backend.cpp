@@ -14367,6 +14367,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                 }
 #endif
                 const SlotKvRollbackRange rb = ComputeSlotRollbackRange(s.slot_id, s.pos, k, keep_drafts);
+                if (!rb.valid) {
+                    invalidate_slot(s);
+                    return finish_rb(false);
+                }
                 AdvanceSwaSlot(s.slot_idx, mem, s.slot_id, static_cast<std::uint64_t>(rb.batch_end_pos));
                 if (rb.needs_rollback || keep_pos < rb.batch_end_pos) {
                     const int64_t rm_pos = std::min(keep_pos, rb.rm_from_pos);
@@ -14904,6 +14908,10 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                         auto rollback_slot_tail = [&](std::size_t keep_drafts) -> bool {
                             const SlotKvRollbackRange rb =
                                 ComputeSlotRollbackRange(s->slot_id, s->pos, k_i, keep_drafts);
+                            if (!rb.valid) {
+                                invalidate_slot(*s);
+                                return false;
+                            }
                             if (rb.needs_rollback) {
                                 const bool swa_ok = CheckSwaRollback(s->slot_idx, mem, s->slot_id,
                                                                      static_cast<std::uint64_t>(rb.rm_from_pos));

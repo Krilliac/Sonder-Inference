@@ -185,11 +185,14 @@ struct MtpReadinessState {
         if (st.deferred_last_pos < st.deferred_first_pos) {
             return false;
         }
-        if (st.deferred_last_pos + 1 != st.target_pos) {
+        if (st.deferred_last_pos == std::numeric_limits<std::int64_t>::max() ||
+            st.deferred_last_pos + 1 != st.target_pos) {
             return false;
         }
-        const std::int64_t span = st.deferred_last_pos - st.deferred_first_pos + 1;
-        if (span != static_cast<std::int64_t>(st.deferred_count)) {
+        const std::uint64_t span_minus_one =
+            static_cast<std::uint64_t>(st.deferred_last_pos) - static_cast<std::uint64_t>(st.deferred_first_pos);
+        if (span_minus_one == std::numeric_limits<std::uint64_t>::max() ||
+            span_minus_one + 1u != static_cast<std::uint64_t>(st.deferred_count)) {
             return false;
         }
         return true;
@@ -933,6 +936,7 @@ struct SlotKvRollbackRange {
     std::int64_t batch_end_pos = 0;   // KV length written by the verification batch
     std::int64_t rm_from_pos = 0;     // llama_memory_seq_rm(mem, seq_id, rm_from_pos, -1)
     std::int64_t rejected_tokens = 0; // batch_end_pos - keep_pos
+    bool valid = true;
 };
 
 // Computes the exact per-sequence KV rollback range for one slot whose batch
@@ -942,14 +946,22 @@ struct SlotKvRollbackRange {
 [[nodiscard]] inline SlotKvRollbackRange ComputeSlotRollbackRange(std::int32_t seq_id, std::int64_t base_pos,
                                                                   std::size_t drafted_count,
                                                                   std::size_t committed_drafts) noexcept {
-    const std::size_t clamped_committed = std::min(committed_drafts, drafted_count);
     SlotKvRollbackRange r;
     r.seq_id = seq_id;
+    constexpr std::int64_t kMaxI64 = std::numeric_limits<std::int64_t>::max();
+    if (base_pos < 0 || base_pos >= kMaxI64 ||
+        static_cast<std::uint64_t>(drafted_count) > static_cast<std::uint64_t>(kMaxI64 - base_pos - 1)) {
+        r.valid = false;
+        r.needs_rollback = false;
+        return r;
+    }
+    const std::size_t clamped_committed = std::min(committed_drafts, drafted_count);
     r.keep_pos = base_pos + 1 + static_cast<std::int64_t>(clamped_committed);
     r.batch_end_pos = base_pos + 1 + static_cast<std::int64_t>(drafted_count);
     r.rm_from_pos = r.keep_pos;
     r.rejected_tokens = r.batch_end_pos - r.keep_pos;
     r.needs_rollback = (r.keep_pos < r.batch_end_pos);
+    r.valid = true;
     return r;
 }
 

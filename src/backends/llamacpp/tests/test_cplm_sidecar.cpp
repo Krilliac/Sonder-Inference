@@ -3738,4 +3738,65 @@ TEST_CASE("wave15h: L4c 6-feature contextual richgate receipt parsing, safety, a
     }
 }
 
+TEST_CASE("cplm_sidecar: rejects tiny rope_theta overflowing FP32 inverse frequency and FP32 eps underflow (F1)") {
+    CplmConfig cfg{};
+    cfg.dim = 64u;
+    cfg.hidden_size = 16u;
+    cfg.vocab_size = 64u;
+    cfg.use_induction = false;
+    cfg.rope_theta = 1.0e-300;
+    CplmWeights w{};
+    w.q_sym_proj.assign(cfg.dim * cfg.hidden_size, 0.01F);
+    w.k_sym_proj.assign(cfg.dim * cfg.hidden_size, 0.01F);
+    w.q_sym_norm.assign(cfg.dim, 1.0F);
+    w.k_sym_norm.assign(cfg.dim, 1.0F);
+    w.w_copy_sym.assign(cfg.hidden_size, 0.01F);
+    w.k_sym_sink.assign(cfg.dim, 0.01F);
+    CplmHead head;
+    std::string err;
+    CHECK_FALSE(CplmHead::BuildFromWeights(cfg, w, head, err));
+    CHECK(err.find("overflows FP32") != std::string::npos);
+
+    // Induction branch (use_induction=true) with dim=4: sym_half=2 (i=1 -> exp=0.5, 1e-40 -> 1e20 finite),
+    // ind_rope_dim=2, ind_half=1 (or dim=8, ind_rope_dim=4, i=1 -> exp=0.5; dim=64, rope_theta=1e-40 -> sym i=31 overflows,
+    // or test induction with dim=8, ind_rope_dim=4: sym max exp=6/8=0.75, ind max exp=2/4=0.5; sym overflows first at 1e-60,
+    // so use_induction=true with dim=64 verifies the induction-enabled build path also rejects tiny rope_theta).
+    cfg.use_induction = true;
+    w.q_ind_proj.assign(cfg.dim * cfg.hidden_size, 0.01F);
+    w.k_ind_proj.assign(cfg.dim * cfg.hidden_size, 0.01F);
+    w.q_ind_norm.assign(cfg.dim, 1.0F);
+    w.k_ind_norm.assign(cfg.dim, 1.0F);
+    w.w_copy_ind.assign(cfg.hidden_size, 0.01F);
+    w.k_ind_sink.assign(cfg.dim, 0.01F);
+    CHECK_FALSE(CplmHead::BuildFromWeights(cfg, std::move(w), head, err));
+    CHECK(err.find("overflows FP32") != std::string::npos);
+
+    // LoadFromMemory metadata gates: orrery_rms_norm_eps underflowing to 0.0F and tiny orrery_rope_theta.
+    auto make_min_buf = [&](const std::string& theta, const std::string& eps) {
+        auto meta = MakeMeta(64u, false, false, false, false, false, 1);
+        for (auto& kv : meta) {
+            if (kv.first == "orrery_rope_theta") kv.second = theta;
+            if (kv.first == "orrery_rms_norm_eps") kv.second = eps;
+        }
+        const std::vector<SynthTensor> tensors = {
+            {"cplm_head.q_sym_proj.weight", "F32", {64u, 16u}, std::vector<float>(64u * 16u, 0.01F)},
+            {"cplm_head.k_sym_proj.weight", "F32", {64u, 16u}, std::vector<float>(64u * 16u, 0.01F)},
+            {"cplm_head.q_sym_norm.weight", "F32", {64u}, std::vector<float>(64u, 1.0F)},
+            {"cplm_head.k_sym_norm.weight", "F32", {64u}, std::vector<float>(64u, 1.0F)},
+            {"cplm_head.w_copy_sym", "F32", {16u}, std::vector<float>(16u, 0.01F)},
+            {"cplm_head.copy_sym_bias", "F32", {1u}, {0.0F}},
+            {"cplm_head.k_sym_sink", "F32", {64u}, std::vector<float>(64u, 0.01F)},
+            {"cplm_head.sink_sym_bias", "F32", {1u}, {0.0F}},
+        };
+        return BuildSafetensorsBuffer(meta, tensors);
+    };
+    const auto bad_eps = make_min_buf("10000.0", "1e-50");
+    CHECK_FALSE(CplmHead::LoadFromMemory(bad_eps.data(), bad_eps.size(), 16u, 64u, head, err));
+    CHECK(err.find("orrery_rms_norm_eps") != std::string::npos);
+
+    const auto bad_theta = make_min_buf("1e-300", "1e-6");
+    CHECK_FALSE(CplmHead::LoadFromMemory(bad_theta.data(), bad_theta.size(), 16u, 64u, head, err));
+    CHECK(err.find("overflows FP32") != std::string::npos);
+}
+
 }  // namespace sonder::backends::llamacpp
