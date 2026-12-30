@@ -1,4 +1,5 @@
 #include "responses_handler.hpp"
+#include "grammar_accounting.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -1007,6 +1008,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         return;
     }
     std::unique_ptr<GrammarMatcher> grammar_matcher = std::move(matcher_res).value();
+    GrammarAccounting grammar_accounting(grammar_matcher.get());
     ro.response_format_type = job.response_format_type;
     ro.response_format_schema = job.response_format_schema;
     ro.tools = job.tools;
@@ -1207,6 +1209,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                           {"synthetic", ex.synthetic}};
         if (r != nullptr) {
             meta.set("token_counts_from_backend", r->stats.token_counts_from_backend);
+            grammar_accounting.append_metadata(meta);
         }
         if (!warnings.empty()) {
             meta.set("warnings", json::Array(warnings.begin(), warnings.end()));
@@ -1339,9 +1342,7 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
                     return false;
                 }
             }
-            if (grammar_matcher && !chunk.text.empty()) {
-                (void)grammar_matcher->accept_chunk(chunk.text);
-            }
+            grammar_accounting.accept_chunk(chunk.text);
             for (const auto& tcd : chunk.tool_call_deltas) {
                 if (tcd.index >= 64u) {
                     continue;
@@ -1449,12 +1450,10 @@ void execute_responses(ChatExchange& ex, const ResponsesJob& job, const Correlat
         }
         return;
     }
-    if (grammar_matcher) {
-        if (!job.stream && !r.text.empty()) {
-            (void)grammar_matcher->accept_chunk(r.text);
-        }
-        grammar_matcher->mark_finished();
+    if (!job.stream) {
+        grammar_accounting.accept_chunk(r.text);
     }
+    grammar_accounting.finish();
     std::string final_visible;
     std::vector<ToolCall> final_calls;
     std::optional<json::Array> streamed_output_items;

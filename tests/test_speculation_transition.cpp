@@ -9,6 +9,7 @@
 //     and isolated per-sequence KV rollback ranges
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include "backends/llamacpp/speculation_transition.hpp"
@@ -611,4 +612,32 @@ TEST_CASE("speculation transition: per-slot linear verification and isolated KV 
     CHECK(out2.rollback.keep_pos == 304);
     CHECK(out2.rollback.batch_end_pos == 304);
     CHECK(out2.rollback.rejected_tokens == 0);
+    CHECK(out2.rollback.valid);
+}
+
+TEST_CASE("speculation transition: boundary position overflow fails closed without signed UB (F5)") {
+    MtpReadinessState st;
+    st.draft_ctx_available = true;
+    st.slot_valid = true;
+    st.slot_mtp_synced = true;
+    st.target_pos = std::numeric_limits<std::int64_t>::max();
+    st.pending_features_valid = true;
+    st.pending_features_size_ok = true;
+    st.pending_features_pos = st.target_pos;
+    st.has_deferred = true;
+    st.deferred_count = 1;
+    st.draft_pos = std::numeric_limits<std::int64_t>::max();
+    st.deferred_first_pos = std::numeric_limits<std::int64_t>::max();
+    st.deferred_last_pos = std::numeric_limits<std::int64_t>::max();
+    CHECK_FALSE(IsMtpDraftStateReady(st));
+
+    const SlotKvRollbackRange rb_max =
+        ComputeSlotRollbackRange(0, std::numeric_limits<std::int64_t>::max(), 1u, 0u);
+    CHECK_FALSE(rb_max.valid);
+    CHECK_FALSE(rb_max.needs_rollback);
+
+    const SlotKvRollbackRange rb_huge =
+        ComputeSlotRollbackRange(0, 100, std::numeric_limits<std::size_t>::max(), 0u);
+    CHECK_FALSE(rb_huge.valid);
+    CHECK_FALSE(rb_huge.needs_rollback);
 }

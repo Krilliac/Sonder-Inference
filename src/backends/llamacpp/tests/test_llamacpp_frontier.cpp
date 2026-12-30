@@ -3274,6 +3274,17 @@ TEST_CASE("llamacpp frontier: EmbedBatchPlanner cooperative cancellation between
         CHECK(p.failed_index == 0u);
     }
     CHECK_FALSE(PlanEmbedBatches({}, cfg).ok);
+    {
+        EmbedBatchPlanConfig max_cfg;
+        max_cfg.max_batch_tokens = std::numeric_limits<std::size_t>::max();
+        max_cfg.max_sequences_per_batch = 8;
+        max_cfg.max_single_input_tokens = std::numeric_limits<std::size_t>::max();
+        const std::vector<std::size_t> wrap_lengths{10u, std::numeric_limits<std::size_t>::max() - 4u};
+        const EmbedBatchPlan wrapped = PlanEmbedBatches(wrap_lengths, max_cfg);
+        CHECK_FALSE(wrapped.ok);
+        CHECK(wrapped.context_overflow);
+        CHECK(wrapped.failed_index == 1u);
+    }
 }
 
 TEST_CASE("llamacpp frontier: SplitRerankTemplate isolates untrusted query/doc and blocks placeholder injection") {
