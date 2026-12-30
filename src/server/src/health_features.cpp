@@ -226,6 +226,9 @@ json::Object effective_execution_diagnostics(const std::shared_ptr<Backend>& bac
         if (const auto* fused_moe = runtime->diagnostics->find("fused_q4_cpu_moe_swiglu")) {
             out.set("fused_q4_cpu_moe_swiglu", *fused_moe);
         }
+        if (const auto* adaptive_moe = runtime->diagnostics->find("adaptive_top_p_cpu_moe")) {
+            out.set("adaptive_top_p_cpu_moe", *adaptive_moe);
+        }
         if (const auto* pc = runtime->diagnostics->find("prefix_coalescer")) {
             out.set("prefix_coalescer", *pc);
         }

@@ -1,5 +1,7 @@
 #pragma once
+#include "adaptive_moe_routing.hpp"
 #include "routed_predispatch.hpp"
+#include <array>
 #include <span>
 
 namespace sonder::backends::llamacpp::cpu_moe {
@@ -15,6 +17,10 @@ struct Layer {
     float epsilon = 0;
     float shared_weight = 1;
     int layer_id = -1;
+    // Opt-in per prepared layer. Keep disabled for existing fixed top-2 behavior.
+    bool adaptive_enabled = false;
+    adaptive_moe::Policy adaptive_policy{};
+    adaptive_moe::Counters* adaptive_counters = nullptr;  // Borrowed; outlives Evaluate.
     void (*route_observer)(void* ctx, int layer_id, const int* expert_ids, int count) = nullptr;
     void* route_observer_ctx = nullptr;
     // Optional Wave-15N Seam 5 hook for opt-in bound PQ2_0 routed CPU MoE dispatch.
@@ -33,6 +39,7 @@ bool Prepare(Layer& dst, const RoutedMoeLayerPacked& bank, std::span<const float
 struct Scratch {
     RoutedMoeWorkspace q;
     predispatch::Route routes[8]{};
+    std::array<adaptive_moe::Selection, 8> adaptive_routes{};
     std::vector<float> delta;
 };
 struct Phase {

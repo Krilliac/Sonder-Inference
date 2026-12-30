@@ -260,6 +260,11 @@ struct LoadOptions {
     bool enable_cplm_q8_projections = false;
     // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Opt-in Wave-33 adaptive Top-P / dynamic-k routed CPU MoE policy (0.0 = disabled / fixed top-2 default).
+    // When in (0.0, 1.0] alongside `enable_fused_q4_cpu_moe_swiglu`, selects 1..max_k routed experts per token.
+    float moe_adaptive_top_p = 0.0F;
+    // Upper bound on routed experts per token when `moe_adaptive_top_p > 0.0` (0 = default 4; valid range 0..4).
+    int moe_adaptive_max_k = 0;
     // Opt-in Wave-15L V-Cache capacity tier: PQ2_0 x Q8_0 grouped routed MoE (default off; Q4_0 stays default).
     bool enable_pq2_routed_cpu_moe = false;
     // Opt-in Wave-15N lazy TREE2 policy dispatch using wave15n_lazy_tree2.hpp (default off).
@@ -995,6 +1000,23 @@ struct FusedQ4CpuMoeDiagnostics {
     std::uint64_t resident_bytes = 0;
 };
 
+// Diagnostics for opt-in Wave-33 adaptive Top-P / dynamic-k routed CPU MoE
+// (`LoadOptions::moe_adaptive_top_p` / `LoadOptions::moe_adaptive_max_k`).
+struct AdaptiveCpuMoeDiagnostics {
+    bool requested = false;
+    bool effective = false;
+    float top_p = 0.0F;
+    int min_k = 1;
+    int max_k = 0;
+    std::uint64_t tokens = 0;
+    std::uint64_t active_experts = 0;
+    double mean_active_k = 0.0;
+    std::uint64_t k1_hits = 0;
+    std::uint64_t k3_4_hits = 0;
+    std::uint64_t shortfall_hits = 0;
+    std::string fallback_reason{};
+};
+
 // Diagnostics for opt-in Wave-15L PQ2_0 x Q8_0 grouped routed MoE V-Cache capacity tier.
 // Q4_0 remains the default execution path when Q4_0 weights are loaded/fit.
 struct Pq2RoutedCpuMoeDiagnostics {
@@ -1335,6 +1357,33 @@ struct HybridMoeVcacheDiagnostics {
     return out;
 }
 
+// Pure eligibility helper for opt-in Wave-33 adaptive Top-P routed CPU MoE.
+[[nodiscard]] inline AdaptiveCpuMoeDiagnostics EvaluateAdaptiveCpuMoeEligibility(
+    bool requested, float top_p, int max_k, bool fused_q4_requested,
+    bool fused_q4_effective, std::string_view fused_q4_fallback_reason) {
+    AdaptiveCpuMoeDiagnostics out{};
+    out.requested = requested;
+    if (!requested) {
+        out.fallback_reason = "disabled";
+        return out;
+    }
+    out.top_p = top_p;
+    out.min_k = 1;
+    out.max_k = max_k;
+    if (!fused_q4_requested) {
+        out.fallback_reason = "fused_q4_cpu_moe_disabled";
+        return out;
+    }
+    if (!fused_q4_effective) {
+        out.fallback_reason = fused_q4_fallback_reason.empty()
+                                  ? std::string("unsupported_model_layout")
+                                  : std::string(fused_q4_fallback_reason);
+        return out;
+    }
+    out.effective = true;
+    return out;
+}
+
 // Diagnostics from `PlanLatencyAwareBatchStep`'s `AdaptiveBudgetDecision` (Wave-16 lane07 Rank 6).
 struct BatchPlannerDiagnostics {
     std::uint64_t planned_steps = 0;
@@ -1459,6 +1508,7 @@ struct ModelBackendStatsSnapshot {
     PrefixCheckpointCounters prefix_checkpoint_stats{};
     std::uint64_t kv_observe_dropped = 0;
     FusedQ4CpuMoeDiagnostics fused_q4_moe{};
+    AdaptiveCpuMoeDiagnostics adaptive_cpu_moe{};
     Pq2RoutedCpuMoeDiagnostics pq2_routed_moe{};
     FusedQ8LmHeadDiagnostics fused_q8_lm_head{};
     TreeDraftVerifyDiagnostics tree_draft_verify{};
@@ -1551,6 +1601,35 @@ struct ModelBackendStatsSnapshot {
         agg.fused_q4_moe.resident_bytes += s.fused_q4_moe.resident_bytes;
         if (!s.fused_q4_moe.fallback_reason.empty()) {
             agg.fused_q4_moe.fallback_reason = s.fused_q4_moe.fallback_reason;
+        }
+        agg.adaptive_cpu_moe.requested = agg.adaptive_cpu_moe.requested || s.adaptive_cpu_moe.requested;
+        agg.adaptive_cpu_moe.effective = agg.adaptive_cpu_moe.effective || s.adaptive_cpu_moe.effective;
+        if (s.adaptive_cpu_moe.top_p > agg.adaptive_cpu_moe.top_p) {
+            agg.adaptive_cpu_moe.top_p = s.adaptive_cpu_moe.top_p;
+        }
+        if (s.adaptive_cpu_moe.max_k > agg.adaptive_cpu_moe.max_k) {
+            agg.adaptive_cpu_moe.max_k = s.adaptive_cpu_moe.max_k;
+        }
+        agg.adaptive_cpu_moe.tokens += s.adaptive_cpu_moe.tokens;
+        agg.adaptive_cpu_moe.active_experts += s.adaptive_cpu_moe.active_experts;
+        agg.adaptive_cpu_moe.k1_hits += s.adaptive_cpu_moe.k1_hits;
+        agg.adaptive_cpu_moe.k3_4_hits += s.adaptive_cpu_moe.k3_4_hits;
+        agg.adaptive_cpu_moe.shortfall_hits += s.adaptive_cpu_moe.shortfall_hits;
+        agg.adaptive_cpu_moe.mean_active_k =
+            agg.adaptive_cpu_moe.tokens > 0u
+                ? static_cast<double>(agg.adaptive_cpu_moe.active_experts) /
+                      static_cast<double>(agg.adaptive_cpu_moe.tokens)
+                : 0.0;
+        if (agg.adaptive_cpu_moe.effective) {
+            agg.adaptive_cpu_moe.fallback_reason.clear();
+        } else if (!s.adaptive_cpu_moe.fallback_reason.empty()) {
+            if (agg.adaptive_cpu_moe.fallback_reason.empty() ||
+                (agg.adaptive_cpu_moe.fallback_reason == "disabled" &&
+                 s.adaptive_cpu_moe.fallback_reason != "disabled") ||
+                (s.adaptive_cpu_moe.fallback_reason != "disabled" &&
+                 s.adaptive_cpu_moe.fallback_reason < agg.adaptive_cpu_moe.fallback_reason)) {
+                agg.adaptive_cpu_moe.fallback_reason = s.adaptive_cpu_moe.fallback_reason;
+            }
         }
         agg.pq2_routed_moe.requested = agg.pq2_routed_moe.requested || s.pq2_routed_moe.requested;
         agg.pq2_routed_moe.compiled = agg.pq2_routed_moe.compiled || s.pq2_routed_moe.compiled;
@@ -2054,6 +2133,7 @@ public:
     [[nodiscard]] std::uint64_t GetKvObserveDropped() const noexcept;
     [[nodiscard]] QueueStats GetQueueStats() const noexcept;
     [[nodiscard]] FusedQ4CpuMoeDiagnostics GetFusedQ4CpuMoeDiagnostics() const;
+    [[nodiscard]] AdaptiveCpuMoeDiagnostics GetAdaptiveCpuMoeDiagnostics() const;
     [[nodiscard]] Pq2RoutedCpuMoeDiagnostics GetPq2RoutedCpuMoeDiagnostics() const;
     // Wave-15L Part A: opt-in PQ2_0 x Q8_0 routed CPU MoE bank binding & dispatch.
     bool BindPq2RoutedBank(const void* bank_ptr, std::size_t bank_bytes,

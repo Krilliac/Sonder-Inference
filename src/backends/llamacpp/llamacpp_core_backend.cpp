@@ -944,6 +944,7 @@ struct RuntimeState {
         snap.prefix_checkpoint_stats = runtime.GetPrefixCheckpointStats();
         snap.kv_observe_dropped = runtime.GetKvObserveDropped();
         snap.fused_q4_moe = runtime.GetFusedQ4CpuMoeDiagnostics();
+        snap.adaptive_cpu_moe = runtime.GetAdaptiveCpuMoeDiagnostics();
         snap.pq2_routed_moe = runtime.GetPq2RoutedCpuMoeDiagnostics();
         snap.fused_q8_lm_head = runtime.GetFusedQ8LmHeadDiagnostics();
         snap.tree_draft_verify = runtime.GetTreeDraftVerifyDiagnostics();
@@ -1538,6 +1539,20 @@ struct RuntimeState {
                     {"down_had32", fused_q4_moe.down_had32},
                     {"down_encoding", fused_q4_moe.down_encoding},
                     {"resident_bytes", fused_q4_moe.resident_bytes}});
+                const auto& adaptive_moe = agg.adaptive_cpu_moe;
+                diag.set("adaptive_top_p_cpu_moe", json::Object{
+                    {"requested", adaptive_moe.requested},
+                    {"effective", adaptive_moe.effective},
+                    {"top_p", static_cast<double>(adaptive_moe.top_p)},
+                    {"min_k", static_cast<std::int64_t>(adaptive_moe.min_k)},
+                    {"max_k", static_cast<std::int64_t>(adaptive_moe.max_k)},
+                    {"tokens", adaptive_moe.tokens},
+                    {"active_experts", adaptive_moe.active_experts},
+                    {"mean_active_k", adaptive_moe.mean_active_k},
+                    {"k1_hits", adaptive_moe.k1_hits},
+                    {"k3_4_hits", adaptive_moe.k3_4_hits},
+                    {"shortfall_hits", adaptive_moe.shortfall_hits},
+                    {"fallback_reason", adaptive_moe.fallback_reason}});
                 const auto& pq2_moe = agg.pq2_routed_moe;
                 if (pq2_moe.compiled || pq2_moe.requested || pq2_moe.effective || pq2_moe.executed > 0u) {
                     diag.set("pq2_routed_cpu_moe", json::Object{
@@ -1808,6 +1823,18 @@ Status ApplyBackendOptions(const LlamaCppBackendOptions& o, lc::LoadOptions& lo)
     lo.enable_cplm_q8_projections = o.enable_cplm_q8_projections;
     lo.enable_wave15n_lazy_tree2 = o.enable_wave15n_lazy_tree2;
     lo.enable_fused_q4_cpu_moe_swiglu = o.enable_fused_q4_cpu_moe_swiglu;
+    if (!std::isfinite(o.moe_adaptive_top_p) || o.moe_adaptive_top_p < 0.0F ||
+        o.moe_adaptive_top_p > 1.0F) {
+        return Status(ErrorCode::invalid_argument,
+                      "moe_adaptive_top_p must be finite in [0.0, 1.0]");
+    }
+    if (o.moe_adaptive_max_k < 0 || o.moe_adaptive_max_k > 4) {
+        return Status(ErrorCode::invalid_argument,
+                      "moe_adaptive_max_k (" + std::to_string(o.moe_adaptive_max_k) +
+                          ") must be in [0, 4]");
+    }
+    lo.moe_adaptive_top_p = o.moe_adaptive_top_p;
+    lo.moe_adaptive_max_k = o.moe_adaptive_max_k;
     if (o.cpu_moe_down_encoding.empty() || o.cpu_moe_down_encoding == "auto") {
         lo.cpu_moe_down_encoding = lc::CpuMoeDownEncoding::kAuto;
     } else if (o.cpu_moe_down_encoding == "native") {

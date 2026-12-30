@@ -102,6 +102,12 @@ Result<LlamaCppBackendOptions> llamacpp_options(const BackendSetup& setup) {
     if (setup.llamacpp_enable_fused_q4_cpu_moe_swiglu) {
         lo.enable_fused_q4_cpu_moe_swiglu = *setup.llamacpp_enable_fused_q4_cpu_moe_swiglu;
     }
+    if (setup.llamacpp_moe_adaptive_top_p) {
+        lo.moe_adaptive_top_p = *setup.llamacpp_moe_adaptive_top_p;
+    }
+    if (setup.llamacpp_moe_adaptive_max_k) {
+        lo.moe_adaptive_max_k = *setup.llamacpp_moe_adaptive_max_k;
+    }
     if (setup.llamacpp_max_pending_requests) {
         lo.max_pending_requests = *setup.llamacpp_max_pending_requests;
     }

@@ -41,6 +41,7 @@ struct LiveCpuMoe {
     std::string down_encoding = "native";
     LiveCpuMoePq2DispatchFn pq2_dispatch = nullptr;
     void* pq2_ctx = nullptr;
+    adaptive_moe::Counters adaptive_counters{};
 };
 
 namespace {
@@ -205,7 +206,8 @@ void RouteObserverTrampoline(void* ctx, int layer_id, const int* expert_ids, int
 }
 
 bool PrepareBlock(LiveCpuMoe::Block& dst, int layer_idx, const llama_sonder_moe_layer& l,
-                  CpuMoeDownEncoding effective_encoding, std::string& why) {
+                  CpuMoeDownEncoding effective_encoding, const LiveCpuMoeAdaptiveOptions& adaptive,
+                  int& out_resolved_max_k, std::string& why) {
     auto reject = [&](const char* reason) { why = reason; return false; };
     if (!l.router || !l.gate || !l.shared_gate) return reject("missing_moe_tensor");
     const auto e = l.router->ne[1];
@@ -250,6 +252,17 @@ bool PrepareBlock(LiveCpuMoe::Block& dst, int layer_idx, const llama_sonder_moe_
         dst.layer.pq2_routed_dispatch = dst.owner->pq2_dispatch;
         dst.layer.pq2_routed_ctx = dst.owner->pq2_ctx;
     }
+    if (adaptive.enabled) {
+        adaptive_moe::Policy layer_policy = adaptive.policy;
+        layer_policy.max_k = std::min(layer_policy.max_k, dst.layer.router.experts);
+        if (!adaptive_moe::Valid(layer_policy, dst.layer.router.experts)) {
+            return reject("invalid_adaptive_moe_policy");
+        }
+        dst.layer.adaptive_enabled = true;
+        dst.layer.adaptive_policy = layer_policy;
+        dst.layer.adaptive_counters = dst.owner != nullptr ? &dst.owner->adaptive_counters : nullptr;
+        out_resolved_max_k = std::max(out_resolved_max_k, layer_policy.max_k);
+    }
     return true;
 }
 
@@ -291,10 +304,18 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
                                           LiveCpuMoeInstallResult* out_info,
                                           LiveCpuMoeRouteObserver route_observer,
                                           LiveCpuMoePq2DispatchFn pq2_dispatch,
-                                          void* pq2_ctx) {
+                                          void* pq2_ctx,
+                                          LiveCpuMoeAdaptiveOptions adaptive) {
     if (out_info) *out_info = {};
     if (!ctx || std::endian::native != std::endian::little) {
         reason = "unsupported_context_or_endianness";
+        return {};
+    }
+    if (adaptive.enabled &&
+        (!std::isfinite(adaptive.policy.p) || adaptive.policy.p <= 0.0F || adaptive.policy.p > 1.0F ||
+         adaptive.policy.min_k < 1 || adaptive.policy.min_k > adaptive.policy.max_k ||
+         adaptive.policy.max_k > adaptive_moe::kMaxSelected)) {
+        reason = "invalid_adaptive_moe_policy";
         return {};
     }
     CpuMoeDownEncoding effective_encoding = requested_encoding;
@@ -321,6 +342,7 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
         state->down_encoding = std::string(ToString(effective_encoding));
         state->down_had32 = (effective_encoding != CpuMoeDownEncoding::kNative);
         int max_hidden = 0;
+        int resolved_max_k = 0;
         std::uint64_t total_bytes = 0;
         for (int il = 0; il < count; ++il) {
             llama_sonder_moe_layer view{};
@@ -333,7 +355,9 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
             if (!eligible) continue;
             auto block = std::make_unique<LiveCpuMoe::Block>();
             block->owner = state.get();
-            if (!PrepareBlock(*block, il, view, effective_encoding, reason)) return {};
+            if (!PrepareBlock(*block, il, view, effective_encoding, adaptive, resolved_max_k, reason)) {
+                return {};
+            }
             max_hidden = std::max(max_hidden, block->bank.ffn_dim);
             total_bytes = SatAddU64(total_bytes, BankBytes(block->bank));
             state->blocks.back() = std::move(block);
@@ -343,7 +367,9 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
             return {};
         }
         state->resident_bytes = total_bytes;
-        state->scratch.q.Ensure(8, 3, width, max_hidden);
+        const std::size_t workspace_slots =
+            adaptive.enabled ? static_cast<std::size_t>(1 + adaptive_moe::kMaxSelected) : std::size_t{3};
+        state->scratch.q.Ensure(8, workspace_slots, width, max_hidden);
         state->team = std::make_unique<RoutedMoeTeam>(
             threads >= 8 ? 8 : threads >= 4 ? 4 : threads >= 2 ? 2 : 1);
         llama_sonder_set_moe_hook(ctx, Build, Failed, state.get());
@@ -351,6 +377,9 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
             out_info->down_had32 = state->down_had32;
             out_info->down_encoding = state->down_encoding;
             out_info->resident_bytes = state->resident_bytes;
+            out_info->adaptive_enabled = adaptive.enabled;
+            out_info->adaptive_top_p = adaptive.enabled ? adaptive.policy.p : 0.0F;
+            out_info->adaptive_max_k = adaptive.enabled ? resolved_max_k : 0;
         }
         return state;
     } catch (const std::exception&) {
@@ -371,5 +400,9 @@ void SetLiveCpuMoeRouteObserver(LiveCpuMoe* state, LiveCpuMoeRouteObserver route
 
 std::uint64_t GetLiveCpuMoeResidentBytes(const LiveCpuMoe* state) noexcept {
     return state ? state->resident_bytes : 0u;
+}
+
+adaptive_moe::Snapshot GetLiveCpuMoeAdaptiveSnapshot(const LiveCpuMoe* state) noexcept {
+    return state ? state->adaptive_counters.Read() : adaptive_moe::Snapshot{};
 }
 }  // namespace sonder::backends::llamacpp
