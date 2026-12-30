@@ -314,6 +314,7 @@ std::vector<std::uint8_t> BuildRansSafetensors(std::size_t d, std::size_t dc,
                        ",\"orrery_cplm_use_mkn_backoff\":\"1\""
                        ",\"orrery_cplm_use_skip_bigram\":\"1\""
                        ",\"orrery_cplm_lex_format\":\"rans_v1\""
+                       ",\"orrery_bos_token_id\":\"15\""
                        ",\"orrery_cplm_lex_rans_blob_sha256\":\"" + bsha_hex + "\"";
     if (!receipt_json_opt.empty()) {
         std::string esc;
