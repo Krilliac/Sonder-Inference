@@ -35,6 +35,7 @@ sonder_add_module_tests(core
     test_grammar_retry.cpp
     test_sampler_seed.cpp
     test_cancellable_lock.cpp
+    test_adaptive_moe_routing.cpp
 )
 
 if(TARGET sonder_core_tests)

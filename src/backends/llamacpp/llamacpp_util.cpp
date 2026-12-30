@@ -798,6 +798,16 @@ Status EvaluateSmokeTokens(const std::vector<std::int32_t>& tokens, bool logits_
 }
 
 Status ValidateContextOptions(const LoadOptions& options) {
+    if (!std::isfinite(options.moe_adaptive_top_p) || options.moe_adaptive_top_p < 0.0F ||
+        options.moe_adaptive_top_p > 1.0F) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "moe_adaptive_top_p must be finite in [0.0, 1.0]");
+    }
+    if (options.moe_adaptive_max_k < 0 || options.moe_adaptive_max_k > 4) {
+        return Status::Error(ErrorCode::kInvalidArgument,
+                             "moe_adaptive_max_k (" + std::to_string(options.moe_adaptive_max_k) +
+                                 ") must be in [0, 4]");
+    }
     if (options.vocab_only) return Status::Ok();
     if (ToString(options.type_k) == "unknown" || ToString(options.type_v) == "unknown") {
         return Status::Error(ErrorCode::kInvalidArgument, "unknown KV cache type");

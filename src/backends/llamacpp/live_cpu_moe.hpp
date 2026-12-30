@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 
+#include "adaptive_moe_routing.hpp"
 #include "sonder/backends/llamacpp/llamacpp_backend.h"
 
 struct llama_context;
@@ -13,10 +14,18 @@ namespace sonder::backends::llamacpp {
 struct LiveCpuMoe;
 struct RoutedMoeQ8;
 
+struct LiveCpuMoeAdaptiveOptions {
+    bool enabled = false;
+    adaptive_moe::Policy policy{};
+};
+
 struct LiveCpuMoeInstallResult {
     bool down_had32 = false;
     std::string down_encoding = "native";
     std::uint64_t resident_bytes = 0;
+    bool adaptive_enabled = false;
+    float adaptive_top_p = 0.0F;
+    int adaptive_max_k = 0;
 };
 
 using LiveCpuMoeRouteObserver = std::function<void(std::uint32_t layer_id, std::uint32_t expert_id)>;
@@ -35,11 +44,15 @@ std::shared_ptr<LiveCpuMoe> InstallCpuMoe(llama_context* ctx, int threads,
                                           LiveCpuMoeInstallResult* out_info = nullptr,
                                           LiveCpuMoeRouteObserver route_observer = {},
                                           LiveCpuMoePq2DispatchFn pq2_dispatch = nullptr,
-                                          void* pq2_ctx = nullptr);
+                                          void* pq2_ctx = nullptr,
+                                          LiveCpuMoeAdaptiveOptions adaptive = {});
 
 // Updates the optional MoE expert routing observer on an installed LiveCpuMoe instance.
 void SetLiveCpuMoeRouteObserver(LiveCpuMoe* state, LiveCpuMoeRouteObserver route_observer);
 
 // Returns approximate resident heap bytes owned by the packed MoE banks.
 [[nodiscard]] std::uint64_t GetLiveCpuMoeResidentBytes(const LiveCpuMoe* state) noexcept;
+
+// Returns an approximate relaxed-atomic snapshot of adaptive Top-P routing counters.
+[[nodiscard]] adaptive_moe::Snapshot GetLiveCpuMoeAdaptiveSnapshot(const LiveCpuMoe* state) noexcept;
 }  // namespace sonder::backends::llamacpp

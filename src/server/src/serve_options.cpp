@@ -139,6 +139,10 @@ Backend:
   --enable-fused-q4-cpu-moe-swiglu
                           llama.cpp: enable Wave-14 B3 coupled-scale INT4 fused AVX2
                           routed MoE SwiGLU CPU microkernel (opt-in, default off)
+  --moe-adaptive-top-p P  llama.cpp: opt-in adaptive Top-P threshold for fused Q4
+                          CPU MoE routing (0 = off / fixed top-2 default, or (0, 1])
+  --moe-adaptive-max-k K  llama.cpp: max routed experts per token when adaptive Top-P
+                          CPU MoE is enabled (0 = default 4, or 1..4)
   --max-pending-requests N
                           llama.cpp: max requests waiting in pending_queue (0..1024,
                           0 = auto)
@@ -286,6 +290,7 @@ const std::vector<std::pair<std::string, Kind>>& spec() {
         {"mlock", Kind::flag},                   {"no-prefix-coalesce", Kind::flag},
         {"enable-shared-prefix-gqa-cpu-hook", Kind::flag},
         {"enable-fused-q4-cpu-moe-swiglu", Kind::flag},
+        {"moe-adaptive-top-p", Kind::value},     {"moe-adaptive-max-k", Kind::value},
         {"max-pending-requests", Kind::value},   {"max-pending-prompt-bytes", Kind::value},
         {"checkpoint-spacing-tokens", Kind::value}, {"checkpoint-dense-spacing-tokens", Kind::value},
         {"checkpoint-max-per-slot", Kind::value}, {"spec-route-rule", Kind::repeat},
@@ -336,6 +341,23 @@ bool parse_positive_double(const std::string& text, double max, double& out) {
     const auto [ptr, ec] = std::from_chars(text.data(), last, value);
     if (ec != std::errc{} || ptr != last || !std::isfinite(value) || value <= 0.0 || value > max) return false;
     out = value;
+    return true;
+}
+
+// Finite float in [0, 1] from plain decimal text; rejects signs, spaces,
+// "nan", "inf", and nonzero values that underflow float to 0.0f.
+bool parse_nonneg_unit_float(const std::string& text, float& out) {
+    if (text.empty() || text.size() > 32 || text.find_first_not_of("0123456789.eE+-") != std::string::npos ||
+        text.front() == '+' || text.front() == '-') {
+        return false;
+    }
+    double value = 0.0;
+    const char* const last = text.data() + text.size();
+    const auto [ptr, ec] = std::from_chars(text.data(), last, value);
+    if (ec != std::errc{} || ptr != last || !std::isfinite(value) || value < 0.0 || value > 1.0) return false;
+    const float f = static_cast<float>(value);
+    if (!std::isfinite(f) || f < 0.0f || f > 1.0f || (value != 0.0 && f == 0.0f)) return false;
+    out = f;
     return true;
 }
 
@@ -776,6 +798,7 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
                                  "embed-batch-tokens", "embed-max-sequences", "lora-root", "lora-alias",
                                  "graph-telemetry-sample-every", "chat-template-engine", "chat-template-file",
                                  "tool-call-format", "tool-grammar",
+                                 "moe-adaptive-top-p", "moe-adaptive-max-k",
                                  "max-pending-requests", "max-pending-prompt-bytes"}) {
             if (a.get(flag)) {
                 return usage_error(std::string("option --") + flag +
@@ -870,6 +893,19 @@ int build_serve_options(const ParsedServeArgs& a, const std::shared_ptr<LockedLo
     }
     if (a.flags.count("enable-fused-q4-cpu-moe-swiglu") != 0) {
         o.backend.llamacpp_enable_fused_q4_cpu_moe_swiglu = true;
+    }
+    if (auto v = a.get("moe-adaptive-top-p")) {
+        float parsed_p = 0.0f;
+        if (!parse_nonneg_unit_float(*v, parsed_p)) {
+            return usage_error("--moe-adaptive-top-p must be a finite number from 0 to 1");
+        }
+        o.backend.llamacpp_moe_adaptive_top_p = parsed_p;
+    }
+    if (auto v = a.get("moe-adaptive-max-k")) {
+        if (!parse_uint(*v, 4, n)) {
+            return usage_error("--moe-adaptive-max-k must be an integer from 0 to 4");
+        }
+        o.backend.llamacpp_moe_adaptive_max_k = static_cast<int>(n);
     }
     if (auto v = a.get("max-pending-requests")) {
         if (!parse_uint(*v, 1024, n)) {

@@ -2003,6 +2003,7 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
     for (const auto& flag : std::vector<std::vector<std::string>>{
              {"--mlock"}, {"--no-prefix-coalesce"}, {"--enable-shared-prefix-gqa-cpu-hook"},
              {"--enable-fused-q4-cpu-moe-swiglu"},
+             {"--moe-adaptive-top-p", "0.75"}, {"--moe-adaptive-max-k", "4"},
              {"--max-pending-requests", "16"}, {"--max-pending-prompt-bytes", "1048576"},
              {"--spec-batch"}, {"--no-graph-telemetry-timings"},
              {"--checkpoint-max-per-slot", "4"}, {"--spec-route-rule", "a=b"}, {"--embed-max-sequences", "4"},
@@ -2016,19 +2017,57 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         CHECK(e.find("applies only to --backend llamacpp") != std::string::npos);
     }
 
-    // Valid round-trip for Wave-14A flags (--enable-fused-q4-cpu-moe-swiglu, Rank 7 queue limits).
+    // Valid round-trip for Wave-14A / Wave-33 MoE flags (--enable-fused-q4-cpu-moe-swiglu,
+    // --moe-adaptive-top-p, --moe-adaptive-max-k, Rank 7 queue limits).
     {
+        std::string help_out;
+        std::string help_err;
+        CHECK(run({"--help"}, help_out, help_err) == 0);
+        CHECK(help_out.find("--moe-adaptive-top-p") != std::string::npos);
+        CHECK(help_out.find("--moe-adaptive-max-k") != std::string::npos);
+
+        det::ServeCliConfig def_c;
+        std::string def_e;
+        REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "m.gguf"}, def_c, def_e), def_e);
+        CHECK_FALSE(def_c.options.backend.llamacpp_moe_adaptive_top_p.has_value());
+        CHECK_FALSE(def_c.options.backend.llamacpp_moe_adaptive_max_k.has_value());
+
         det::ServeCliConfig c;
         std::string e;
         REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "m.gguf",
                                                  "--enable-fused-q4-cpu-moe-swiglu",
+                                                 "--moe-adaptive-top-p", "0.75",
+                                                 "--moe-adaptive-max-k", "3",
                                                  "--max-pending-requests", "32",
                                                  "--max-pending-prompt-bytes", "2097152"},
                                                 c, e),
                         e);
         CHECK(c.options.backend.llamacpp_enable_fused_q4_cpu_moe_swiglu == std::optional<bool>(true));
+        REQUIRE(c.options.backend.llamacpp_moe_adaptive_top_p.has_value());
+        CHECK(*c.options.backend.llamacpp_moe_adaptive_top_p == doctest::Approx(0.75f));
+        CHECK(c.options.backend.llamacpp_moe_adaptive_max_k == std::optional<int>(3));
         CHECK(c.options.backend.llamacpp_max_pending_requests == std::optional<std::size_t>(32u));
         CHECK(c.options.backend.llamacpp_max_pending_prompt_bytes == std::optional<std::size_t>(2097152u));
+
+        det::ServeCliConfig zero_c;
+        REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "m.gguf",
+                                                 "--moe-adaptive-top-p", "0",
+                                                 "--moe-adaptive-max-k", "0"},
+                                                zero_c, e),
+                        e);
+        REQUIRE(zero_c.options.backend.llamacpp_moe_adaptive_top_p.has_value());
+        CHECK(*zero_c.options.backend.llamacpp_moe_adaptive_top_p == 0.0f);
+        CHECK(zero_c.options.backend.llamacpp_moe_adaptive_max_k == std::optional<int>(0));
+
+        det::ServeCliConfig one_c;
+        REQUIRE_MESSAGE(build_llamacpp_accepted({"--backend", "llamacpp", "--model", "m.gguf",
+                                                 "--moe-adaptive-top-p", "1.0",
+                                                 "--moe-adaptive-max-k", "4"},
+                                                one_c, e),
+                        e);
+        REQUIRE(one_c.options.backend.llamacpp_moe_adaptive_top_p.has_value());
+        CHECK(*one_c.options.backend.llamacpp_moe_adaptive_top_p == 1.0f);
+        CHECK(one_c.options.backend.llamacpp_moe_adaptive_max_k == std::optional<int>(4));
     }
     {
         det::ServeCliConfig c;
@@ -2037,6 +2076,16 @@ TEST_CASE("serve_main: llamacpp engine-option flags reach BackendSetup and are r
         CHECK(e.find("--max-pending-requests") != std::string::npos);
         CHECK(build_cli({"--backend", "llamacpp", "--model", "m.gguf", "--max-pending-prompt-bytes", "1073741825"}, c, e) == 2);
         CHECK(e.find("--max-pending-prompt-bytes") != std::string::npos);
+        for (const char* bad_p : {"-0.1", "+0.5", "1.01", "nan", "inf", "1e-50", "abc"}) {
+            CAPTURE(bad_p);
+            CHECK(build_cli({"--backend", "llamacpp", "--model", "m.gguf", "--moe-adaptive-top-p", bad_p}, c, e) == 2);
+            CHECK(e.find("--moe-adaptive-top-p") != std::string::npos);
+        }
+        for (const char* bad_k : {"-1", "5", "abc"}) {
+            CAPTURE(bad_k);
+            CHECK(build_cli({"--backend", "llamacpp", "--model", "m.gguf", "--moe-adaptive-max-k", bad_k}, c, e) == 2);
+            CHECK(e.find("--moe-adaptive-max-k") != std::string::npos);
+        }
     }
 }
 

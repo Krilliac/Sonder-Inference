@@ -96,6 +96,13 @@ struct LlamaCppBackendOptions {
     bool enable_cplm_q8_projections = false;
     // Opt-in CPU GLM4MoE native Q4_0 B3/K1 for compatible top-2 layers and 1..8 input rows.
     bool enable_fused_q4_cpu_moe_swiglu = false;
+    // Opt-in Wave-33 adaptive Top-P / dynamic-k routed CPU MoE threshold:
+    // 0.0 (default) keeps fixed top-2 behavior; (0.0, 1.0] enables adaptive Top-P selection
+    // on `InstallCpuMoe` layers when `enable_fused_q4_cpu_moe_swiglu` is active.
+    float moe_adaptive_top_p = 0.0F;
+    // Upper bound on active routed experts per token when `moe_adaptive_top_p > 0.0`
+    // (0 = default 4; otherwise 1..4).
+    int moe_adaptive_max_k = 0;
     // Load-time down-projection encoding for fused Q4_0 CPU MoE:
     // "auto" (default; detects GGUF `sonder.moe.down_had32`), "native",
     // "already_had32_rotated", or "b5_had32".

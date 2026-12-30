@@ -51,6 +51,53 @@ static void Parallel(RoutedMoeTeam& team, int threads, const F& fn) {
 #include "routed_moe_batch.inl"
 #endif
 
+// Adaptive routes use the existing Q4 pair/down kernels with up to four routed
+// experts plus shared expert 0. Keep the fixed top-2 grouped/PQ2 paths intact.
+static void EvaluateAdaptive(const Layer& l, int m, float* y, Scratch& s,
+                             RoutedMoeTeam& team, Phase* profile,
+                             Clock::time_point start, Clock::time_point routed,
+                             std::size_t pair_count, std::size_t down_count) {
+    constexpr int slots = 1 + adaptive_moe::kMaxSelected;
+    const auto& bank = *l.bank;
+    const int nt = team.num_threads();
+    const int h_blocks = bank.ffn_dim / 32;
+    const auto pair = bank.down_had32 ? sonder_routed_moe_pair_had32_avx2 : sonder_routed_moe_pair_avx2;
+    Parallel(team, nt, [&](int tid, int n) {
+        for (std::size_t j = tid; j < pair_count; j += n) {
+            const auto job = j / h_blocks;
+            const auto tile = j % h_blocks;
+            const auto tok = job / slots;
+            const auto slot = job % slots;
+            const auto& route = s.adaptive_routes[tok];
+            if (slot > static_cast<std::size_t>(route.count)) continue;
+            const int id = slot ? 1 + route.ids[slot - 1] : 0;
+            pair(bank.experts[id].gate_up.data() + tile * 4 * blocks,
+                 s.q.x_q8.data() + tok * blocks, blocks,
+                 s.q.h_q8.data() + (tok * slots + slot) * h_blocks + tile);
+        }
+    });
+    const auto packed = profile ? Clock::now() : Clock::time_point{};
+    Parallel(team, nt, [&](int tid, int n) {
+        for (std::size_t j = tid; j < down_count; j += n) {
+            const auto tok = j / (width / 8);
+            const auto panel = j % (width / 8);
+            const auto& route = s.adaptive_routes[tok];
+            for (int slot = 0; slot <= route.count; ++slot) {
+                const int id = slot ? 1 + route.ids[slot - 1] : 0;
+                const float weight = slot ? route.weights[slot - 1] : l.shared_weight;
+                sonder_routed_moe_down_avx2(bank.experts[id].down.data() + panel * h_blocks,
+                    s.q.h_q8.data() + (tok * slots + slot) * h_blocks,
+                    h_blocks, y + j * 8, weight, slot != 0);
+            }
+        }
+    });
+    if (profile) {
+        using Us = std::chrono::duration<double, std::micro>;
+        *profile = {Us(routed - start).count(), Us(packed - routed).count(),
+                    Us(Clock::now() - packed).count(), std::min(m, nt)};
+    }
+}
+
 bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
               RoutedMoeTeam& team, Path path, Phase* profile) {
     const int nt = team.num_threads();
@@ -60,14 +107,16 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
         l.bank->dim != width || l.router.experts < 3 || l.router.experts > 16 ||
         l.bank->num_experts != l.router.experts + 1 || !moe_detail::Packed(*l.bank)) return false;
     const auto& bank = *l.bank;
+    const bool adaptive = l.adaptive_enabled;
+    if (adaptive && !adaptive_moe::Valid(l.adaptive_policy, l.router.experts)) return false;
     for (int e = 0; e < l.router.experts; ++e)
         if (l.router.first[e] != bank.experts[e + 1].gate_up.data()) return false;
     const int h_blocks = bank.ffn_dim / 32;
     const auto tokens = static_cast<std::size_t>(m);
     std::size_t pair_count, down_count;
-    if (!moe_detail::Product(3 * tokens, h_blocks, pair_count) ||
+    if (!moe_detail::Product((adaptive ? 5 : 3) * tokens, h_blocks, pair_count) ||
         !moe_detail::Product(tokens, width / 8, down_count)) return false;
-    s.q.Ensure(tokens, 3, width, bank.ffn_dim);
+    s.q.Ensure(tokens, adaptive ? 5 : 3, width, bank.ffn_dim);
     const Hint hint = path == Path::T1 ? Hint::T1 : path == Path::T0 ? Hint::T0 : Hint::None;
     const int active = std::min(m, nt);
     bool ok[8]{};
@@ -83,16 +132,35 @@ bool Evaluate(const Layer& l, int m, const float* x, float* y, Scratch& s,
         }
     });
     for (int i = 0; i < m; ++i) if (!ok[i]) return false;
+    if (adaptive) {
+        for (int i = 0; i < m; ++i) {
+            if (!adaptive_moe::SelectLogits(
+                    std::span<const float>(s.routes[i].logits, static_cast<std::size_t>(l.router.experts)),
+                    l.adaptive_policy, s.adaptive_routes[i])) return false;
+        }
+    }
     if (l.route_observer != nullptr && l.layer_id >= 0) {
-        int expert_ids[16]{};
+        int expert_ids[32]{};
         int count = 0;
-        for (int i = 0; i < m && count + 2 <= 16; ++i) {
-            expert_ids[count++] = 1 + s.routes[i].ids[0];
-            expert_ids[count++] = 1 + s.routes[i].ids[1];
+        for (int i = 0; i < m; ++i) {
+            if (adaptive) {
+                for (int k = 0; k < s.adaptive_routes[i].count; ++k)
+                    expert_ids[count++] = 1 + s.adaptive_routes[i].ids[k];
+            } else {
+                expert_ids[count++] = 1 + s.routes[i].ids[0];
+                expert_ids[count++] = 1 + s.routes[i].ids[1];
+            }
         }
         l.route_observer(l.route_observer_ctx, l.layer_id, expert_ids, count);
     }
     const auto routed = profile ? Clock::now() : Clock::time_point{};
+    if (adaptive) {
+        EvaluateAdaptive(l, m, y, s, team, profile, start, routed, pair_count, down_count);
+        if (l.adaptive_counters)
+            l.adaptive_counters->ObserveBatch(
+                std::span<const adaptive_moe::Selection>(s.adaptive_routes.data(), tokens));
+        return true;
+    }
     if (m >= 1 && m <= 4 && l.pq2_routed_dispatch != nullptr) {
         int pq2_ids[4][3]{};
         float pq2_w[4][3]{};

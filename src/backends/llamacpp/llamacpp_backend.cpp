@@ -1591,6 +1591,9 @@ struct LlamaCppBackend::Impl {
     mutable std::mutex fused_q4_moe_mu;
     FusedQ4CpuMoeDiagnostics fused_q4_moe_diag{};
     std::atomic<std::uint64_t> stat_fused_q4_moe_executed{0};
+    mutable std::mutex adaptive_cpu_moe_mu;
+    AdaptiveCpuMoeDiagnostics adaptive_cpu_moe_diag{};
+    std::weak_ptr<LiveCpuMoe> adaptive_cpu_moe_weak;
     mutable std::mutex pq2_routed_moe_mu;
     Pq2RoutedCpuMoeDiagnostics pq2_routed_moe_diag{};
     cpu_moe::Pq2Layer pq2_routed_layer{};
@@ -2644,6 +2647,11 @@ struct LlamaCppBackend::Impl {
             fused_q4_moe_diag = {};
         }
         stat_fused_q4_moe_executed.store(0u, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(adaptive_cpu_moe_mu);
+            adaptive_cpu_moe_diag = {};
+            adaptive_cpu_moe_weak.reset();
+        }
         {
             std::lock_guard<std::mutex> lk(pq2_routed_moe_mu);
             pq2_routed_moe_diag = {};
@@ -6158,6 +6166,9 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
 #endif
         {
             const bool requested = options.enable_fused_q4_cpu_moe_swiglu;
+            const bool adaptive_requested = (options.moe_adaptive_top_p > 0.0F);
+            const int requested_max_k =
+                options.moe_adaptive_max_k > 0 ? options.moe_adaptive_max_k : adaptive_moe::kMaxSelected;
             const bool avx2 = HasRoutedMoeAvx2Support();
             std::string reason;
             LiveCpuMoeInstallResult install_info{};
@@ -6189,10 +6200,17 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                     };
                     pq2_ctx = impl_.get();
                 }
+                LiveCpuMoeAdaptiveOptions adaptive_opts{};
+                if (adaptive_requested) {
+                    adaptive_opts.enabled = true;
+                    adaptive_opts.policy.p = options.moe_adaptive_top_p;
+                    adaptive_opts.policy.min_k = 1;
+                    adaptive_opts.policy.max_k = requested_max_k;
+                }
                 impl_->live_cpu_moe = InstallCpuMoe(impl_->ctx, moe_threads,
                                                     impl_->stat_fused_q4_moe_executed, reason,
                                                     options.cpu_moe_down_encoding, &install_info,
-                                                    std::move(obs), pq2_cb, pq2_ctx);
+                                                    std::move(obs), pq2_cb, pq2_ctx, adaptive_opts);
             }
             const bool layout_compatible = static_cast<bool>(impl_->live_cpu_moe);
             auto diag = EvaluateFusedQ4CpuMoeEligibility(requested, moe_cpu, avx2, layout_compatible);
@@ -6200,8 +6218,23 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
             diag.down_had32 = install_info.down_had32;
             diag.down_encoding = std::move(install_info.down_encoding);
             diag.resident_bytes = install_info.resident_bytes;
-            std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
-            impl_->fused_q4_moe_diag = std::move(diag);
+            const int diag_max_k =
+                (adaptive_requested && layout_compatible && install_info.adaptive_max_k > 0)
+                    ? install_info.adaptive_max_k
+                    : (adaptive_requested ? requested_max_k : 0);
+            auto adaptive_diag = EvaluateAdaptiveCpuMoeEligibility(
+                adaptive_requested, options.moe_adaptive_top_p, diag_max_k,
+                requested, diag.effective, diag.fallback_reason);
+            {
+                std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
+                impl_->fused_q4_moe_diag = std::move(diag);
+            }
+            {
+                std::lock_guard<std::mutex> lk(impl_->adaptive_cpu_moe_mu);
+                impl_->adaptive_cpu_moe_diag = std::move(adaptive_diag);
+                impl_->adaptive_cpu_moe_weak =
+                    (adaptive_requested && layout_compatible) ? impl_->live_cpu_moe : std::weak_ptr<LiveCpuMoe>{};
+            }
         }
         impl_->swa_window = model_n_swa;
         impl_->swa_retained_slack = static_cast<std::uint64_t>(llama_n_ubatch(impl_->ctx));
@@ -6447,10 +6480,22 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
     }
 
     if (options.vocab_only) {
-        std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
-        impl_->fused_q4_moe_diag = {options.enable_fused_q4_cpu_moe_swiglu, false, 0,
-                                    options.enable_fused_q4_cpu_moe_swiglu ? "vocab_only" : "disabled",
-                                    false, "native", 0};
+        {
+            std::lock_guard<std::mutex> lk(impl_->fused_q4_moe_mu);
+            impl_->fused_q4_moe_diag = {options.enable_fused_q4_cpu_moe_swiglu, false, 0,
+                                        options.enable_fused_q4_cpu_moe_swiglu ? "vocab_only" : "disabled",
+                                        false, "native", 0};
+        }
+        {
+            const bool adaptive_requested = (options.moe_adaptive_top_p > 0.0F);
+            const int requested_max_k =
+                options.moe_adaptive_max_k > 0 ? options.moe_adaptive_max_k : adaptive_moe::kMaxSelected;
+            std::lock_guard<std::mutex> lk(impl_->adaptive_cpu_moe_mu);
+            impl_->adaptive_cpu_moe_diag = EvaluateAdaptiveCpuMoeEligibility(
+                adaptive_requested, options.moe_adaptive_top_p, adaptive_requested ? requested_max_k : 0,
+                options.enable_fused_q4_cpu_moe_swiglu, /*fused_q4_effective=*/false, "vocab_only");
+            impl_->adaptive_cpu_moe_weak.reset();
+        }
     }
     impl_->requested_spec_verification_mode = options.spec_verification_mode;
     impl_->effective_spec_verification_mode = ResolveSpeculativeVerificationMode(
@@ -6958,6 +7003,27 @@ FusedQ4CpuMoeDiagnostics LlamaCppBackend::GetFusedQ4CpuMoeDiagnostics() const {
         out = impl_->fused_q4_moe_diag;
     }
     out.executed = impl_->stat_fused_q4_moe_executed.load(std::memory_order_relaxed);
+    return out;
+}
+
+AdaptiveCpuMoeDiagnostics LlamaCppBackend::GetAdaptiveCpuMoeDiagnostics() const {
+    AdaptiveCpuMoeDiagnostics out{};
+    if (!impl_) return out;
+    std::shared_ptr<LiveCpuMoe> moe;
+    {
+        std::lock_guard<std::mutex> lk(impl_->adaptive_cpu_moe_mu);
+        out = impl_->adaptive_cpu_moe_diag;
+        moe = impl_->adaptive_cpu_moe_weak.lock();
+    }
+    if (moe) {
+        const auto snap = GetLiveCpuMoeAdaptiveSnapshot(moe.get());
+        out.tokens = snap.tokens;
+        out.active_experts = snap.active_experts;
+        out.mean_active_k = snap.MeanActiveExpertsPerToken();
+        out.k1_hits = snap.one_expert_fast_path_hits;
+        out.k3_4_hits = snap.deep_blend_hits;
+        out.shortfall_hits = snap.threshold_shortfall_hits;
+    }
     return out;
 }
 
