@@ -530,6 +530,9 @@ inline void ApplySplitHalfRopeInPlace(float* x, std::size_t rope_dim, std::int32
     const float pos = static_cast<float>(doc_pos);
     for (std::size_t i = 0; i < half; ++i) {
         const float angle = pos * inv_freq[i];
+        if (!std::isfinite(angle)) {
+            continue;
+        }
         const float c = std::cos(angle);
         const float s = std::sin(angle);
         const float x1 = x[i];
@@ -1636,6 +1639,17 @@ bool CplmSession::Append(const CplmHead& head, const float* h_normed, std::int32
     const std::size_t idx = tokens_.size();
     const bool is_new_doc =
         (idx == 0u) || (bos_token_id_ >= 0 && token_id == bos_token_id_);
+    if (is_new_doc) {
+        if (current_doc_id() >= std::numeric_limits<std::int32_t>::max()) {
+            if (err_out != nullptr) *err_out = "CplmSession::Append document counter overflow";
+            return false;
+        }
+    } else {
+        if (doc_pos_.back() >= std::numeric_limits<std::int32_t>::max()) {
+            if (err_out != nullptr) *err_out = "CplmSession::Append document position overflow";
+            return false;
+        }
+    }
     const std::int32_t doc_id = is_new_doc ? (current_doc_id() + 1) : current_doc_id();
     const std::int32_t doc_pos = is_new_doc ? 0 : (doc_pos_.back() + 1);
     if (is_new_doc) {
@@ -2124,6 +2138,10 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             return false;
         }
         cfg.rms_norm_eps = static_cast<float>(eps_d);
+        if (!std::isfinite(cfg.rms_norm_eps) || cfg.rms_norm_eps <= 0.0F) {
+            err_out = "CPLM metadata 'orrery_rms_norm_eps' must remain finite and positive in FP32";
+            return false;
+        }
     }
     if (const auto it = meta.find("orrery_bos_token_id"); it != meta.end()) {
         if (!ParseI32Strict(it->second, cfg.bos_token_id)) {
@@ -2945,10 +2963,9 @@ bool CplmHead::LoadFromMemory(const void* data, std::size_t size,
             }
         } else if (lex_format == "rans_v1") {
             // OCSR14 encodes the document separator as token 15 in its tables.
-            // Reject any declared separator metadata that disagrees with 15 (and
-            // CplmCompanionMatchesModel requires explicit sep == 15 on glm4moe).
-            if (cfg.bos_token_id >= 0 &&
-                cfg.bos_token_id != static_cast<std::int32_t>(kOcsr14SepToken)) {
+            // Require explicit separator == 15 across all architectures (including qwen3)
+            // so omitted separator metadata cannot silently disable document resets.
+            if (cfg.bos_token_id != static_cast<std::int32_t>(kOcsr14SepToken)) {
                 err_out = "CPLM rans_v1 (OCSR14) requires sep_token_id == 15";
                 return false;
             }
@@ -3773,7 +3790,13 @@ bool CplmHead::Finalize(std::string& err_out) {
     inv_freq_sym_.resize(sym_half);
     for (std::size_t i = 0; i < sym_half; ++i) {
         const double exponent = static_cast<double>(2u * i) / static_cast<double>(dc);
-        inv_freq_sym_[i] = static_cast<float>(1.0 / std::pow(cfg_.rope_theta, exponent));
+        const double freq_d = 1.0 / std::pow(cfg_.rope_theta, exponent);
+        const float freq_f = static_cast<float>(freq_d);
+        if (!std::isfinite(freq_d) || !std::isfinite(freq_f)) {
+            err_out = "CplmHead rope_theta overflows FP32 symbol inverse frequency";
+            return false;
+        }
+        inv_freq_sym_[i] = freq_f;
     }
 
     k_sym_sink_normed_ = w_.k_sym_sink;
@@ -3784,7 +3807,13 @@ bool CplmHead::Finalize(std::string& err_out) {
         inv_freq_ind_.resize(ind_half);
         for (std::size_t i = 0; i < ind_half; ++i) {
             const double exponent = static_cast<double>(2u * i) / static_cast<double>(cfg_.ind_rope_dim);
-            inv_freq_ind_[i] = static_cast<float>(1.0 / std::pow(cfg_.rope_theta, exponent));
+            const double freq_d = 1.0 / std::pow(cfg_.rope_theta, exponent);
+            const float freq_f = static_cast<float>(freq_d);
+            if (!std::isfinite(freq_d) || !std::isfinite(freq_f)) {
+                err_out = "CplmHead rope_theta overflows FP32 induction inverse frequency";
+                return false;
+            }
+            inv_freq_ind_[i] = freq_f;
         }
         k_ind_sink_normed_ = w_.k_ind_sink;
         RmsNormInPlace(k_ind_sink_normed_.data(), nullptr, dc, cfg_.rms_norm_eps);
@@ -4218,6 +4247,12 @@ bool CplmHead::ScoreWithHelper(CplmSession& session, CplmWorkspace& ws, const fl
     }
     const std::size_t prev_len = session.size();
     const bool is_new_doc = (prev_len == 0u) || (cfg_.bos_token_id >= 0 && current_token_id == cfg_.bos_token_id);
+    if (!is_new_doc && session.current_doc_pos() >= std::numeric_limits<std::int32_t>::max()) {
+        if (err_out != nullptr) {
+            *err_out = "CplmHead::Score document position overflow";
+        }
+        return false;
+    }
     const std::size_t doc_start = is_new_doc ? prev_len : session.current_doc_start();
     const std::int32_t dp_q = is_new_doc ? 0 : (session.current_doc_pos() + 1);
     const std::size_t doc_len = static_cast<std::size_t>(dp_q) + 1u;

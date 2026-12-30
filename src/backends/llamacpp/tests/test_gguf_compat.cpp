@@ -1212,3 +1212,63 @@ TEST_CASE("M08-08: no_text_capture prevents KV prefix cache and global speculati
         }
     }
 }
+
+TEST_CASE("gguf_compat: refuses metadata overlay when string or string-array value contains embedded NUL (F2)") {
+    TempDir dir;
+    auto write_raw_gguf_with_nul = [&](const std::string& filename, bool in_array) {
+        std::vector<std::uint8_t> out;
+        auto push_u32 = [&](std::uint32_t v) {
+            for (int i = 0; i < 4; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+        };
+        auto push_u64 = [&](std::uint64_t v) {
+            for (int i = 0; i < 8; ++i) out.push_back(static_cast<std::uint8_t>((v >> (8 * i)) & 0xFFu));
+        };
+        auto push_str = [&](std::string_view s) {
+            push_u64(s.size());
+            out.insert(out.end(), s.begin(), s.end());
+        };
+        out.insert(out.end(), {'G', 'G', 'U', 'F'});
+        push_u32(3u);
+        push_u64(0u);  // n_tensors
+        push_u64(3u);  // n_kv
+        push_str("general.architecture");
+        push_u32(GGUF_TYPE_STRING);
+        push_str("qwen35");
+        push_str("qwen35.rope.dimension_sections");
+        push_u32(GGUF_TYPE_ARRAY);
+        push_u32(GGUF_TYPE_INT32);
+        push_u64(3u);
+        push_u32(11u);
+        push_u32(11u);
+        push_u32(10u);
+        if (in_array) {
+            push_str("tokenizer.ggml.tokens");
+            push_u32(GGUF_TYPE_ARRAY);
+            push_u32(GGUF_TYPE_STRING);
+            push_u64(2u);
+            push_str("ok");
+            push_str(std::string_view("a\0b", 3));
+        } else {
+            push_str("tokenizer.ggml.model");
+            push_u32(GGUF_TYPE_STRING);
+            push_str(std::string_view("gpt2\0other", 10));
+        }
+        while (out.size() % 32u != 0u) out.push_back(0u);
+        const std::filesystem::path p = dir.file(filename);
+        std::ofstream f(p, std::ios::binary);
+        REQUIRE(f.good());
+        f.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+        REQUIRE(f.good());
+        return p;
+    };
+
+    for (bool in_array : {false, true}) {
+        const std::filesystem::path p =
+            write_raw_gguf_with_nul(in_array ? "nul-arr.gguf" : "nul-str.gguf", in_array);
+        GgufCompatOverlay overlay;
+        std::string err;
+        CHECK_FALSE(PrepareGgufCompatOverlay(PathToUtf8(p), overlay, &err));
+        CHECK_FALSE(overlay.active());
+        CHECK(err.find("embedded NUL") != std::string::npos);
+    }
+}

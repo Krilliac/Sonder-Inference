@@ -717,5 +717,27 @@ TEST_CASE("wave29 glm4moe CPLM normalized embeddings gate, companion metadata ma
         CHECK_FALSE(lc::CplmHead::LoadFromMemory(bytes15.data(), bytes15.size(), 16u, 32768u, head, err));
         CHECK(err != "CPLM rans_v1 (OCSR14) requires sep_token_id == 15");
     }
+    {
+        // Omitted separator metadata (-1) must also fail closed for rans_v1 (F3).
+        auto omitted_bytes = BuildMinRansSafetensors("15");
+        const std::string needle = ",\"orrery_bos_token_id\":\"15\"";
+        std::string as_str(omitted_bytes.begin() + 8, omitted_bytes.end());
+        const auto pos = as_str.find(needle);
+        REQUIRE(pos != std::string::npos);
+        std::uint64_t hdr_len = 0;
+        for (int i = 0; i < 8; ++i) hdr_len |= static_cast<std::uint64_t>(omitted_bytes[i]) << (8 * i);
+        std::string hdr(omitted_bytes.begin() + 8, omitted_bytes.begin() + 8 + hdr_len);
+        hdr.erase(pos, needle.size());
+        std::vector<std::uint8_t> rebuilt(8u + hdr.size() + (omitted_bytes.size() - 8u - hdr_len));
+        const std::uint64_t new_hlen = hdr.size();
+        for (int i = 0; i < 8; ++i) rebuilt[i] = static_cast<std::uint8_t>((new_hlen >> (8 * i)) & 0xFFu);
+        std::memcpy(rebuilt.data() + 8, hdr.data(), hdr.size());
+        std::memcpy(rebuilt.data() + 8 + hdr.size(), omitted_bytes.data() + 8 + hdr_len,
+                    omitted_bytes.size() - 8u - hdr_len);
+        lc::CplmHead head;
+        std::string err;
+        CHECK_FALSE(lc::CplmHead::LoadFromMemory(rebuilt.data(), rebuilt.size(), 16u, 32768u, head, err));
+        CHECK(err == "CPLM rans_v1 (OCSR14) requires sep_token_id == 15");
+    }
 }
 }  // namespace wave29_glm4moe_cplm

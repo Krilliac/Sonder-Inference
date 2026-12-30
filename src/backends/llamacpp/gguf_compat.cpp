@@ -256,6 +256,182 @@ GgufCompatInspection InspectGgufContext(const gguf_context* ctx) {
     return result;
 }
 
+bool ReadLeExact(std::FILE* fp, void* dst, std::size_t n) noexcept {
+    return std::fread(dst, 1, n, fp) == n;
+}
+
+bool ReadLeU32(std::FILE* fp, std::uint32_t& out) noexcept {
+    std::uint8_t b[4]{};
+    if (!ReadLeExact(fp, b, sizeof(b))) return false;
+    out = static_cast<std::uint32_t>(b[0]) | (static_cast<std::uint32_t>(b[1]) << 8u) |
+          (static_cast<std::uint32_t>(b[2]) << 16u) | (static_cast<std::uint32_t>(b[3]) << 24u);
+    return true;
+}
+
+bool ReadLeU64(std::FILE* fp, std::uint64_t& out) noexcept {
+    std::uint8_t b[8]{};
+    if (!ReadLeExact(fp, b, sizeof(b))) return false;
+    out = 0;
+    for (int i = 0; i < 8; ++i) {
+        out |= static_cast<std::uint64_t>(b[i]) << (8 * i);
+    }
+    return true;
+}
+
+bool SkipStreamBytes(std::FILE* fp, std::uint64_t n) noexcept {
+    std::uint8_t scratch[4096];
+    while (n > 0) {
+        const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(n, sizeof(scratch)));
+        if (!ReadLeExact(fp, scratch, chunk)) return false;
+        n -= chunk;
+    }
+    return true;
+}
+
+[[nodiscard]] bool ScanGgufStringForNul(std::FILE* fp, bool& has_nul) noexcept {
+    has_nul = false;
+    std::uint64_t len = 0;
+    if (!ReadLeU64(fp, len)) return false;
+    std::uint8_t buf[4096];
+    std::uint64_t rem = len;
+    while (rem > 0) {
+        const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(rem, sizeof(buf)));
+        if (!ReadLeExact(fp, buf, chunk)) return false;
+        if (std::memchr(buf, '\0', chunk) != nullptr) {
+            has_nul = true;
+            return true;
+        }
+        rem -= chunk;
+    }
+    return true;
+}
+
+std::size_t GgufScalarSize(std::uint32_t t) noexcept {
+    switch (t) {
+        case GGUF_TYPE_UINT8:
+        case GGUF_TYPE_INT8:
+        case GGUF_TYPE_BOOL:
+            return 1u;
+        case GGUF_TYPE_UINT16:
+        case GGUF_TYPE_INT16:
+            return 2u;
+        case GGUF_TYPE_UINT32:
+        case GGUF_TYPE_INT32:
+        case GGUF_TYPE_FLOAT32:
+            return 4u;
+        case GGUF_TYPE_UINT64:
+        case GGUF_TYPE_INT64:
+        case GGUF_TYPE_FLOAT64:
+            return 8u;
+        default:
+            return 0u;
+    }
+}
+
+// Rejects GGUF string/string-array metadata containing embedded NUL bytes before
+// gguf_set_kv() copies them via C-string setters that would silently truncate at NUL.
+bool CheckGgufMetadataStringValuesNoNul(const std::string& model_path, std::int64_t expected_n_kv,
+                                        std::string* error_out) {
+    std::u8string u8_path;
+    u8_path.reserve(model_path.size());
+    for (unsigned char ch : model_path) {
+        u8_path.push_back(static_cast<char8_t>(ch));
+    }
+    const std::filesystem::path fpath(u8_path);
+#if defined(_WIN32)
+    std::FILE* raw_fp = _wfopen(fpath.c_str(), L"rb");
+#else
+    std::FILE* raw_fp = std::fopen(fpath.c_str(), "rb");
+#endif
+    if (raw_fp == nullptr) {
+        if (error_out != nullptr) *error_out = "gguf_compat: failed to reopen GGUF metadata for NUL validation";
+        return false;
+    }
+    struct FileCloser {
+        void operator()(std::FILE* f) const noexcept {
+            if (f != nullptr) std::fclose(f);
+        }
+    };
+    std::unique_ptr<std::FILE, FileCloser> fp(raw_fp);
+
+    char magic[4]{};
+    std::uint32_t version = 0;
+    std::uint64_t n_tensors = 0;
+    std::uint64_t n_kv = 0;
+    if (!ReadLeExact(fp.get(), magic, 4) || std::memcmp(magic, "GGUF", 4) != 0 ||
+        !ReadLeU32(fp.get(), version) || (version != 2u && version != 3u) ||
+        !ReadLeU64(fp.get(), n_tensors) || !ReadLeU64(fp.get(), n_kv) ||
+        expected_n_kv < 0 || n_kv != static_cast<std::uint64_t>(expected_n_kv)) {
+        if (error_out != nullptr) *error_out = "gguf_compat: malformed GGUF header during metadata NUL check";
+        return false;
+    }
+
+    for (std::uint64_t i = 0; i < n_kv; ++i) {
+        std::uint64_t key_len = 0;
+        if (!ReadLeU64(fp.get(), key_len) || !SkipStreamBytes(fp.get(), key_len)) {
+            if (error_out != nullptr) *error_out = "gguf_compat: truncated GGUF metadata key during NUL check";
+            return false;
+        }
+        std::uint32_t kv_type = 0;
+        if (!ReadLeU32(fp.get(), kv_type)) {
+            if (error_out != nullptr) *error_out = "gguf_compat: truncated GGUF metadata type during NUL check";
+            return false;
+        }
+        if (kv_type == static_cast<std::uint32_t>(GGUF_TYPE_STRING)) {
+            bool has_nul = false;
+            if (!ScanGgufStringForNul(fp.get(), has_nul)) {
+                if (error_out != nullptr) *error_out = "gguf_compat: truncated GGUF string value during NUL check";
+                return false;
+            }
+            if (has_nul) {
+                if (error_out != nullptr) {
+                    *error_out = "gguf_compat: refusing metadata overlay because string metadata contains embedded NUL";
+                }
+                return false;
+            }
+        } else if (kv_type == static_cast<std::uint32_t>(GGUF_TYPE_ARRAY)) {
+            std::uint32_t elem_type = 0;
+            std::uint64_t count = 0;
+            if (!ReadLeU32(fp.get(), elem_type) || !ReadLeU64(fp.get(), count)) {
+                if (error_out != nullptr) *error_out = "gguf_compat: truncated GGUF array header during NUL check";
+                return false;
+            }
+            if (elem_type == static_cast<std::uint32_t>(GGUF_TYPE_STRING)) {
+                for (std::uint64_t j = 0; j < count; ++j) {
+                    bool has_nul = false;
+                    if (!ScanGgufStringForNul(fp.get(), has_nul)) {
+                        if (error_out != nullptr) {
+                            *error_out = "gguf_compat: truncated GGUF string array element during NUL check";
+                        }
+                        return false;
+                    }
+                    if (has_nul) {
+                        if (error_out != nullptr) {
+                            *error_out =
+                                "gguf_compat: refusing metadata overlay because string array metadata contains embedded NUL";
+                        }
+                        return false;
+                    }
+                }
+            } else {
+                const std::size_t elem_sz = GgufScalarSize(elem_type);
+                if (elem_sz == 0u || count > std::numeric_limits<std::uint64_t>::max() / elem_sz ||
+                    !SkipStreamBytes(fp.get(), count * elem_sz)) {
+                    if (error_out != nullptr) *error_out = "gguf_compat: invalid GGUF array payload during NUL check";
+                    return false;
+                }
+            }
+        } else {
+            const std::size_t val_sz = GgufScalarSize(kv_type);
+            if (val_sz == 0u || !SkipStreamBytes(fp.get(), val_sz)) {
+                if (error_out != nullptr) *error_out = "gguf_compat: invalid GGUF scalar payload during NUL check";
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 GgufCompatOverlay::~GgufCompatOverlay() noexcept { Reset(); }
@@ -378,6 +554,10 @@ bool PrepareGgufCompatOverlay(const std::string& model_path, GgufCompatOverlay& 
     }
     if (orig_splits.empty()) {
         orig_splits.push_back(model_path);
+    }
+
+    if (!CheckGgufMetadataStringValuesNoNul(model_path, gguf_get_n_kv(src.get()), error_out)) {
+        return false;
     }
 
     // Materialize a metadata-only GGUF overlay (0 tensors) with normalized metadata.
