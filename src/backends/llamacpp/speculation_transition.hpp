@@ -242,8 +242,13 @@ struct SpeculationReactivationPolicy {
     constexpr std::size_t kMaxRebuildWindow = 131072;
     const std::size_t capped_len = std::min<std::size_t>(committed_history_len, kMaxRebuildWindow);
     const std::int64_t blocks = static_cast<std::int64_t>(capped_len / 4096u);
-    const std::int64_t extra = std::max<std::int64_t>(0, policy.extra_remaining_per_4k_history) * blocks;
-    return base + extra;
+    const auto per_block = std::max<std::int64_t>(0, policy.extra_remaining_per_4k_history);
+    constexpr auto limit = std::numeric_limits<std::int64_t>::max();
+    // Test the available headroom before either signed operation can overflow.
+    if (blocks != 0 && per_block > (limit - base) / blocks) {
+        return limit;
+    }
+    return base + per_block * blocks;
 }
 
 struct SpeculationReactivationInput {

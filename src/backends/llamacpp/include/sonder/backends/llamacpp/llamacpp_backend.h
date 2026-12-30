@@ -1452,6 +1452,8 @@ struct SuffixCostDiagnostics {
     std::uint32_t suffix_samples = 0;
     std::uint32_t regression_count = 0;
     bool cost_paused = false;
+    // Latest sampled matcher lifetime gauge; replacement can lower it.
+    std::uint64_t latest_matcher_session_ring_compactions = 0;
 };
 
 // Telemetry counters for prefix-cache context checkpoints and host-RAM LRU tier.
@@ -1699,6 +1701,9 @@ struct ModelBackendStatsSnapshot {
         }
         if (s.suffix_cost.active) {
             agg.suffix_cost.active = true;
+            agg.suffix_cost.latest_matcher_session_ring_compactions =
+                std::max(agg.suffix_cost.latest_matcher_session_ring_compactions,
+                         s.suffix_cost.latest_matcher_session_ring_compactions);
             agg.suffix_cost.baseline_samples += s.suffix_cost.baseline_samples;
             agg.suffix_cost.suffix_samples += s.suffix_cost.suffix_samples;
             agg.suffix_cost.regression_count += s.suffix_cost.regression_count;
@@ -1711,19 +1716,24 @@ struct ModelBackendStatsSnapshot {
             }
         }
 
-        agg.batch_planner.planned_steps += s.batch_planner.planned_steps;
-        agg.batch_planner.observed_steps += s.batch_planner.observed_steps;
-        agg.batch_planner.floor_bound_steps += s.batch_planner.floor_bound_steps;
-        agg.batch_planner.starvation_floor_steps += s.batch_planner.starvation_floor_steps;
-        agg.batch_planner.min_chunk_floor_steps += s.batch_planner.min_chunk_floor_steps;
-        agg.batch_planner.retry_steps += s.batch_planner.retry_steps;
-        agg.batch_planner.aborted_plans += s.batch_planner.aborted_plans;
-        agg.batch_planner.active_preemptions += s.batch_planner.active_preemptions;
-        agg.batch_planner.preemption_spills += s.batch_planner.preemption_spills;
-        agg.batch_planner.preemption_recomputes += s.batch_planner.preemption_recomputes;
-        agg.batch_planner.preemption_budget_exceeded += s.batch_planner.preemption_budget_exceeded;
-        agg.batch_planner.preemption_requeue_limit_hits += s.batch_planner.preemption_requeue_limit_hits;
-        agg.batch_planner.preemption_protected_bypasses += s.batch_planner.preemption_protected_bypasses;
+        const auto sat_add_u64 = [](std::uint64_t& dst, std::uint64_t delta) noexcept {
+            dst = (dst > std::numeric_limits<std::uint64_t>::max() - delta)
+                      ? std::numeric_limits<std::uint64_t>::max()
+                      : (dst + delta);
+        };
+        sat_add_u64(agg.batch_planner.planned_steps, s.batch_planner.planned_steps);
+        sat_add_u64(agg.batch_planner.observed_steps, s.batch_planner.observed_steps);
+        sat_add_u64(agg.batch_planner.floor_bound_steps, s.batch_planner.floor_bound_steps);
+        sat_add_u64(agg.batch_planner.starvation_floor_steps, s.batch_planner.starvation_floor_steps);
+        sat_add_u64(agg.batch_planner.min_chunk_floor_steps, s.batch_planner.min_chunk_floor_steps);
+        sat_add_u64(agg.batch_planner.retry_steps, s.batch_planner.retry_steps);
+        sat_add_u64(agg.batch_planner.aborted_plans, s.batch_planner.aborted_plans);
+        sat_add_u64(agg.batch_planner.active_preemptions, s.batch_planner.active_preemptions);
+        sat_add_u64(agg.batch_planner.preemption_spills, s.batch_planner.preemption_spills);
+        sat_add_u64(agg.batch_planner.preemption_recomputes, s.batch_planner.preemption_recomputes);
+        sat_add_u64(agg.batch_planner.preemption_budget_exceeded, s.batch_planner.preemption_budget_exceeded);
+        sat_add_u64(agg.batch_planner.preemption_requeue_limit_hits, s.batch_planner.preemption_requeue_limit_hits);
+        sat_add_u64(agg.batch_planner.preemption_protected_bypasses, s.batch_planner.preemption_protected_bypasses);
         if (s.batch_planner.has_last_preemption_choice ||
             s.batch_planner.preemption_spills > 0u ||
             s.batch_planner.preemption_recomputes > 0u) {
@@ -1741,14 +1751,9 @@ struct ModelBackendStatsSnapshot {
             agg.batch_planner.last_used_cost_estimator = s.batch_planner.last_used_cost_estimator;
             agg.batch_planner.last_used_fallback_default = s.batch_planner.last_used_fallback_default;
         }
-        agg.batch_planner.estimator_total_samples += s.batch_planner.estimator_total_samples;
-        agg.batch_planner.estimator_decode_samples += s.batch_planner.estimator_decode_samples;
-        agg.batch_planner.estimator_mixed_samples += s.batch_planner.estimator_mixed_samples;
-        const auto sat_add_u64 = [](std::uint64_t& dst, std::uint64_t delta) noexcept {
-            dst = (dst > std::numeric_limits<std::uint64_t>::max() - delta)
-                      ? std::numeric_limits<std::uint64_t>::max()
-                      : (dst + delta);
-        };
+        sat_add_u64(agg.batch_planner.estimator_total_samples, s.batch_planner.estimator_total_samples);
+        sat_add_u64(agg.batch_planner.estimator_decode_samples, s.batch_planner.estimator_decode_samples);
+        sat_add_u64(agg.batch_planner.estimator_mixed_samples, s.batch_planner.estimator_mixed_samples);
         sat_add_u64(agg.batch_planner.spec_batch_suspends, s.batch_planner.spec_batch_suspends);
         sat_add_u64(agg.batch_planner.spec_permanently_disabled_slots,
                     s.batch_planner.spec_permanently_disabled_slots);

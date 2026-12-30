@@ -34,6 +34,7 @@
 
 #include "batch_scheduler.hpp"
 #include "cplm_sidecar.hpp"
+#include "cplm_model_compat.hpp"
 #if defined(SONDER_CPLM_TREE2_PROTOTYPE) && defined(SONDER_LLAMACPP_HAS_KV_UNIFIED)
 #include "cplm_tree_driver.hpp"
 #endif
@@ -867,10 +868,10 @@ bool IsCplmSupportedArch(const llama_model* model, std::string& arch_out) {
     if (model == nullptr) return false;
     char buf[128]{};
     const int32_t rc = llama_model_meta_val_str(model, "general.architecture", buf, sizeof(buf));
-    if (rc < 0) return false;
+    if (rc < 0 || static_cast<std::size_t>(rc) >= sizeof(buf)) return false;
     arch_out = buf;
-    // Verified post-output_norm hidden-state capture (`res->t_embd` in `src/models/qwen3.cpp:213`).
-    return arch_out == "qwen3";
+    // qwen3.cpp and glm4-moe.cpp both expose the final RMSNorm result as res->t_embd.
+    return CplmSupportsNormalizedEmbeddings(arch_out);
 }
 
 llama_token TrySampleToken(llama_sampler* sampler, llama_context* ctx, int32_t idx) noexcept {
@@ -1726,6 +1727,7 @@ struct LlamaCppBackend::Impl {
         snap.suffix_samples = st.suffix_cost_samples;
         snap.regression_count = st.cost_regressions;
         snap.cost_paused = st.cost_paused;
+        snap.latest_matcher_session_ring_compactions = m->session_ring_compactions();
         std::lock_guard<std::mutex> lk(suffix_cost_diag_mu);
         suffix_cost_diag = snap;
     }
@@ -5897,7 +5899,7 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                     return Status::Error(
                         ErrorCode::kLoadFailed,
                         "CPLM sidecar rejected: unsupported model architecture '" + model_arch +
-                            "' (live hidden-state capture currently verified for causal qwen3 only)");
+                            "' (live hidden-state capture requires causal qwen3 or glm4moe)");
                 }
                 const std::optional<PoolingType> declared_pooling = QueryModelDefaultPooling(model);
                 if (declared_pooling.has_value() && *declared_pooling != PoolingType::kNone) {
@@ -5921,6 +5923,27 @@ Status LlamaCppBackend::Load(const LoadOptions& options) {
                     impl_->Release();
                     return Status::Error(ErrorCode::kLoadFailed,
                                          "CPLM sidecar rejected: " + sidecar_err);
+                }
+                const bool is_glm4moe = (model_arch == "glm4moe");
+                const std::string gguf_hidden =
+                    is_glm4moe ? ReadModelMetadataValue(model, "glm4moe.embedding_length") : std::string{};
+                const std::string gguf_vocab =
+                    is_glm4moe ? ReadModelMetadataValue(model, "glm4moe.vocab_size") : std::string{};
+                const std::string gguf_bos =
+                    is_glm4moe ? ReadModelMetadataValue(model, "tokenizer.ggml.bos_token_id") : std::string{};
+                const std::string gguf_fim_sep =
+                    is_glm4moe ? ReadModelMetadataValue(model, "tokenizer.ggml.fim_sep_token_id") : std::string{};
+                const std::string gguf_nextn =
+                    is_glm4moe ? ReadModelMetadataValue(model, "glm4moe.nextn_predict_layers") : std::string{};
+                const CplmConfig& cplm_cfg = loaded->config();
+                const CplmCompanionMetadata companion_meta{
+                    model_arch, n_embd_i, n_vocab_i, cplm_cfg.hidden_size, cplm_cfg.vocab_size,
+                    cplm_cfg.bos_token_id, gguf_hidden, gguf_vocab, gguf_bos, gguf_fim_sep, gguf_nextn};
+                if (!CplmCompanionMatchesModel(companion_meta)) {
+                    impl_->Release();
+                    return Status::Error(ErrorCode::kLoadFailed,
+                                         "CPLM sidecar rejected: model/companion hidden_size, vocab_size, "
+                                         "sep_token_id, or GLM NextN metadata mismatch");
                 }
                 if (loaded->config().use_pmi_prior) {
                     if (!LoadGgufLmHeadMeanFp32(fs_path,
@@ -8335,7 +8358,8 @@ int LlamaCppBackend::SampleOwnedQ8LmHeadTopK(
             heap_acts.resize(x.size());
             acts_ptr = heap_acts.data();
         }
-        std::memcpy(acts_ptr, x.data(), x.size() * sizeof(Act));
+        auto bytes = std::as_writable_bytes(std::span{acts_ptr, x.size()});
+        std::memcpy(bytes.data(), x.data(), bytes.size());
         Item21 items[8]{};
         int n = -1;
         {
@@ -8410,7 +8434,8 @@ bool LlamaCppBackend::TrySampleOwnedQ8LmHeadWave15i(
     }
     try {
         Act acts[64]{};
-        std::memcpy(acts, x.data(), 64u * sizeof(Act));
+        auto bytes = std::as_writable_bytes(std::span{acts});
+        std::memcpy(bytes.data(), x.data(), bytes.size());
         using S = sonder::inference::sampling::StageKind;
         static const std::vector<S> kOrderTempThenMinP{
             S::Penalties, S::TopK, S::TypicalP, S::TopP, S::Temperature, S::MinP};
@@ -12463,8 +12488,8 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
             s.ngram_indexed = s.committed_tokens.size();
         }
         s.spec_initialized = true;
-        s.local_matcher_synced = true;
         s.spec_transition.MarkHistorySynced(true);
+        s.local_matcher_synced = s.spec_transition.history_synced();
         return true;
     };
 
@@ -12538,7 +12563,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.spec_initialized = false;
-        s.local_matcher_synced = false;
+        s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
         s.batch_logit_idx = -1;
     };
     std::uint64_t next_admit_order = 1;
@@ -12574,7 +12599,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
         record_spec_transition_delta(s.spec_transition, prev);
         sync_slot_flags_from_transition(s);
         s.committed_tokens.clear();
-        s.local_matcher_synced = false;
+        s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
         if (s.local_suffix_matcher != nullptr) {
             s.local_suffix_matcher->ClearActive();
         }
@@ -14000,6 +14025,7 @@ void LlamaCppBackend::Impl::BatchWorkerLoop() {
                             s.spec_transition.MarkSlotInvalidated();
                             record_spec_transition_delta(s.spec_transition, prev);
                             sync_slot_flags_from_transition(s);
+                            s.local_matcher_synced = s.local_matcher_synced && s.spec_transition.history_synced();
                             s.result.spec_transitioned_during_request = true;
                             s.result.effective_spec_method = "none";
                             s.result.effective_draft_limit = 0;

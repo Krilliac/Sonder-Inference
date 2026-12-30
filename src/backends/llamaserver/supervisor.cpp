@@ -684,7 +684,7 @@ BackendRuntimeStatus Supervisor::runtime_status() const {
     if (status.child) status.child->set("port", port_);
     status.stall = stall_status_;
     status.diagnostics = diagnostics_status_;
-    status.take_events = [events = runtime_events_] { return events->drain(); };
+    status.take_events = [events = runtime_events()] { return events->drain(); };
     status.gpu_memory = gpu_;
     status.context = context_;
     status.warnings = config_warnings_;

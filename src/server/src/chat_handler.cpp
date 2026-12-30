@@ -1,4 +1,5 @@
 #include "chat_handler.hpp"
+#include "grammar_accounting.hpp"
 #include "embeddings_route.hpp"
 
 #include <atomic>
@@ -281,6 +282,7 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
         return;
     }
     std::unique_ptr<GrammarMatcher> grammar_matcher = std::move(matcher_res).value();
+    GrammarAccounting grammar_accounting(grammar_matcher.get());
     ro.response_format_type = job.response_format_type;
     ro.response_format_schema = job.response_format_schema;
     ro.tools = job.tools;
@@ -489,9 +491,7 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
     TokenCallback on_chunk;
     if (job.stream) {
         on_chunk = [&](const TokenChunk& chunk) {
-            if (grammar_matcher && !chunk.text.empty()) {
-                (void)grammar_matcher->accept_chunk(chunk.text);
-            }
+            grammar_accounting.accept_chunk(chunk.text);
             // 1. Native upstream tool call deltas (e.g. llama-server, Ollama).
             if (!chunk.tool_call_deltas.empty()) {
                 std::vector<const ToolCallDelta*> accepted;
@@ -679,12 +679,10 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
         }
         return;
     }
-    if (grammar_matcher) {
-        if (!job.stream && !r.text.empty()) {
-            (void)grammar_matcher->accept_chunk(r.text);
-        }
-        grammar_matcher->mark_finished();
+    if (!job.stream) {
+        grammar_accounting.accept_chunk(r.text);
     }
+    grammar_accounting.finish();
     if (job.stream && tools_enabled) {
         const ToolCallStreamOutput tail = tool_parser.flush();
         if (!tail.visible_text.empty()) {
@@ -733,6 +731,7 @@ void execute_chat(ChatExchange& ex, const ChatJob& job, const Correlation& corr,
         {"api_version", kApiVersion},  {"request_id", r.request_id},
         {"session_id", session->id()}, {"backend", backend},
         {"synthetic", ex.synthetic},   {"token_counts_from_backend", r.stats.token_counts_from_backend}};
+    grammar_accounting.append_metadata(meta);
     if (!warnings.empty()) {
         meta.set("warnings", json::Array(warnings.begin(), warnings.end()));
     }

@@ -95,6 +95,8 @@ sonder_add_module_tests(llamacpp
     test_wave15z_si.cpp
     test_wave16a_si.cpp
     test_wave16b_si.cpp
+    test_wave16c_si.cpp
+    test_wave16d_si.cpp
     test_adaptive_top_p_cpu_moe.cpp
     test_llamacpp_backend.cpp
 )
